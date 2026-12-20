@@ -6,8 +6,9 @@
 //! disagree has a cut in the wrong place or a token whose reading depends on
 //! bytes on the far side of a cut. This says which, in order:
 //!
-//!   1. the quote scan the cuts are placed by, whole against in pieces - the
-//!      same spans or not, and the first span apart;
+//!   1. the strings a scan of its quotes alone reads, whole against in pieces -
+//!      the same spans or not, and the first span apart - and how much of it they
+//!      hold;
 //!   2. the first token where the two lexes differ, with the cut nearest it and
 //!      the bytes around both.
 //!
@@ -104,8 +105,9 @@ fn main() {
             }
         }
 
-        // How much of the input the strings hold, by their length: a cut is
-        // refused anywhere inside one, so this is where no division can cut.
+        // How much of the input the strings hold, by their length: no division is
+        // cut inside one the lexer reads too. A quote inside a blob or a URL opens
+        // one here and none in the lexer.
         let mut by_length = [0usize; 4];
         let mut held_bytes = 0usize;
         for &(open, close) in &whole {
@@ -148,12 +150,8 @@ fn main() {
         for (name, n) in counts.iter().filter(|(name, _)| name.starts_with("the boundaries")) {
             println!("  {name}: {n}");
         }
-        let t_quotes = std::time::Instant::now();
-        let quotes_again = trex::parallel_lex::quoted_spans(&bytes).len();
-        let quotes_ms = t_quotes.elapsed().as_secs_f64() * 1e3;
         println!(
-            "  cuts: {} of {} asked for, the boundaries in {bounds_ms:.3} ms of which the quote scan \
-             read alone takes {quotes_ms:.3} ms ({quotes_again} spans)",
+            "  cuts: {} of {} asked for, the boundaries in {bounds_ms:.3} ms",
             bounds.len().saturating_sub(2),
             asked - 1
         );

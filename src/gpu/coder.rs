@@ -172,7 +172,7 @@ pub fn compress_gpu_phases(input: &[u8]) -> Option<(f64, CompressPhases)> {
 #[cfg(feature = "gpu")]
 #[allow(unsafe_code)]
 mod cuda {
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
 
     use cudarc::driver::{CudaContext, CudaFunction, LaunchConfig, PushKernelArg};
     use cudarc::nvrtc::Ptx;
@@ -297,8 +297,8 @@ mod cuda {
     /// `PRIOR_BITS` with slot counts capped at `PRIOR_CAP`, which a slot miss
     /// predicts from.
     fn default_prior() -> (&'static [u16], usize) {
-        static P: OnceLock<Vec<u16>> = OnceLock::new();
-        let table = P.get_or_init(|| project_prior(crate::seam::baked_model_blob(), PRIOR_BITS, PRIOR_CAP).0);
+        static P: crate::set_once::SetOnce<Vec<u16>> = crate::set_once::SetOnce::new();
+        let table = P.get_or_build(|| project_prior(crate::seam::baked_model_blob(), PRIOR_BITS, PRIOR_CAP).0);
         (table, PRIOR_BITS)
     }
 
@@ -477,10 +477,11 @@ mod cuda {
     }
 
     /// The process-wide compress kernel handle, or `None` when no device is
-    /// usable, in which case coding runs on the CPU.
+    /// usable, in which case coding runs on the CPU, as it does for a call that
+    /// comes while another is starting the device.
     fn gpu_compress() -> Option<&'static GpuCompress> {
-        static GC: OnceLock<Option<GpuCompress>> = OnceLock::new();
-        GC.get_or_init(|| load_or_cpu("compress", load_compress_kernel)).as_ref()
+        static GC: crate::set_once::ClaimOnce<Option<GpuCompress>> = crate::set_once::ClaimOnce::new();
+        GC.get_or_claim(|| load_or_cpu("compress", load_compress_kernel)).and_then(Option::as_ref)
     }
 
     /// Device 0's context with the compress kernel loaded into it.
@@ -494,7 +495,7 @@ mod cuda {
     /// Code `input` in KB-scale chunks, one per device thread, and return the
     /// summed code length in bits.
     pub(super) fn compress(input: &[u8]) -> Option<f64> {
-        match held_default_prior() {
+        match held_default_prior()? {
             Some(held) => compress_held(input, held),
             None => compress_with(input, &[0u16; 3], 0, false),
         }
@@ -532,19 +533,21 @@ mod cuda {
         match g.ctx.default_stream().clone_htod(prior) {
             Ok(d_prior) => Some(HeldPrior { d_prior, bits: prior_bits, predict }),
             Err(e) => {
-                eprintln!("trex gpu compress: holding the {}-u16 prior failed: {e:?}", prior.len());
+                crate::message::say(format_args!("trex gpu compress: holding the {}-u16 prior failed: {e:?}", prior.len()));
                 None
             }
         }
     }
 
     /// The default prior held on the device for the life of the process,
-    /// uploaded on the first compress. `None` when no usable device is present
-    /// or the device would not hold the table, which [`hold_prior`] reports;
-    /// [`compress`] then codes with no prior.
-    fn held_default_prior() -> Option<&'static HeldPrior> {
-        static HELD: OnceLock<Option<HeldPrior>> = OnceLock::new();
-        HELD.get_or_init(hold_default_prior).as_ref()
+    /// uploaded on the first compress: `None` where no usable device is
+    /// present, or while another call is starting the device or holding the
+    /// table, and `Some(None)` where the device would not hold it, which
+    /// [`hold_prior`] reports; [`compress`] then codes with no prior.
+    fn held_default_prior() -> Option<&'static Option<HeldPrior>> {
+        static HELD: crate::set_once::ClaimOnce<Option<HeldPrior>> = crate::set_once::ClaimOnce::new();
+        gpu_compress()?;
+        HELD.get_or_claim(hold_default_prior)
     }
 
     /// The prior [`compress`] codes against, held and read as it reads it.
@@ -642,7 +645,7 @@ mod cuda {
         match ran {
             Ok(out) => Some(out.iter().sum()),
             Err(e) => {
-                eprintln!("trex gpu compress: coding {n} bytes in {nc} chunks failed: {e:?}");
+                crate::message::say(format_args!("trex gpu compress: coding {n} bytes in {nc} chunks failed: {e:?}"));
                 None
             }
         }
@@ -699,7 +702,7 @@ mod cuda {
 
         let stream = g.ctx.default_stream();
         let report = |what: &str, e: &cudarc::driver::DriverError| {
-            eprintln!("trex gpu compress probe: {what} for {n} bytes failed: {e:?}");
+            crate::message::say(format_args!("trex gpu compress probe: {what} for {n} bytes failed: {e:?}"));
         };
 
         let t = Instant::now();

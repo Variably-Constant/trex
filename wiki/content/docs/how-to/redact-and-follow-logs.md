@@ -92,7 +92,7 @@ use trex::window::{Select, window_of};
 use trex::{Keep, Mask, redactions};
 
 let log = b"2026-09-27T09:00:01Z INFO GET /v2/users from 10.0.0.5 took 120ms\n2026-09-27T09:00:04Z ERROR payment for bob@x.com failed: card 4111 1111 1111 1111 declined\n2026-09-27T09:00:05Z INFO GET /v2/users from 10.0.0.7 took 95ms\n";
-let window = window_of(log, Select::Tail(1), &RecordUnit::Line);
+let window = window_of(log, Select::Tail(1), &RecordUnit::Line).expect("lines read");
 let last: &[u8] = &window.bytes;
 let pat = trex::parse(r"(\{card}:card | \I:ip | \E:email)").expect("valid pattern");
 let keeps = Keep::parse_list("card:last4, ip:octet1-2, email:domain", &pat.capture_names()).expect("valid fields");

@@ -113,17 +113,8 @@ fn timed<T>(f: impl FnOnce() -> T) -> (T, f64) {
 fn report(path: &str, input: &[u8]) {
     let toks = trex::lexer::lex(input);
     let (_, lex_par_ms) = timed(|| trex::parallel_lex::lex_parallel(input));
-    // The window route reads every quote in the input before its first
-    // window, whatever the windows hold, so each taken row's time includes
-    // this cost in full.
-    let (quotes, quote_ms) = timed(|| trex::parallel_lex::quoted_spans(input));
 
-    println!(
-        "\ncorpus {path}, {} bytes, {} tokens, lex par {lex_par_ms:.2} ms, quote scan {quote_ms:.2} ms over {} strings",
-        input.len(),
-        toks.len(),
-        quotes.len()
-    );
+    println!("\ncorpus {path}, {} bytes, {} tokens, lex par {lex_par_ms:.2} ms", input.len(), toks.len());
     println!(
         "{:>10} {:>9} {:>9} {:>10} {:>10} {:>12}  verdict; windows under each gate, and against the scan",
         "atom", "in lexer", "refused", "matches", "scan ms", "vs lex par"

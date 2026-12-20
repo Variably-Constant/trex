@@ -10,7 +10,7 @@
 # an order rotated by one, so no arm keeps a position. Before anything is
 # timed, every arm of every cell on every file runs once and must print the
 # same ten lines on standard output as the cell's first arm, text only, since
-# the numbered forms spell the number each their own way; a disagreement stops
+# the numbered forms each write the number their own way; a disagreement stops
 # the run with exit 8, and any other failure prints RUN_FAILED and exits 9. On
 # a UTF-16 file the coreutils arms, which cut bytes, are skipped by name.
 # Whatever an arm writes to standard error is logged. trex writes no note of
@@ -50,8 +50,8 @@ function Snapshot {
     @{ At = Get-Date; Cpu = $m; Unread = $unread }
 }
 
-# The cores every process present at the second snapshot held between the two,
-# less this runner's own.
+# How many cores the processes present at the second snapshot kept busy
+# between the two snapshots, less this runner's own.
 function ForeignCores($a, $b) {
     $held = 0.0
     foreach ($id in $b.Cpu.Keys) {
@@ -115,7 +115,7 @@ function Get-ArmText([string] $line) {
     @($lines | ForEach-Object { $_ -replace '^\s*\d+(:|\t)', '' })
 }
 
-# The byte order mark a file opens with, by the encoding it declares, or none.
+# The encoding a file's byte order mark declares, or 'none' where it has no mark.
 function Get-Mark([string] $path) {
     $f = [IO.File]::OpenRead($path)
     try {
@@ -130,7 +130,8 @@ function Get-Mark([string] $path) {
     } finally { $f.Dispose() }
 }
 
-# The newline bytes in a file, counted apart from every tool under test.
+# The newline bytes in a file, counted by this script rather than by a tool
+# under test.
 Add-Type -TypeDefinition @'
 public static class NewlineCount {
     public static long Of(string path) {

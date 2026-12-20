@@ -7,7 +7,7 @@
 
 use pwrs::prelude::*;
 
-use crate::axes::each_input;
+use crate::axes::each_given;
 use crate::common::{arg_err, read_err};
 
 /// A byte-pair encoder: the merges training learned, in order.
@@ -60,20 +60,27 @@ impl TrexBpe {
 /// $bpe = New-TrexBpe -Path ./corpus.txt -Merges 2000
 /// New-TrexBpe -Path ./wiki.txt -MaxBytes 10MB | Export-TrexBpe ./wiki.bpe
 /// Get-Content ./notes.txt | New-TrexBpe -Merges 200
-#[cmdlet(verb = "New", noun = "TrexBpe", alias = "New-TxBpe", default_parameter_set = "Path", output = ["Trex.Bpe"])]
+#[cmdlet(verb = "New", noun = "TrexBpe", alias = "New-TxBpe", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/streams/#new-trexbpe", default_parameter_set = "Path", output = ["Trex.Bpe"])]
 #[derive(Default)]
 pub struct NewTrexBpe {
     /// The corpus files; wildcards expand, and every file is read into the
     /// one corpus.
-    #[param(mandatory, position = 0, set = "Path")]
+    #[param(mandatory, position = 0, set = "Path", supports_wildcards)]
     pub path: Vec<String>,
     /// The corpus files, read as written, as Get-ChildItem pipes them.
     #[param(mandatory, set = "LiteralPath", literal_path)]
     pub literal_path: Vec<String>,
     /// The corpus as text; every string piped in is read into the one
     /// corpus.
-    #[param(mandatory, set = "Text", value_from_pipeline, allow_empty_string)]
-    pub input_object: String,
+    #[param(mandatory, set = "Text", attribute(type = "System.Management.Automation.AllowEmptyStringAttribute"))]
+    pub input_object: PsString,
+    /// A string piped in, read as the text -InputObject takes.
+    #[param(mandatory, set = "Piped", value_from_pipeline, dont_show, allow_empty_string)]
+    pub piped_line: String,
+    /// A Trex.Input from New-TrexInput, read as the string it was made from
+    /// into the one corpus, as every input piped in is.
+    #[param(mandatory, set = "Input", value_from_pipeline)]
+    pub input: Option<PsProxy<crate::input::TrexInput>>,
     /// How many merges to learn: 1000 when absent.
     #[param]
     pub merges: Option<u32>,
@@ -87,11 +94,11 @@ pub struct NewTrexBpe {
 impl Cmdlet for NewTrexBpe {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let corpus = &mut self.corpus;
-        each_input(ps, &self.input_object, &self.path, &self.literal_path, |input| {
+        each_given(ps, crate::remembered::Handed::of(&self.input_object, &self.piped_line),&self.input, &self.path, &self.literal_path, |input| {
             if !corpus.is_empty() {
                 corpus.push(b'\n');
             }
-            corpus.extend_from_slice(input.text.as_bytes());
+            corpus.extend_from_slice(input.text.bytes());
             Ok(())
         })
     }
@@ -123,11 +130,11 @@ impl Cmdlet for NewTrexBpe {
 ///
 /// # Examples
 /// $bpe = Import-TrexBpe ./wiki.bpe
-#[cmdlet(verb = "Import", noun = "TrexBpe", alias = "Import-TxBpe", output = ["Trex.Bpe"])]
+#[cmdlet(verb = "Import", noun = "TrexBpe", alias = "Import-TxBpe", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/streams/#import-trexbpe", output = ["Trex.Bpe"])]
 #[derive(Default)]
 pub struct ImportTrexBpe {
     /// The model files; wildcards expand.
-    #[param(mandatory, position = 0, value_from_pipeline)]
+    #[param(mandatory, position = 0, value_from_pipeline, supports_wildcards)]
     pub path: Vec<String>,
 }
 
@@ -144,7 +151,7 @@ impl Cmdlet for ImportTrexBpe {
                 };
                 match trex::bpe::Bpe::parse(&model) {
                     Ok(bpe) => ps.write(TrexBpe::of(bpe))?,
-                    Err(e) => ps.write_error(&arg_err("TrexBpeModel", format!("{file}: {e}")))?,
+                    Err(e) => ps.write_error(&crate::common::going_on(arg_err("TrexBpeModel", format!("{file}: {e}"))))?,
                 }
             }
         }
@@ -158,7 +165,7 @@ impl Cmdlet for ImportTrexBpe {
 ///
 /// # Examples
 /// New-TrexBpe -Path ./corpus.txt | Export-TrexBpe ./corpus.bpe
-#[cmdlet(verb = "Export", noun = "TrexBpe", alias = "Export-TxBpe", supports_should_process)]
+#[cmdlet(verb = "Export", noun = "TrexBpe", alias = "Export-TxBpe", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/streams/#export-trexbpe", supports_should_process)]
 #[derive(Default)]
 pub struct ExportTrexBpe {
     /// The file to write.
@@ -183,7 +190,7 @@ impl Cmdlet for ExportTrexBpe {
             return Ok(());
         }
         std::fs::write(&file, model)
-            .map_err(|e| PsError::new(ErrorCategory::WriteError, "TrexBpeWrite", format!("{file}: {e}")))
+            .map_err(|e| crate::common::write_err("TrexBpeWrite", &file, &e))
     }
 }
 
@@ -196,17 +203,24 @@ impl Cmdlet for ExportTrexBpe {
 /// # Examples
 /// ConvertTo-TrexBpe -Bpe $bpe -InputObject 'the lowest newer'
 /// Get-Content ./notes.txt | ConvertTo-TrexBpe -Bpe (Import-TrexBpe ./notes.bpe)
-#[cmdlet(verb = "ConvertTo", noun = "TrexBpe", alias = "ConvertTo-TxBpe", default_parameter_set = "Text", output = ["System.String"])]
+#[cmdlet(verb = "ConvertTo", noun = "TrexBpe", alias = "ConvertTo-TxBpe", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/streams/#convertto-trexbpe", default_parameter_set = "Piped", output = ["System.String"])]
 #[derive(Default)]
 pub struct ConvertToTrexBpe {
     /// The encoder: a Trex.Bpe from New-TrexBpe or Import-TrexBpe.
     #[param(mandatory, position = 0)]
     pub bpe: Option<PsProxy<TrexBpe>>,
     /// The text to split; each string piped in is split on its own.
-    #[param(mandatory, position = 1, set = "Text", value_from_pipeline, allow_empty_string)]
-    pub input_object: String,
+    #[param(mandatory, position = 1, set = "Text", attribute(type = "System.Management.Automation.AllowEmptyStringAttribute"))]
+    pub input_object: PsString,
+    /// A string piped in, read as the text -InputObject takes.
+    #[param(mandatory, set = "Piped", value_from_pipeline, dont_show, allow_empty_string)]
+    pub piped_line: String,
+    /// A Trex.Input from New-TrexInput to split, as the string it was made
+    /// from, its text not copied; each input piped in is split on its own.
+    #[param(mandatory, position = 1, set = "Input", value_from_pipeline)]
+    pub input: Option<PsProxy<crate::input::TrexInput>>,
     /// Files to split, each whole; wildcards expand.
-    #[param(mandatory, set = "Path")]
+    #[param(mandatory, set = "Path", supports_wildcards)]
     pub path: Vec<String>,
     /// Files to split, read as written, as Get-ChildItem pipes them.
     #[param(mandatory, set = "LiteralPath", literal_path)]
@@ -227,8 +241,8 @@ impl Cmdlet for ConvertToTrexBpe {
         let Some(model) = &self.model else {
             return Ok(());
         };
-        each_input(ps, &self.input_object, &self.path, &self.literal_path, |input| {
-            for subword in model.encode(input.text.as_bytes()) {
+        each_given(ps, crate::remembered::Handed::of(&self.input_object, &self.piped_line),&self.input, &self.path, &self.literal_path, |input| {
+            for subword in model.encode(input.text.bytes()) {
                 ps.write(subword)?;
             }
             Ok(())

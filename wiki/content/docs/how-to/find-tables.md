@@ -56,7 +56,7 @@ PS> (Measure-TrexSpectral -Path ./data/rows.csv -Classify).Regions
 
 Offset Length Kind  Period
 ------ ------ ----  ------
-0      115    Table 7
+     0    115 Table      7
 ```
 {{< /tab >}}
 {{< /tabs >}}

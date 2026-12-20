@@ -102,6 +102,26 @@ pub struct TrexAtomTest {
     pub file: String,
 }
 
+/// The outcome of one `test lens` line: a declared lens's expectations, run
+/// against what the set finally declares.
+#[psclass(name = "Trex.LensTest")]
+#[derive(Clone, Default)]
+pub struct TrexLensTest {
+    /// The lens the line tests.
+    pub name: String,
+    /// Whether every expectation on the line held.
+    pub passed: bool,
+    /// Inputs the lens must read, as the test line writes them, with `\xNN`
+    /// for a byte that is not printable.
+    pub accepts: Vec<String>,
+    /// Inputs no way through the lens may read, written the same way.
+    pub rejects: Vec<String>,
+    /// What TREX reported for each expectation that failed.
+    pub failures: Vec<String>,
+    /// The pattern file the line is in, or empty for one declared here.
+    pub file: String,
+}
+
 /// Why a declaration was refused, in the cmdlets' terms.
 fn declare_err(e: &DeclareError) -> PsError {
     match e {
@@ -207,10 +227,12 @@ pub(crate) fn atoms_with_files(
     ps: &Pipeline<'_>,
     library: &Option<PsProxy<TrexLibrary>>,
     files: &[PathBuf],
+    raw: Option<trex::files::ReadAs>,
 ) -> PsResult<trex::ShapeSet> {
-    let decls = match library {
-        Some(lib) => lib.with(|l| l.decls.clone())?,
-        None => match session_if_any(ps)? {
+    let decls = match (library, raw) {
+        (Some(lib), _) => lib.with(|l| l.decls.clone())?,
+        (None, Some(_)) => trex::Declarations::raw(),
+        (None, None) => match session_if_any(ps)? {
             Some(held) => held.with(|l| l.decls.clone())?,
             None => trex::Declarations::new(),
         },
@@ -250,11 +272,15 @@ pub struct TrexLibrary {
     /// a library made with no PowerShell location to read.
     #[psfield(skip)]
     base: Option<PathBuf>,
+    /// How this library's patterns read a file where they are raw searches,
+    /// `None` for token patterns.
+    #[psfield(skip)]
+    pub(crate) raw_read: Option<trex::files::ReadAs>,
 }
 
 impl TrexLibrary {
     fn of(decls: trex::Declarations, base: Option<PathBuf>) -> PsResult<Self> {
-        let mut lib = TrexLibrary { names: Vec::new(), files: Vec::new(), decls, base };
+        let mut lib = TrexLibrary { names: Vec::new(), files: Vec::new(), decls, base, raw_read: None };
         lib.refresh()?;
         Ok(lib)
     }
@@ -313,7 +339,7 @@ pub(crate) fn like(name: &str, pattern: &str) -> bool {
 /// Register-TrexAtom ticket -Shape '[A-Z]{2,4}-\d{1,4}' -Accepts 'AB-12' -Rejects 'A-1'
 /// Register-TrexAtom rhs -Pattern '\N | \Q'
 /// Register-TrexAtom assign -Kind '\W "=" \{rhs}'
-#[cmdlet(verb = "Register", noun = "TrexAtom", alias = "Register-TxAtom", default_parameter_set = "Shape", output = ["Trex.Atom"])]
+#[cmdlet(verb = "Register", noun = "TrexAtom", alias = "Register-TxAtom", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/atoms/#register-trexatom", default_parameter_set = "Shape", output = ["Trex.Atom"])]
 #[derive(Default)]
 pub struct RegisterTrexAtom {
     /// The name a pattern reads the atom by, as `\{name}`: letters, digits
@@ -321,8 +347,8 @@ pub struct RegisterTrexAtom {
     #[param(mandatory, position = 0, validate_pattern = "^[A-Za-z0-9_]+$")]
     pub name: String,
     /// A bounded byte-pattern the lexer tries at each position before its
-    /// built-in recognizers, such as `[A-Z]{2,4}-\d{1,4}`; an unbounded `*`,
-    /// `+` or `{m,}` is refused.
+    /// built-in recognizers, such as `[A-Z]{2,4}-\d{1,4}` or `npm_[\a\d]{36}`;
+    /// an unbounded `*`, `+` or `{m,}` is refused.
     #[param(mandatory, position = 1, set = "Shape")]
     pub shape: String,
     /// Tries the shape only where no built-in recognizer matched.
@@ -411,12 +437,12 @@ impl Cmdlet for RegisterTrexAtom {
 /// Import-TrexAtom ./defs.trex
 /// Import-TrexAtom ./atoms
 /// Get-ChildItem ./atoms -Filter *.trex | Import-TrexAtom
-#[cmdlet(verb = "Import", noun = "TrexAtom", alias = "Import-TxAtom", default_parameter_set = "Path", output = ["Trex.Atom"])]
+#[cmdlet(verb = "Import", noun = "TrexAtom", alias = "Import-TxAtom", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/atoms/#import-trexatom", default_parameter_set = "Path", output = ["Trex.Atom"])]
 #[derive(Default)]
 pub struct ImportTrexAtom {
     /// Pattern files to import, a directory as every `.trex` file under it;
     /// wildcards expand.
-    #[param(mandatory, position = 0, set = "Path")]
+    #[param(mandatory, position = 0, set = "Path", supports_wildcards)]
     pub path: Vec<String>,
     /// Pattern files to import, read as written, as Get-ChildItem pipes them;
     /// a directory as every `.trex` file under it.
@@ -466,7 +492,7 @@ impl Cmdlet for ImportTrexAtom {
 /// # Examples
 /// Get-TrexAtom
 /// Get-TrexAtom -Shipped | Where-Object Name -like 'http*'
-#[cmdlet(verb = "Get", noun = "TrexAtom", alias = "Get-TxAtom", output = ["Trex.Atom"])]
+#[cmdlet(verb = "Get", noun = "TrexAtom", alias = "Get-TxAtom", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/atoms/#get-trexatom", output = ["Trex.Atom"])]
 #[derive(Default)]
 pub struct GetTrexAtom {
     /// Only atoms whose name matches; wildcards apply.
@@ -512,6 +538,139 @@ impl Cmdlet for GetTrexAtom {
     }
 }
 
+/// A lens a lens expression can name.
+#[psclass(name = "Trex.Lens")]
+#[derive(Clone, Default)]
+pub struct TrexLens {
+    /// The name an expression reads it by.
+    pub name: String,
+    /// `cut`, `unwrap` or `mixed`: whether its ways through end in a cut.
+    pub kind: String,
+    /// Where it comes from: `shipped`, `session`, `library`, or the pattern
+    /// file declaring it.
+    pub source: String,
+    /// What it reads: a shipped lens's description, or a declared lens's
+    /// expression as written.
+    pub what: String,
+}
+
+/// The lenses an expression read under `set` can name, a declared one's
+/// source `place` where no pattern file declares it.
+fn lenses_of(set: &trex::ShapeSet, place: &str) -> Vec<TrexLens> {
+    trex::lens::listing(set)
+        .into_iter()
+        .map(|l| TrexLens {
+            name: l.name.to_string(),
+            kind: l.kind.label().to_string(),
+            source: match l.origin {
+                trex::lens::Origin::Shipped => "shipped".to_string(),
+                trex::lens::Origin::Declared(Some(path)) => path.display().to_string(),
+                trex::lens::Origin::Declared(None) => place.to_string(),
+            },
+            what: l.what.to_string(),
+        })
+        .collect()
+}
+
+/// Lists the lenses a lens expression can name: the ones TREX ships, then
+/// the ones the session or a library declares, each with its kind, its
+/// source and what it reads.
+///
+/// A declared lens's kind is read from its expression: `cut` when every way
+/// through it ends in a cut, `unwrap` when none does, `mixed` otherwise. Its
+/// What is its expression as written.
+///
+/// # Examples
+/// Get-TrexLens
+/// Get-TrexLens b64*
+#[cmdlet(verb = "Get", noun = "TrexLens", alias = "Get-TxLens", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/atoms/#get-trexlens", output = ["Trex.Lens"])]
+#[derive(Default)]
+pub struct GetTrexLens {
+    /// Only lenses whose name matches; wildcards apply.
+    #[param(position = 0)]
+    pub name: Option<String>,
+    /// Lists a library's lenses in place of the session's.
+    #[param]
+    pub library: Option<PsProxy<TrexLibrary>>,
+}
+
+impl Cmdlet for GetTrexLens {
+    fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let lenses = match &self.library {
+            Some(lib) => lib.with(|l| lenses_of(l.decls.set(), "library"))?,
+            None => match session_if_any(ps)? {
+                Some(held) => held.with(|l| lenses_of(l.decls.set(), "session"))?,
+                None => lenses_of(&trex::ShapeSet::new(), "session"),
+            },
+        };
+        for lens in lenses {
+            if self.name.as_deref().is_none_or(|pattern| like(&lens.name, pattern)) {
+                ps.write(lens)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Declares a lens a lens expression reads by name: an expression over the
+/// lenses TREX ships and the ones declared before it, as a `lens NAME =
+/// EXPR` line declares one.
+///
+/// With no -Library the lens is declared for this PowerShell session, and
+/// every later -Lens reads it. A pattern file's `test lens` lines state what
+/// a lens reads, and Test-TrexAtom runs them.
+///
+/// # Examples
+/// Register-TrexLens b64text 'base64 text'
+/// Register-TrexLens either '(b64text | base64) compress' -PassThru
+#[cmdlet(verb = "Register", noun = "TrexLens", alias = "Register-TxLens", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/atoms/#register-trexlens", output = ["Trex.Lens"])]
+#[derive(Default)]
+pub struct RegisterTrexLens {
+    /// The name a lens expression reads the lens by: letters, digits and
+    /// underscores.
+    #[param(mandatory, position = 0, validate_pattern = "^[A-Za-z0-9_]+$")]
+    pub name: String,
+    /// The lens expression, such as `base64 text` or
+    /// `(b64text | base64) compress`.
+    #[param(mandatory, position = 1)]
+    pub expression: String,
+    /// The library to declare into, in place of the session.
+    #[param]
+    pub library: Option<PsProxy<TrexLibrary>>,
+    /// Replaces a lens of the same name declared here.
+    #[param]
+    pub force: bool,
+    /// Writes the declared lens.
+    #[param]
+    pub pass_thru: bool,
+}
+
+impl Cmdlet for RegisterTrexLens {
+    fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let declare = |l: &mut TrexLibrary| -> PsResult<()> {
+            l.decls.add_lens(&self.name, &self.expression, self.force).map_err(|e| declare_err(&e))?;
+            l.refresh()
+        };
+        let listed = match &self.library {
+            Some(lib) => {
+                lib.with_mut(declare)??;
+                lib.with(|l| lenses_of(l.decls.set(), "library"))?
+            }
+            None => {
+                let held = session(ps)?;
+                held.with_mut(declare)??;
+                held.with(|l| lenses_of(l.decls.set(), "session"))?
+            }
+        };
+        if self.pass_thru {
+            for lens in listed.into_iter().filter(|l| l.name == self.name) {
+                ps.write(lens)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Removes atoms from the session or a library: by name, by the pattern
 /// file that declared them, by a directory files were imported from under,
 /// or all of them.
@@ -528,7 +687,7 @@ impl Cmdlet for GetTrexAtom {
 /// Unregister-TrexAtom -Path ./defs.trex
 /// Unregister-TrexAtom -Path ./atoms
 /// Unregister-TrexAtom -All
-#[cmdlet(verb = "Unregister", noun = "TrexAtom", alias = "Unregister-TxAtom", supports_should_process, default_parameter_set = "Name")]
+#[cmdlet(verb = "Unregister", noun = "TrexAtom", alias = "Unregister-TxAtom", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/atoms/#unregister-trexatom", supports_should_process, default_parameter_set = "Name")]
 #[derive(Default)]
 pub struct UnregisterTrexAtom {
     /// The names to remove.
@@ -615,8 +774,8 @@ impl Cmdlet for UnregisterTrexAtom {
             refused = d.remove(&names, &files).map_err(|e| declare_err(&e))?.iter().map(kept_err).collect();
             Ok(())
         });
-        for e in &refused {
-            ps.write_error(e)?;
+        for e in refused {
+            ps.write_error(&crate::common::going_on(e))?;
         }
         if let Err(e) = outcome {
             ps.write_error(&e)?;
@@ -630,15 +789,25 @@ impl Cmdlet for UnregisterTrexAtom {
 ///
 /// A line's `accepts` texts must each be matched whole by the atom, and its
 /// `rejects` texts matched nowhere. Register-TrexAtom writes a test line
-/// from -Accepts and -Rejects; a pattern file writes its own.
+/// from -Accepts and -Rejects; a pattern file writes its own. A `test lens`
+/// line's inputs must each be read by the lens, as the bytes an `as` gives
+/// where it gives them, and its `rejects` inputs read by no way through it;
+/// its result is a Trex.LensTest.
 ///
 /// # Examples
 /// Test-TrexAtom
 /// Test-TrexAtom -Shipped -Quiet
-#[cmdlet(verb = "Test", noun = "TrexAtom", alias = "Test-TxAtom", output = ["Trex.AtomTest", "System.Boolean"])]
+#[cmdlet(
+    verb = "Test",
+    noun = "TrexAtom",
+    alias = "Test-TxAtom",
+    help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/atoms/#test-trexatom",
+    output = ["Trex.AtomTest", "Trex.LensTest", "System.Boolean"]
+)]
 #[derive(Default)]
 pub struct TestTrexAtom {
-    /// Only the test lines for atoms whose name matches; wildcards apply.
+    /// Only the test lines for atoms or lenses whose name matches; wildcards
+    /// apply.
     #[param(position = 0)]
     pub name: Option<String>,
     /// Tests a library's atoms in place of the session's.
@@ -664,30 +833,51 @@ impl Cmdlet for TestTrexAtom {
             atoms_for(ps, &self.library)?
         };
         let failures = set.run_tests();
+        let failed = |file: &Option<std::path::PathBuf>, line: usize, name: &str| -> Vec<String> {
+            failures.iter().filter(|f| f.line == line && f.file == *file && f.name == name).map(|f| f.msg.clone()).collect()
+        };
+        let shown = |file: &Option<std::path::PathBuf>| match file {
+            Some(path) => path.display().to_string(),
+            None => String::new(),
+        };
         let mut all_passed = true;
-        for test in set.tests() {
-            if !self.name.as_deref().is_none_or(|pattern| like(&test.name, pattern)) {
+        for line in set.test_lines() {
+            let name = match line {
+                trex::TestLine::Atom(test) => &test.name,
+                trex::TestLine::Lens(test) => &test.name,
+            };
+            if !self.name.as_deref().is_none_or(|pattern| like(name, pattern)) {
                 continue;
             }
-            let failed: Vec<String> = failures
-                .iter()
-                .filter(|f| f.line == test.line && f.file == test.file && f.name == test.name)
-                .map(|f| f.msg.clone())
-                .collect();
-            all_passed &= failed.is_empty();
-            if !self.quiet {
-                let file = match &test.file {
-                    Some(path) => path.display().to_string(),
-                    None => String::new(),
-                };
-                ps.write(TrexAtomTest {
-                    name: test.name.clone(),
-                    passed: failed.is_empty(),
-                    accepts: test.accepts.clone(),
-                    rejects: test.rejects.clone(),
-                    failures: failed,
-                    file,
-                })?;
+            match line {
+                trex::TestLine::Atom(test) => {
+                    let failed = failed(&test.file, test.line, &test.name);
+                    all_passed &= failed.is_empty();
+                    if !self.quiet {
+                        ps.write(TrexAtomTest {
+                            name: test.name.clone(),
+                            passed: failed.is_empty(),
+                            accepts: test.accepts.clone(),
+                            rejects: test.rejects.clone(),
+                            failures: failed,
+                            file: shown(&test.file),
+                        })?;
+                    }
+                }
+                trex::TestLine::Lens(test) => {
+                    let failed = failed(&test.file, test.line, &format!("lens {}", test.name));
+                    all_passed &= failed.is_empty();
+                    if !self.quiet {
+                        ps.write(TrexLensTest {
+                            name: test.name.clone(),
+                            passed: failed.is_empty(),
+                            accepts: test.accepts.iter().map(|(input, _)| trex::custom::test_text(input)).collect(),
+                            rejects: test.rejects.iter().map(|input| trex::custom::test_text(input)).collect(),
+                            failures: failed,
+                            file: shown(&test.file),
+                        })?;
+                    }
+                }
             }
         }
         if self.quiet {
@@ -704,12 +894,12 @@ impl Cmdlet for TestTrexAtom {
 /// $lib = New-TrexLibrary ./defs.trex
 /// $lib = New-TrexLibrary -Declaration 'shape ticket = `[A-Z]{2,4}-\d{1,4}`'
 /// $lib = New-TrexLibrary -FromSession
-#[cmdlet(verb = "New", noun = "TrexLibrary", alias = "New-TxLibrary", output = ["Trex.Library"])]
+#[cmdlet(verb = "New", noun = "TrexLibrary", alias = "New-TxLibrary", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/atoms/#new-trexlibrary", output = ["Trex.Library"])]
 #[derive(Default)]
 pub struct NewTrexLibrary {
     /// Pattern files to declare, a directory as every `.trex` file under it;
     /// wildcards expand.
-    #[param(position = 0)]
+    #[param(position = 0, supports_wildcards)]
     pub path: Vec<String>,
     /// Declaration lines, each as a pattern file writes one.
     #[param]
@@ -717,14 +907,31 @@ pub struct NewTrexLibrary {
     /// Starts from a copy of the session's atoms.
     #[param]
     pub from_session: bool,
+    /// Makes a library of raw searches: each `let` and `rule` line it declares
+    /// reads a byte-pattern matched anywhere in the input, and Invoke-TrexRule
+    /// reads a file for it as -Bytes reads one. It declares no shape or kind.
+    #[param]
+    pub bytes: bool,
+    /// With -Bytes, reads a file decoded, as a token pattern's scan reads
+    /// one, in place of its own bytes.
+    #[param]
+    pub decode: bool,
 }
 
 impl Cmdlet for NewTrexLibrary {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let raw = crate::pattern::raw_read_of(self.bytes, self.decode, &None)?;
+        if raw.is_some() && self.from_session {
+            return Err(arg_err(
+                "TrexBytes",
+                "-Bytes takes no -FromSession; a raw search reads bytes, not tokens, so a declaration names nothing it reads",
+            ));
+        }
         let held = if self.from_session { session_if_any(ps)? } else { None };
-        let mut decls = match held {
-            Some(held) => held.with(|l| l.decls.clone())?,
-            None => trex::Declarations::new(),
+        let mut decls = match (held, raw) {
+            (Some(held), _) => held.with(|l| l.decls.clone())?,
+            (None, Some(_)) => trex::Declarations::raw(),
+            (None, None) => trex::Declarations::new(),
         };
         let mut files = Vec::new();
         for given in &self.path {
@@ -737,6 +944,8 @@ impl Cmdlet for NewTrexLibrary {
         for line in &self.declaration {
             decls.declare(line, Some(here.clone())).map_err(|e| declare_err(&e))?;
         }
-        ps.write(TrexLibrary::of(decls, Some(here))?)
+        let mut library = TrexLibrary::of(decls, Some(here))?;
+        library.raw_read = raw;
+        ps.write(library)
     }
 }

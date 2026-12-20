@@ -9,7 +9,10 @@ byte for byte. The groups are on the [orbit](../../reference/axes/orbit/) page.
 
 ## Every spelling of a word
 
-`(?orbit:case ...)` compares every literal inside it with case folded:
+`(?orbit:case ...)` compares every literal inside it with case folded, by Unicode simple case
+folding, so a letter is one letter in each of its forms. `case/ascii` folds the ASCII letters
+alone, `case/full` reads `STRASSE` as `straße`, and `case/lower` lowercases the text whole; the
+orbit page has [each width](../../reference/axes/orbit/#the-widths-of-case).
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -106,9 +109,10 @@ trex orbit --collapse (group case): 5 raw forms -> 2 orbits (2.5x reduction)
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-use trex::{OrbitGroup, canonical};
+use trex::{CaseFold, OrbitGroup, canonical};
 
-let mut orbits: Vec<String> = "Error ERROR error warn WARN".split(' ').map(|w| canonical(w.as_bytes(), OrbitGroup::Case)).collect();
+let case = OrbitGroup::Case(CaseFold::Simple);
+let mut orbits: Vec<String> = "Error ERROR error warn WARN".split(' ').map(|w| canonical(w.as_bytes(), case)).collect();
 orbits.sort();
 orbits.dedup();
 assert_eq!(orbits, ["error", "warn"]);

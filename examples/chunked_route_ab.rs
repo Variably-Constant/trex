@@ -20,7 +20,7 @@
 //!
 //!   serial          the route as shipped, trex::scan
 //!   chunked xN      the same route over N-way cut input, on the cores
-//!   boundaries      safe_boundaries alone: the serial quote pass the chunked
+//!   boundaries      safe_boundaries alone: the search for cuts the chunked
 //!                   arms run and the serial arm does not
 //!   regex           the crate, the thing to beat
 //!

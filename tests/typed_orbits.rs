@@ -223,3 +223,66 @@ fn a_typed_rung_folds_a_collapse_table_and_leaves_what_it_cannot_read_alone() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("unknown group"), "{}", stderr(&out));
 }
+
+/// The case group folds at the width after its slash on the command line, in
+/// a scope, in a reference and as `--group`; a byte-pattern's `(?i)` and
+/// `(?ia)` are its simple and its ASCII width; and `grep -i` and `grep -t -i`
+/// fold by the simple one. The long s folds to `s` by the line
+/// `017F; C; 0073` of Unicode's CaseFolding.txt, under simple and full
+/// folding, and the sharp s to `ss` by `00DF; F; 0073 0073`, under full
+/// folding alone. Lowercase, as Python's `str.lower` gives it, leaves both as
+/// they are.
+#[test]
+fn the_case_group_folds_at_the_width_after_its_slash() {
+    let text = "is IS i\u{17f} STRASSE stra\u{df}e";
+    let printed = |args: &[&str]| {
+        let out = trex(args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        stdout(&out)
+    };
+    let (is, upper, long_s) = ("[0..2] \"is\"\n", "[3..5] \"IS\"\n", "[6..9] \"i\u{17f}\"\n");
+    let (capitals, sharp) = ("[10..17] \"STRASSE\"\n", "[18..25] \"stra\u{df}e\"\n");
+    let scan = |pattern: &str| printed(&["scan", pattern, "--text", text]);
+    assert_eq!(scan("(?orbit:case/ascii \"is\")"), format!("{is}{upper}"));
+    assert_eq!(scan("(?orbit:case \"is\")"), format!("{is}{upper}{long_s}"));
+    assert_eq!(scan("(?orbit:case/full \"is\")"), format!("{is}{upper}{long_s}"));
+    assert_eq!(scan("(?orbit:case/lower \"is\")"), format!("{is}{upper}"));
+    assert_eq!(scan("(?orbit:case/full \"strasse\")"), format!("{capitals}{sharp}"));
+    assert_eq!(scan("(?orbit:case \"strasse\")"), capitals);
+    assert_eq!(scan("`(?i)is`"), format!("{is}{upper}{long_s}"));
+    assert_eq!(scan("`(?ia)is`"), format!("{is}{upper}"));
+    let raw = |pattern: &str| printed(&["scan", "--bytes", pattern, "--text", text]);
+    assert_eq!(raw("(?i)is"), format!("{is}{upper}{long_s}"));
+    assert_eq!(raw("(?ia)is"), format!("{is}{upper}"));
+    let reference = |pattern: &str| printed(&["scan", pattern, "--text", "STRASSE stra\u{df}e"]);
+    assert_eq!(reference("\\W:w =case/full w"), "[0..15] \"STRASSE stra\u{df}e\"  captures: w=\"STRASSE\"\n");
+    assert_eq!(reference("\\W:w =fold w"), "[0..15] \"STRASSE stra\u{df}e\"  captures: w=\"STRASSE\"\n");
+    assert_eq!(reference("\\W:w =case w"), "no match\n");
+    let collapse = printed(&["orbit", "--collapse", "--group", "case/full", "--text", text]);
+    assert!(collapse.contains("(group case/full): 5 raw forms -> 2 orbits"), "{collapse}");
+    assert!(collapse.contains("\"strasse\"  <-  [\"STRASSE\", \"stra\u{df}e\"]"), "{collapse}");
+    let dir = Dir::new("case-widths");
+    dir.write("words.txt", "is\nIS\ni\u{17f}\nit\n");
+    let counts = [
+        vec!["grep", "-c", "-i", "is", "words.txt"],
+        vec!["grep", "-c", "-t", "-i", "\"is\"", "words.txt"],
+        vec!["grep", "-c", "-w", "-i", "is", "words.txt"],
+    ];
+    for args in &counts {
+        let out = dir.trex(args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), "3\n", "{args:?}");
+    }
+    let refused = [
+        (vec!["orbit", "--group", "case/simple", "--text", "x"], "unknown group"),
+        (vec!["echo", "--group", "case/24", "--text", "x"], "unknown group"),
+        (vec!["scan", "(?orbit:case/simple \"x\")", "--text", "x"], "the case rung folds at ascii, full or lower after a slash"),
+        (vec!["scan", "\\W:w =case/bogus w", "--text", "x"], "the case rung folds at ascii, full or lower after a slash"),
+        (vec!["scan", "--bytes", "(?a)x", "--text", "x"], "the flag a narrows the fold of i to the ASCII letters"),
+    ];
+    for (args, said) in &refused {
+        let out = trex(args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(stderr(&out).contains(said), "{args:?}: {}", stderr(&out));
+    }
+}

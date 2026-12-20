@@ -16,7 +16,7 @@ use trex::rule_scan::{Found, Place, RuleScan, SarifResult, SarifRule, SharedRule
 use crate::library::{Library, Rule, repr_of, severity_name};
 use trex::encoding::{OffsetUnit, Offsets};
 
-use crate::{Input, PathArg, chars_of, select_of, unit_of, units_of};
+use crate::{Input, PathArg, select_of, unit_of, units_of};
 
 pyo3::create_exception!(
     trex,
@@ -31,15 +31,17 @@ pub(crate) fn warn(py: Python<'_>, message: &str) -> PyResult<()> {
     PyErr::warn(py, py.get_type::<TrexWarning>().as_any(), &message, 1)
 }
 
-/// The rules `lib` declares, prepared to scan.
-fn scan_of(lib: &Library) -> PyResult<Arc<RuleScan>> {
+/// The rules `lib` declares, prepared to scan, every finding carrying its
+/// longest end under `longest_end`.
+fn scan_of(lib: &Library, longest_end: bool) -> PyResult<Arc<RuleScan>> {
     let shapes = lib.shapes();
     if shapes.rules().is_empty() {
         return Err(PyValueError::new_err(
-            "no rule is declared here: declare a rule line, or load a pattern file holding one",
+            "no rule is declared here: declare a rule line, or load a pattern file containing one",
         ));
     }
-    RuleScan::new(shapes).map(Arc::new).map_err(PyValueError::new_err)
+    let scan = RuleScan::new(shapes).map_err(PyValueError::new_err)?;
+    Ok(Arc::new(if longest_end { scan.with_longest_ends() } else { scan }))
 }
 
 /// Each rule of `scan` as a `Rule`, in rule order, which its findings share.
@@ -48,60 +50,128 @@ fn definitions(py: Python<'_>, scan: &RuleScan) -> PyResult<Vec<Py<Rule>>> {
 }
 
 /// How a rule call reads its inputs: the part of each it reads, how files
-/// are walked, and whether a file holding a NUL byte is read.
+/// are walked, whether a file holding a NUL byte is read, and how a raw search
+/// reads a file's bytes, `None` for a token pattern, which reads them decoded
+/// and reports them in characters.
 pub(crate) struct Reading {
     pub(crate) select: Option<trex::window::Select>,
     pub(crate) unit: trex::records::RecordUnit,
     pub(crate) walk: trex::files::WalkOptions,
     pub(crate) binary: bool,
+    pub(crate) raw: Option<trex::files::ReadAs>,
 }
 
 impl Reading {
     /// From the keywords every rule call takes: `head`, `tail` or `lines`
-    /// naming the part read in records of `unit`, the walk's switches, and
+    /// naming the part read in records of `record`, the walk's switches, and
     /// `binary`.
-    // The eight are the calls' own keywords, each read once here.
+    // The nine are the calls' own keywords, each read once here.
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     pub(crate) fn of(
         head: Option<usize>,
         tail: Option<usize>,
         lines: Option<&str>,
-        unit: &str,
+        record: &str,
         hidden: bool,
         no_ignore: bool,
+        no_open: bool,
         globs: Option<Vec<String>>,
         binary: bool,
     ) -> PyResult<Reading> {
         let select = select_of(head, tail, lines)?;
-        if select.is_none() && unit != "line" {
+        if select.is_none() && record != "line" {
             return Err(PyValueError::new_err(format!(
-                "unit={unit:?} names what head=, tail= and lines= count, and none was given"
+                "record={record:?} names what head=, tail= and lines= count, and none was given"
             )));
         }
         let walk = trex::files::WalkOptions {
             hidden,
             no_ignore,
+            no_open,
             globs: globs.unwrap_or_default(),
             ..trex::files::WalkOptions::default()
         };
         walk.check().map_err(PyValueError::new_err)?;
-        Ok(Reading { select, unit: unit_of(unit)?, walk, binary })
+        Ok(Reading { select, unit: unit_of(record)?, walk, binary, raw: None })
+    }
+
+    /// This reading for the raw search `raw` says, where the pattern is one: a
+    /// walk opens file archives alone, and every other file is one input,
+    /// binary or not, as `--bytes` reads them.
+    #[must_use]
+    pub(crate) fn under(mut self, raw: Option<trex::files::ReadAs>) -> Reading {
+        if raw.is_some() {
+            self.walk.archives_only = true;
+            self.binary = true;
+        }
+        self.raw = raw;
+        self
     }
 
     /// Whether a walk's switches were given, which only `path=` reads.
     pub(crate) fn walks(&self) -> bool {
-        self.walk != trex::files::WalkOptions::default()
+        let unasked =
+            trex::files::WalkOptions { archives_only: self.walk.archives_only, ..trex::files::WalkOptions::default() };
+        self.walk != unasked
+    }
+
+    /// How a file's bytes are read as text.
+    pub(crate) fn read(&self) -> trex::files::ReadAs {
+        self.raw.unwrap_or(trex::files::ReadAs::Decoded)
+    }
+
+    /// Whether a file is read as the bytes it is.
+    pub(crate) fn undecoded(&self) -> bool {
+        self.raw == Some(trex::files::ReadAs::Bytes)
+    }
+
+    /// The unit a file's offsets are reported in: bytes for a raw search,
+    /// characters for a token pattern.
+    pub(crate) fn units(&self) -> OffsetUnit {
+        if self.raw.is_some() { OffsetUnit::Bytes } else { OffsetUnit::CodePoints }
+    }
+
+    /// What a window of a file is asked for: placed in the file and read as
+    /// this reading reads it.
+    fn asked(&self) -> trex::window::Asked {
+        trex::window::Asked {
+            numbers: true,
+            offsets: true,
+            binary: self.binary,
+            undecoded: self.undecoded(),
+            ..trex::window::Asked::default()
+        }
     }
 }
 
-/// What a rule call reads under `path=`: each file the paths name, walked
-/// as `trex.files` walks them, by the name a finding reports, the errors the
-/// walk met, and whether one file was named alone, which a NUL byte refuses
-/// aloud rather than passing over.
+/// What a rule call reads under `path=`: a walk over each file the paths
+/// name, the same walk `trex.files` makes. Members of archives come as
+/// files, each handed over with the name a finding reports. `lone` records
+/// whether one file was named alone: a lone file that holds a NUL byte is
+/// refused with an error, where a walked one is skipped.
 pub(crate) struct Walked {
-    pub(crate) files: Vec<(String, PathBuf)>,
-    pub(crate) errors: Vec<String>,
+    walk: trex::files::Walk,
     pub(crate) lone: bool,
+}
+
+impl Walked {
+    /// The errors met while finding the files. The first call takes them.
+    pub(crate) fn errors_found(&mut self) -> Vec<String> {
+        self.walk.errors_found()
+    }
+
+    /// The next file the walk hands over, with the name a finding reports.
+    /// A container's members are dropped before the next container is
+    /// opened, and each error a container gives when the walk opens it goes
+    /// to `errors`.
+    pub(crate) fn next_file(&mut self, py: Python<'_>, errors: &mut Vec<String>) -> Option<(String, trex::files::Source)> {
+        loop {
+            match py.detach(|| self.walk.next())? {
+                Ok(source) => return Some((source.name(), source)),
+                Err(e) => errors.push(e),
+            }
+        }
+    }
 }
 
 pub(crate) fn walked(py: Python<'_>, paths: PathArg, walk: &trex::files::WalkOptions) -> PyResult<Walked> {
@@ -109,21 +179,58 @@ pub(crate) fn walked(py: Python<'_>, paths: PathArg, walk: &trex::files::WalkOpt
         PathArg::One(p) => vec![p.to_string_lossy().into_owned()],
         PathArg::Many(ps) => ps.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
     };
-    let (sources, errors) = py.detach(|| trex::files::collect(&roots, walk));
-    let lone = sources.len() == 1 && !roots.iter().any(|r| Path::new(r).is_dir());
-    let mut files = Vec::with_capacity(sources.len());
-    for src in sources {
-        let name = src.name();
-        match src {
-            trex::files::Source::File(path) => files.push((name, path)),
-            trex::files::Source::Stdin => {
-                return Err(PyValueError::new_err(format!(
-                    "{name} names the standard input; give what it holds as the text"
-                )));
-            }
-        }
+    // A path of `-` names the standard input. A rule call takes that text as
+    // its text argument instead, so `-` is refused here.
+    if roots.iter().any(|r| r == "-") {
+        return Err(PyValueError::new_err("- names the standard input; pass its contents as the text"));
     }
-    Ok(Walked { files, errors, lone })
+    let mut found = py.detach(|| trex::files::Walk::new(&roots, walk));
+    let lone = !roots.iter().any(|r| Path::new(r).is_dir()) && !py.detach(|| found.several());
+    Ok(Walked { walk: found, lone })
+}
+
+/// The path `src` is written back to: a file's own. A member of an archive
+/// is read, not written, and the standard input is not walked.
+pub(crate) fn writable(src: &trex::files::Source) -> Result<&Path, String> {
+    match src {
+        trex::files::Source::File(path) => Ok(path),
+        trex::files::Source::Member { .. } => Err(format!("{}: a member of an archive is read, not written", src.name())),
+        trex::files::Source::Stdin => Err(format!("{}: the standard input is not written", src.name())),
+    }
+}
+
+/// The window of `raw`, a file's bytes kept in memory, that `select` names
+/// in records of `unit`, as `trex::window::read_file_with_chars` reads a
+/// file: the bytes cut, decoded first unless `asked.undecoded` says, the
+/// characters ahead of the cut counted where `asked.offsets` asks; binary and
+/// unread where they hold a NUL byte that `asked.binary` does not read.
+///
+/// # Errors
+///
+/// What the unit's records report, carried as an I/O error as a read of the
+/// file carries it.
+pub(crate) fn window_of_bytes(
+    raw: &[u8],
+    select: trex::window::Select,
+    unit: &trex::records::RecordUnit,
+    asked: trex::window::Asked,
+) -> std::io::Result<(trex::window::Window, Option<usize>)> {
+    let binary = trex::files::is_binary(raw);
+    let encoding = trex::encoding::Encoding::declared(raw).0;
+    if binary && !asked.binary {
+        let unread = trex::window::Window { binary, input_len: raw.len(), encoding, ..trex::window::Window::default() };
+        return Ok((unread, None));
+    }
+    let text = if asked.undecoded { raw.to_vec() } else { trex::encoding::decode(raw.to_vec()) };
+    let mut window = trex::window::window_of(&text, select, unit).map_err(std::io::Error::other)?;
+    let chars = match (asked.offsets, window.byte_base) {
+        (true, Some(base)) => Some(OffsetUnit::CodePoints.count(&text[..base])),
+        _ => None,
+    };
+    window.binary = binary;
+    window.input_len = raw.len();
+    window.encoding = encoding;
+    Ok((window, chars))
 }
 
 /// The part of an input a rule call read: its text, its offset in the
@@ -142,13 +249,13 @@ pub(crate) struct Part {
 }
 
 /// What a window that a reader handed back unplaced is refused as; every
-/// read here asks for the window's place.
+/// read here asks for the window's position.
 fn unplaced() -> std::io::Error {
     std::io::Error::other("the part read was not placed in the input's text")
 }
 
 impl Part {
-    /// The part of `input`, text held in memory, that `reading` names.
+    /// The part of `input`, text kept in memory, that `reading` names.
     pub(crate) fn of_text(input: &Input<'_>, reading: &Reading) -> PyResult<Part> {
         let bytes = input.bytes();
         let Some(select) = reading.select else {
@@ -163,7 +270,7 @@ impl Part {
                 binary: false,
             });
         };
-        let w = trex::window::window_of(bytes, select, &reading.unit);
+        let w = trex::window::window_of(bytes, select, &reading.unit).map_err(PyValueError::new_err)?;
         let byte_base = w.byte_base.ok_or_else(|| PyValueError::new_err(unplaced().to_string()))?;
         Ok(Part {
             units_ahead: units_of(input).at(byte_base),
@@ -177,45 +284,88 @@ impl Part {
         })
     }
 
-    /// The part of the file at `path` that `reading` names, the characters
-    /// ahead of it counted; the whole file decoded where it names none.
+    /// The part of the file at `path` that `reading` names, what comes ahead
+    /// of it counted; the whole file, read as `reading` reads it, where it
+    /// names none.
     pub(crate) fn of_file(path: &Path, reading: &Reading) -> std::io::Result<Part> {
         if let Some(select) = reading.select {
-            let asked = trex::window::Asked { numbers: true, offsets: true, binary: reading.binary, units: false };
-            let (w, chars) = trex::window::read_file_with_chars(path, select, &reading.unit, asked)?;
-            // A window handed back binary and unread is passed over unread,
-            // so nothing ahead of it was counted or is asked for.
-            let (byte_base, units_ahead) = match (w.byte_base, chars) {
-                (Some(base), Some(chars)) => (base, chars),
-                _ if w.binary && !reading.binary => (0, 0),
-                _ => return Err(unplaced()),
-            };
-            return Ok(Part {
-                units_ahead,
-                unit: OffsetUnit::CodePoints,
-                text: w.bytes,
-                byte_base,
-                line_base: w.line_base,
-                input_len: w.input_len,
-                encoding: w.encoding,
-                binary: w.binary,
-            });
+            let (w, chars) = trex::window::read_file_with_chars(path, select, &reading.unit, reading.asked())?;
+            return Part::of_window(w, chars, reading);
         }
         let raw = std::fs::read(path)?;
+        Ok(Part::whole(raw, reading))
+    }
+
+    /// The part in `w`, the window of a file with the characters `chars`
+    /// ahead of it. A raw search counts bytes, and a window handed back binary
+    /// and unread is passed over unread, so nothing ahead of it was counted or
+    /// is asked for.
+    fn of_window(w: trex::window::Window, chars: Option<usize>, reading: &Reading) -> std::io::Result<Part> {
+        let (byte_base, units_ahead) = match (w.byte_base, chars) {
+            (Some(base), _) if reading.raw.is_some() => (base, base),
+            (Some(base), Some(chars)) => (base, chars),
+            _ if w.binary && !reading.binary => (0, 0),
+            _ => return Err(unplaced()),
+        };
+        Ok(Part {
+            units_ahead,
+            unit: reading.units(),
+            text: w.bytes,
+            byte_base,
+            line_base: w.line_base,
+            input_len: w.input_len,
+            encoding: w.encoding,
+            binary: w.binary,
+        })
+    }
+
+    /// The part of `src`, a file the walk found, that `reading` names, as
+    /// [`Self::of_file`] reads a file: a member of an archive is read from
+    /// the bytes it carries.
+    pub(crate) fn of_source(src: &trex::files::Source, reading: &Reading) -> std::io::Result<Part> {
+        match src {
+            trex::files::Source::File(path) => Part::of_file(path, reading),
+            trex::files::Source::Member { bytes, .. } => Part::of_bytes(bytes, reading),
+            trex::files::Source::Stdin => {
+                Err(std::io::Error::other("the standard input is given as the text, not walked"))
+            }
+        }
+    }
+
+    /// The part of `raw`, a file's bytes kept in memory, that `reading`
+    /// names; the whole, read as `reading` reads it, where it names none.
+    fn of_bytes(raw: &[u8], reading: &Reading) -> std::io::Result<Part> {
+        let Some(select) = reading.select else {
+            return Ok(Part::whole(raw.to_vec(), reading));
+        };
+        let (w, chars) = window_of_bytes(raw, select, &reading.unit, reading.asked())?;
+        Part::of_window(w, chars, reading)
+    }
+
+    /// The whole of `raw`, a file's bytes, read as `reading` reads it; empty
+    /// and marked binary where it holds a NUL byte that `reading` does not
+    /// read.
+    fn whole(raw: Vec<u8>, reading: &Reading) -> Part {
         let binary = trex::files::is_binary(&raw);
         let input_len = raw.len();
         let encoding = trex::encoding::Encoding::declared(&raw).0;
-        let text = if binary && !reading.binary { Vec::new() } else { trex::encoding::decode(raw) };
-        Ok(Part {
+        let text = if binary && !reading.binary {
+            Vec::new()
+        } else if reading.undecoded() {
+            raw
+        } else {
+            trex::encoding::decode(raw)
+        };
+        Part {
             text,
             byte_base: 0,
             line_base: Some(0),
             units_ahead: 0,
-            unit: OffsetUnit::CodePoints,
+            unit: reading.units(),
             input_len,
             encoding,
             binary,
-        })
+        }
     }
 
     /// The index a finding over the part is placed by: its lines and bytes
@@ -323,12 +473,21 @@ pub(crate) struct Finding {
     #[pyo3(get)]
     fix_span: Option<(usize, usize)>,
     /// Each register the rule's pattern bound, by name, to its text in the
-    /// input's type.
+    /// input's type, and to `None` where it took no part in the match. Its
+    /// names are sorted by name, capitals ahead of small letters.
     #[pyo3(get)]
     captures: Py<PyDict>,
     /// The rule itself.
     #[pyo3(get)]
     definition: Py<Rule>,
+    /// Where the match's longest reading ends, exclusive, in the input's
+    /// units, under `check(..., longest_end=True)` or where the rule's message
+    /// or fix writes it; `None` otherwise.
+    #[pyo3(get)]
+    longest_end: Option<usize>,
+    /// That end, as a UTF-8 byte offset.
+    #[pyo3(get)]
+    byte_longest_end: Option<usize>,
     /// The span of the match the message and the fix read, in the input's
     /// units, which a report template's `${start}` and `${end}` write.
     match_span: (usize, usize),
@@ -336,7 +495,21 @@ pub(crate) struct Finding {
     inner: trex::rule_scan::Finding,
 }
 
-/// The findings `found` of what `scanned` holds, as Python objects sharing
+/// Refuse `f`, a finding over a str, where its match, a register it bound or
+/// its longest end starts or ends inside a character, as a scan refuses a
+/// match.
+fn whole_finding(s: &Scanned, f: &trex::rule_scan::Finding) -> PyResult<()> {
+    if s.as_bytes || !s.scan.rules()[f.rule].pattern.can_split_a_character() {
+        return Ok(());
+    }
+    crate::whole_characters(&s.text, &f.m)?;
+    if f.longest_end.is_some_and(|end| crate::inside_character(&s.text, end)) {
+        return Err(crate::split_character());
+    }
+    Ok(())
+}
+
+/// The findings `found` of what is in `scanned`, as Python objects sharing
 /// it, `defs` each rule's definition and `units_ahead` the input's units
 /// before the part read.
 fn findings_of(
@@ -351,15 +524,21 @@ fn findings_of(
     let byte_base = s.byte_base;
     let mut out = Vec::with_capacity(found.len());
     for f in found {
+        whole_finding(s, &f)?;
         let rule = &s.scan.rules()[f.rule];
         let place = Place::of(&s.index, &s.text, f.start, f.end);
         let start = units_ahead + units.at(f.start);
         let end = units_ahead + units.at(f.end);
         let match_span = (units_ahead + units.at(f.m.start), units_ahead + units.at(f.m.end));
+        let longest_end = f.longest_end.map(|end| units_ahead + units.at(end));
         let fix_span = f.fix.is_some().then_some(match_span);
+        // A register that took no part in the match is None.
         let captures = PyDict::new(py);
-        for (name, span) in f.m.names().iter().zip(f.m.captures()) {
-            captures.set_item(name, s.slice(py, span.start(), span.end()))?;
+        for (i, name) in f.m.names().iter().enumerate() {
+            match f.m.capture(i) {
+                Some(span) => captures.set_item(name, s.slice(py, span.start(), span.end()))?,
+                None => captures.set_item(name, py.None())?,
+            }
         }
         let fix = match &f.fix {
             Some(text) => s.rendered(py, text),
@@ -383,6 +562,8 @@ fn findings_of(
             fix_span,
             captures: captures.unbind(),
             definition: defs[f.rule].clone_ref(py),
+            longest_end,
+            byte_longest_end: f.longest_end.map(|end| byte_base + end),
             match_span,
             scanned: Arc::clone(s),
             inner: f,
@@ -404,11 +585,19 @@ impl Finding {
     /// --rules --format` renders one: the registers by name, and `${rule}`,
     /// `${severity}`, `${message}`, `${fix}`, `${path}`, `${line}` and
     /// `${col}`, and `${start}` and `${end}`, its match's position, in the
-    /// input's units. A template that does not parse raises `ValueError`.
+    /// input's units. `${longest_end}` and `${0:longest}` read a finding of
+    /// `check(..., longest_end=True)`, or one whose rule writes a longest end
+    /// in its message or fix. A template that does not parse, or that reads a
+    /// longest end this finding does not have, raises `ValueError`.
     fn format(&self, template: &str) -> PyResult<String> {
         let s = &self.scanned;
         let t = trex::Template::parse_report(template, &s.scan.capture_names())
             .map_err(|e| PyValueError::new_err(format!("template error at byte {}: {}", e.pos, e.msg)))?;
+        if t.reads_longest() && self.inner.longest_end.is_none() {
+            return Err(PyValueError::new_err(
+                "a template writing ${longest_end} or ${0:longest} reads a longest end; check with longest_end=True",
+            ));
+        }
         let rule = &s.scan.rules()[self.inner.rule];
         let place = Place::of(&s.index, &s.text, self.inner.start, self.inner.end);
         let at = trex::ReportAt {
@@ -416,6 +605,7 @@ impl Finding {
             line: place.line,
             col: place.col,
             offsets: Some(self.match_span),
+            longest_end: self.longest_end,
             pattern: Some(&rule.name),
             rule: Some(trex::ReportRule {
                 name: &rule.name,
@@ -424,7 +614,7 @@ impl Finding {
                 fix: self.inner.fix.as_deref().unwrap_or(""),
             }),
         };
-        Ok(t.render_report(&self.inner.m, &s.text, &at))
+        Ok(self.inner.render_report(&t, &s.text, &at))
     }
 
     /// The finding as a plain dict of its fields, the definition and the
@@ -443,6 +633,8 @@ impl Finding {
         d.set_item("end", self.end)?;
         d.set_item("byte_start", self.byte_start)?;
         d.set_item("byte_end", self.byte_end)?;
+        d.set_item("longest_end", self.longest_end)?;
+        d.set_item("byte_longest_end", self.byte_longest_end)?;
         d.set_item("text", self.text.bind(py))?;
         d.set_item("fix", self.fix.bind(py))?;
         d.set_item("fix_span", self.fix_span)?;
@@ -466,7 +658,7 @@ impl Finding {
     }
 }
 
-/// The findings an iterable holds, refusing anything that is not one.
+/// The findings in an iterable, refusing anything that is not one.
 fn finding_list<'py>(findings: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, Finding>>> {
     findings
         .try_iter()?
@@ -549,34 +741,39 @@ pub(crate) fn sarif(findings: &Bound<'_, PyAny>, lib: Option<PyRef<'_, Library>>
 }
 
 /// The findings of `lib`'s rules over `text`, or over the files `path`
-/// names, the first `max_count` of each input where it is given.
+/// names, the first `max_count` of each input where it is given, each with its
+/// longest end under `longest_end`.
 pub(crate) fn check(
     py: Python<'_>,
     lib: &Library,
     text: Option<&Bound<'_, PyAny>>,
     path: Option<PathArg>,
     max_count: Option<usize>,
+    longest_end: bool,
     reading: &Reading,
 ) -> PyResult<Vec<Finding>> {
-    let scan = scan_of(lib)?;
+    let scan = scan_of(lib, longest_end)?;
     let defs = definitions(py, &scan)?;
     match (text, path) {
         (Some(obj), None) => {
             if reading.walks() {
                 return Err(PyValueError::new_err(
-                    "hidden=, no_ignore= and globs= say how path= walks a directory, and the text is no directory",
+                    "hidden=, no_ignore=, no_open= and globs= say how path= walks a directory, and the text is not a directory",
                 ));
             }
-            let input = Input::of(obj)?;
-            let part = Part::of_text(&input, reading)?;
-            findings_in(py, &scan, &defs, None, part, max_count, matches!(input, Input::Bytes(_)))
+            let given = crate::input::Given::of(obj)?;
+            // The part read is copied out of the input as it is read, which
+            // over a buffer or a map is the one copy of its bytes the check
+            // reads, with the lock let go.
+            let part = given.lend(py, |input, _| Part::of_text(&input, reading))?;
+            findings_in(py, &scan, &defs, None, part, max_count, !given.is_text())
         }
         (None, Some(paths)) => {
-            let walked = walked(py, paths, &reading.walk)?;
-            let mut errors = walked.errors;
+            let mut walked = walked(py, paths, &reading.walk)?;
+            let mut errors = walked.errors_found();
             let mut out = Vec::new();
-            for (name, file) in &walked.files {
-                match py.detach(|| Part::of_file(file, reading)) {
+            while let Some((name, file)) = walked.next_file(py, &mut errors) {
+                match py.detach(|| Part::of_source(&file, reading)) {
                     Err(e) => errors.push(format!("{name}: {e}")),
                     // As a scan does: a file named alone that holds a NUL
                     // byte is refused aloud, and one among several or found
@@ -588,7 +785,10 @@ pub(crate) fn check(
                             )));
                         }
                     }
-                    Ok(part) => out.extend(findings_in(py, &scan, &defs, Some(name.clone()), part, max_count, false)?),
+                    Ok(part) => {
+                        let as_bytes = reading.raw.is_some();
+                        out.extend(findings_in(py, &scan, &defs, Some(name.clone()), part, max_count, as_bytes)?);
+                    }
                 }
             }
             if !errors.is_empty() {
@@ -614,7 +814,7 @@ fn findings_in(
     as_bytes: bool,
 ) -> PyResult<Vec<Finding>> {
     let index = part.index();
-    let found = py.detach(|| scan.findings(name.as_deref(), &part.text, &index, max_count));
+    let found = py.detach(|| scan.findings(name.as_deref(), &part.text, &index, max_count)).map_err(PyValueError::new_err)?;
     let scanned =
         Arc::new(Scanned { scan: Arc::clone(scan), name, text: part.text, byte_base: part.byte_base, index, as_bytes });
     findings_of(py, &scanned, defs, part.units_ahead, found)
@@ -623,7 +823,7 @@ fn findings_in(
 /// One change put to a review, a fix, a rewrite or a masking: the file and
 /// the span it replaces, the text there and what replaces it, its unified
 /// diff, its template, how many later changes share that template, which an
-/// answer for the template decides with it, its place in the review,
+/// answer for the template decides with it, its position in the review,
 /// and where asked a scan's explanation of its match.
 #[pyclass(frozen, module = "trex")]
 pub(crate) struct Change {
@@ -654,7 +854,7 @@ pub(crate) struct Change {
     /// Which fix this is, from 1.
     #[pyo3(get)]
     index: usize,
-    /// How many fixes the review holds.
+    /// How many fixes the review has.
     #[pyo3(get)]
     total: usize,
     /// Why the change's match matched, as `Match.explain` gives it, where the
@@ -725,7 +925,7 @@ fn answer_of(value: &Bound<'_, PyAny>) -> PyResult<trex::review::Answer> {
 /// which the accepted ones are written into, its text, and the changes.
 pub(crate) struct Pending {
     pub(crate) name: String,
-    pub(crate) path: PathBuf,
+    pub(crate) source: trex::files::Source,
     pub(crate) raw: Vec<u8>,
     pub(crate) text: Vec<u8>,
     pub(crate) edits: Vec<trex::files::Edit>,
@@ -737,7 +937,7 @@ pub(crate) type ExplainChange<'a> = dyn Fn(Python<'_>, &[u8], usize, usize) -> P
 
 /// What an edit of files was asked beyond the files: the diff in place of
 /// writing, the lines of context around each change in it, the callable each
-/// change is put to first, whether the places a template answer skipped are
+/// change is put to first, whether the positions a template answer skipped are
 /// told, and what explains each change to the callable.
 pub(crate) struct Fixing<'a, 'py> {
     pub(crate) dry_run: bool,
@@ -745,18 +945,16 @@ pub(crate) struct Fixing<'a, 'py> {
     pub(crate) review: Option<&'a Bound<'py, PyAny>>,
     pub(crate) show_skipped: bool,
     pub(crate) explain: Option<&'a ExplainChange<'a>>,
+    /// How the files were read, which says what a change's offsets count and
+    /// how it is written back.
+    pub(crate) reading: &'a Reading,
 }
 
 /// The fixes of `lib`'s rules written into the files `paths` names, as
 /// `scan --rules --fix` writes them: how many were written, or with
 /// `dry_run` the unified diff they would make.
-pub(crate) fn fix(
-    py: Python<'_>,
-    lib: &Library,
-    paths: PathArg,
-    fixing: &Fixing<'_, '_>,
-    reading: &Reading,
-) -> PyResult<Py<PyAny>> {
+pub(crate) fn fix(py: Python<'_>, lib: &Library, paths: PathArg, fixing: &Fixing<'_, '_>) -> PyResult<Py<PyAny>> {
+    let reading = fixing.reading;
     if fixing.review.is_some() && fixing.dry_run {
         return Err(PyValueError::new_err(
             "review= puts each fix to the callable before it is written, and takes no dry_run=True",
@@ -772,14 +970,14 @@ pub(crate) fn fix(
     {
         return Err(PyTypeError::new_err("review= takes a callable, handed each fix as a trex.Change"));
     }
-    let scan = scan_of(lib)?;
-    let walked = walked(py, paths, &reading.walk)?;
-    let mut errors = walked.errors;
+    let scan = scan_of(lib, false)?;
+    let mut walked = walked(py, paths, &reading.walk)?;
+    let mut errors = walked.errors_found();
     let mut diffs = String::new();
     let mut queue: Vec<Pending> = Vec::new();
     let mut written = 0usize;
-    for (name, file) in &walked.files {
-        let raw = match py.detach(|| std::fs::read(file)) {
+    while let Some((name, file)) = walked.next_file(py, &mut errors) {
+        let raw = match py.detach(|| trex::files::read_source(&file)) {
             Ok(raw) => raw,
             Err(e) => {
                 errors.push(format!("{name}: {e}"));
@@ -794,15 +992,15 @@ pub(crate) fn fix(
             }
             continue;
         }
-        let text = trex::encoding::text_of(&raw).into_owned();
+        let text = reading.read().text(&raw).into_owned();
         let range = match reading.select {
-            Some(select) => trex::window::range_of(&text, select, &reading.unit),
+            Some(select) => trex::window::range_of(&text, select, &reading.unit).map_err(PyValueError::new_err)?,
             None => 0..text.len(),
         };
         let lines_before = trex::byte_simd::count_byte(&text[..range.start], b'\n');
         let piece = &text[range.clone()];
         let index = LineIndex::new(piece).within(Some(range.start), Some(lines_before));
-        let (mut edits, skipped) = py.detach(|| scan.fix_edits(name, piece, &index));
+        let (mut edits, skipped) = py.detach(|| scan.fix_edits(&name, piece, &index)).map_err(PyValueError::new_err)?;
         for e in &mut edits {
             e.start += range.start;
             e.end += range.start;
@@ -822,15 +1020,22 @@ pub(crate) fn fix(
             continue;
         }
         if fixing.dry_run {
-            diffs.push_str(&trex::files::unified_diff(name, &text, &edits, fixing.context));
+            diffs.push_str(&trex::files::unified_diff(&name, &text, &edits, fixing.context));
             continue;
         }
+        let path = match writable(&file) {
+            Ok(path) => path,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
         if fixing.review.is_some() {
-            queue.push(Pending { name: name.clone(), path: file.clone(), raw, text, edits });
+            queue.push(Pending { name: name.clone(), source: file.clone(), raw, text, edits });
             continue;
         }
-        let out = trex::files::written(&raw, &edits, trex::files::ReadAs::Decoded);
-        match py.detach(|| std::fs::write(file, out)) {
+        let out = trex::files::written(&raw, &edits, reading.read());
+        match py.detach(|| std::fs::write(path, out)) {
             Ok(()) => written += edits.len(),
             Err(e) => errors.push(format!("{name}: cannot write it: {e}")),
         }
@@ -858,7 +1063,8 @@ pub(crate) fn review_fixes(
 ) -> PyResult<usize> {
     let queued: Vec<trex::review::Queued<'_>> =
         queue.iter().map(|p| trex::review::Queued { name: &p.name, text: &p.text, edits: &p.edits }).collect();
-    let mut cursors: Vec<Offsets<'_>> = queue.iter().map(|p| chars_of(&p.text)).collect();
+    let unit = fixing.reading.units();
+    let mut cursors: Vec<Offsets<'_>> = queue.iter().map(|p| Offsets::new(&p.text, unit)).collect();
     let reviewed = trex::review::review(&queued, |c| -> PyResult<trex::review::Answer> {
         let units = &mut cursors[c.input];
         let explanation = match fixing.explain {
@@ -889,13 +1095,13 @@ pub(crate) fn review_fixes(
         warn(py, &format!("{n} change{} skipped by a template answer", if n == 1 { "" } else { "s" }))?;
         if fixing.show_skipped {
             // The skipped fixes come file by file in position order, so one
-            // forward count of characters per file places them all.
-            let mut units = chars_of(&[]);
+            // forward count per file places them all.
+            let mut units = Offsets::new(&[], unit);
             let mut counting = None;
             for s in &reviewed.skipped {
                 if counting != Some(s.input) {
                     counting = Some(s.input);
-                    units = chars_of(&queue[s.input].text);
+                    units = Offsets::new(&queue[s.input].text, unit);
                 }
                 warn(py, &format!("  {} [{}..{}]", queue[s.input].name, units.at(s.start), units.at(s.end)))?;
             }
@@ -906,8 +1112,9 @@ pub(crate) fn review_fixes(
         if kept.is_empty() {
             continue;
         }
-        let out = trex::files::written(&p.raw, kept, trex::files::ReadAs::Decoded);
-        py.detach(|| std::fs::write(&p.path, out))
+        let out = trex::files::written(&p.raw, kept, fixing.reading.read());
+        let path = writable(&p.source).map_err(PyOSError::new_err)?;
+        py.detach(|| std::fs::write(path, out))
             .map_err(|e| PyOSError::new_err(format!("{}: cannot write it: {e}", p.name)))?;
         written += kept.len();
     }
@@ -944,6 +1151,10 @@ pub(crate) struct Follow {
     /// Whether a file truncated, replaced or removed keeps its count toward
     /// `cap` rather than starting it again.
     keep_count: bool,
+    /// The unit a file's offsets are reported in.
+    unit: OffsetUnit,
+    /// Whether a file is read as the bytes it is, past any decoder.
+    undecoded: bool,
 }
 
 impl Follow {
@@ -955,6 +1166,7 @@ impl Follow {
     /// Queue the findings of `found`, what file `k`'s stream made, as many
     /// as `max_count` leaves it.
     fn take(&mut self, py: Python<'_>, k: usize, found: Vec<Found>) -> PyResult<()> {
+        let unit = self.unit;
         let Follow { defs, files, ready, cap, .. } = self;
         let file = &mut files[k];
         for mut one in found {
@@ -965,8 +1177,8 @@ impl Follow {
             if one.findings.is_empty() {
                 continue;
             }
-            // What the stream holds ends where the text pushed so far does.
-            let ahead = file.chars_through - OffsetUnit::CodePoints.count(&one.input);
+            // What is in the stream ends where the text pushed so far does.
+            let ahead = file.chars_through - unit.count(&one.input);
             let byte_base = one.byte_base.ok_or_else(|| PyOSError::new_err(unplaced().to_string()))?;
             let index = one.index();
             let scanned = Arc::new(Scanned {
@@ -975,7 +1187,7 @@ impl Follow {
                 text: one.input,
                 byte_base,
                 index,
-                as_bytes: false,
+                as_bytes: unit == OffsetUnit::Bytes,
             });
             ready.extend(findings_of(py, &scanned, defs, ahead, one.findings)?);
         }
@@ -984,24 +1196,21 @@ impl Follow {
 
     /// Scan `text`, file `k`'s next text.
     fn push(&mut self, py: Python<'_>, k: usize, text: &[u8]) -> PyResult<()> {
+        let unit = self.unit;
         let file = &mut self.files[k];
-        file.chars_through += OffsetUnit::CodePoints.count(text);
+        file.chars_through += unit.count(text);
         let found = file.stream.push(text);
         self.take(py, k, found)
     }
 
     /// File `k` was truncated, replaced or removed: queue what its stream held
     /// until then, and begin it again at the start of the file now under its
-    /// name, a new input whose count starts again unless `keep_count` carries it on.
+    /// name, a new input whose count starts again unless `keep_count` carries
+    /// it on.
     fn restart(&mut self, py: Python<'_>, k: usize) -> PyResult<()> {
+        let unit = self.unit;
         let file = &mut self.files[k];
-        let fresh = SharedRuleStream::new(
-            Arc::clone(file.stream.scan()),
-            Some(&file.name),
-            0,
-            Some(0),
-            Some((OffsetUnit::CodePoints, 0)),
-        );
+        let fresh = SharedRuleStream::new(Arc::clone(file.stream.scan()), Some(&file.name), 0, Some(0), Some((unit, 0)));
         let ended = std::mem::replace(&mut file.stream, fresh).finish();
         self.take(py, k, ended)?;
         let keep_count = self.keep_count;
@@ -1011,6 +1220,16 @@ impl Follow {
             file.given = 0;
         }
         file.decoder = trex::encoding::Incremental::from_start();
+        Ok(())
+    }
+
+    /// The file last pushed, a member of an archive, ends here: queue what is
+    /// in its stream and take it out of the files followed, since the
+    /// file that can change is the archive.
+    fn end_last(&mut self, py: Python<'_>) -> PyResult<()> {
+        let k = self.files.len() - 1;
+        self.restart(py, k)?;
+        self.files.pop();
         Ok(())
     }
 }
@@ -1041,6 +1260,7 @@ impl Follow {
             };
             let name = self.files[k].name.clone();
             match change {
+                trex::follow::Followed::Appended { bytes, .. } if self.undecoded => self.push(py, k, &bytes)?,
                 trex::follow::Followed::Appended { bytes, .. } => {
                     let text = self.files[k].decoder.decode(&bytes);
                     self.push(py, k, &text)?;
@@ -1081,7 +1301,12 @@ pub(crate) fn follow(
             "follow() reads on as a file grows, and a lines= range with a last line ends before the file does; follow a tail=, a lines='A..' range or the whole file",
         ));
     }
-    let scan = scan_of(lib)?;
+    let scan = scan_of(lib, false)?;
+    if scan.reads_longest() {
+        return Err(PyValueError::new_err(
+            "a followed file never ends, so no match's longest end is ever known, and a rule's message or fix writes one; check it without following it",
+        ));
+    }
     let on_records = scan.record_rules();
     if !on_records.is_empty() {
         return Err(PyValueError::new_err(format!(
@@ -1091,20 +1316,35 @@ pub(crate) fn follow(
     }
     if !scan.stream(None, 0, None, None).commits_early() {
         return Err(PyValueError::new_err(
-            "no match of these rules is final before its input ends, since one reads a content guard, a field anchor or a whole-input axis, and a followed file does not end; check it without following it",
+            "no match of these rules is final before its input ends, since one reads a content guard, a field anchor, a token assertion or a whole-input axis, and a followed file does not end; check it without following it",
         ));
     }
     let defs = definitions(py, &scan)?;
-    let walked = walked(py, paths, &reading.walk)?;
-    if !walked.errors.is_empty() {
-        return Err(PyOSError::new_err(walked.errors.join("; ")));
+    let mut walked = walked(py, paths, &reading.walk)?;
+    let found = walked.errors_found();
+    if !found.is_empty() {
+        return Err(PyOSError::new_err(found.join("; ")));
     }
-    let mut follow =
-        Follow { defs, files: Vec::new(), follower: None, ready: VecDeque::new(), cap: max_count, keep_count };
+    let mut follow = Follow {
+        defs,
+        files: Vec::new(),
+        follower: None,
+        ready: VecDeque::new(),
+        cap: max_count,
+        keep_count,
+        unit: reading.units(),
+        undecoded: reading.undecoded(),
+    };
     let mut watched: Vec<(PathBuf, usize)> = Vec::new();
-    for (name, path) in &walked.files {
+    // A container's own error ends the follow before the follow is returned,
+    // as an error met while finding the files does.
+    let mut opened = Vec::new();
+    while let Some((name, src)) = walked.next_file(py, &mut opened) {
+        if !opened.is_empty() {
+            return Err(PyOSError::new_err(opened.join("; ")));
+        }
         let part = py
-            .detach(|| Part::of_file(path, reading))
+            .detach(|| Part::of_source(&src, reading))
             .map_err(|e| PyOSError::new_err(format!("{name}: {e}")))?;
         if part.binary && !reading.binary {
             if walked.lone {
@@ -1116,10 +1356,10 @@ pub(crate) fn follow(
         }
         let stream = SharedRuleStream::new(
             Arc::clone(&scan),
-            Some(name),
+            Some(&name),
             part.byte_base,
             part.line_base,
-            Some((OffsetUnit::CodePoints, part.units_ahead)),
+            Some((reading.units(), part.units_ahead)),
         );
         follow.files.push(FollowedFile {
             name: name.clone(),
@@ -1130,7 +1370,13 @@ pub(crate) fn follow(
         });
         let k = follow.files.len() - 1;
         follow.push(py, k, &part.text)?;
-        watched.push((path.clone(), part.input_len));
+        match src {
+            trex::files::Source::File(path) => watched.push((path, part.input_len)),
+            trex::files::Source::Member { .. } | trex::files::Source::Stdin => follow.end_last(py)?,
+        }
+    }
+    if !opened.is_empty() {
+        return Err(PyOSError::new_err(opened.join("; ")));
     }
     if follow.files.is_empty() {
         return Ok(follow);

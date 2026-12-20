@@ -24,7 +24,7 @@
 //! structure read two ways.
 
 use crate::lexer::lex;
-use crate::relation;
+use crate::relation::{self, RelationField};
 use crate::token::{BracketKind, Token, TokenKind};
 
 /// The holographic reading of a token stream.
@@ -112,6 +112,12 @@ fn bracket_kind(k: TokenKind) -> Option<BracketKind> {
 /// Read the holography of an already-lexed stream.
 #[must_use]
 pub fn analyze(toks: &[Token], bytes: &[u8]) -> Holography {
+    of_field(toks, &relation::analyze(toks, bytes))
+}
+
+/// [`analyze`] over `field`, the relation field of `toks`.
+#[must_use]
+pub fn of_field(toks: &[Token], field: &RelationField) -> Holography {
     // The boundary is the Dyck event sequence.
     let boundary: Vec<i8> = toks
         .iter()
@@ -149,7 +155,7 @@ pub fn analyze(toks: &[Token], bytes: &[u8]) -> Holography {
 
     // The holographic defect is the reuse-chord content - the bulk the boundary
     // cannot carry. It is exactly the relation tier's holonomy chords.
-    let holographic_defect = relation::analyze(toks, bytes).chords.len();
+    let holographic_defect = field.chords.len();
 
     Holography { boundary, reconstructed_mate, bulk_nodes, holographic_defect, boundary_closed }
 }
@@ -170,8 +176,9 @@ pub fn analyze(toks: &[Token], bytes: &[u8]) -> Holography {
 /// stops being holographic because the boundary was redrawn around it.
 #[must_use]
 pub fn analyze_over(toks: &[Token], bytes: &[u8], map: &relation::NodeMap) -> Holography {
-    let mut h = analyze(toks, bytes);
-    h.holographic_defect = relation::analyze(toks, bytes)
+    let field = relation::analyze(toks, bytes);
+    let mut h = of_field(toks, &field);
+    h.holographic_defect = field
         .chords
         .iter()
         .filter(|c| match (map.node_of(c.from), map.node_of(c.to)) {

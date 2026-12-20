@@ -131,7 +131,7 @@ fn main() {
             (None, None) => println!("   shipped takes none, and no lag clears the gate"),
         }
 
-        // The same rule one rung up. A record too long in tokens to be reached
+        // The same rule one grain up. A record too long in tokens to be reached
         // may be a unit or two in supertokens, which is inside the search.
         let units = trex::supertoken::supertokens_from(&toks, slice);
         let roles: Vec<u32> = units.iter().map(|u| u.role.code()).collect();

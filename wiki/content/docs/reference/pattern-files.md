@@ -16,13 +16,15 @@ order.
 
 | Line | Declares |
 |---|---|
-| `shape NAME = `BYTES`` | a token kind from a bounded byte-pattern, tried before the built-in recognizers |
-| `shape-after NAME = `BYTES`` | the same, tried only where no built-in recognizer matched |
-| `kind NAME = PATTERN` | a token kind from a pattern: the tokens each match covers fuse into one token of the kind |
-| `let NAME = PATTERN` | a sub-pattern, inlined where `\{NAME}` appears |
-| `test NAME accepts "text"... rejects "text"...` | what a name matches |
-| `fields NAME {mark}...` | the fields of the sub-pattern `NAME` |
-| `rule NAME ...` | a named pattern with what a finding of it says |
+| `shape NAME = `BYTES`` | A token kind from a bounded byte-pattern, tried before the built-in recognizers. |
+| `shape-after NAME = `BYTES`` | The same, tried only where no built-in recognizer matched. |
+| `kind NAME = PATTERN` | A token kind from a pattern: the tokens each match covers fuse into one token of the kind. |
+| `let NAME = PATTERN` | A sub-pattern, inlined where `\{NAME}` appears. |
+| `test NAME accepts "text"... rejects "text"...` | What a name matches. |
+| `fields NAME {mark}...` | The fields of the sub-pattern `NAME`. |
+| `rule NAME ...` | A named pattern with what a finding of it says. |
+| `lens NAME = EXPR` | A lens, which a lens expression reads by its name. |
+| `test lens NAME accepts "input" as "bytes"... rejects "input"...` | What a lens reads. |
 
 `\{name}` resolves to a built-in kind, then a name declared, then the shipped library, so a
 declaration shadows a library entry of its name and nothing may take a built-in's. A later `let`
@@ -30,8 +32,10 @@ of a name shadows an earlier one.
 
 ## Shapes
 
-A shape's byte-pattern must have a fixed maximum length (`{m,n}` rather than `+`). A shape
-tried before the built-ins wins an overlap; `shape-after` leaves a built-in kind alone.
+A shape's byte-pattern must have a fixed maximum length (`{m,n}` rather than `+`). It is written
+as [Byte-patterns](../pattern-syntax/#byte-patterns) describes, with escapes such as `\d`, `\a`
+and `\h` and classes such as `[\a\d]` and `[[:alnum:]]`, and it always matches the whole token.
+A shape tried before the built-ins wins an overlap; `shape-after` leaves a built-in kind alone.
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -214,8 +218,79 @@ rejects "4 2": matched "4" at 0..1
 `lib --test` prints each expectation not met as a `FILE:LINE:` line and exits 1 when any test
 fails; given several files, they declare into one set in order, so a later file's tests may name
 an earlier file's declarations. `Test-TrexAtom -Quiet` writes one boolean, and `-Shipped` tests
-the shipped library. In Python `Library.test()` gives one `AtomTest` a `test` line, in order,
-and `Library.shipped().test()` tests the shipped library.
+the shipped library. In Python `Library.test()` gives one `AtomTest` for each atom's `test` line
+and one `LensTest` for each lens's, in order, and `Library.shipped().test()` tests the shipped
+library.
+
+## Lenses
+
+A `lens NAME = EXPR` line declares a lens of the file's own: a lens expression over the lenses
+TREX ships and the lenses declared above it, each read as its own expression
+([tokens through a lens](../records/#tokens-through-a-lens)). A lens name is alphanumerics and
+underscores, apart from the names of shapes, kinds, sub-patterns and rules, and no declared lens
+takes the name of one TREX ships. A `test lens NAME` line states what the lens reads: `accepts`
+takes inputs it reads, each with an optional `as` giving the bytes its cut reads, and `rejects`
+takes inputs no way through it reads. Its texts read `\xNN` for a byte, beside the escapes of a
+`test` line.
+
+```console
+$ cat lenses.trex
+lens b64text = base64 text
+test lens b64text accepts "//5oAGkA" as "hi" rejects "a-b c"
+lens utf16 = text
+test lens utf16 accepts "\xFF\xFEh\x00i\x00" as "hi"
+```
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex tokens --lens b64text --lib lenses.trex --text '//5oAGkA'
+[0..2] word "hi" (input 2..8)
+
+$ trex lib --test lenses.trex
+lenses.trex: 2 tests passed
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let mut shapes = trex::ShapeSet::new();
+shapes.declare_text("lens b64text = base64 text\ntest lens b64text accepts \"//5oAGkA\" as \"hi\"\n").expect("a pattern file");
+assert!(shapes.run_tests().is_empty());
+let expr = trex::lens::parse_with("b64text", &shapes).expect("a declared lens");
+let reading = trex::lens::read_with(b"//5oAGkA", &expr, &shapes).expect("a reading");
+assert_eq!(reading.bytes, b"hi");
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> lib = trex.Library.load("lenses.trex")
+>>> [t.text for t in trex.tokens("//5oAGkA", lens="b64text", lib=lib)]
+['hi']
+>>> [(type(t).__name__, t.name, t.passed) for t in lib.test()]
+[('LensTest', 'b64text', True), ('LensTest', 'utf16', True)]
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Unregister-TrexAtom -All -Confirm:$false
+PS> Import-TrexAtom ./lenses.trex
+PS> (Get-TrexToken '//5oAGkA' -Lens b64text).Text
+hi
+PS> Test-TrexAtom | Select-Object Name, Passed
+
+Name    Passed
+----    ------
+b64text   True
+utf16     True
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+`--lens`, `lens=` and `-Lens` name a declared lens wherever they read the declarations: `--lib`
+and `--declare`, `lib=`, and the session's atoms or `-Library`. `lib --test`, `Library.test()`
+and `Test-TrexAtom` run a file's `test lens` lines with its other test lines, in line order;
+Python gives a `LensTest` for each and PowerShell a `Trex.LensTest`, whose inputs are written as
+the test line writes them.
 
 ## Fields
 
@@ -246,14 +321,14 @@ lines below it.
 
 | Field | Holds |
 |---|---|
-| `pattern` | the pattern a finding is a match of |
-| `message` | a report template rendered at each finding: the match's registers and their typed slices, `${path}`, `${line}`, `${col}`, `${start}` and `${end}` in the units the surface counts ([report templates](../matching/#report-templates)), `${rule}` and `${severity}` |
-| `severity` | `error`, `warning` or `note`; a warning where it says nothing |
-| `fix` | a rewrite template rendered in the match's place |
-| `files` | globs the inputs it reads must pass, as `-g` reads them; a rule with globs reads no unnamed input |
-| `unless` | a pattern the record must not hold |
-| `record`, `record-start`, `record-span` | what a record is, as `--record` and its two companions take it |
-| `meta.KEY` | free metadata a pipeline reads; `meta.tags` is split into tags |
+| `pattern` | The pattern a finding is a match of. |
+| `message` | A report template rendered at each finding: the match's registers and their typed slices, `${path}`, `${line}`, `${col}`, `${start}` and `${end}` in the units the surface counts ([report templates](../matching/#report-templates)), `${rule}` and `${severity}`. |
+| `severity` | `error`, `warning` or `note`; a warning where it says nothing. |
+| `fix` | A rewrite template rendered in the match's place. |
+| `files` | Globs the inputs it reads must pass, as `-g` reads them. A rule with globs reads no unnamed input. |
+| `unless` | A pattern the record must not contain. |
+| `record`, `record-start`, `record-span` | What a record is, as `--record` and its two companions take it. |
+| `meta.KEY` | Free metadata a pipeline reads. `meta.tags` is split into tags. |
 
 A rule naming `unless` or a record fires on a record holding its pattern and none of the
 `unless` patterns, a line where it names no record; its finding covers the record, and the
@@ -311,6 +386,7 @@ let scan = trex::rule_scan::RuleScan::new(shapes).expect("rules that parse");
 let index = trex::files::LineIndex::new(conf);
 let found: Vec<(String, String)> = scan
     .findings(Some("app.conf"), conf, &index, None)
+    .expect("the findings read")
     .into_iter()
     .map(|f| (scan.rules()[f.rule].name.clone(), f.message))
     .collect();
@@ -394,6 +470,7 @@ let scan = trex::rule_scan::RuleScan::new(shapes).expect("rules that parse");
 let index = trex::files::LineIndex::new(notes);
 let found: Vec<(String, usize, String)> = scan
     .findings(Some("notes.txt"), notes, &index, None)
+    .expect("the findings read")
     .into_iter()
     .map(|f| (scan.rules()[f.rule].name.clone(), index.line_of(f.start) + 1, f.message))
     .collect();

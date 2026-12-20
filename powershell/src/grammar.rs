@@ -7,8 +7,8 @@
 
 use pwrs::prelude::*;
 
-use crate::axes::each_input;
-use crate::common::{arg_err, read_err};
+use crate::axes::each_given;
+use crate::common::{arg_err, read_io_err};
 
 /// One node of a parse tree: a rule with the nodes it matched, or a token.
 #[psclass(name = "Trex.ParseNode", show = "{Expression}")]
@@ -183,7 +183,7 @@ impl TrexGrammar {
 /// $arith = New-TrexGrammar -Path ./arith.grammar
 /// New-TrexGrammar 'sum := <sum> "+" number | number'
 /// Get-Content ./calls.grammar -Raw | New-TrexGrammar -Start call
-#[cmdlet(verb = "New", noun = "TrexGrammar", alias = "New-TxGrammar", default_parameter_set = "Source", output = ["Trex.Grammar"])]
+#[cmdlet(verb = "New", noun = "TrexGrammar", alias = "New-TxGrammar", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/streams/#new-trexgrammar", default_parameter_set = "Source", output = ["Trex.Grammar"])]
 #[derive(Default)]
 pub struct NewTrexGrammar {
     /// The grammar's source text.
@@ -206,7 +206,7 @@ impl Cmdlet for NewTrexGrammar {
             let Some(file) = resolved.pop() else {
                 return Err(arg_err("TrexGrammarPath", format!("{} names no file", self.path)));
             };
-            std::fs::read_to_string(&file).map_err(|e| read_err(&file, e))?
+            std::fs::read_to_string(&file).map_err(|e| read_io_err(&file, &e))?
         };
         ps.write(TrexGrammar::compile(&source, self.start.as_deref())?)
     }
@@ -244,7 +244,7 @@ enum Answer {
 /// '1 + 2', '1 + 2 + 3' | Invoke-TrexGrammar $ambiguous -Count
 /// Invoke-TrexGrammar $words -Segment 'thecatsat' -Dictionary the, cat, cats, at, sat -Best
 /// Invoke-TrexGrammar $words -Segment 'thecatsat' -Dictionary the, cat, cats, at, sat
-#[cmdlet(verb = "Invoke", noun = "TrexGrammar", alias = "Invoke-TxGrammar", default_parameter_set = "Text", output = ["Trex.ParseNode", "Trex.Tiling", "System.UInt64", "System.Double"])]
+#[cmdlet(verb = "Invoke", noun = "TrexGrammar", alias = "Invoke-TxGrammar", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/streams/#invoke-trexgrammar", default_parameter_set = "Piped", output = ["Trex.ParseNode", "Trex.Tiling", "System.UInt64", "System.Double"])]
 #[derive(Default)]
 pub struct InvokeTrexGrammar {
     /// The grammar: a Trex.Grammar from New-TrexGrammar, or grammar source
@@ -252,10 +252,17 @@ pub struct InvokeTrexGrammar {
     #[param(mandatory, position = 0)]
     pub grammar: PsObject,
     /// The text to parse; each string piped in is parsed on its own.
-    #[param(mandatory, position = 1, set = "Text", value_from_pipeline, allow_empty_string)]
-    pub input_object: String,
+    #[param(mandatory, position = 1, set = "Text", attribute(type = "System.Management.Automation.AllowEmptyStringAttribute"))]
+    pub input_object: PsString,
+    /// A string piped in, read as the text -InputObject takes.
+    #[param(mandatory, set = "Piped", value_from_pipeline, dont_show, allow_empty_string)]
+    pub piped_line: String,
+    /// A Trex.Input from New-TrexInput to parse, as the string it was made
+    /// from, its text not copied; each input piped in is parsed on its own.
+    #[param(mandatory, position = 1, set = "Input", value_from_pipeline)]
+    pub input: Option<PsProxy<crate::input::TrexInput>>,
     /// Files to parse, each whole; wildcards expand.
-    #[param(mandatory, set = "Path")]
+    #[param(mandatory, set = "Path", supports_wildcards)]
     pub path: Vec<String>,
     /// Files to parse, read as written, as Get-ChildItem pipes them.
     #[param(mandatory, set = "LiteralPath", literal_path)]
@@ -278,36 +285,41 @@ pub struct InvokeTrexGrammar {
     #[param]
     pub best: bool,
     /// Writes the probability of all of each input's derivations together.
-    #[param(set = ["Text", "Path", "LiteralPath"])]
+    #[param(set = ["Text", "Input", "Path", "LiteralPath"])]
     pub probability: bool,
     compiled: Option<TrexGrammar>,
     answer: Option<Answer>,
 }
 
 impl InvokeTrexGrammar {
-    /// Writes the answer for one input; `path` is empty for a string.
-    fn answer(&self, ps: &Pipeline<'_>, text: &str, path: &str) -> PsResult<()> {
+    /// Writes the answer for one input, `bytes` the text as UTF-8 or a mapped
+    /// file's bytes; `path` is empty for a string.
+    fn answer(&self, ps: &Pipeline<'_>, bytes: &[u8], path: &str) -> PsResult<()> {
         let (Some(g), Some(answer)) = (&self.compiled, self.answer) else {
             return Ok(());
         };
         let grammar = &g.grammar;
         match answer {
-            Answer::Count => ps.write(grammar.count_parses(text.as_bytes())),
-            Answer::Best => ps.write(grammar.best_parse_prob(text.as_bytes())),
-            Answer::Total => ps.write(grammar.total_prob(text.as_bytes())),
-            Answer::Tree => match grammar.parse_input(text.as_bytes()) {
+            Answer::Count => ps.write(grammar.count_parses(bytes)),
+            Answer::Best => ps.write(grammar.best_parse_prob(bytes)),
+            Answer::Total => ps.write(grammar.total_prob(bytes)),
+            Answer::Tree => match grammar.parse_input(bytes) {
                 Some(node) => {
                     let mut root = node_of(&node)?;
                     root.path = path.to_string();
                     ps.write(root)
                 }
                 None => {
-                    let shown = if path.is_empty() { format!("{text:?}") } else { path.to_string() };
-                    ps.write_error(&PsError::new(
-                        ErrorCategory::InvalidData,
-                        "TrexNoParse",
-                        format!("{shown} does not parse in full from rule {}", g.start),
-                    ))
+                    let shown =
+                        if path.is_empty() { format!("{:?}", String::from_utf8_lossy(bytes)) } else { path.to_string() };
+                    ps.write_error(
+                        &PsError::new(
+                            ErrorCategory::InvalidData,
+                            "TrexNoParse",
+                            format!("{shown} does not parse in full from rule {}", g.start),
+                        )
+                        .with_exception("System.IO.InvalidDataException"),
+                    )
                 }
             },
         }
@@ -374,8 +386,8 @@ impl Cmdlet for InvokeTrexGrammar {
                 }
             };
         }
-        each_input(ps, &self.input_object, &self.path, &self.literal_path, |input| {
-            self.answer(ps, &input.text, &input.path)
+        each_given(ps, crate::remembered::Handed::of(&self.input_object, &self.piped_line),&self.input, &self.path, &self.literal_path, |input| {
+            self.answer(ps, input.text.bytes(), &input.path)
         })
     }
 }

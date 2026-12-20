@@ -54,7 +54,7 @@ pub(crate) struct StreamRun<'a> {
     shapes: &'a trex::ShapeSet,
     /// The input's name, printed ahead of each match where the report names
     /// its inputs, and what a template's `${path}` reads.
-    name: &'a str,
+    name: String,
     stream: trex::HeldStream,
     printed: usize,
     /// Which members have printed a match, for `--single-match`.
@@ -68,7 +68,7 @@ impl<'a> StreamRun<'a> {
     pub(crate) fn new(
         scanning: &'a Scanning,
         shapes: &'a trex::ShapeSet,
-        name: &'a str,
+        name: &str,
         origin: usize,
         lines_before: Option<usize>,
     ) -> Self {
@@ -80,7 +80,7 @@ impl<'a> StreamRun<'a> {
         StreamRun {
             scanning,
             shapes,
-            name,
+            name: name.to_string(),
             stream: trex::HeldStream::new(scanner, origin, lines_before),
             printed: 0,
             seen: vec![false; members],
@@ -99,12 +99,12 @@ impl<'a> StreamRun<'a> {
     }
 
     /// Scan the input's next bytes, printing the matches they settle.
-    pub(crate) fn push(&mut self, bytes: &[u8], p: &StreamPrint<'_>, out: &mut dyn FnMut(&str)) {
+    pub(crate) fn push(&mut self, bytes: &[u8], p: &StreamPrint<'_>, out: &mut dyn FnMut(&[u8])) {
         let committed = self.stream.push(bytes);
         let view = Held {
             scanning: self.scanning,
             shapes: self.shapes,
-            name: self.name,
+            name: &self.name,
             held: self.stream.held(),
             base: self.stream.base(),
             lines_before: self.stream.lines_before(),
@@ -114,10 +114,10 @@ impl<'a> StreamRun<'a> {
 
     /// End the input: print the matches the scanner held until the end, and
     /// say how many were printed in all.
-    pub(crate) fn finish(self, p: &StreamPrint<'_>, out: &mut dyn FnMut(&str)) -> usize {
+    pub(crate) fn finish(self, p: &StreamPrint<'_>, out: &mut dyn FnMut(&[u8])) -> usize {
         let StreamRun { scanning, shapes, name, stream, mut printed, mut seen } = self;
         let ended = stream.finish();
-        let view = Held { scanning, shapes, name, held: &ended.held, base: ended.base, lines_before: ended.lines_before };
+        let view = Held { scanning, shapes, name: &name, held: &ended.held, base: ended.base, lines_before: ended.lines_before };
         view.print(&ended.matches, p, &mut printed, &mut seen, out);
         printed
     }
@@ -148,7 +148,7 @@ impl Held<'_> {
         p: &StreamPrint<'_>,
         printed: &mut usize,
         seen: &mut [bool],
-        out: &mut dyn FnMut(&str),
+        out: &mut dyn FnMut(&[u8]),
     ) {
         if committed.is_empty() {
             return;
@@ -198,17 +198,18 @@ impl Held<'_> {
         let set_members = self.scanning.set().map(|set| Members { set, of: &members });
         if let Some(t) = p.format {
             for (k, m) in matches.iter().enumerate() {
-                let (line, col) = index.line_col(self.held, m.start);
+                let (line, col) = if t.reads_place() { index.line_col(self.held, m.start) } else { (0, 0) };
                 let name = set_members.map(|ms| ms.name(k));
                 let place = trex::ReportAt {
                     path: self.name,
                     line,
                     col,
                     offsets: index.offsets(self.held, m.start, m.end),
+                    longest_end: None,
                     pattern: name.as_deref(),
                     rule: None,
                 };
-                out(&t.render_report(m, self.held, &place));
+                out(&t.render_report_bytes(m, self.held, &place));
             }
         } else if p.json {
             for (k, m) in matches.iter().enumerate() {
@@ -217,11 +218,11 @@ impl Held<'_> {
                     (self.name, line, col)
                 });
                 let extra = trex::report::json_extras(m, set_members, k, None);
-                out(&crate::json_match_full(self.held, m, at, index.offset(0), extra.as_deref(), p.values));
+                out(crate::json_match_full(self.held, m, at, index.offset(0), extra.as_deref(), p.values).as_bytes());
             }
         } else if p.prefixed {
-            let context = trex::report::Context { before: 0, after: 0, record: None };
-            trex::report::context_report(
+            let context = trex::report::Context { before: 0, after: 0, record: None, entries: None };
+            trex::report::context_report_bytes(
                 Some(self.name),
                 self.held,
                 &matches,
@@ -230,10 +231,12 @@ impl Held<'_> {
                 p.painter,
                 set_members,
                 None,
+                None,
                 out,
-            );
+            )
+            .expect("a context naming no record unit reads no records");
         } else {
-            trex::report::human_report(self.held, &matches, &index, p.painter, set_members, None, out);
+            trex::report::human_report(self.held, &matches, &index, p.painter, set_members, None, &mut |l| out(l.as_bytes()));
         }
         *printed += matches.len();
     }
@@ -252,6 +255,9 @@ pub(crate) struct StreamReport<'a> {
     /// How a typed register's value is rendered, so a stream reports the same
     /// values a scan over files does.
     pub(crate) style: trex::typed::ValueStyle,
+    /// `--bytes`: the stream is scanned as the bytes it is, a byte order mark
+    /// among them.
+    pub(crate) undecoded: bool,
 }
 
 /// The standard input scanned as it arrives: each chunk the standard
@@ -262,11 +268,12 @@ pub(crate) struct StreamReport<'a> {
 /// most conservative member deciding what commits, and each match prints
 /// under its member. A stream opening with a UTF-16 or UTF-32 byte order
 /// mark is read whole and decoded, one opening with a UTF-8 mark streams the
-/// text after it, and a NUL byte makes it binary as it does a file.
+/// text after it, and a NUL byte makes it binary as it does a file; a stream
+/// read undecoded looks for no mark.
 pub(crate) fn stream_stdin(scanning: &Scanning, report: &StreamReport<'_>) -> ExitCode {
     use std::io::BufRead;
 
-    let StreamReport { json, require_match, binary, format, painter, lists, style } = *report;
+    let StreamReport { json, require_match, binary, format, painter, lists, style, undecoded } = *report;
     // Read once for the whole stream: the kinds come from the patterns, and a
     // stream reports a match at a time for as long as input arrives.
     let capture_kinds = scanning.capture_kinds();
@@ -285,19 +292,22 @@ pub(crate) fn stream_stdin(scanning: &Scanning, report: &StreamReport<'_>) -> Ex
     };
     let shapes = trex::ShapeSet::new();
     let mut run = StreamRun::new(scanning, &shapes, "-", 0, Some(0));
-    let mut out = |l: &str| crate::out::line(l);
+    let mut out = |l: &[u8]| crate::out::bytes_line(l);
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut total = 0usize;
     // The opening bytes, held until there are enough of them to read a byte
     // order mark from.
     let mut opening: Vec<u8> = Vec::new();
-    let mut opened = false;
+    let mut opened = undecoded;
     loop {
+        // What the stream has printed so far is written before the read that
+        // waits for more of it, so its matches arrive as they are found.
+        crate::out::flush();
         let chunk = match reader.fill_buf() {
             Ok(c) => c.to_vec(),
             Err(e) => {
-                eprintln!("trex: -: {e}");
+                crate::out::say!("trex: -: {e}");
                 return ExitCode::FAILURE;
             }
         };
@@ -321,7 +331,7 @@ pub(crate) fn stream_stdin(scanning: &Scanning, report: &StreamReport<'_>) -> Ex
             std::mem::take(&mut opening)
         };
         if !binary && piece.contains(&0) {
-            eprintln!("trex: - holds a NUL byte and is binary; --binary scans it");
+            crate::out::say!("trex: - holds a NUL byte and is binary; --binary scans it");
             return ExitCode::FAILURE;
         }
         run.push(&piece, &print, &mut out);
@@ -332,7 +342,7 @@ pub(crate) fn stream_stdin(scanning: &Scanning, report: &StreamReport<'_>) -> Ex
         }
         drop_utf8_mark(&mut opening);
         if !binary && opening.contains(&0) {
-            eprintln!("trex: - holds a NUL byte and is binary; --binary scans it");
+            crate::out::say!("trex: - holds a NUL byte and is binary; --binary scans it");
             return ExitCode::FAILURE;
         }
         run.push(&opening, &print, &mut out);
@@ -340,7 +350,7 @@ pub(crate) fn stream_stdin(scanning: &Scanning, report: &StreamReport<'_>) -> Ex
     let early = run.commits_early();
     let printed = run.finish(&print, &mut out);
     if !early && total > 0 {
-        eprintln!(
+        crate::out::say!(
             "trex: {total} bytes retained until the stream ended; a match of this pattern cannot commit before the end, since it reads a content guard, a lookaround reaching past its lines, a field anchor or a whole-stream axis"
         );
     }
@@ -366,7 +376,7 @@ fn scan_stdin_whole(
     report: &StreamReport<'_>,
 ) -> ExitCode {
     if let Err(e) = reader.read_to_end(&mut opening) {
-        eprintln!("trex: -: {e}");
+        crate::out::say!("trex: -: {e}");
         return ExitCode::FAILURE;
     }
     let input = trex::encoding::decode(opening);
@@ -378,25 +388,29 @@ fn scan_stdin_whole(
         take: None,
         lists: report.lists,
         single: false,
+        // The plain report reads no records.
+        entries: crate::cli_files::EntriesWanted::No,
     };
-    let (matches, of_member) = scan_found(scanning, &input, &trex::ShapeSet::new(), how);
+    let (matches, of_member, _no_entries) = scan_found(scanning, &input, &trex::ShapeSet::new(), how);
     let members = scanning.set().map(|set| Members { set, of: &of_member });
     let capture_kinds = scanning.capture_kinds();
     let value_view = crate::ValueView { kinds: &capture_kinds, style: report.style, clock: trex::Clock::current() };
     let index = LineIndex::new(&input);
     if let Some(t) = report.format {
-        crate::cli_files::print_formatted("-", &input, &matches, &index, t, members, None, false);
+        crate::cli_files::print_formatted("-", &input, &matches, &index, t, members, None, false, None);
     } else if report.json {
-        crate::cli_files::print_json_about(&input, &matches, &index, members, None, Some(&value_view));
+        crate::cli_files::print_json_about(&input, &matches, &index, members, None, Some(&value_view), None);
     } else {
-        crate::cli_files::print_human_about(&input, &matches, &index, report.painter, members, None);
+        crate::cli_files::print_human_about(&input, &matches, &index, report.painter, members, None, None);
     }
     if report.require_match && matches.is_empty() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
 /// The files a follow reads, and how each is read before it is followed.
 pub(crate) struct Followed<'a> {
-    pub(crate) sources: &'a [Source],
+    /// The walk that hands the files over. A member of an archive is scanned
+    /// once, when it comes.
+    pub(crate) inputs: trex::files::Walk,
     /// The window each file is read from before it is followed; the whole
     /// file where none is named.
     pub(crate) select: Option<Select>,
@@ -404,8 +418,18 @@ pub(crate) struct Followed<'a> {
     pub(crate) unit: &'a RecordUnit,
     /// `--binary`: a file holding a NUL byte is scanned all the same.
     pub(crate) binary: bool,
+    /// `--bytes`: each file is read as the bytes it is, and what it gains is
+    /// scanned as it arrives.
+    pub(crate) undecoded: bool,
     /// Whether the walk that found the files already failed.
     pub(crate) failed: bool,
+}
+
+/// The decoder for an input read again from its first byte: one that learns
+/// the encoding from the input's mark, or for an input read undecoded, one
+/// that hands every byte over as it is.
+fn from_start(undecoded: bool) -> Incremental {
+    if undecoded { Incremental::after(trex::encoding::Encoding::Utf8) } else { Incremental::from_start() }
 }
 
 /// The note a follow writes on the standard error when a followed file
@@ -414,17 +438,17 @@ pub(crate) struct Followed<'a> {
 fn say_change(name: &str, change: &Change, doing: &str) {
     match change {
         Change::Appended { .. } => {}
-        Change::Truncated => eprintln!("trex: {name}: truncated; {doing} from its start"),
-        Change::Replaced => eprintln!("trex: {name}: replaced by another file; {doing} from its start"),
-        Change::Gone => eprintln!("trex: {name}: removed; waiting for a file under its name"),
+        Change::Truncated => crate::out::say!("trex: {name}: truncated; {doing} from its start"),
+        Change::Replaced => crate::out::say!("trex: {name}: replaced by another file; {doing} from its start"),
+        Change::Gone => crate::out::say!("trex: {name}: removed; waiting for a file under its name"),
     }
 }
 
 /// Say that no match of the pattern can be final before its input ends,
 /// which a followed file never does.
 fn say_uncommittable(command: &str) {
-    eprintln!(
-        "trex {command}: no match of this pattern is final before its input ends, since it reads a content guard, a field anchor or a whole-input axis, and a followed file does not end; run it without --follow"
+    crate::out::say!(
+        "trex {command}: no match of this pattern is final before its input ends, since it reads a content guard, a field anchor, a token assertion or a whole-input axis, and a followed file does not end; run it without --follow"
     );
 }
 
@@ -433,7 +457,7 @@ fn say_uncommittable(command: &str) {
 /// `-m` or `--single-match` has printed all it will from every file, and
 /// otherwise until it is interrupted.
 pub(crate) fn follow_scan(
-    f: &Followed<'_>,
+    f: Followed<'_>,
     scanning: &Scanning,
     shapes: &trex::ShapeSet,
     p: &StreamPrint<'_>,
@@ -445,57 +469,78 @@ pub(crate) fn follow_scan(
     // A report placing a match on its line needs the lines ahead of a tail,
     // and the follow continues the tail's offsets, so it is placed.
     let numbers = p.prefixed || p.format.is_some_and(trex::Template::reads_place);
-    let asked = Asked { numbers, offsets: true, binary: f.binary, units: false };
-    let names: Vec<String> = f.sources.iter().map(Source::name).collect();
+    let asked = Asked { numbers, offsets: true, binary: f.binary, units: false, undecoded: f.undecoded };
+    let mut inputs = f.inputs;
+    let mut names: Vec<String> = Vec::new();
     let mut failed = f.failed;
-    let mut out = |l: &str| crate::out::line(l);
+    let mut members = false;
+    let mut out = |l: &[u8]| crate::out::bytes_line(l);
     let mut runs: Vec<StreamRun<'_>> = Vec::new();
     let mut decoders: Vec<Incremental> = Vec::new();
     let mut owners: Vec<usize> = Vec::new();
     let mut followees: Vec<(std::path::PathBuf, usize)> = Vec::new();
-    for (k, src) in f.sources.iter().enumerate() {
-        let Source::File(path) = src else {
+    while let Some(source) = crate::cli_files::next_input(&mut inputs, &mut failed) {
+        if source == Source::Stdin {
             continue;
-        };
+        }
+        let src = &source;
+        let k = names.len();
+        names.push(src.name());
+        members |= matches!(src, Source::Member { .. });
         let part = match read_part(src, f.select, f.unit, asked) {
             Ok(part) => part,
             Err(e) => {
-                eprintln!("trex: cannot read {}: {e}", names[k]);
+                crate::out::say!("trex: cannot read {}: {e}", names[k]);
                 failed = true;
                 continue;
             }
         };
         if part.binary && !f.binary {
-            eprintln!("trex: {} holds a NUL byte and is binary; --binary scans it", names[k]);
+            crate::out::say!("trex: {} holds a NUL byte and is binary; --binary scans it", names[k]);
             failed = true;
             continue;
         }
         let mut run = StreamRun::new(scanning, shapes, &names[k], part.base(), part.line_base);
         run.push(&part.text, p, &mut out);
+        // A member of an archive is scanned once and not followed: the file
+        // that can change is the archive.
+        let Source::File(path) = src else {
+            run.finish(p, &mut out);
+            continue;
+        };
         runs.push(run);
         decoders.push(Incremental::after(part.encoding));
         owners.push(k);
         followees.push((path.clone(), part.input_len));
     }
     let exit = |failed: bool| if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS };
-    if runs.is_empty() || runs.iter().all(|r| r.done(p)) {
+    if runs.is_empty() {
+        if members {
+            crate::out::say!("trex: the members of an archive are scanned once and not followed");
+        }
+        return exit(failed);
+    }
+    if runs.iter().all(|r| r.done(p)) {
         return exit(failed);
     }
     let mut follower = match Follower::new(&followees) {
         Ok(follower) => follower,
         Err(e) => {
-            eprintln!("trex: cannot follow: {e}");
+            crate::out::say!("trex: cannot follow: {e}");
             return ExitCode::FAILURE;
         }
     };
     if let Some(why) = follower.unnotified() {
-        eprintln!("trex: no change notifications ({why}); looking at the files once a second");
+        crate::out::say!("trex: no change notifications ({why}); looking at the files once a second");
     }
     loop {
+        // What the files have printed so far is written before the wait for
+        // what they gain next.
+        crate::out::flush();
         let (i, change) = match follower.wait() {
             Ok(next) => next,
             Err(e) => {
-                eprintln!("trex: cannot follow {e}");
+                crate::out::say!("trex: cannot follow {e}");
                 return ExitCode::FAILURE;
             }
         };
@@ -512,7 +557,7 @@ pub(crate) fn follow_scan(
                 say_change(name, &other, "scanning it");
                 let fresh = StreamRun::new(scanning, shapes, name, 0, Some(0));
                 let printed = std::mem::replace(&mut runs[i], fresh).finish(p, &mut out);
-                decoders[i] = Incremental::from_start();
+                decoders[i] = from_start(f.undecoded);
                 // The file now under the name is a new input, whose `-m` count
                 // starts again unless `--keep-count` carries the old one's on.
                 if p.keep_count {
@@ -532,7 +577,7 @@ pub(crate) fn follow_scan(
 /// printed all it will from every file, and otherwise until it is
 /// interrupted.
 pub(crate) fn follow_rules(
-    sources: &[Source],
+    mut inputs: trex::files::Walk,
     run: &crate::cli_rules::RulesRun<'_>,
     report: &crate::cli_rules::Report<'_>,
     asked: Asked,
@@ -542,7 +587,7 @@ pub(crate) fn follow_rules(
     let scan = report.scan;
     let on_records = scan.record_rules();
     if !on_records.is_empty() {
-        eprintln!(
+        crate::out::say!(
             "trex scan: {} fire on records, and a record is whole only once the input holding it ends, which a followed file does not; follow the rules that fire on matches",
             on_records.join(", ")
         );
@@ -552,8 +597,9 @@ pub(crate) fn follow_rules(
         say_uncommittable("scan");
         return ExitCode::FAILURE;
     }
-    let names: Vec<String> = sources.iter().map(Source::name).collect();
+    let mut names: Vec<String> = Vec::new();
     let mut failed = failed;
+    let mut members = false;
     let mut errors = 0usize;
     let mut streams: Vec<trex::rule_scan::RuleStream<'_>> = Vec::new();
     let mut printed: Vec<usize> = Vec::new();
@@ -572,26 +618,36 @@ pub(crate) fn follow_rules(
             *errors += errs;
         }
     };
-    for (k, src) in sources.iter().enumerate() {
-        let Source::File(path) = src else {
+    while let Some(source) = crate::cli_files::next_input(&mut inputs, &mut failed) {
+        if source == Source::Stdin {
             continue;
-        };
+        }
+        let src = &source;
+        let k = names.len();
+        names.push(src.name());
+        members |= matches!(src, Source::Member { .. });
         let part = match read_part(src, run.windowing.select, &run.unit, asked) {
             Ok(part) => part,
             Err(e) => {
-                eprintln!("trex: cannot read {}: {e}", names[k]);
+                crate::out::say!("trex: cannot read {}: {e}", names[k]);
                 failed = true;
                 continue;
             }
         };
         if part.binary && !run.binary {
-            eprintln!("trex: {} holds a NUL byte and is binary; --binary scans it", names[k]);
+            crate::out::say!("trex: {} holds a NUL byte and is binary; --binary scans it", names[k]);
             failed = true;
             continue;
         }
         let mut stream = scan.stream(Some(names[k].as_str()), part.base(), part.line_base, None);
         let mut count = 0usize;
         print(stream.push(&part.text), &mut count, &mut errors);
+        // A member of an archive is scanned once and not followed: the file
+        // that can change is the archive.
+        let Source::File(path) = src else {
+            print(stream.finish(), &mut count, &mut errors);
+            continue;
+        };
         streams.push(stream);
         printed.push(count);
         decoders.push(Incremental::after(part.encoding));
@@ -600,24 +656,33 @@ pub(crate) fn follow_rules(
     }
     let all_done = |printed: &[usize]| run.max_count.is_some_and(|n| printed.iter().all(|&c| c >= n));
     let exit = |failed: bool, errors: usize| if failed || errors > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS };
-    if streams.is_empty() || all_done(&printed) {
+    if streams.is_empty() {
+        if members {
+            crate::out::say!("trex: the members of an archive are scanned once and not followed");
+        }
+        return exit(failed, errors);
+    }
+    if all_done(&printed) {
         return exit(failed, errors);
     }
     let mut follower = match Follower::new(&followees) {
         Ok(follower) => follower,
         Err(e) => {
-            eprintln!("trex: cannot follow: {e}");
+            crate::out::say!("trex: cannot follow: {e}");
             return ExitCode::FAILURE;
         }
     };
     if let Some(why) = follower.unnotified() {
-        eprintln!("trex: no change notifications ({why}); looking at the files once a second");
+        crate::out::say!("trex: no change notifications ({why}); looking at the files once a second");
     }
     loop {
+        // What the files have printed so far is written before the wait for
+        // what they gain next.
+        crate::out::flush();
         let (i, change) = match follower.wait() {
             Ok(next) => next,
             Err(e) => {
-                eprintln!("trex: cannot follow {e}");
+                crate::out::say!("trex: cannot follow {e}");
                 return ExitCode::FAILURE;
             }
         };
@@ -634,7 +699,7 @@ pub(crate) fn follow_rules(
                 say_change(name, &other, "scanning it");
                 let fresh = scan.stream(Some(name.as_str()), 0, Some(0), None);
                 print(std::mem::replace(&mut streams[i], fresh).finish(), &mut printed[i], &mut errors);
-                decoders[i] = Incremental::from_start();
+                decoders[i] = from_start(asked.undecoded);
                 // The file now under the name is a new input, whose `-m` count
                 // starts again unless `--keep-count` carries the old one's on.
                 if !run.keep_count {
@@ -692,7 +757,7 @@ pub(crate) fn follow_edit(
         match out.write_all(&bytes).and_then(|()| out.flush()) {
             Ok(()) => true,
             Err(e) => {
-                eprintln!("trex: cannot write the standard output: {e}");
+                crate::out::say!("trex: cannot write the standard output: {e}");
                 false
             }
         }
@@ -703,19 +768,19 @@ pub(crate) fn follow_edit(
     let mut follower = match Follower::new(&[(path.to_path_buf(), part.input_len)]) {
         Ok(follower) => follower,
         Err(e) => {
-            eprintln!("trex: cannot follow {name}: {e}");
+            crate::out::say!("trex: cannot follow {name}: {e}");
             return ExitCode::FAILURE;
         }
     };
     if let Some(why) = follower.unnotified() {
-        eprintln!("trex: no change notifications ({why}); looking at the file once a second");
+        crate::out::say!("trex: no change notifications ({why}); looking at the file once a second");
     }
     let mut decoder = Incremental::after(part.encoding);
     loop {
         let change = match follower.wait() {
             Ok((_, change)) => change,
             Err(e) => {
-                eprintln!("trex: cannot follow {e}");
+                crate::out::say!("trex: cannot follow {e}");
                 return ExitCode::FAILURE;
             }
         };
@@ -739,7 +804,7 @@ pub(crate) fn follow_edit(
                 if count.keep_count {
                     stream = trex::EditStream::new(scanner(), 0, edited);
                 }
-                decoder = Incremental::from_start();
+                decoder = from_start(part.undecoded);
             }
         }
     }

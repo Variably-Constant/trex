@@ -40,13 +40,13 @@ use trex::aggregate::{Order, Table};
 let log = b"10.0.0.5 GET /index.html 200 5120\n10.0.0.7 GET /login 302 0\n10.0.1.9 GET /missing 404 312\n10.0.0.5 POST /login 200 88\n";
 let pat = trex::parse(r"\I:ip \W:verb").expect("valid pattern");
 let key = trex::Template::parse_report("${verb}", &pat.capture_names()).expect("valid key");
-let at = trex::ReportAt { path: "access.log", line: 0, col: 0, offsets: None, pattern: None, rule: None };
+let at = trex::ReportAt { path: "access.log", line: 0, col: 0, offsets: None, pattern: None, rule: None, longest_end: None };
 let mut table = Table::new(Vec::new());
 for m in trex::captures(&pat, log, &trex::scan(&pat, log)) {
     table.add(key.render_report(&m, log, &at), &m, log);
 }
-let rows: Vec<(&str, u64)> = table.rows(Order::Count).iter().map(|r| (r.key, r.count)).collect();
-assert_eq!(rows, [("GET", 3), ("POST", 1)]);
+let rows: Vec<(&[u8], u64)> = table.rows(Order::Count).iter().map(|r| (r.key, r.count)).collect();
+assert_eq!(rows, [("GET".as_bytes(), 3), ("POST".as_bytes(), 1)]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -89,13 +89,13 @@ use trex::aggregate::{Order, Table};
 let log = b"10.0.0.5 GET /index.html 200 5120\n10.0.0.7 GET /login 302 0\n10.0.1.9 GET /missing 404 312\n10.0.0.5 POST /login 200 88\n";
 let pat = trex::parse(r"\I:ip").expect("valid pattern");
 let key = trex::Template::parse_report("${ip:octet1-3}", &pat.capture_names()).expect("valid key");
-let at = trex::ReportAt { path: "access.log", line: 0, col: 0, offsets: None, pattern: None, rule: None };
+let at = trex::ReportAt { path: "access.log", line: 0, col: 0, offsets: None, pattern: None, rule: None, longest_end: None };
 let mut table = Table::new(Vec::new());
 for m in trex::captures(&pat, log, &trex::scan(&pat, log)) {
     table.add(key.render_report(&m, log, &at), &m, log);
 }
-let rows: Vec<(&str, u64)> = table.rows(Order::Key).iter().map(|r| (r.key, r.count)).collect();
-assert_eq!(rows, [("10.0.0", 3), ("10.0.1", 1)]);
+let rows: Vec<(&[u8], u64)> = table.rows(Order::Key).iter().map(|r| (r.key, r.count)).collect();
+assert_eq!(rows, [("10.0.0".as_bytes(), 3), ("10.0.1".as_bytes(), 1)]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -141,7 +141,7 @@ let asked = [(Agg::Sum, "s".to_string()), (Agg::Min, "s".to_string()), (Agg::Max
 let columns =
     trex::aggregate::columns(&asked, &pat.capture_kinds(), Percentile::Nearest).expect("a size sums and orders");
 let key = trex::Template::parse_report("${h}", &pat.capture_names()).expect("valid key");
-let at = trex::ReportAt { path: "sizes.txt", line: 0, col: 0, offsets: None, pattern: None, rule: None };
+let at = trex::ReportAt { path: "sizes.txt", line: 0, col: 0, offsets: None, pattern: None, rule: None, longest_end: None };
 let mut table = Table::new(columns);
 for m in trex::captures(&pat, sizes, &trex::scan(&pat, sizes)) {
     table.add(key.render_report(&m, sizes, &at), &m, sizes);
@@ -157,7 +157,7 @@ let alpha: Vec<Option<String>> = table
         })
     })
     .collect();
-assert_eq!(rows[0].key, "alpha");
+assert_eq!(rows[0].key, b"alpha");
 assert_eq!(alpha, [Some("7000".to_string()), Some("1000".to_string()), Some("4000".to_string())]);
 ```
 {{< /tab >}}

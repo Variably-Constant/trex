@@ -25,7 +25,6 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Capture the caller of one allocation in this many, or never at zero.
@@ -57,10 +56,12 @@ static CHAIN: AtomicUsize = AtomicUsize::new(CHAIN_FRAMES);
 /// and what asked for it.
 static SHAPE: AtomicUsize = AtomicUsize::new(usize::MAX);
 static SEEN: AtomicU64 = AtomicU64::new(0);
-static SITES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// Times the tally's lock was found poisoned, which means a thread panicked
-/// holding it and the sites below are missing whatever it had not yet pushed.
-static POISONED: AtomicU64 = AtomicU64::new(0);
+/// Where a sampled allocation's site goes, gathered by `main` once the scans
+/// end; `main` sets it before any allocation is sampled.
+static SITES: trex::set_once::SetOnce<std::sync::mpsc::Sender<String>> = trex::set_once::SetOnce::new();
+/// How many sampled sites had nowhere to go, with no sender set or no one left
+/// to gather them, so the tally below is missing that many.
+static LOST: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// Set while this thread is capturing a backtrace.
@@ -126,14 +127,18 @@ fn note_site(size: usize) {
             None => "outside a shape",
         };
         let row = format!("{whose}  |  {named}  <{}B", (size + 1).next_power_of_two());
-        match SITES.lock() {
-            Ok(mut sites) => sites.push(row),
-            Err(poisoned) => {
-                // A thread panicked while holding the tally. The data behind it
-                // is still intact, so it is taken and the event counted and
-                // reported, rather than this sample vanishing silently.
-                POISONED.fetch_add(1, Ordering::Relaxed);
-                poisoned.into_inner().push(row);
+        // The send allocates, as the capture does, which this thread's flag
+        // keeps out of the tally.
+        match SITES.get() {
+            Some(sites) => match sites.send(row) {
+                Ok(()) => {}
+                Err(nobody_gathers) => {
+                    drop(nobody_gathers);
+                    LOST.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            None => {
+                LOST.fetch_add(1, Ordering::Relaxed);
             }
         }
         c.set(false);
@@ -375,6 +380,8 @@ fn main() {
     // division costs. Pooling them instead hides a shape that allocates more
     // than all the others together, because its arm is inlined into `advance`
     // and its chain is the chain every shape's outermost call has.
+    let (sites, gathered) = std::sync::mpsc::channel::<String>();
+    SITES.set(sites).expect("main sets the sites' sender once");
     SAMPLE_EVERY.store(sample, Ordering::Relaxed);
     for (i, (_, pat)) in shapes.iter().enumerate() {
         SHAPE.store(i, Ordering::Relaxed);
@@ -383,15 +390,9 @@ fn main() {
     SHAPE.store(usize::MAX, Ordering::Relaxed);
     SAMPLE_EVERY.store(0, Ordering::Relaxed);
 
-    let taken = match SITES.lock() {
-        Ok(sites) => sites.clone(),
-        Err(poisoned) => {
-            println!("the tally's lock was poisoned, so these sites are incomplete");
-            poisoned.into_inner().clone()
-        }
-    };
-    let lost = POISONED.load(Ordering::Relaxed);
-    println!("\none allocation in {sample} captured, {} taken, {lost} lost to a poisoned lock", taken.len());
+    let taken: Vec<String> = gathered.try_iter().collect();
+    let lost = LOST.load(Ordering::Relaxed);
+    println!("\none allocation in {sample} captured, {} taken, {lost} with nowhere to go", taken.len());
     let mut tally: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for row in taken {
         *tally.entry(row).or_insert(0) += 1;

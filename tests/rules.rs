@@ -276,7 +276,7 @@ fn a_rule_on_records_fires_where_the_record_lacks_the_unless_pattern() {
         stdout(&out),
         "[{\"rule\":\"unguarded\",\"severity\":\"error\",\"message\":\"a password outside the vault\",\"path\":\"notes.txt\",\"line\":4,\"col\":1,\"end_line\":5,\"end_col\":6,\"start\":24,\"end\":42,\"text\":\"password = y\\nplain\",\"captures\":{}}]\n"
     );
-    // A rule naming only what a record must not hold reads lines.
+    // A rule naming only what a record must not contain reads lines.
     dir.write("line.trex", "rule bare warning \"a password without a vault\" = \"password\"\nunless bare = \"vault\"\n");
     let out = dir.trex(&["scan", "--rules", "line.trex", "notes.txt"]);
     assert_eq!(stdout(&out), "notes.txt:1:1: warning: a password without a vault [bare]\nnotes.txt:4:1: warning: a password without a vault [bare]\n");

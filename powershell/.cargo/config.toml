@@ -3,6 +3,14 @@
 # AVX-512 kernels at run time. A target's `rustflags` replace
 # `build.rustflags` from any other config, a host's `target-cpu=native`
 # among them. A `RUSTFLAGS` in the environment replaces both.
+#
+# The tree's own config names `target-cpu=native` for Windows under another
+# cfg key. Cargo joins the flags of every key that matches in the keys'
+# sorted order, where this file's key comes after that one, so `x86-64` is
+# the last `target-cpu` rustc reads and the one it takes. The gate builds the
+# module with no flags set and checks its library's instructions against the
+# baseline, so a change to either key that turned the order round is found
+# there.
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-cpu=x86-64"]
 

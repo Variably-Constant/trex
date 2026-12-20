@@ -39,7 +39,7 @@ mod coder;
 pub use coder::*;
 
 /// Knobs for the segmenter. `Default` suits general byte input.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SeamConfig {
     /// Maximum context order. The branching-entropy estimate backs off to a
     /// shorter context where the high-order one is too rare to be reliable -
@@ -223,7 +223,7 @@ impl SeamField {
         if self.boundary.len() <= 1 {
             return Vec::new();
         }
-        // Timed apart from the field's own phases because it is not inside
+        // Timed separately from the field's own phases because it is not inside
         // them: the caller wraps `analyze` and this together, and this walks
         // every boundary reading twice - once for the mean and once for the
         // deviation from it.
@@ -261,7 +261,7 @@ impl SeamField {
 /// retaken at every reading; both of those measure worse.
 ///
 /// Carrying it costs two [`crate::spectral::fixed_term`] calls per bump, and
-/// that table holds a few thousand entries where a follower's count climbs
+/// that table has a few thousand entries where a follower's count climbs
 /// without bound over a long input - so over 7.34 MB of source, 95.1% of those
 /// calls are past its end and compute a `log2`, nineteen million of them.
 /// Retaking it at every reading walks the pairs instead, and over the same
@@ -343,13 +343,18 @@ impl Followers {
             return 0.0;
         }
         let sum: i64 = self.items.iter().map(|(_, c)| crate::spectral::fixed_term(lut, *c)).sum();
-        let t = f64::from(self.total);
-        let h = f64::from(log2_count(self.total))
-            - sum as f64 / (crate::spectral::FIXED_LOG_SCALE * t);
-        let out = h.max(0.0) as f32;
+        let out = entropy_of_counts(self.total, sum);
         self.settled.set(out);
         out
     }
+}
+
+/// Shannon entropy in bits of counts that sum to `total`, whose `c * log2(c)`
+/// terms sum to `sum` in fixed point, by the count identity.
+fn entropy_of_counts(total: u32, sum: i64) -> f32 {
+    let t = f64::from(total);
+    let h = f64::from(log2_count(total)) - sum as f64 / (crate::spectral::FIXED_LOG_SCALE * t);
+    h.max(0.0) as f32
 }
 
 /// `log2(t)` for an integer total, from a one-time exact table: the identity
@@ -358,8 +363,8 @@ impl Followers {
 #[inline]
 fn log2_count(t: u32) -> f32 {
     const N: usize = 4096;
-    static LUT: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
-    let lut = LUT.get_or_init(|| (0..N as u32).map(|t| (t.max(1) as f32).log2()).collect());
+    static LUT: crate::set_once::SetOnce<Vec<f32>> = crate::set_once::SetOnce::new();
+    let lut = LUT.get_or_build(|| (0..N as u32).map(|t| (t.max(1) as f32).log2()).collect());
     if let Some(&v) = lut.get(t as usize) {
         return v;
     }
@@ -381,7 +386,7 @@ fn log2_count(t: u32) -> f32 {
 /// only width both worth having and resident.
 const DIRECT_TABLE_MAX_KEY_BITS: u32 = 16;
 
-/// The buckets a follower scan's length is counted in, for the trace.
+/// The buckets in which a follower scan's length is counted, for the trace.
 ///
 /// A mean cannot tell a list that is short in every context from one that is
 /// short in most and long in a few, and the two want different answers - the
@@ -485,7 +490,7 @@ impl ContextModel {
         }
     }
 
-    /// How many contexts hold an observation.
+    /// How many contexts have an observation.
     ///
     /// A map knows its own occupancy; a table is sized to the whole key space
     /// and has to be walked to find out how much of it is in use, so this is
@@ -498,7 +503,7 @@ impl ContextModel {
     }
 
     /// Add this model's contexts to `into`, bucketed by how many followers each
-    /// holds, and answer how many follower pairs they hold between them. A
+    /// has, and answer how many follower pairs they have between them. A
     /// context nothing was ever counted into is not a context.
     ///
     /// The total is what separates a deep scan that re-finds a symbol already
@@ -767,31 +772,33 @@ fn pack_symbols(ctx: &[u32], bits: u32) -> u64 {
 #[must_use]
 pub fn analyze_symbols(symbols: &[u32], cfg: &SeamConfig) -> SeamField {
     let n = symbols.len();
-    // Three readings a symbol, written before the first phase opens, as the
-    // byte grain writes three a byte. Fewer here only because there are fewer
-    // symbols than bytes.
-    let allotting = crate::trace::phase("the seam field, by symbol: allotting the readings");
-    let mut field = SeamField {
-        len: n,
-        fwd_entropy: vec![0.0; n],
-        bwd_entropy: vec![0.0; n],
-        boundary: vec![0.0; n],
-        cuts: Vec::new(),
-    };
-    drop(allotting);
     if n <= 1 {
-        if n == 1 {
-            field.cuts.push(0);
-        }
-        return field;
+        return SeamField { len: n, fwd_entropy: vec![0.0; n], bwd_entropy: vec![0.0; n], boundary: vec![0.0; n], cuts: (0..n).collect() };
     }
-    // A context packs into a `u64` key at the width of the alphabet in use,
-    // and the order is clamped to what packs, by the byte path's rule: a
-    // longer context would alias two contexts onto one key, which is a wrong
-    // reading rather than a slow one. Token kinds are six bits, so ten deep
-    // packs; a custom shape's sixteen-bit id leaves room for three.
-    let bits = symbols.iter().max().map_or(1, |&m| (u32::BITS - m.leading_zeros()).max(1));
-    let k = cfg.order.clamp(1, (64 / bits as usize).max(1));
+    let (bits, k) = symbol_orders(symbols, cfg);
+    let floor = cfg.min_count.max(1);
+    let (fwd_entropy, bwd_entropy) = if n < SYMBOLS_ACROSS_FROM {
+        entropies_in_one_walk(symbols, bits, k, floor)
+    } else {
+        entropies_across_cores(symbols, bits, k, floor)
+    };
+    let mut field = SeamField { len: n, fwd_entropy, bwd_entropy, boundary: vec![0.0; n], cuts: Vec::new() };
+    cut_at_rises(&mut field);
+    field
+}
+
+/// The forward and the backward entropy at every position of `symbols`, two or
+/// more of them at `bits` bits each: those of the followers of the longest
+/// context there, of one symbol to `k`, seen `floor` times or more, and zero
+/// where none was.
+fn entropies_in_one_walk(symbols: &[u32], bits: u32, k: usize, floor: u32) -> (Vec<f32>, Vec<f32>) {
+    let n = symbols.len();
+    // Two readings a symbol, written before the first phase opens, as the byte
+    // grain writes three a byte.
+    let allotting = crate::trace::phase("the seam field, by symbol: allotting the readings");
+    let mut fwd_entropy = vec![0.0f32; n];
+    let mut bwd_entropy = vec![0.0f32; n];
+    drop(allotting);
 
     // One model per context order, so a short stream can back off to a context
     // that has been seen at all. The token stream is far shorter than the byte
@@ -799,7 +806,7 @@ pub fn analyze_symbols(symbols: &[u32], cfg: &SeamConfig) -> SeamField {
     let mut fwd: Vec<ContextModel> = (1..=k).map(|o| ContextModel::new(bits * o as u32)).collect();
     let mut bwd: Vec<ContextModel> = (1..=k).map(|o| ContextModel::new(bits * o as u32)).collect();
     // The count table resolved once for the build: `bump` runs `n * k` times
-    // per direction, which is too hot to re-resolve a `OnceLock` inside.
+    // per direction, which is too hot to fetch the table from its cell inside.
     let lut = crate::spectral::fixed_log_table();
     let counting = crate::trace::phase("the seam field, by symbol: counting the contexts");
     // What the follower scans walk, summed. A register add a bump, handed over
@@ -820,7 +827,7 @@ pub fn analyze_symbols(symbols: &[u32], cfg: &SeamConfig) -> SeamField {
     crate::trace::counted("the seam field, by symbol: follower pairs walked", walked);
     drop(counting);
 
-    // How many contexts the models hold once the count is in, and how many
+    // How many contexts the models have once the count is in, and how many
     // bumps put them there. The two together say what a bump costs and how
     // much of the model a bump has to reach, which a duration on its own
     // cannot: the same pass over a stream carrying a handful of distinct
@@ -840,8 +847,7 @@ pub fn analyze_symbols(symbols: &[u32], cfg: &SeamConfig) -> SeamField {
         );
     }
 
-    let reading = crate::trace::phase("the seam field, by symbol: an entropy a position");
-    let floor = cfg.min_count.max(1);
+    let _reading = crate::trace::phase("the seam field, by symbol: an entropy a position");
     // How many contexts this pass looks up. It packs a key and reaches a model
     // exactly as the count above does, and differs in reading the followers
     // rather than adding to them - so the two passes divided by their own
@@ -868,7 +874,7 @@ pub fn analyze_symbols(symbols: &[u32], cfg: &SeamConfig) -> SeamField {
                     pairs += u64::try_from(c.items.len())
                         .expect("a follower list within the counter's width");
                 }
-                field.fwd_entropy[t] = c.entropy(lut);
+                fwd_entropy[t] = c.entropy(lut);
                 break;
             }
         }
@@ -882,7 +888,7 @@ pub fn analyze_symbols(symbols: &[u32], cfg: &SeamConfig) -> SeamField {
                     pairs += u64::try_from(c.items.len())
                         .expect("a follower list within the counter's width");
                 }
-                field.bwd_entropy[t] = c.entropy(lut);
+                bwd_entropy[t] = c.entropy(lut);
                 break;
             }
         }
@@ -890,10 +896,13 @@ pub fn analyze_symbols(symbols: &[u32], cfg: &SeamConfig) -> SeamField {
     crate::trace::counted("the seam field, by symbol: contexts looked up", looked);
     crate::trace::counted("the seam field, by symbol: entropies read", read);
     crate::trace::counted("the seam field, by symbol: follower pairs the readings span", pairs);
+    (fwd_entropy, bwd_entropy)
+}
 
-    drop(reading);
-
+/// The boundary scores of a symbol field whose entropies are read, and its cuts.
+fn cut_at_rises(field: &mut SeamField) {
     let _deriving = crate::trace::phase("the seam field, by symbol: deriving the cuts");
+    let n = field.len;
     // A boundary is where the forward reading rises going in and the backward
     // reading rises coming out, so the score is the pair of rises at one point.
     for t in 1..n {
@@ -911,7 +920,146 @@ pub fn analyze_symbols(symbols: &[u32], cfg: &SeamConfig) -> SeamField {
             field.cuts.push(t);
         }
     }
-    field
+}
+
+/// How many bits a symbol of `symbols` takes in a context's key, and the longest
+/// context a key has room for, `cfg`'s order at the most.
+///
+/// A context packs into a `u64` key at the width of the alphabet in use, and the
+/// order is clamped to what packs, by the byte path's rule: a longer context
+/// would alias two contexts onto one key, which is a wrong reading rather than a
+/// slow one. Token kinds are six bits, so ten deep packs; a custom shape's
+/// sixteen-bit id leaves room for three.
+fn symbol_orders(symbols: &[u32], cfg: &SeamConfig) -> (u32, usize) {
+    let bits = symbols.iter().max().map_or(1, |&m| (u32::BITS - m.leading_zeros()).max(1));
+    (bits, cfg.order.clamp(1, (64 / bits as usize).max(1)))
+}
+
+/// From this many symbols the symbol field's entropies are read across the
+/// cores.
+const SYMBOLS_ACROSS_FROM: usize = 1 << 16;
+
+/// The positions of one run of the entropies read across the cores.
+const SYMBOL_RUN: usize = 1 << 14;
+
+/// About how many nanoseconds a position's entropy in one direction takes to look up,
+/// which only says how the runs are shared.
+const SYMBOL_NS: usize = 20;
+
+/// One order's contexts in one direction, counted: how often each was seen, the
+/// entropy of its followers and how many of them it has.
+enum Settled {
+    Table(Vec<(u32, f32, u32)>),
+    Map(HashMap<u64, (u32, f32, u32), ContextHash>),
+}
+
+impl Settled {
+    /// What `model` counted, its entropies over `lut`.
+    fn of(model: &ContextModel, lut: &[i64]) -> Settled {
+        let read = |f: &Followers| (f.total, f.entropy(lut), u32::try_from(f.items.len()).expect("a follower list within the width"));
+        match model {
+            ContextModel::Table(t) => Settled::Table(t.iter().map(read).collect()),
+            ContextModel::Map(m) => Settled::Map(m.iter().map(|(&key, f)| (key, read(f))).collect()),
+        }
+    }
+
+    /// A context that has been seen at all.
+    #[inline]
+    fn get(&self, key: u64) -> Option<(u32, f32, u32)> {
+        match self {
+            Settled::Table(t) => Some(t[key as usize]).filter(|&(total, _, _)| total > 0),
+            Settled::Map(m) => m.get(&key).copied(),
+        }
+    }
+
+    /// How many contexts were seen.
+    fn seen(&self) -> usize {
+        match self {
+            Settled::Table(t) => t.iter().filter(|&&(total, _, _)| total > 0).count(),
+            Settled::Map(m) => m.len(),
+        }
+    }
+}
+
+/// The forward and the backward entropy at every position of `symbols`, two or
+/// more of them at `bits` bits each, as [`analyze_symbols`] reads them in one
+/// walk: contexts of one symbol to `k`, the longest seen `floor` times or more.
+///
+/// Each length's contexts in each direction are counted on a core of their own,
+/// in stream order, so a context's followers are the ones the walk finds; the
+/// entropies are then read in runs of positions across the cores.
+fn entropies_across_cores(symbols: &[u32], bits: u32, k: usize, floor: u32) -> (Vec<f32>, Vec<f32>) {
+    use flynnel::sched::par_iter::collect_indexed;
+    let n = symbols.len();
+    let lut = crate::spectral::fixed_log_table();
+    let counting = crate::trace::phase("the seam field, by symbol: counting the contexts, across the cores");
+    // The model of contexts of `o` symbols, forward at `2 * (o - 1)` and backward
+    // after it, with the follower pairs its counting walked.
+    // A context's count takes about ten nanoseconds.
+    let plan = crate::filled::plan_taking(2 * k, n.saturating_mul(10));
+    let models: Vec<(Settled, u64)> = collect_indexed(&plan, 2 * k, 1, |m| {
+        let o = m / 2 + 1;
+        let mut model = ContextModel::new(bits * o as u32);
+        let mut walked = 0u64;
+        if m % 2 == 0 {
+            for t in o - 1..n - 1 {
+                walked += model.bump(pack_symbols(&symbols[t + 1 - o..=t], bits), symbols[t + 1]) as u64;
+            }
+        } else {
+            for t in 1..(n + 1).saturating_sub(o) {
+                walked += model.bump(pack_symbols(&symbols[t..t + o], bits), symbols[t - 1]) as u64;
+            }
+        }
+        (Settled::of(&model, lut), walked)
+    });
+    crate::trace::counted("the seam field, by symbol: follower pairs walked", models.iter().map(|(_, walked)| walked).sum());
+    drop(counting);
+    let watching = crate::trace::keeping();
+    if watching {
+        let held: usize = models.iter().map(|(model, _)| model.seen()).sum();
+        let bumps: usize = (1..=k).map(|o| n.saturating_sub(o) * 2).sum();
+        crate::trace::counted("the seam field, by symbol: contexts held", u64::try_from(held).expect("a context count within the counter's width"));
+        crate::trace::counted("the seam field, by symbol: bumps taken", u64::try_from(bumps).expect("a bump count within the counter's width"));
+    }
+
+    let _reading = crate::trace::phase("the seam field, by symbol: an entropy a position, across the cores");
+    let (mut looked, mut read, mut pairs) = (0u64, 0u64, 0u64);
+    let mut entropies = |direction: usize| {
+        let (entropies, runs) = crate::filled::filled_in_runs_taking(n, SYMBOL_RUN, SYMBOL_NS, |from, slots| {
+            let (mut looked, mut read, mut pairs) = (0u64, 0u64, 0u64);
+            for t in from..from + slots.len() {
+                let longest = if direction == 0 { k.min(t + 1) } else { k.min(n - t) };
+                let mut entropy = 0.0f32;
+                for o in (1..=longest).rev() {
+                    looked += u64::from(watching);
+                    let context = if direction == 0 { &symbols[t + 1 - o..=t] } else { &symbols[t..t + o] };
+                    if let Some((total, settled, followers)) = models[2 * (o - 1) + direction].0.get(pack_symbols(context, bits))
+                        && total >= floor
+                    {
+                        if watching {
+                            read += 1;
+                            pairs += u64::from(followers);
+                        }
+                        entropy = settled;
+                        break;
+                    }
+                }
+                slots.push(entropy);
+            }
+            (looked, read, pairs)
+        });
+        for (of_run, in_run, spanned) in runs {
+            looked += of_run;
+            read += in_run;
+            pairs += spanned;
+        }
+        entropies
+    };
+    let (forward, backward) = (entropies(0), entropies(1));
+    crate::trace::counted("the seam field, by symbol: contexts looked up", looked);
+    crate::trace::counted("the seam field, by symbol: entropies read", read);
+    crate::trace::counted("the seam field, by symbol: follower pairs the readings span", pairs);
+    (forward, backward)
 }
 
 /// Segment the token stream by branching entropy over token kinds.
@@ -1029,6 +1177,51 @@ mod grain_tests {
         let flat = analyze_symbols(&[1u32; 40], &cfg);
         assert!(flat.cuts.len() <= 1, "nothing to cut in a constant stream");
     }
+
+    /// The entropies read across the cores are the ones one walk reads, at every
+    /// position: over one symbol throughout, a few in turn, many in no order and
+    /// kinds of tokens, from two symbols up, at every order a key has room for
+    /// and at floors that are met by every context, by some and by none.
+    #[test]
+    fn symbols_read_across_the_cores_are_the_ones_one_walk_reads() {
+        let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.total_cmp(b).is_eq());
+        let mut state = 0x9E37_79B9u32;
+        let mut next = |of: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % of
+        };
+        let kinds: Vec<u32> = crate::lexer::lex(include_bytes!("seam.rs")).iter().filter(|t| t.is_significant()).map(|t| t.kind.code()).take(9_000).collect();
+        let streams: Vec<Vec<u32>> = vec![
+            vec![3; 5_000],
+            (0..5_000u32).map(|i| i % 7).collect(),
+            (0..5_000).map(|_| next(4)).collect(),
+            (0..5_000).map(|_| next(60_000)).collect(),
+            vec![u32::MAX, 0, u32::MAX, 1, 0],
+            kinds,
+        ];
+        for symbols in &streams {
+            for n in [2, 3, 4, 10, 1_000, symbols.len()] {
+                let symbols = &symbols[..n.min(symbols.len())];
+                for (order, min_count) in [(1, 0), (2, 1), (3, 2), (10, 1), (3, 100_000)] {
+                    let cfg = SeamConfig { order, min_count, ..SeamConfig::default() };
+                    let walk = analyze_symbols(symbols, &cfg);
+                    let (bits, k) = symbol_orders(symbols, &cfg);
+                    let (forward, backward) = entropies_across_cores(symbols, bits, k, cfg.min_count.max(1));
+                    assert!(same(&forward, &walk.fwd_entropy) && same(&backward, &walk.bwd_entropy), "{} symbols at {bits} bits under order {order} from {min_count}", symbols.len());
+                }
+            }
+        }
+        // Above the size the entropies go across the cores from.
+        let long: Vec<u32> = streams[5].iter().copied().cycle().take(SYMBOLS_ACROSS_FROM + 777).collect();
+        let cfg = SeamConfig::default();
+        let field = analyze_symbols(&long, &cfg);
+        let (bits, k) = symbol_orders(&long, &cfg);
+        let mut walk = SeamField { len: long.len(), fwd_entropy: vec![0.0; long.len()], bwd_entropy: vec![0.0; long.len()], boundary: vec![0.0; long.len()], cuts: Vec::new() };
+        (walk.fwd_entropy, walk.bwd_entropy) = entropies_in_one_walk(&long, bits, k, cfg.min_count.max(1));
+        cut_at_rises(&mut walk);
+        assert!(same(&field.fwd_entropy, &walk.fwd_entropy) && same(&field.bwd_entropy, &walk.bwd_entropy) && same(&field.boundary, &walk.boundary));
+        assert_eq!(field.cuts, walk.cuts);
+    }
 }
 
 /// Segment `input` with the default configuration.
@@ -1042,6 +1235,19 @@ pub fn analyze(input: &[u8]) -> SeamField {
 /// boundaries, refined over iterative confidence passes.
 #[must_use]
 pub fn analyze_with(input: &[u8], cfg: &SeamConfig) -> SeamField {
+    walk(input, None, cfg)
+}
+
+/// [`analyze_with`] over `tokens`, the whole lex of `input`, whose boundaries it
+/// reads in place of a lex of its own: the same field.
+#[must_use]
+pub fn analyze_over(input: &[u8], tokens: &[crate::token::Token], cfg: &SeamConfig) -> SeamField {
+    walk(input, Some(tokens), cfg)
+}
+
+/// [`analyze_with`], its lexer's boundaries read from `tokens` where they are given
+/// and from a lex made for them where they are not.
+fn walk(input: &[u8], tokens: Option<&[crate::token::Token]>, cfg: &SeamConfig) -> SeamField {
     let n = input.len();
     // Timed, because it is three readings a byte and nothing reported it: over
     // a seven-megabyte input these are three `f32` vectors of seven million
@@ -1087,7 +1293,7 @@ pub fn analyze_with(input: &[u8], cfg: &SeamConfig) -> SeamField {
     let mut bwd_models: Vec<ContextModel> = (1..=k).map(|o| ContextModel::new(8 * o as u32)).collect();
     drop(building);
     // The count table resolved once for the build: `bump` runs `n * k` times
-    // per direction, which is too hot to re-resolve a `OnceLock` inside.
+    // per direction, which is too hot to fetch the table from its cell inside.
     let lut = crate::spectral::fixed_log_table();
     let counting = crate::trace::phase("the seam field: counting the contexts");
     // What the build does, for the trace: how many times a context is bumped,
@@ -1169,7 +1375,7 @@ pub fn analyze_with(input: &[u8], cfg: &SeamConfig) -> SeamField {
             after += a;
         }
         if std::env::var_os("TREX_SEAM_CLUSTER_REPORT").is_some() {
-            eprintln!("seam cluster: vigilance {rho} kept {after} classes of {before} contexts");
+            crate::message::say(format_args!("seam cluster: vigilance {rho} kept {after} classes of {before} contexts"));
         }
     }
     drop(merging);
@@ -1237,17 +1443,7 @@ pub fn analyze_with(input: &[u8], cfg: &SeamConfig) -> SeamField {
     // Coarse multi-scale regime prior: a spectral change-point nudges the
     // seams around it upward.
     let fusing = crate::trace::phase("the seam field: the spectral prior");
-    if cfg.spectral_fusion {
-        const FUSION_BONUS: f32 = 1.5;
-        let sf = crate::spectral::analyze(input);
-        for &b in &sf.boundaries {
-            let lo = b.saturating_sub(1).max(1);
-            let hi = (b + 1).min(n - 1);
-            for slot in field.boundary.iter_mut().take(hi + 1).skip(lo) {
-                *slot += FUSION_BONUS;
-            }
-        }
-    }
+    add_spectral_prior(&mut field.boundary, input, cfg);
 
     // The base lexer's structural boundaries: deterministic, statistics-free,
     // always available - the breadcrumbs that make seam never worse than the
@@ -1261,7 +1457,15 @@ pub fn analyze_with(input: &[u8], cfg: &SeamConfig) -> SeamField {
     let mut lexer_cuts: Vec<usize> = Vec::new();
     let mut protect = vec![false; n];
     if cfg.lexer_fusion {
-        for tok in crate::lexer::lex(input) {
+        let made: Vec<crate::token::Token>;
+        let tokens = match tokens {
+            Some(tokens) => tokens,
+            None => {
+                made = crate::lexer::lex(input);
+                &made[..]
+            }
+        };
+        for tok in tokens {
             if tok.start() > 0 && tok.start() < n {
                 lexer_cuts.push(tok.start());
             }
@@ -1282,9 +1486,10 @@ pub fn analyze_with(input: &[u8], cfg: &SeamConfig) -> SeamField {
     let base_boundary = field.boundary.clone();
     field.cuts = derive_cuts(&field.boundary, &lexer_cuts, &protect, cfg, n);
     for _ in 1..passes {
-        // Every pass starts from `base_boundary`, not from the previous pass's result: that is
-        // what stops the reinforcement compounding into a runaway (point 2 of the coupling's
-        // stability argument, and the reason the orbit coupling can ride the same loop).
+        // Every pass starts from `base_boundary`, not from the previous pass's
+        // result: that is what stops the reinforcement compounding into a
+        // runaway (point 2 of the coupling's stability argument, and the reason
+        // the orbit coupling can ride the same loop).
         let mut boosted = base_boundary.clone();
         reinforce_recurrence(&mut boosted, input, &field.cuts);
         field.cuts = derive_cuts(&boosted, &lexer_cuts, &protect, cfg, n);
@@ -1293,13 +1498,614 @@ pub fn analyze_with(input: &[u8], cfg: &SeamConfig) -> SeamField {
     field
 }
 
+/// The seam field of `input`'s bytes under `cfg`, read across the cores from the
+/// size at which that is faster, handed back to keep as long as the caller
+/// likes. Through an [`Input`](crate::lattice::Input) under the default settings
+/// it is the field the input's lattice keeps, made on the first ask; under other
+/// settings it is made for this call over the kept lex. A kept field the memory
+/// limit drops stops counting against the limit, and a caller that still has it
+/// keeps its memory until letting it go.
+#[must_use]
+pub fn analyze_in(input: &(impl crate::lattice::AsInput + ?Sized), cfg: &SeamConfig) -> std::sync::Arc<SeamField> {
+    use crate::lattice::input::sealed::{Given, Token};
+    match crate::lattice::AsInput::given(input, Token(())) {
+        Given::Bytes(bytes) => std::sync::Arc::new(analyze_across_cores_with(bytes, cfg)),
+        Given::Input(input) => analyze_read(&input.read(), cfg),
+    }
+}
+
+/// [`analyze_in`] through `read`, an input's: the field, over the lex `read` reads
+/// where the lexer's boundaries are fused in. A caller that reads the same tokens,
+/// as a reading of their lean does, reads them through the same `read`, so they are
+/// made once.
+#[must_use]
+pub fn analyze_read(read: &crate::lattice::Read<'_, '_>, cfg: &SeamConfig) -> std::sync::Arc<SeamField> {
+    if *cfg == SeamConfig::default() {
+        return std::sync::Arc::clone(read.seam_field());
+    }
+    let bytes = read.bytes();
+    std::sync::Arc::new(match (reads_across_cores(bytes, cfg), cfg.lexer_fusion) {
+        (true, true) => read_across_cores(bytes, read.tokens(), cfg),
+        (true, false) => read_across_cores(bytes, &[], cfg),
+        (false, true) => analyze_over(bytes, read.tokens(), cfg),
+        (false, false) => analyze_with(bytes, cfg),
+    })
+}
+
+/// The seam field of `input` under `cfg`, the field [`analyze_across_cores_with`]
+/// reads, and the whole lex of `input` it was read over: a reading of both, as the
+/// lean of the tokens is ([`crate::profile::LeanProfile::of_seam`]), lexes once.
+/// Where `cfg` fuses no lexer boundaries in, the field reads no token and the lex
+/// is the caller's alone.
+#[must_use]
+pub fn analyze_lexed(input: &[u8], cfg: &SeamConfig) -> (SeamField, Vec<crate::token::Token>) {
+    let tokens = crate::lattice::input::whole_lex(input);
+    let field = if reads_across_cores(input, cfg) { read_across_cores(input, &tokens, cfg) } else { analyze_over(input, &tokens, cfg) };
+    (field, tokens)
+}
+
+/// [`analyze_lexed`] and the lean over the bytes and over the significant tokens
+/// of the field it reads, the lean [`crate::profile::LeanProfile::of_seam`] reads:
+/// where the field is read across the cores, the bytes' lean is counted in the
+/// pass that reads their boundaries, which reads both entropies at every byte
+/// already, and the tokens' lean is read over the lex after it.
+#[must_use]
+pub fn analyze_leaned(input: &[u8], cfg: &SeamConfig) -> (SeamField, Vec<crate::token::Token>, (crate::profile::LeanProfile, crate::profile::LeanProfile)) {
+    use crate::profile::{LEAN_ACROSS_FROM, LeanProfile};
+    let tokens = crate::lattice::input::whole_lex(input);
+    if !reads_across_cores(input, cfg) {
+        let field = analyze_over(input, &tokens, cfg);
+        let lean = LeanProfile::of_seam(input, &tokens, &field);
+        return (field, tokens, lean);
+    }
+    let (field, bytes) = read_across_cores_leaned(input, &tokens, cfg);
+    let on_tokens = if input.len() < LEAN_ACROSS_FROM { LeanProfile::of_tokens(input, &tokens, &field) } else { LeanProfile::of_tokens_across_cores(input, &tokens, &field) };
+    (field, tokens, (bytes, on_tokens))
+}
+
+/// Below this many bytes [`analyze_across_cores`] reads the field in one walk.
+/// Timed with the arms taking turns in one process, the path across the cores,
+/// its lex included, took 1.2 to 1.4 of the walk's time at 16 KB, 0.97 to 1.18 at
+/// 32 KB, 0.85 at 64 KB, 0.40 at 256 KB, 0.15 at 1 MB and 0.09 to 0.16 at 16 MB.
+const ACROSS_FROM: usize = 1 << 16;
+
+/// The positions each run of the pairs reads at the least. Runs number two a
+/// core at the most: a run's table of where each pair's readings start is
+/// 256 KB, and every run is read for every pair.
+const PAIR_RUN: usize = 1 << 16;
+
+/// The bytes a leaf of the entropies, the boundaries and the cuts reads at the
+/// least.
+const BYTE_LEAF: usize = 1 << 14;
+
+/// The pairs of bytes a leaf reads the contexts of at the least. Each leaf makes
+/// a table of 256 KB, which at one pair a leaf took most of a first read: 115 ms
+/// over 256 KB in a fresh process, where the walk took 30.
+const PAIRS_LEAF: usize = 1 << 8;
+
+/// About how many nanoseconds a pass across the cores takes a position, which only
+/// says how the positions are shared: to gather its pair, to read its entropy in one
+/// direction, to add its boundary, to say whether it is inside a small token, and to
+/// say whether it is a cut. And a pair, to read its contexts.
+const GATHER_NS: usize = 3;
+const ENTROPY_NS: usize = 6;
+const BOUNDARY_NS: usize = 1;
+const INSIDE_NS: usize = 2;
+const CUT_NS: usize = 2;
+const PAIR_NS: usize = 1_000;
+
+/// One word of a table of readings: `0` for a context that does not clear the
+/// backoff's floor, else the bits of its entropy, one higher.
+fn reading_word(total: u32, sum: i64, floor: u32) -> u32 {
+    if total == 0 || total < floor { 0 } else { entropy_of_counts(total, sum).to_bits() + 1 }
+}
+
+/// The reading in a word of a table, where it has one.
+#[inline]
+fn word_reading(word: u32) -> Option<f32> {
+    (word != 0).then(|| f32::from_bits(word - 1))
+}
+
+/// What one run of positions has of each pair of bytes: for each position
+/// with a byte on either side of its pair, those two bytes as `before << 8 |
+/// after`, gathered by pair.
+struct PairRun {
+    /// Where each pair's readings start in `around`, the end at the next pair.
+    start: Vec<u32>,
+    around: Vec<u16>,
+}
+
+/// The run of the positions `from..to` of `input`, each the start of a pair.
+fn pair_run(input: &[u8], from: usize, to: usize) -> PairRun {
+    let n = input.len();
+    let inner = |t: usize| t > 0 && t + 2 < n;
+    let pair = |t: usize| usize::from(input[t]) << 8 | usize::from(input[t + 1]);
+    let mut start = vec![0u32; (1 << 16) + 1];
+    for t in (from..to).filter(|&t| inner(t)) {
+        start[pair(t) + 1] += 1;
+    }
+    for p in 1..start.len() {
+        start[p] += start[p - 1];
+    }
+    let mut next = start.clone();
+    let mut around = vec![0u16; start[1 << 16] as usize];
+    for t in (from..to).filter(|&t| inner(t)) {
+        let slot = &mut next[pair(t)];
+        around[*slot as usize] = u16::from(input[t - 1]) << 8 | u16::from(input[t + 2]);
+        *slot += 1;
+    }
+    PairRun { start, around }
+}
+
+/// The tallies one worker keeps while it reads pairs, emptied after each.
+struct Tally {
+    /// How often each byte before and byte after came together around the pair.
+    together: Vec<u32>,
+    /// How often each byte came before the pair, and after it.
+    before: [u32; 256],
+    after: [u32; 256],
+    /// The `c * log2(c)` terms of `together` by its byte before, and by its byte
+    /// after.
+    before_terms: [i64; 256],
+    after_terms: [i64; 256],
+}
+
+/// What a pair of bytes `b c` reads for: the contexts of three bytes around it,
+/// each 256 words indexed by the third byte, and those of the pair itself.
+struct PairOut<'t> {
+    pair: usize,
+    /// `a b c`, which precede the byte after, by `a`.
+    forward: &'t mut [u32],
+    /// `b c d`, which follow the byte before, by `d`.
+    backward: &'t mut [u32],
+    forward_pair: u32,
+    backward_pair: u32,
+    /// How many times the pair occurs.
+    count: u32,
+}
+
+/// The tables a position reads its entropies from, for each order of context,
+/// the shortest first.
+struct EntropyTables {
+    forward: [Vec<u32>; 3],
+    backward: [Vec<u32>; 3],
+}
+
+/// The readings of every context of up to three bytes, from the runs of pairs.
+///
+/// An entropy reads how the byte after a context, or before it, is spread. Both
+/// are counts of the same grams, a context of `o` bytes and the byte beside it:
+/// a gram `a b c d` is one count for the context `a b c` and one for `b c d`, so
+/// the two directions need one count of each gram. And each gram has a pair in
+/// its middle, so all that a pair's contexts read is in how the bytes either side
+/// of it fall together, gathered by pair. Those contexts' table words are the
+/// pair's own, so the pairs fill them across the cores with no write shared.
+fn entropy_tables(input: &[u8], cfg: &SeamConfig, runs: &[PairRun]) -> EntropyTables {
+    use flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf;
+
+    let n = input.len();
+    let k = cfg.order.clamp(1, 8);
+    let floor = cfg.min_count;
+    let lut = crate::spectral::fixed_log_table();
+    let mut forward3 = vec![0u32; 1 << 24];
+    let mut backward3 = vec![0u32; 1 << 24];
+    // A pair's contexts are 256 words apart, in an order that spreads the
+    // pairs of common bytes over the leaves the scheduler cuts.
+    let mut slots: Vec<Option<(&mut [u32], &mut [u32])>> = forward3.chunks_mut(256).zip(backward3.chunks_mut(256)).map(Some).collect();
+    let mut pairs: Vec<PairOut<'_>> = (0..1usize << 16)
+        .map(|at| {
+            let pair = at.wrapping_mul(40_503) & 0xffff;
+            let (forward, backward) = slots[pair].take().expect("the multiplier is odd, so each pair comes once");
+            PairOut { pair, forward, backward, forward_pair: 0, backward_pair: 0, count: 0 }
+        })
+        .collect();
+    drop(slots);
+    // The two pairs at the input's ends have a byte on one side alone: the first
+    // has no byte before it and the last none after.
+    let first_pair = usize::from(input[0]) << 8 | usize::from(input[1]);
+    let last_pair = usize::from(input[n - 2]) << 8 | usize::from(input[n - 1]);
+    let plan = crate::filled::plan_taking(pairs.len(), PAIR_NS);
+    for_each_chunk_indexed_min_leaf(&plan, &mut pairs, PAIRS_LEAF, |_, part| {
+        let mut tally = Tally {
+            together: vec![0u32; 1 << 16],
+            before: [0; 256],
+            after: [0; 256],
+            before_terms: [0; 256],
+            after_terms: [0; 256],
+        };
+        for out in part.iter_mut() {
+            read_pair(out, runs, &mut tally, lut, floor, k);
+            let edge = u32::from(out.pair == first_pair) + u32::from(out.pair == last_pair);
+            out.count += edge;
+            // The grams of three bytes the pair starts or ends, the two at the
+            // ends of the input among them.
+            if edge > 0 {
+                let (mut after, mut before) = (tally_of_pair(out.pair, runs, false), tally_of_pair(out.pair, runs, true));
+                if out.pair == first_pair {
+                    after[usize::from(input[2])] += 1;
+                }
+                if out.pair == last_pair {
+                    before[usize::from(input[n - 3])] += 1;
+                }
+                out.forward_pair = counts_word(&after, lut, floor);
+                out.backward_pair = counts_word(&before, lut, floor);
+            }
+        }
+    });
+    // The contexts of one byte, from the counts of each pair.
+    let mut counts = vec![0u32; 1 << 16];
+    let (mut forward2, mut backward2) = (vec![0u32; 1 << 16], vec![0u32; 1 << 16]);
+    for out in &pairs {
+        counts[out.pair] = out.count;
+        forward2[out.pair] = out.forward_pair;
+        backward2[out.pair] = out.backward_pair;
+    }
+    drop(pairs);
+    let mut forward1 = vec![0u32; 256];
+    let mut backward1 = vec![0u32; 256];
+    for b in 0..256 {
+        let row: [u32; 256] = std::array::from_fn(|c| counts[b << 8 | c]);
+        let column: [u32; 256] = std::array::from_fn(|c| counts[c << 8 | b]);
+        forward1[b] = counts_word(&row, lut, floor);
+        backward1[b] = counts_word(&column, lut, floor);
+    }
+    EntropyTables { forward: [forward1, forward2, forward3], backward: [backward1, backward2, backward3] }
+}
+
+/// The word of a context whose neighboring bytes were counted `counts` times.
+fn counts_word(counts: &[u32; 256], lut: &[i64], floor: u32) -> u32 {
+    let total: u32 = counts.iter().sum();
+    let sum: i64 = counts.iter().map(|&c| crate::spectral::fixed_term(lut, c)).sum();
+    reading_word(total, sum, floor)
+}
+
+/// How often each byte comes before `pair`, or after it, over `runs`.
+fn tally_of_pair(pair: usize, runs: &[PairRun], before: bool) -> [u32; 256] {
+    let mut counts = [0u32; 256];
+    for run in runs {
+        for &around in &run.around[run.start[pair] as usize..run.start[pair + 1] as usize] {
+            let byte = if before { around >> 8 } else { around & 0xff };
+            counts[usize::from(byte)] += 1;
+        }
+    }
+    counts
+}
+
+/// The words of every context around `out`'s pair, from `runs`, with `tally`
+/// empty on entry and left empty.
+fn read_pair(out: &mut PairOut<'_>, runs: &[PairRun], tally: &mut Tally, lut: &[i64], floor: u32, k: usize) {
+    let mut count = 0u32;
+    let pair = out.pair;
+    let around = |run: &PairRun| -> std::ops::Range<usize> { run.start[pair] as usize..run.start[pair + 1] as usize };
+    for run in runs {
+        for &v in &run.around[around(run)] {
+            tally.together[usize::from(v)] += 1;
+            tally.before[usize::from(v >> 8)] += 1;
+            tally.after[usize::from(v & 0xff)] += 1;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    out.count = count;
+    for run in runs {
+        for &v in &run.around[around(run)] {
+            let c = std::mem::take(&mut tally.together[usize::from(v)]);
+            if c != 0 {
+                let term = crate::spectral::fixed_term(lut, c);
+                tally.before_terms[usize::from(v >> 8)] += term;
+                tally.after_terms[usize::from(v & 0xff)] += term;
+            }
+        }
+    }
+    if k >= 3 {
+        for x in 0..256 {
+            out.forward[x] = reading_word(tally.before[x], tally.before_terms[x], floor);
+            out.backward[x] = reading_word(tally.after[x], tally.after_terms[x], floor);
+        }
+    }
+    out.forward_pair = counts_word(&tally.after, lut, floor);
+    out.backward_pair = counts_word(&tally.before, lut, floor);
+    tally.before = [0; 256];
+    tally.after = [0; 256];
+    tally.before_terms = [0; 256];
+    tally.after_terms = [0; 256];
+}
+
+/// The forward entropy at `t` from `tables`: the longest context ending at `t`
+/// up to order `k` that clears the floor.
+#[inline]
+fn forward_at(tables: &EntropyTables, input: &[u8], t: usize, k: usize) -> f32 {
+    let last = usize::from(input[t]);
+    if k >= 3
+        && t >= 2
+        && let Some(h) = word_reading(tables.forward[2][usize::from(input[t - 1]) << 16 | last << 8 | usize::from(input[t - 2])])
+    {
+        return h;
+    }
+    if k >= 2
+        && t >= 1
+        && let Some(h) = word_reading(tables.forward[1][usize::from(input[t - 1]) << 8 | last])
+    {
+        return h;
+    }
+    word_reading(tables.forward[0][last]).unwrap_or(0.0)
+}
+
+/// The backward entropy at `t` from `tables`: the longest context starting at
+/// `t` up to order `k` that clears the floor.
+#[inline]
+fn backward_at(tables: &EntropyTables, input: &[u8], t: usize, k: usize) -> f32 {
+    let first = usize::from(input[t]);
+    if k >= 3
+        && t + 2 < input.len()
+        && let Some(h) = word_reading(tables.backward[2][first << 16 | usize::from(input[t + 1]) << 8 | usize::from(input[t + 2])])
+    {
+        return h;
+    }
+    if k >= 2
+        && t + 1 < input.len()
+        && let Some(h) = word_reading(tables.backward[1][first << 8 | usize::from(input[t + 1])])
+    {
+        return h;
+    }
+    word_reading(tables.backward[0][first]).unwrap_or(0.0)
+}
+
+/// [`analyze`] read across the cores: the same field, bit for bit.
+#[must_use]
+pub fn analyze_across_cores(input: &[u8]) -> SeamField {
+    analyze_across_cores_with(input, &SeamConfig::default())
+}
+
+/// [`analyze_with`] read across the cores: the same field, bit for bit.
+///
+/// The counts are read in runs of the input and every entropy from them, each
+/// across the cores, and the input's lex with them. Under a context
+/// of more than three bytes, or with [`SeamConfig::vigilance`] set, whose merging
+/// takes the contexts in the order they were first seen, the field is read in one
+/// walk. So is a short input, where one walk is as fast.
+///
+/// The mean and spread of the boundaries are `f32` sums in byte order, read in
+/// one walk.
+#[must_use]
+pub fn analyze_across_cores_with(input: &[u8], cfg: &SeamConfig) -> SeamField {
+    if !reads_across_cores(input, cfg) {
+        return analyze_with(input, cfg);
+    }
+    let lex = if cfg.lexer_fusion { crate::lattice::input::whole_lex(input) } else { Vec::new() };
+    read_across_cores(input, &lex, cfg)
+}
+
+/// Whether [`analyze_across_cores_with`] reads `input` under `cfg` across the
+/// cores, not in one walk.
+pub(crate) fn reads_across_cores(input: &[u8], cfg: &SeamConfig) -> bool {
+    input.len() >= ACROSS_FROM && cfg.order.clamp(1, 8) <= 3 && cfg.vigilance.is_none()
+}
+
+/// The field across the cores over `tokens`, the input's whole lex, where
+/// [`reads_across_cores`] says it is read so.
+pub(crate) fn read_across_cores(input: &[u8], tokens: &[crate::token::Token], cfg: &SeamConfig) -> SeamField {
+    analyze_in_runs(input, tokens, cfg, pair_run_len(input), BYTE_LEAF, false).0
+}
+
+/// [`read_across_cores`] and the lean over the bytes of the field it reads,
+/// counted in the pass that reads the field's boundaries.
+fn read_across_cores_leaned(input: &[u8], tokens: &[crate::token::Token], cfg: &SeamConfig) -> (SeamField, crate::profile::LeanProfile) {
+    let (field, lean) = analyze_in_runs(input, tokens, cfg, pair_run_len(input), BYTE_LEAF, true);
+    (field, lean.expect("the lean the boundary pass counts"))
+}
+
+/// The positions a run of the pairs reads across the cores: two runs a core,
+/// and no fewer than [`PAIR_RUN`]. A run keeps where each pair's readings
+/// start in a `u32`.
+fn pair_run_len(input: &[u8]) -> usize {
+    (input.len() / (2 * crate::cores::count())).clamp(PAIR_RUN, 1 << 31)
+}
+
+/// The tables every position of `input` reads its entropies from, the pairs
+/// gathered in runs of `run_len` positions across the cores. `input` holds at
+/// least three bytes.
+fn tables_in_runs(input: &[u8], cfg: &SeamConfig, run_len: usize) -> EntropyTables {
+    let reading = crate::trace::phase("the seam field: the pairs, in runs across the cores");
+    let positions = input.len() - 1;
+    let runs: Vec<PairRun> = crate::filled::made_taking(positions.div_ceil(run_len), run_len.saturating_mul(GATHER_NS), |r| {
+        pair_run(input, r * run_len, ((r + 1) * run_len).min(positions))
+    });
+    drop(reading);
+    let _reading = crate::trace::phase("the seam field: each context's entropy, across the cores");
+    entropy_tables(input, cfg, &runs)
+}
+
+/// The seam strength the field of `input` under `cfg` holds before each byte
+/// offset of `at`, in order, and none at offset 0, which no cut is before,
+/// nor at the input's end or past it.
+///
+/// Under one confidence pass and no spectral prior, a cut's strength is the
+/// forward entropy at the byte before it and the backward entropy at the byte
+/// after it, both read from the counts of the whole input. Where the field is
+/// read across the cores those counts are the tables every position reads, so
+/// the strengths are read at `at` alone, from the same tables in the same
+/// sums: the field's values there, bit for bit. Under more passes or the
+/// spectral prior a strength reads the whole field, and an input the field is
+/// read in one walk for is read whole too; the values are then taken from the
+/// field.
+///
+/// # Errors
+///
+/// [`Refused::Memory`](crate::spill::Refused::Memory) where the system refuses
+/// the room the strengths take, which is sized before it fills.
+pub fn boundaries_at(input: &[u8], cfg: &SeamConfig, at: &[usize]) -> Result<Vec<Option<f32>>, crate::spill::Refused> {
+    let n = input.len();
+    let inside = |t: usize| t > 0 && t < n;
+    let mut out = Vec::new();
+    crate::spill::grow(&mut out, at.len(), true)?;
+    let passes = if cfg.passes == 0 { auto_passes(n) } else { cfg.passes.max(1) };
+    if passes > 1 || cfg.spectral_fusion || !reads_across_cores(input, cfg) {
+        // A single pass's strengths read no lexer boundary, which only places
+        // the cuts, so no lex is made for them.
+        let field = analyze_across_cores_with(input, &SeamConfig { lexer_fusion: cfg.lexer_fusion && passes > 1, ..*cfg });
+        out.extend(at.iter().map(|&t| if inside(t) { Some(field.boundary[t]) } else { None }));
+        return Ok(out);
+    }
+    let k = cfg.order.clamp(1, 8);
+    let tables = tables_in_runs(input, cfg, pair_run_len(input));
+    out.extend(at.iter().map(|&t| if inside(t) { Some(forward_at(&tables, input, t - 1, k) + backward_at(&tables, input, t, k)) } else { None }));
+    Ok(out)
+}
+
+/// [`analyze_across_cores_with`] over runs of `run_len` positions and leaves of
+/// at least `leaf` bytes, and, where `lean` asks for it, the lean over the bytes,
+/// counted in the pass that reads the boundaries from both entropies, in runs of
+/// at least `leaf` bytes joined in order. `input` has at least three bytes.
+fn analyze_in_runs(input: &[u8], tokens: &[crate::token::Token], cfg: &SeamConfig, run_len: usize, leaf: usize, lean: bool) -> (SeamField, Option<crate::profile::LeanProfile>) {
+    use crate::filled::{filled_in_runs_taking, filled_taking};
+    use crate::profile::{AxisProfile, LeanCount, LeanProfile};
+
+    let n = input.len();
+    let k = cfg.order.clamp(1, 8);
+    let tables = tables_in_runs(input, cfg, run_len);
+    let reading = crate::trace::phase("the seam field: an entropy a position, across the cores");
+    let fwd_entropy = filled_taking(n, leaf, ENTROPY_NS, |from, slots| {
+        for t in from..from + slots.len() {
+            slots.push(forward_at(&tables, input, t, k));
+        }
+    });
+    let bwd_entropy = filled_taking(n, leaf, ENTROPY_NS, |from, slots| {
+        for t in from..from + slots.len() {
+            slots.push(backward_at(&tables, input, t, k));
+        }
+    });
+    drop(tables);
+    drop(reading);
+    let reading = crate::trace::phase("the seam field: the boundaries, across the cores");
+    let boundary_at = |t: usize| if t == 0 { 0.0 } else { fwd_entropy[t - 1] + bwd_entropy[t] };
+    let (mut boundary, byte_lean) = if lean {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let (boundary, runs) = filled_in_runs_taking(n, n.div_ceil(cores * 4).max(leaf), BOUNDARY_NS, |from, slots| {
+            let mut count = LeanCount::default();
+            for t in from..from + slots.len() {
+                slots.push(boundary_at(t));
+                count.add(true, fwd_entropy[t], bwd_entropy[t]);
+            }
+            count.finish()
+        });
+        (boundary, Some(runs.iter().fold(LeanProfile::identity(), |whole, run| whole.combine(run))))
+    } else {
+        let boundary = filled_taking(n, leaf, BOUNDARY_NS, |from, slots| {
+            for t in from..from + slots.len() {
+                slots.push(boundary_at(t));
+            }
+        });
+        (boundary, None)
+    };
+    drop(reading);
+    let fusing = crate::trace::phase("the seam field: the spectral prior");
+    add_spectral_prior(&mut boundary, input, cfg);
+    drop(fusing);
+    let breadcrumbs = crate::trace::phase("the seam field: the lexer's boundaries, across the cores");
+    let protect: Vec<bool> = if cfg.lexer_fusion { protected(tokens, n, leaf) } else { vec![false; n] };
+    let lexer_cuts: Vec<usize> = if cfg.lexer_fusion {
+        tokens.iter().map(crate::token::Token::start).filter(|&s| s > 0 && s < n).collect()
+    } else {
+        Vec::new()
+    };
+    drop(breadcrumbs);
+    let deriving = crate::trace::phase("the seam field: deriving the cuts, across the cores");
+    let passes = if cfg.passes == 0 { auto_passes(n) } else { cfg.passes.max(1) };
+    let base_boundary = if passes > 1 { boundary.clone() } else { Vec::new() };
+    let mut cuts = cuts_across_cores(&boundary, &lexer_cuts, &protect, cfg, leaf);
+    for _ in 1..passes {
+        let mut boosted = base_boundary.clone();
+        reinforce_recurrence(&mut boosted, input, &cuts);
+        cuts = cuts_across_cores(&boosted, &lexer_cuts, &protect, cfg, leaf);
+        boundary = boosted;
+    }
+    drop(deriving);
+    (SeamField { len: n, fwd_entropy, bwd_entropy, boundary, cuts }, byte_lean)
+}
+
+/// Whether each of `n` bytes is inside a small token of the lex `tokens`, past
+/// its first byte: a cut there would only shred a real short unit. The bytes are
+/// read in runs of `leaf`.
+fn protected(tokens: &[crate::token::Token], n: usize, leaf: usize) -> Vec<bool> {
+    let (inside, _) = crate::filled::filled_in_runs_taking(n, leaf, INSIDE_NS, |from, slots| {
+        let mut i = tokens.partition_point(|t| t.end() <= from);
+        for at in from..from + slots.len() {
+            while i < tokens.len() && tokens[i].end() <= at {
+                i += 1;
+            }
+            let inside = tokens.get(i).is_some_and(|t| at > t.start() && t.end() - t.start() <= SMALL_TOKEN_BYTES);
+            slots.push(inside);
+        }
+    });
+    inside
+}
+
+/// [`derive_cuts`] with its marks read across the cores.
+fn cuts_across_cores(boundary: &[f32], lexer_cuts: &[usize], protect: &[bool], cfg: &SeamConfig, leaf: usize) -> Vec<usize> {
+    let n = boundary.len();
+    let thr = cut_threshold(boundary, cfg, n);
+    let marked: Vec<Vec<usize>> = crate::filled::made_taking(n.div_ceil(leaf), leaf.saturating_mul(CUT_NS), |r| {
+        let (from, to) = (r * leaf, ((r + 1) * leaf).min(n));
+        let mut forced = lexer_cuts.partition_point(|&c| c < from);
+        let mut marks = Vec::new();
+        for t in from.max(1)..to {
+            let b = boundary[t];
+            let local_max = b >= boundary[t - 1] && (t + 1 >= n || b >= boundary[t + 1]);
+            let by_entropy = b >= thr && b > 0.0 && local_max && !protect.get(t).copied().unwrap_or(false);
+            while forced < lexer_cuts.len() && lexer_cuts[forced] < t {
+                forced += 1;
+            }
+            if by_entropy || lexer_cuts.get(forced) == Some(&t) {
+                marks.push(t);
+            }
+        }
+        marks
+    });
+    let mut cuts = vec![0usize];
+    let mut last = 0usize;
+    for &t in marked.iter().flatten() {
+        if t - last >= cfg.min_seg {
+            cuts.push(t);
+            last = t;
+        }
+    }
+    cuts
+}
+
+/// The boundary a cut must reach: `cut_threshold` standard deviations over the
+/// mean of `boundary[1..]`, its `f32` sums taken in byte order.
+fn cut_threshold(boundary: &[f32], cfg: &SeamConfig, n: usize) -> f32 {
+    let mean = boundary[1..].iter().sum::<f32>() / (n - 1) as f32;
+    let var = boundary[1..].iter().map(|v| (v - mean).powi(2)).sum::<f32>() / (n - 1) as f32;
+    mean + cfg.cut_threshold * var.sqrt()
+}
+
+/// Nudge the seams around each spectral change-point upward, where `cfg` folds
+/// that prior in.
+fn add_spectral_prior(boundary: &mut [f32], input: &[u8], cfg: &SeamConfig) {
+    if cfg.spectral_fusion {
+        const FUSION_BONUS: f32 = 1.5;
+        let n = input.len();
+        use crate::spectral::{Needs, SpectralConfig};
+        let sf = crate::spectral::analyze_needing(input, &SpectralConfig::default(), Needs::boundaries());
+        for &b in &sf.boundaries {
+            let lo = b.saturating_sub(1).max(1);
+            let hi = (b + 1).min(n - 1);
+            for slot in boundary.iter_mut().take(hi + 1).skip(lo) {
+                *slot += FUSION_BONUS;
+            }
+        }
+    }
+}
+
 /// Place cuts at local maxima of `boundary` above the adaptive threshold,
 /// unioned with the base lexer's structural boundaries, respecting
 /// `min_seg`. Offset `0` is always a cut.
 fn derive_cuts(boundary: &[f32], lexer_cuts: &[usize], protect: &[bool], cfg: &SeamConfig, n: usize) -> Vec<usize> {
-    let mean = boundary[1..].iter().sum::<f32>() / (n - 1) as f32;
-    let var = boundary[1..].iter().map(|v| (v - mean).powi(2)).sum::<f32>() / (n - 1) as f32;
-    let thr = mean + cfg.cut_threshold * var.sqrt();
+    let thr = cut_threshold(boundary, cfg, n);
     let mut mark = vec![false; n];
     for t in 1..n {
         let b = boundary[t];
@@ -1769,9 +2575,9 @@ fn discover_marker(classes: &[u8], coarse: &[usize], len: usize) -> Vec<u8> {
     counts.into_iter().max_by_key(|(_, c)| *c).map(|(k, _)| k).unwrap_or_default()
 }
 
-/// The unified grain segmenter: multi-scale texture DISCOVERS the coarse-grain
+/// The unified grain segmenter: multi-scale texture discovers the coarse-grain
 /// symmetry marker (the mode pattern among the texture-detected coarse
-/// boundaries), the marker COMPLETES the coarse grain (recovering the
+/// boundaries), the marker completes the coarse grain (recovering the
 /// same-texture-adjacent starts texture alone misses), and the fine texture
 /// tier fills the inner grain. Texture is unsupervised but recall-limited;
 /// symmetry is complete but needs a marker - here each supplies the other.
@@ -1791,7 +2597,7 @@ pub fn unified_grain(classes: &[u8], taus: &[f32], cp_k: f32, marker_len: usize)
     UnifiedGrain { func_starts, block_starts, marker }
 }
 
-// --- Predictive compression (compression IS prediction) ---
+// --- Predictive compression (compression is prediction) ---
 //
 // A symbol costs -log2 P(symbol | context) bits. BPE's implicit model is
 // corpus-trained, single-scale, forward-only frequency, and ships a codebook
@@ -1866,6 +2672,51 @@ pub fn adaptive_byte_bits(input: &[u8], max_order: usize, orbit_context: bool) -
     bits
 }
 
+/// A context's next-byte counts and their total, in an array.
+type ArrayCounts = ([u32; 256], u32);
+
+/// The code length [`adaptive_byte_bits`] gives `input` at `max_order` 0, 1
+/// or 2 with no case folding, the same bits to the last one, from counts held
+/// in arrays: each context, its bytes read as a number, indexes a table of its
+/// order, and its counts are an array made when it is first seen, where the
+/// reference coder keeps a map of maps. Only the coded byte's probability is
+/// mixed, the one value of the mix the bits are read from.
+///
+/// # Panics
+///
+/// A `max_order` above 2.
+#[must_use]
+pub fn adaptive_byte_bits_arrays(input: &[u8], max_order: usize) -> f64 {
+    assert!(max_order <= 2, "orders 0 to 2 are held in arrays");
+    let mut tables: Vec<Vec<Option<Box<ArrayCounts>>>> = (0..=max_order).map(|k| (0..1usize << (8 * k)).map(|_| None).collect()).collect();
+    let context = |at: usize, k: usize| input[at - k..at].iter().fold(0usize, |c, &b| (c << 8) | usize::from(b));
+    let mut bits = 0.0f64;
+    for t in 0..input.len() {
+        let actual = usize::from(input[t]);
+        let hi = max_order.min(t);
+        let (mut mixed, mut wsum) = (0.0f64, 0.0f64);
+        for (k, table) in tables.iter().enumerate().take(hi + 1) {
+            if let Some(model) = &table[context(t, k)]
+                && model.1 > 0
+            {
+                let w = f64::from(model.1) * (k as f64 + 1.0);
+                mixed += w * (f64::from(model.0[actual]) / f64::from(model.1));
+                wsum += w;
+            }
+        }
+        mixed += 1.0 / 256.0;
+        wsum += 1.0;
+        let p = (mixed / wsum).max(1e-12);
+        bits += -p.log2();
+        for (k, table) in tables.iter_mut().enumerate().take(hi + 1) {
+            let model = table[context(t, k)].get_or_insert_with(|| Box::new(([0u32; 256], 0)));
+            model.0[actual] += 1;
+            model.1 += 1;
+        }
+    }
+    bits
+}
+
 /// Adaptive PPM-C byte coder with full exclusions. Each byte is coded from the
 /// highest available context order downward: a context that has seen the byte
 /// codes it with `count / (total + distinct)`; otherwise the coder escapes
@@ -1934,7 +2785,7 @@ pub fn ppm_byte_bits(input: &[u8], max_order: usize, orbit_context: bool) -> f64
 /// Binary Context Tree Weighting (Willems/Shtarkov/Tjalkens): a Bayesian
 /// mixture over every bounded-depth context tree, computed in closed form -
 /// no training, so it extracts signal from sparse high-order contexts that a
-/// gradient-trained mixer undertrains on. Each node holds Krichevsky-Trofimov
+/// gradient-trained mixer undertrains on. Each node keeps Krichevsky-Trofimov
 /// counts and the natural-log estimated (`log_pe`) and weighted (`log_pw`)
 /// block probabilities. The next-bit conditional follows the context path only
 /// (off-path subtrees cancel): `c1 = (kt1 + r*c1_child)/(1 + r)` with
@@ -2060,6 +2911,158 @@ pub fn ctw_bits(input: &[u8], depth: usize) -> f64 {
 mod tests {
     use super::*;
 
+    /// Text and bytes of the kinds the seam axis reads: words that recur, rows
+    /// of numbers, characters of several bytes, and bytes of every value.
+    fn mixed(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut out = Vec::with_capacity(len + 64);
+        let mut i = 0u64;
+        while out.len() < len {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            i += 1;
+            match (state >> 60) % 6 {
+                0 => out.extend_from_slice(format!("let value_{i} = {} ;\n", i * 37).as_bytes()),
+                1 => out.extend_from_slice(b"the quiet meadow held its breath for a long while\n"),
+                2 => out.extend_from_slice(format!("{},{},{}\r\n", i % 97, i * i % 1009, i % 7).as_bytes()),
+                3 => out.extend_from_slice("caf\u{e9} \u{65e5}\u{672c}\u{8a9e} na\u{ef}ve\n".as_bytes()),
+                4 => out.extend((0..16).map(|k| (state >> (k * 3)) as u8)),
+                _ => out.extend_from_slice(b"aaaaaaaaaaaaaaaa"),
+            }
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// The bits of everything in a field.
+    fn field_bits(field: &SeamField) -> (usize, Vec<u32>, Vec<u32>, Vec<u32>, Vec<usize>) {
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect();
+        (field.len, bits(&field.fwd_entropy), bits(&field.bwd_entropy), bits(&field.boundary), field.cuts.clone())
+    }
+
+    /// The strengths read at given offsets are the field's values there, bit
+    /// for bit, at every offset of inputs from three bytes to past the size the
+    /// field is read across the cores from, under the settings read from the
+    /// counts' tables alone and those that read the field whole. Offset 0, the
+    /// input's end and the offsets past it read none.
+    #[test]
+    fn the_strengths_read_at_given_offsets_are_the_fields_values_there() {
+        let settings = [
+            SeamConfig::default(),
+            SeamConfig { order: 1, ..SeamConfig::default() },
+            SeamConfig { order: 2, ..SeamConfig::default() },
+            SeamConfig { order: 5, ..SeamConfig::default() },
+            SeamConfig { min_count: 0, ..SeamConfig::default() },
+            SeamConfig { min_count: 8, ..SeamConfig::default() },
+            SeamConfig { lexer_fusion: false, ..SeamConfig::default() },
+            SeamConfig { spectral_fusion: true, ..SeamConfig::default() },
+            SeamConfig { passes: 2, ..SeamConfig::default() },
+            SeamConfig { vigilance: Some(0.9), ..SeamConfig::default() },
+        ];
+        for (len, seed) in [(3, 1), (17, 2), (5_000, 3), (70_000, 4), (ACROSS_FROM * 3 + 5, 5)] {
+            let bytes = mixed(len, seed);
+            let at: Vec<usize> = (0..len + 3).collect();
+            for cfg in &settings {
+                let field = analyze_across_cores_with(&bytes, cfg);
+                let held: Vec<Option<u32>> = at.iter().map(|&t| (t > 0 && t < len).then(|| field.boundary[t].to_bits())).collect();
+                let read: Vec<Option<u32>> = boundaries_at(&bytes, cfg, &at).expect("room for the strengths").iter().map(|s| s.map(f32::to_bits)).collect();
+                assert_eq!(read, held, "{len} bytes under {cfg:?}");
+            }
+        }
+    }
+
+    /// The field read across the cores is the field read in one walk, bit for
+    /// bit: at lengths from three bytes up, at runs and leaves that cut it
+    /// anywhere, under every setting that takes the path. Where the boundary
+    /// pass counts the bytes' lean too, the field is the same and the lean is
+    /// the one read over it afterwards.
+    #[test]
+    fn the_field_read_across_the_cores_is_the_field_read_in_one_walk() {
+        use crate::profile::LeanProfile;
+        let leaned = |bytes: &[u8], tokens: &[crate::token::Token], cfg: &SeamConfig, run_len: usize, leaf: usize, walk: &(usize, Vec<u32>, Vec<u32>, Vec<u32>, Vec<usize>)| {
+            let (field, lean) = analyze_in_runs(bytes, tokens, cfg, run_len, leaf, true);
+            assert_eq!(&field_bits(&field), walk, "{} bytes, runs of {run_len}, leaves of {leaf}, the lean counted", bytes.len());
+            assert_eq!(lean, Some(LeanProfile::of_field(&field, 0, bytes.len())), "{} bytes, runs of {run_len}, leaves of {leaf}", bytes.len());
+        };
+        for (len, seed) in [(3, 1), (4, 2), (5, 3), (17, 4), (300, 5), (5_000, 6), (70_000, 7)] {
+            let bytes = mixed(len, seed);
+            let tokens = crate::lexer::lex(&bytes);
+            let walk = field_bits(&analyze(&bytes));
+            for (run_len, leaf) in [(1, 1), (2, 3), (64, 7), (PAIR_RUN, BYTE_LEAF)] {
+                if len > 5_000 && run_len < 64 {
+                    continue;
+                }
+                let across = analyze_in_runs(&bytes, &tokens, &SeamConfig::default(), run_len, leaf, false).0;
+                assert_eq!(field_bits(&across), walk, "{len} bytes, runs of {run_len}, leaves of {leaf}");
+                leaned(&bytes, &tokens, &SeamConfig::default(), run_len, leaf, &walk);
+            }
+        }
+        let bytes = mixed(40_000, 11);
+        let tokens = crate::lexer::lex(&bytes);
+        let settings = [
+            SeamConfig { order: 1, ..SeamConfig::default() },
+            SeamConfig { order: 2, ..SeamConfig::default() },
+            SeamConfig { order: 0, ..SeamConfig::default() },
+            SeamConfig { min_count: 0, ..SeamConfig::default() },
+            SeamConfig { min_count: 1, ..SeamConfig::default() },
+            SeamConfig { min_count: 8, ..SeamConfig::default() },
+            SeamConfig { min_count: 1 << 20, ..SeamConfig::default() },
+            SeamConfig { min_seg: 4, ..SeamConfig::default() },
+            SeamConfig { cut_threshold: -1.0, ..SeamConfig::default() },
+            SeamConfig { lexer_fusion: false, ..SeamConfig::default() },
+            SeamConfig { spectral_fusion: true, ..SeamConfig::default() },
+            SeamConfig { passes: 3, ..SeamConfig::default() },
+        ];
+        for cfg in settings {
+            let walk = field_bits(&analyze_with(&bytes, &cfg));
+            let across = analyze_in_runs(&bytes, &tokens, &cfg, 777, 513, false).0;
+            assert_eq!(field_bits(&across), walk, "under {cfg:?}");
+            leaned(&bytes, &tokens, &cfg, 777, 513, &walk);
+        }
+        // One byte value throughout, where a count runs past the table of terms,
+        // and the two pairs at the ends are the pair at every other position.
+        let same = vec![b'x'; 12_000];
+        let walk = field_bits(&analyze(&same));
+        assert_eq!(field_bits(&analyze_in_runs(&same, &crate::lexer::lex(&same), &SeamConfig::default(), 500, 300, false).0), walk);
+        leaned(&same, &crate::lexer::lex(&same), &SeamConfig::default(), 500, 300, &walk);
+    }
+
+    /// The field and the lean read together are the field [`analyze_lexed`] reads
+    /// and the lean [`crate::profile::LeanProfile::of_seam`] reads over it, bit for
+    /// bit, with the same lex: below the size the field is read across the cores
+    /// from, between it and the size the lean is read across them from, and above
+    /// both.
+    #[test]
+    fn the_field_read_with_its_lean_is_the_field_and_the_lean_read_separately() {
+        for (len, seed) in [(1_000, 21), (100_000, 22), (300_000, 23)] {
+            let bytes = mixed(len, seed);
+            let cfg = SeamConfig::default();
+            let (field, tokens) = analyze_lexed(&bytes, &cfg);
+            let (leaned, lexed, lean) = analyze_leaned(&bytes, &cfg);
+            assert_eq!(field_bits(&leaned), field_bits(&field), "{len} bytes");
+            assert_eq!(lexed, tokens, "{len} bytes' lex");
+            assert_eq!(lean, crate::profile::LeanProfile::of_seam(&bytes, &tokens, &field), "{len} bytes' lean");
+        }
+    }
+
+    /// The public path reads through a short input and the settings it does
+    /// not take in one walk, and through a long one across the cores.
+    #[test]
+    fn the_public_path_reads_what_the_walk_reads() {
+        for len in [0, 1, 2, 3, ACROSS_FROM - 1, ACROSS_FROM, 2 * ACROSS_FROM + 9] {
+            let bytes = mixed(len, len as u64 + 21);
+            assert_eq!(field_bits(&analyze_across_cores(&bytes)), field_bits(&analyze(&bytes)), "{len} bytes");
+        }
+        let bytes = mixed(ACROSS_FROM + 5, 31);
+        for cfg in [
+            SeamConfig { order: 4, ..SeamConfig::default() },
+            SeamConfig { vigilance: Some(0.9), ..SeamConfig::default() },
+            SeamConfig { lexer_fusion: false, ..SeamConfig::default() },
+            SeamConfig { order: 2, min_count: 4, ..SeamConfig::default() },
+        ] {
+            assert_eq!(field_bits(&analyze_across_cores_with(&bytes, &cfg)), field_bits(&analyze_with(&bytes, &cfg)), "under {cfg:?}");
+        }
+    }
+
     #[test]
     fn adaptive_multiscale_beats_order0_and_under_raw() {
         let input = b"the cat sat on the mat and the cat ran to the cat and the mat sat";
@@ -2118,7 +3121,7 @@ mod tests {
         // recall on functions, low precision).
         let flat = persistence(&p.classes, &[4.0], 0.3);
         let r_flat = recovery(&boundaries_at_tier(&flat, 1), &p.func_starts, 1);
-        // Coarsest tier at a function-SIZED scale (~26 instructions): a
+        // Coarsest tier at a function-sized scale (~26 instructions): a
         // function boundary changes the class-mix style, a within-function
         // block edge does not, so the coarse tier is precise about functions.
         let taus = [4.0, 12.0, 32.0];
@@ -2328,5 +3331,17 @@ mod tests {
             "the widest direct table reads as {bytes} bytes, so the size quoted on \
              DIRECT_TABLE_MAX_KEY_BITS is no longer what it costs"
         );
+    }
+
+    /// The coder whose counts are held in arrays gives the bits the reference
+    /// coder gives, to the last bit of the float, at orders 0, 1 and 2, over
+    /// text that recurs and bytes of every value.
+    #[test]
+    fn the_array_coder_gives_the_reference_coders_bits() {
+        let input = mixed(6000, 11);
+        for order in 0..=2 {
+            assert_eq!(adaptive_byte_bits_arrays(&input, order).to_bits(), adaptive_byte_bits(&input, order, false).to_bits(), "order {order}");
+        }
+        assert_eq!(adaptive_byte_bits_arrays(&[], 2), 0.0);
     }
 }

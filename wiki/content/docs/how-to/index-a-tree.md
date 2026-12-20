@@ -36,7 +36,7 @@ std::fs::write(dir.join("notes/d.txt"), "rollout notes for the second wave\nchec
 std::fs::write(dir.join("notes/plan.md"), "the rollout starts monday\n").expect("written");
 let root = dir.join("notes");
 
-let paths: Vec<std::path::PathBuf> = std::fs::read_dir(&root).expect("a directory").map(|e| e.expect("an entry").path()).collect();
+let paths = ["c.txt", "d.txt", "plan.md"].map(|name| root.join(name));
 let index = trex::index::Index::build(&root, &paths);
 assert_eq!(index.len(), 3);
 index.save(&root).expect("written");
@@ -82,8 +82,7 @@ std::fs::write(dir.join("notes/c.txt"), "mail bob@x.com about the rollout\n").ex
 std::fs::write(dir.join("notes/d.txt"), "rollout notes for the second wave\ncheck the queue before starting\n").expect("written");
 std::fs::write(dir.join("notes/plan.md"), "the rollout starts monday\n").expect("written");
 let root = dir.join("notes");
-let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(&root).expect("a directory").map(|e| e.expect("an entry").path()).collect();
-paths.sort();
+let paths = ["c.txt", "d.txt", "plan.md"].map(|name| root.join(name));
 trex::index::Index::build(&root, &paths).save(&root).expect("written");
 
 let index = trex::index::Index::load(&root).expect("an index");

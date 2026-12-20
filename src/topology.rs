@@ -16,7 +16,7 @@
 
 
 use crate::lexer::lex;
-use crate::relation;
+use crate::relation::{self, RelationField};
 use crate::token::Token;
 
 /// The topological invariants of the relation graph.
@@ -74,8 +74,12 @@ impl Uf {
 /// Read the topology of an already-lexed stream.
 #[must_use]
 pub fn analyze(toks: &[Token], bytes: &[u8]) -> Topology {
-    let field = relation::analyze(toks, bytes);
+    of_field(&relation::analyze(toks, bytes))
+}
 
+/// [`analyze`] over `field`, the relation field of the stream.
+#[must_use]
+pub fn of_field(field: &RelationField) -> Topology {
     // Undirected simple edges over the relation graph (enclosure, operator,
     // adjacency, reuse), then Betti numbers by union-find. Node ids are token
     // indices (dense), so the dedup is sort+dedup on a flat Vec and the

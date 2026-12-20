@@ -29,12 +29,14 @@ Every example on this page reads that line.
 
 | Reading | Meaning |
 |---|---|
-| count | how many times the token's content occurs in the input |
-| back-lag | the bytes back to its previous occurrence |
-| novel | the token is the first occurrence of its content |
-| period | the mean spacing of a content's occurrences, where the spacings vary by at most `max_period_cv` of their mean, 0.3 by default |
-| novelty | the share of keyed tokens that are novel |
-| echo rate | the share of keyed tokens whose content occurs more than once |
+| Count | How many times the token's content occurs in the input. |
+| Back-lag | The bytes back to its previous occurrence. |
+| Novel | The token is the first occurrence of its content. |
+| Period | The mean spacing of a content's occurrences, where the spacings vary by at most `max_period_cv` of their mean, 0.3 by default. |
+| Spread | How far a content's spacings vary: their standard deviation over their mean, from exact sums, where it has two spacings or more. |
+| Gaps | What the spread reads as: `beat` up to 0.3, `random` up to 1, `bursts` above 1. |
+| Novelty | The share of keyed tokens that are novel. |
+| Echo rate | The share of keyed tokens whose content occurs more than once. |
 
 The key is the token's text, read exactly by default, which is the `identity` group. Another
 group reads it up to a symmetry or a representation: `case` folds case, `shape` reads its pattern
@@ -54,8 +56,8 @@ the echo rate, and lists the strongest echoes:
 ```console
 $ trex echo --text 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
 trex echo: 79 bytes, 33 tokens (15 keyed, 9 distinct), novelty 60.0%, echo rate 73.3%
-  strongest echoes (top 5 of 5; first occurrence, count, period):
-    disk                 x3     period ~16 B
+  strongest echoes (top 5 of 5; first occurrence, count, period, gaps):
+    disk                 x3     period ~16 B  beat (spread 0.273)
     ERROR                x2    
     full                 x2    
     slow                 x2    
@@ -107,8 +109,8 @@ Python add a frame at every token:
 ```console
 $ trex echo --field --limit 4 --text 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
 trex echo: 79 bytes, 33 tokens (15 keyed, 9 distinct), novelty 60.0%, echo rate 73.3%
-  strongest echoes (top 5 of 5; first occurrence, count, period):
-    disk                 x3     period ~16 B
+  strongest echoes (top 5 of 5; first occurrence, count, period, gaps):
+    disk                 x3     period ~16 B  beat (spread 0.273)
     ERROR                x2    
     full                 x2    
     slow                 x2    
@@ -159,15 +161,16 @@ Offset Count Nth Previous
 ```console
 $ trex echo --group case --top 3 --text 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
 trex echo: 79 bytes, 33 tokens (15 keyed, 7 distinct), novelty 46.7%, echo rate 93.3%
-  strongest echoes (top 3 of 6; first occurrence, count, period):
-    ERROR                x3    
-    disk                 x3     period ~16 B
+  strongest echoes (top 3 of 6; first occurrence, count, period, gaps):
+    ERROR                x3      random (spread 0.320)
+    disk                 x3     period ~16 B  beat (spread 0.273)
     full                 x2    
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let cfg = trex::echo::EchoConfig { orbit: trex::OrbitGroup::Case, ..trex::echo::EchoConfig::default() };
+let case = trex::OrbitGroup::Case(trex::CaseFold::Simple);
+let cfg = trex::echo::EchoConfig { orbit: case, ..trex::echo::EchoConfig::default() };
 let text = b"ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net";
 let field = trex::echo::analyze_with(&trex::tokutil::lex_sig(text), text, &cfg);
 assert_eq!(field.distinct, 7);
@@ -233,6 +236,70 @@ kv:W:W     3
 {{< /tab >}}
 {{< /tabs >}}
 
+### Each supertoken
+
+`--grain super` adds each [supertoken](../../explanation/architecture/#supertokens)'s reading,
+read over its tile: the supertoken and the bytes back to the one before it, the first tile from
+the input's start and the last to its end. A tile's reading is its significant tokens, the keyed
+ones among them that are the first occurrence of their key, and the keyed ones whose key occurs
+more than once, read under the same group as the whole input. Below, `GET` and `a` are new in
+the first line and both recur, `b` is new in the second, and `POST` in the third; the tiles' counts
+add up to the input's. The listing shows about 24 supertokens spread evenly, or the first `N`
+with `--limit N`.
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex echo --grain super --text 'GET /a
+GET /b
+POST /a'
+trex echo (super grain): 21 bytes, 14 tokens (6 keyed, 4 distinct), 3 supertokens, novelty 66.7%, echo rate 66.7%
+  strongest echoes (top 2 of 2; first occurrence, count, period, gaps):
+    GET                  x2    
+    a                    x2    
+  each supertoken over its tile (tokens, first occurrences, echoed), every 1 of 3:
+    @     0  GET /a         n=3    novel=2    echoed=2
+    @     7  GET /b         n=3    novel=1    echoed=1
+    @    14  POST /a        n=3    novel=1    echoed=1
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::ast::Grain;
+use trex::lattice::Input;
+
+let input = Input::new(b"GET /a\nGET /b\nPOST /a");
+let read = input.read();
+let tiles = read.echo_profiles(Grain::Super);
+let novel: Vec<u32> = (0..tiles.chunks()).map(|k| tiles.run(k, k + 1).novel).collect();
+assert_eq!(novel, [2, 1, 1]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [(s.text, s.novel, s.echoed) for s in trex.axes.echo("GET /a\nGET /b\nPOST /a", grain="super").supertokens]
+[('GET /a', 2, 2), ('GET /b', 1, 1), ('POST /a', 1, 1)]
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexEcho "GET /a`nGET /b`nPOST /a" -Grain Super).Supertokens | Format-Table Offset, Text, Novel, Echoed
+
+Offset Text    Novel Echoed
+------ ----    ----- ------
+     0 GET /a      2      2
+     7 GET /b      1      1
+    14 POST /a     1      1
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+In PowerShell `-Grain Super` fills `Supertokens`, and in Python `grain="super"` fills
+`supertokens`: each supertoken's offset in the input's own units and its text, with its tile's
+tokens, first occurrences and echoed tokens. A `Trex.Input` or a `trex.Input` keeps the
+supertokens, and `Read::echo_profiles(Grain::Super)` keeps their tiles' readings under the lexer's
+own keys in Rust.
+
 ## Choosing a threshold
 
 **The period.** A content is periodic when its spacings are steady enough: their standard
@@ -246,8 +313,8 @@ spacings count, and `disk` loses its period:
 ```console
 $ trex echo --max-period-cv 0 --top 1 --text 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
 trex echo: 79 bytes, 33 tokens (15 keyed, 9 distinct), novelty 60.0%, echo rate 73.3%
-  strongest echoes (top 1 of 5; first occurrence, count, period):
-    disk                 x3    
+  strongest echoes (top 1 of 5; first occurrence, count, period, gaps):
+    disk                 x3      beat (spread 0.273)
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -273,6 +340,42 @@ True
 {{< /tabs >}}
 
 The comparison is inclusive: spacings that vary by exactly the cut are periodic.
+
+**The gaps.** A content with two spacings or more reads how far they vary whatever the cut: the
+spread, their standard deviation over their mean, from the exact sums of the spacings and of
+their squares. Up to 0.3 the spacings keep a beat, the bound the period takes by default; up to 1
+they spread as random spacings do; above 1 the content comes in bursts. Under
+`--max-period-cv 0` `disk` loses its period and keeps its beat, 0.273. Under `--group case`
+`ERROR` and `error` are one content at bytes 0, 33 and 50, spacings of 33 and 17, a spread of
+0.320: random, with no period. A content seen once or twice has fewer than two spacings and no
+spread.
+
+{{< tabs >}}
+{{< tab name="Rust" >}}
+```rust
+let text = b"ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net";
+let field = trex::echo::analyze_bytes(text);
+let disk = field.frames.iter().find(|f| f.keyed && &text[f.start as usize..f.end as usize] == b"disk").expect("disk is keyed");
+assert_eq!(disk.dispersion(), Some(0.273));
+assert_eq!(disk.recurrence(), Some(trex::echo::Recurrence::Beat));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [(e.key, e.recurrence, round(e.dispersion, 3)) for e in trex.axes.echo("ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net").echoes if e.dispersion is not None]
+[('disk', 'beat', 0.273)]
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexEcho $line).Echoes | Where-Object Recurrence | Format-Table Key, Count, Recurrence, Dispersion
+
+Key  Count Recurrence Dispersion
+---  ----- ---------- ----------
+disk     3 beat             0.27
+```
+{{< /tab >}}
+{{< /tabs >}}
 
 **A count.** `@echo>k` takes the contents that occur more than `k` times, so read the counts the
 summary lists and put `k` below the count of the repetition you are after: here `@echo>2` keeps

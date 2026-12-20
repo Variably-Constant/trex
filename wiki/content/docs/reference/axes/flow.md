@@ -30,16 +30,16 @@ Most examples on this page read that line.
 
 | Reading | Meaning |
 |---|---|
-| slope | the average change a step over the trailing window, 4 units by default |
-| direction | rising, steady or falling: a slope within the steady band of zero, 0.05 by default, is steady |
-| momentum | how many units in a row have held the same rising or falling direction |
-| reversal | a unit where the direction flips between rising and falling; a steady stretch between them does not count as a flip |
+| Slope | The average change a step over the trailing window, 4 units by default. |
+| Direction | Rising, steady or falling: a slope within the steady band of zero, 0.05 by default, is steady. |
+| Momentum | How many units in a row have kept the same rising or falling direction. |
+| Reversal | A unit where the direction flips between rising and falling. A steady stretch between them does not count as a flip. |
 
 | Signal | `--signal` | Source |
 |---|---|---|
-| `Magnitude` | `magnitude` | the [magnitude](../magnitude/) of each token |
-| `StressDepth` | `stress` | the [stress](../stress/) depth of each token |
-| `Length` | `length` | each token's byte length |
+| `Magnitude` | `magnitude` | The [magnitude](../magnitude/) of each token. |
+| `StressDepth` | `stress` | The [stress](../stress/) depth of each token. |
+| `Length` | `length` | Each token's byte length. |
 
 The unit is a token by default; `--grain super` reads one value a
 [supertoken](../../../explanation/architecture/#supertokens) instead.
@@ -230,13 +230,16 @@ trex flow (signal magnitude): 41 bytes, 7 supertokens, 0 reversal(s)
 {{< tab name="Rust" >}}
 ```rust
 let text = b"x = 1 ; f(a, b) ; y = 22 ; g(c) ; z = 333";
+let tokens = trex::lexer::lex(text);
+let units = trex::supertoken::supertokens_from(&tokens, text);
 let field = trex::flow::analyze_supertokens_with(
-    &trex::lexer::lex(text),
+    &tokens,
+    &units,
     text,
     trex::flow::Signal::Magnitude,
     &trex::flow::FlowConfig::default(),
 );
-assert_eq!(field.n_tokens, 7);
+assert_eq!((field.n_tokens, units.len()), (7, 7));
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -375,31 +378,39 @@ page shows one at work.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `slope` | `f32` | windowed rate of change |
+| `slope` | `f32` | The windowed rate of change. |
 | `direction` | `i8` | `-1`, `0` or `+1` |
-| `momentum` | `u16` | consecutive same-direction units |
+| `momentum` | `u16` | Consecutive same-direction units. |
 
-`FlowField`, keyed by byte offset:
+`FlowField`, one frame for each unit it was read over:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `n_tokens` | `usize` | unit count |
-| `spans` | `Vec<(usize, usize)>` | byte span per unit |
-| `frames` | `Vec<FlowFrame>` | one per unit |
-| `reversals` | `Vec<usize>` | turning-point byte offsets |
+| `n_tokens` | `usize` | The unit count. |
+| `frames` | `Vec<FlowFrame>` | One per unit, frame `i` the reading of unit `i`. |
+| `reversals` | `Vec<usize>` | Turning-point byte offsets. |
 
 `AnalyticField` holds `amplitude`, `phase` and `frequency`, one each a unit, and `latency`.
-Query API: `slope_at(byte)`, `direction_at(byte)`; `analyze_signal(tokens, signal, cfg)` and
-`analytic_signal(signal, cfg)` read any per-token `f32` a caller computes, and `FlowConfig`
-holds `window` (4) and `steady_band` (0.05).
+The field keeps no copy of the units' spans: over tokens, its queries by byte offset take the
+tokens it was read from, `slope_at(tokens, byte)`, `direction_at(tokens, byte)` and
+`momentum_at(tokens, byte)`; over supertokens, frame `i` is the reading of `units[i]`, the
+supertokens `analyze_supertokens_with(tokens, units, bytes, signal, cfg)` was given.
+`analyze_signal(tokens, signal, cfg)` and `analytic_signal(signal, cfg)` read any per-token `f32`
+a caller computes, and `FlowConfig` holds `window` (4) and `steady_band` (0.05).
 
 ## Algorithm
 
 Per unit: `slope = (signal[i] - signal[i - window]) / window`, the average trend over the
 trailing window; `direction` thresholds the slope against the steady band; `momentum` is the run
 length of the same non-steady direction; a reversal is recorded where the direction flips
-between `+1` and `-1`. One pass, O(1) per unit; the signal costs one pass of the axis it comes
-from.
+between `+1` and `-1`. One pass, O(1) per unit; the signal costs one pass over the tokens.
+
+`analyze_across_cores` reads the flow of magnitude, the same field, bit for bit: each token's slope
+and direction in runs across the cores, then the momentum and the reversals in one walk over the
+directions, since they carry the last direction from one token to the next. It takes this path from
+16,384 tokens. At 16 MB, over a lex already made, it took 0.25 to 0.36 of the walk's time. `trex flow`
+reads this way over its default signal and grain from 1 MB of input, since a command's process starts
+the pool of workers at its first dispatch.
 
 The analytic reading detrends the signal by a trailing mean over 16 units, then applies a
 31-tap Hamming-windowed Hilbert kernel shifted to be causal, which delays it by 15 units:

@@ -279,13 +279,13 @@ fn main() {
         // seam slots. The slot names are the context's own; which set went in
         // which slot is what the columns say.
         let share = |a: &[usize], b: &[usize], c: &[usize]| {
-            ContextField {
+            let field: ContextField = ContextField {
                 at_token: Vec::new(),
                 of_unit: Vec::new(),
                 at_unit: Vec::new(),
                 agreement: agreement(&units, &toks, a, b, c),
-            }
-            .alignment()
+            };
+            field.alignment()
         };
         let (s_seam, s_gd, s_pw) = share(&seam_b, &gd_b, &pw_b);
         let (s_rnd, _, _) = share(&rnd_b, &rnd_b, &rnd_b);

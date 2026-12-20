@@ -91,7 +91,7 @@ fn main() {
     let seam = trex::seam::analyze(&bytes);
     let ctx = AxisCtx {
         spectral: Some(&spectral),
-        stress: Some(&stress),
+        stress: Some((&stress, &toks)),
         echo: Some(&echo),
         observation: Some(&observation),
         seam: Some(&seam),

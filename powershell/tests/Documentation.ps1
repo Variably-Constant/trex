@@ -145,7 +145,8 @@ function ConvertTo-TrexShownOutput {
 # $Commands names, by its path under that folder or by its file name, or
 # that is under a folder a word names, as tests/wiki_examples.rs seeds a
 # page. A word is read with its quotes, a leading `./` and a trailing `/`
-# taken off.
+# taken off. A name after `@` names a file too, as `~during(@talk.wav: P)`
+# names the stream a pattern reads.
 function Copy-TrexDocumentedSeed {
     param([AllowEmptyCollection()][string[]] $Commands, [Parameter(Mandatory)][string] $Root)
     $words = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
@@ -155,6 +156,9 @@ function Copy-TrexDocumentedSeed {
             if ($w.StartsWith('./')) { $w = $w.Substring(2) }
             $w = $w.TrimEnd('/')
             if ($w -ne '') { [void]$words.Add($w) }
+        }
+        foreach ($named in [regex]::Matches($command, '@([^\s:{}()"'']+)')) {
+            [void]$words.Add($named.Groups[1].Value)
         }
     }
     $from = $script:TrexDocumentedSeeds

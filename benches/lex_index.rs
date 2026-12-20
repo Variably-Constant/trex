@@ -330,15 +330,28 @@ fn main() {
             assert!(!sources.is_empty(), "{dir} holds no readable file");
             vec![(format!("{dir}, a real tree"), sources)]
         }
+        // Each shape is written to a folder of its own, so one shape's files
+        // are never read as another's.
         None => shapes
             .iter()
-            .map(|&(files, each)| (format!("{files} files of {} kB", each / 1024), tree(&root, files, each)))
+            .enumerate()
+            .map(|(k, &(files, each))| {
+                (format!("{files} files of {} kB", each / 1024), tree(&root.join(format!("shape{k}")), files, each))
+            })
             .collect(),
     };
 
     for (k, (what_tree, sources)) in arms.into_iter().enumerate() {
         let sources = with_index_paths(sources, &root.join(format!("index{k}")));
         let input_bytes: usize = sources.iter().map(|s| s.bytes.len()).sum();
+        // The timed routes read each file back from disk and the index is
+        // built from the bytes in memory, so the two must be the same bytes, or
+        // the routes time one input while the index describes another.
+        for src in &sources {
+            let on_disk =
+                std::fs::read(&src.path).unwrap_or_else(|e| panic!("read {}: {e}", src.path.display()));
+            assert!(on_disk == src.bytes, "{} on disk is not the bytes its index is built from", src.path.display());
+        }
 
         // The index, built once: every file lexed and its tokens written
         // beside it. This is the cost spent up front, before any scan reads one.

@@ -109,6 +109,8 @@ PS> (Select-TrexMatch '\E' -InputObject $text).Start -join ','
 {{< /tabs >}}
 
 A pattern that cannot settle before the stream ends, such as one with a lookahead or a
-whole-input axis, is scanned when the stream ends. A pattern set streams through one scanner:
+whole-input axis, is scanned when the stream ends. A pattern with a `(?bytes:...)` leaf settles
+as each match becomes final, a match that begins or ends inside a token as well. A pattern set
+streams through one scanner:
 `--patterns FILE` on the command line, `over_set` in Rust, `StreamScanner(set)` in Python and
 `New-TrexStreamScanner` given several patterns in PowerShell.

@@ -10,7 +10,8 @@ the value every axis the pattern read had there, and which rung of the scan answ
 
 ## A checked kind
 
-A card number is a card only where it passes the Luhn check, and the explanation says so:
+A card number is a card only where a card network issues its prefix at its length and it passes
+the Luhn check, and the explanation says so:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -18,7 +19,7 @@ A card number is a card only where it passes the Luhn check, and the explanation
 $ trex scan '\{card}' --explain --text 'pay 4111 1111 1111 1111 now'
 [4..23] "4111 1111 1111 1111"
   tokens: creditcard "4111 1111 1111 1111"
-  guard: creditcard: 13 to 19 digits in an issuer's grouping, passing the Luhn check
+  guard: creditcard: 13 to 19 digits with a card network's prefix and length, passing the Luhn check
   route: a route, not the engine
 ```
 {{< /tab >}}
@@ -34,7 +35,7 @@ let route = {
 };
 let m = &trex::captures(&pat, text, &trex::scan(&pat, text))[0];
 let e = trex::explain::Explainer::new(&pat, text, &trex::ShapeSet::new()).explain(m, &route);
-assert_eq!(e.guards, ["creditcard: 13 to 19 digits in an issuer's grouping, passing the Luhn check"]);
+assert_eq!(e.guards, ["creditcard: 13 to 19 digits with a card network's prefix and length, passing the Luhn check"]);
 assert_eq!(e.route, "a route, not the engine");
 ```
 {{< /tab >}}
@@ -44,14 +45,14 @@ assert_eq!(e.route, "a route, not the engine");
 >>> text = "pay 4111 1111 1111 1111 now"
 >>> e = trex.Pattern(r"\{card}").find(text).explain(text)
 >>> e["guards"], e["route"]
-(["creditcard: 13 to 19 digits in an issuer's grouping, passing the Luhn check"], 'a route, not the engine')
+(["creditcard: 13 to 19 digits with a card network's prefix and length, passing the Luhn check"], 'a route, not the engine')
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
 PS> $e = (Select-TrexMatch '\{card}' -InputObject 'pay 4111 1111 1111 1111 now' -Explain).Explanation
 PS> $e.Guards
-creditcard: 13 to 19 digits in an issuer's grouping, passing the Luhn check
+creditcard: 13 to 19 digits with a card network's prefix and length, passing the Luhn check
 PS> $e.Route
 a route, not the engine
 ```

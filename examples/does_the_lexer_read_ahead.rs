@@ -1,6 +1,6 @@
 //! Whether a token the lexer has finished can still change with the bytes after
-//! it, read on real files: the question every reading taken "after the last
-//! token that ended before byte t" rests on.
+//! it, read on real files: the question that every reading taken "after the
+//! last token that ended before byte t" depends on.
 //!
 //! A coder that keys byte `t` on the last significant token ending strictly
 //! before `t` is leak-free only if that token, and every one before it, is
@@ -8,17 +8,17 @@
 //! construction; a finished token whose extent or kind the lexer settled by
 //! reading past its end is not. `does_the_group_delay_help_the_coder` and
 //! `does_the_group_delay_select_the_weights` both take their readings under
-//! that rule, so their figures are clean only as far as this finds nothing.
+//! that rule, so their figures are clean only if this finds nothing.
 //!
 //! This lexes the whole input and the prefix `input[..t]` at positions spread
 //! through it, and compares the significant tokens ending before `t`. A prefix
-//! holds every byte those tokens were read from, so a token of the whole lex
+//! contains the bytes of every one of those tokens, so a token of the whole lex
 //! that is missing or different in the prefix is the lexer having read at or
 //! past `t` to decide it - a read-ahead, and how far past the token's end is
-//! printed beside it. The prefix may also hold a token of its own after the
+//! printed beside it. The prefix may also have a token of its own after the
 //! last one they share, made from bytes the cut left unfinished (a multi-byte
 //! char split, a quote whose close is past `t`); that is the prefix's tail,
-//! not a decision about the whole lex's tokens, and is counted apart.
+//! not a decision about the whole lex's tokens, and is counted separately.
 //!
 //! Every input is a real file somebody produced for another purpose.
 //!
@@ -28,7 +28,7 @@ use std::path::Path;
 
 use trex::token::Token;
 
-/// Positions read a file, spread evenly through it.
+/// How many positions are read in a file, spread evenly through it.
 const SAMPLES: usize = 256;
 
 fn short(path: &Path) -> String {
@@ -69,7 +69,8 @@ fn main() {
         "input", "bytes", "samples", "tokens read", "read ahead", "tail only", "farthest"
     );
     // An input that cannot be read is a row missing from the table, and a
-    // table missing a row reads as complete. So a run with one exits failing.
+    // table missing a row reads as complete. So a run with an unreadable input
+    // exits with status 1.
     let mut unreadable = 0usize;
     let mut misses: Vec<String> = Vec::new();
     for arg in &args {

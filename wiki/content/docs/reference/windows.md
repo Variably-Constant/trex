@@ -54,10 +54,10 @@ let log = b"2026-09-27T09:00:01Z INFO GET /v2/users from 10.0.0.5 took 120ms
 2026-09-27T09:00:04Z ERROR payment for bob@x.com failed: card 4111 1111 1111 1111 declined
 2026-09-27T09:00:05Z INFO GET /v2/users from 10.0.0.5 took 95ms
 ";
-let tail = window_of(log, Select::Tail(2), &RecordUnit::Line);
+let tail = window_of(log, Select::Tail(2), &RecordUnit::Line).expect("lines read");
 assert_eq!(tail.line_base, Some(3));
 assert!(tail.bytes.starts_with(b"2026-09-27T09:00:04Z ERROR"));
-let range = window_of(log, Select::parse_range("2..3").expect("a range"), &RecordUnit::Line);
+let range = window_of(log, Select::parse_range("2..3").expect("a range"), &RecordUnit::Line).expect("lines read");
 assert_eq!(range.bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()).count(), 2);
 ```
 {{< /tab >}}
@@ -130,19 +130,19 @@ use trex::records::RecordUnit;
 use trex::window::{Select, window_of};
 
 let notes = b"from 10.0.0.1\nto bob@x.com\n\nfrom 10.0.0.2\nnothing\n\nmail amy@y.org\n";
-let tail = window_of(notes, Select::Tail(2), &RecordUnit::Paragraph);
+let tail = window_of(notes, Select::Tail(2), &RecordUnit::Paragraph).expect("paragraphs read");
 assert_eq!(tail.bytes, b"from 10.0.0.2\nnothing\n\nmail amy@y.org\n");
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> trex.tail(2, path="notes.txt", unit="paragraph")
+>>> trex.tail(2, path="notes.txt", record="paragraph")
 'from 10.0.0.2\nnothing\n\nmail amy@y.org\n'
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Get-TrexLine -Path ./notes.txt -Tail 2 -Unit paragraph -Passthru
+PS> Get-TrexLine -Path ./notes.txt -Tail 2 -Record paragraph -Passthru
 from 10.0.0.2
 nothing
 
@@ -187,7 +187,7 @@ let inputs: [(&str, &[u8]); 2] = [
 ];
 let heads: Vec<(&str, Vec<u8>)> = inputs
     .iter()
-    .map(|&(name, text)| (name, window_of(text, Select::Head(1), &RecordUnit::Line).bytes))
+    .map(|&(name, text)| (name, window_of(text, Select::Head(1), &RecordUnit::Line).expect("lines read").bytes))
     .collect();
 assert_eq!(heads, [
     ("app.log", b"2026-09-27T09:00:01Z INFO GET /v2/users from 10.0.0.5 took 120ms\n".to_vec()),
@@ -246,7 +246,7 @@ let log = b"2026-09-27T09:00:01Z INFO GET /v2/users from 10.0.0.5 took 120ms
 2026-09-27T09:00:04Z ERROR payment for bob@x.com failed: card 4111 1111 1111 1111 declined
 2026-09-27T09:00:05Z INFO GET /v2/users from 10.0.0.5 took 95ms
 ";
-let window = window_of(log, Select::Tail(2), &RecordUnit::Line);
+let window = window_of(log, Select::Tail(2), &RecordUnit::Line).expect("lines read");
 let base = window.byte_base.expect("a cut knows its offset in the file");
 let pat = trex::parse(r"\R:took").expect("valid pattern");
 let at: Vec<usize> = trex::scan(&pat, &window.bytes).iter().map(|s| base + s.start()).collect();
@@ -360,12 +360,12 @@ the machine's 24 cores. The UTF-8 rows span five files of 12 to 131 MB, two of t
 byte order mark; the UTF-16 rows are one file of 126 MB and 37 lines, whose last ten hold 51 MB
 of text. Every command printed the same lines before any was timed.
 
-| Selection | TREX | GNU tools | ripgrep | ugrep | Pipes |
+| Selection | TREX | GNU tools | `ripgrep` | `ugrep` | Pipes |
 |---|---|---|---|---|---|
 | `head 10` | 25.0-29.1 ms | `head -n 10` 30.7-34.4 | `rg -m 10 ''` 28.1-33.4 | `ugrep -K 1,10 ''` 29.6-32.8 | |
 | `tail 10` | 27.3-27.9 | `tail -n 10` 29.8-35.0 | `rg '' \| tail` 93.5-392.5 | | |
 | `tail 10 -n` | 31.4-64.3 | | `rg -n '' \| tail` 110.7-460.2 | | `cat -n \| tail` 89.1-494.5 |
-| ten lines from the middle | 30.4-47.9 | `sed -n` 49.5-133.0 | | `ugrep -K` 32.7-43.4 | `head \| tail` 87.3-327.1 |
+| Ten lines from the middle | 30.4-47.9 | `sed -n` 49.5-133.0 | | `ugrep -K` 32.7-43.4 | `head \| tail` 87.3-327.1 |
 | UTF-16 `head 10` | 28.4 | | `rg -m 10 ''` 28.9 | `ugrep -K 1,10 ''` 46.0 | |
 | UTF-16 `tail 10` | 169.5 | | `rg '' \| tail` 235.6 | | |
 | UTF-16 `tail 10 -n` | 240.2 | | `rg -n '' \| tail` 238.2 | | |

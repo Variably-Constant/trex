@@ -12,7 +12,7 @@
 //! a text field with `*` and `?` globs, `a..b` an inclusive range, and the
 //! containment forms `in:` and `contains:`. The field a kind reads by default
 //! is its own value; a kind with no single value (a URL, an email) names a
-//! field every time. A value never holds a comma, since commas separate the
+//! field every time. A value never contains a comma, since commas separate the
 //! clauses.
 //!
 //! Numbers are compared exactly at any length ([`Decimal`] is a digit string,
@@ -60,8 +60,8 @@ impl Clock {
     }
 }
 
-/// The system clock in seconds since the epoch, clamped to the seconds an
-/// `i64` holds.
+/// The system clock in seconds since the epoch, clamped to the range of an
+/// `i64`.
 fn system_now_secs() -> i64 {
     let ceiling = i64::MAX as u64;
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
@@ -118,8 +118,8 @@ pub fn parse_date_order_arg(s: &str) -> Option<bool> {
     }
 }
 
-/// The clock a compiled program holds: read when the program is built and
-/// refreshed at each scan the program is reused for, so every atom of one
+/// The clock a compiled program keeps: read when the program is built and
+/// refreshed at each scan for which the program is reused, so every atom of one
 /// scan reads the same instant.
 pub(crate) struct ClockCell {
     now: AtomicI64,
@@ -157,7 +157,7 @@ impl std::fmt::Debug for ClockCell {
 }
 
 /// A signed run of ASCII digits as an integer, or `None` for any other text
-/// or a value past what an `i64` holds.
+/// or a value past the range of an `i64`.
 fn parse_int(s: &str) -> Option<i64> {
     let (neg, digits) = match s.strip_prefix('-') {
         Some(r) => (true, r),
@@ -198,8 +198,8 @@ pub fn parse_tz_arg(s: &str) -> Option<i32> {
 }
 
 /// An exact decimal of any size: the sign, the significant digits with no
-/// leading or trailing zero, and the power of ten they are scaled by, so the
-/// value is the digits times ten to `exp` and zero has no digits. Comparison,
+/// leading or trailing zero, and the power of ten by which they are scaled, so
+/// the value is the digits times ten to `exp` and zero has no digits. Comparison,
 /// hashing and scaling cost the digits written however large the power, so
 /// `1e999999` is one digit and an exponent; only arithmetic that lines two
 /// values up writes the zeros between them.
@@ -240,7 +240,7 @@ impl Decimal {
 
     /// The value `digits` times ten to `exp`, its leading zeros dropped and
     /// its trailing ones moved into the power.
-    fn scaled(neg: bool, digits: &str, exp: i64) -> Decimal {
+    pub(crate) fn scaled(neg: bool, digits: &str, exp: i64) -> Decimal {
         let lead = digits.trim_start_matches('0');
         let significant = lead.trim_end_matches('0');
         if significant.is_empty() {
@@ -263,6 +263,12 @@ impl Decimal {
     #[must_use]
     pub fn is_zero(&self) -> bool {
         self.digits.is_empty()
+    }
+
+    /// Whether the value is below zero.
+    #[must_use]
+    pub fn is_negative(&self) -> bool {
+        self.neg
     }
 
     /// The power of ten of the leading digit, or `None` for zero.
@@ -315,7 +321,7 @@ impl Decimal {
     }
 
     /// The value as text: written out where that puts at most
-    /// [`PLAIN_ZEROS`] zeros between the digits and the point, and otherwise
+    /// `PLAIN_ZEROS` zeros between the digits and the point, and otherwise
     /// as the digits and the leading digit's power of ten, `1e999999` or
     /// `-2.5e-30`, so the text is as long as the value's digits.
     #[must_use]
@@ -380,7 +386,7 @@ impl Decimal {
     }
 
     /// The sum of two decimals of either sign, exact, or `None` where they
-    /// are more than [`ALIGN_PLACES`] places apart, since the sum would write
+    /// are more than `ALIGN_PLACES` places apart, since the sum would write
     /// that many zeros that neither value has.
     #[must_use]
     pub fn add(&self, other: &Decimal) -> Option<Decimal> {
@@ -690,8 +696,9 @@ fn fixed_digits(s: &[u8], i: usize, count: usize) -> Option<(u32, usize)> {
     Some((v, i + count))
 }
 
-/// A clock time at `i`: `HH:MM`, `HH:MM:SS`, `HH:MM:SS.frac`, then an optional
-/// zone. Returns the fields and the offset past what was read.
+/// A clock time at `i`: `HH:MM`, `HH:MM:SS`, `HH:MM:SS.frac` or
+/// `HH:MM:SS,frac`, the comma ISO 8601 allows, then an optional zone. Returns
+/// the fields and the offset past what was read.
 fn parse_time(s: &[u8], i: usize) -> Option<(u8, u8, u8, u32, Option<i32>, usize)> {
     let (hour, j) = fixed_digits(s, i, 2)?;
     if s.get(j) != Some(&b':') {
@@ -705,7 +712,7 @@ fn parse_time(s: &[u8], i: usize) -> Option<(u8, u8, u8, u32, Option<i32>, usize
     {
         second = sec;
         j = k;
-        if s.get(j) == Some(&b'.') && s.get(j + 1).is_some_and(u8::is_ascii_digit) {
+        if matches!(s.get(j), Some(b'.' | b',')) && s.get(j + 1).is_some_and(u8::is_ascii_digit) {
             let mut k = j + 1;
             let mut scale = 100_000_000u32;
             while k < s.len() && s[k].is_ascii_digit() {
@@ -758,7 +765,7 @@ fn parse_zone(s: &[u8], i: usize) -> Option<(i32, usize)> {
 }
 
 /// Every timestamp form the lexer recognizes, read as calendar fields:
-/// `YYYY-MM-DD`, the slash dates [`slash_date`] reads,
+/// `YYYY-MM-DD`, the slash dates `slash_date` reads,
 /// `HH:MM[:SS[.frac]][zone]`, a date and a clock joined by `T` or a space,
 /// syslog `Mon DD HH:MM:SS`, and Apache `DD/Mon/YYYY:HH:MM:SS[ +hhmm]`.
 #[must_use]
@@ -1058,7 +1065,7 @@ fn parse_ipv4(s: &str) -> Option<Ipv4Addr> {
 }
 
 /// An IPv6 address: eight hex groups of at most four digits, or fewer with one
-/// `::` standing for the zero groups between.
+/// `::` in place of the zero groups between.
 fn parse_ipv6(s: &str) -> Option<Ipv6Addr> {
     let group = |g: &str| -> Option<u16> {
         if g.is_empty() || g.len() > 4 {
@@ -1156,9 +1163,57 @@ pub enum Field {
     Ext,
     Lat,
     Long,
+    /// A sample's amplitude, its value centered on zero, as a magnitude.
+    Abs,
+    /// A sample's channel in its frame, counted from zero.
+    Ch,
+    /// A sample's time in its stream: its frame, or the seconds for which the
+    /// frames before it play.
+    T,
+    /// A pixel's red, green, blue and alpha channels.
+    R,
+    G,
+    B,
+    A,
+    /// A pixel's column and row in its image, from zero.
+    X,
+    Y,
+    /// A pixel's luma.
+    Lum,
+    /// The 3x3 superpixel around a pixel: its mean, least, greatest and range
+    /// of luma, the gradient's size at its center, and how many of the eight
+    /// neighbors equal the center; the gradient's octant is `dir`, the field
+    /// whose name a path shares.
+    Mean,
+    Min,
+    Max,
+    Range,
+    Grad,
+    Flat,
+    /// An instruction's opcode as a number: the escape and opcode bytes of
+    /// x86, the top byte of an arm64 word.
+    Opcode,
+    /// An instruction's mnemonic, where the maps name one.
+    Mnemonic,
+    /// An instruction's immediate, sign-extended; a branch's displacement.
+    Imm,
+    /// The displacement of an instruction's memory operand.
+    Disp,
+    /// Where a branch, call or PC-relative address lands: an offset in the
+    /// section.
+    Target,
+    /// An instruction's operand size in bits.
+    Size,
+    /// Whether an instruction carries a lock, rep, REX, VEX or EVEX prefix,
+    /// 1 or 0.
+    Lock,
+    Rep,
+    Rex,
+    Vex,
+    Evex,
     /// An address is inside a block (`in:`).
     In,
-    /// A block holds an address (`contains:`).
+    /// A block contains an address (`contains:`).
     Contains,
     /// An address family, `v4` or `v6`; a quantity's family, `mass`,
     /// `length`, `temperature` and the rest of [`crate::quantity::Family`].
@@ -1181,11 +1236,120 @@ pub enum Field {
     Text,
     /// A declared sub-pattern that must match somewhere in decoded content.
     Match,
+    /// A cell's column name, its declared type and its storage class.
+    Column,
+    Declared,
+    Type,
+    /// How a row came to be in its stream: `live`, `deleted` or `orphan`.
+    Origin,
+    /// A row's rowid, or the rowid of the row that contains a cell; a row's, a
+    /// page's or a subtree's cells; the page from which a row was read, a page's
+    /// own number, or the page at a subtree's root.
+    Rowid,
+    Cells,
+    Page,
+    /// A row's rank in an index, the index named by the clause's own key.
+    Rank,
+    /// A page's or a subtree's rows, a subtree's pages and depth, a page's
+    /// free bytes, freeblocks and fragmented bytes, whether a page's rows
+    /// are recovered, and an index key's entries.
+    Rows,
+    Pages,
+    Depth,
+    Free,
+    Freeblocks,
+    Fragmented,
+    Deleted,
+    Entries,
+    /// A wave's peak, root mean square and fit; a run's or a row's flatness,
+    /// activity and current; a code unit's bytes, calls, branches and frame.
+    Peak,
+    Rms,
+    Fit,
+    Flatness,
+    Activity,
+    Current,
+    Bytes,
+    Calls,
+    Branches,
+    Frame,
+    /// A note's pitch as a number and as a name, and its velocity; a channel
+    /// message's channel; a control change's controller.
+    Pitch,
+    Note,
+    Velocity,
+    Channel,
+    Controller,
+    /// A tempo in microseconds per beat, and in beats per minute.
+    Tempo,
+    Bpm,
+    /// A time signature's parts.
+    Numerator,
+    Denominator,
+    Clocks,
+    ThirtySeconds,
+    /// A key signature's name and its sharps, negative for flats.
+    Key,
+    Sharps,
+    /// An SMPTE offset's frames and fractional frames; its hours, minutes
+    /// and seconds are a timestamp's fields.
+    Frames,
+    Subframes,
+    /// An event's track from 1, its tick, its time, its delta in ticks from
+    /// the event before it, and the specification's reading of its time.
+    Track,
+    Tick,
+    Time,
+    Delta,
+    SpecTime,
+    /// A measure's or a beat's number, its notes, its events, its ticks and
+    /// its seconds; a chord's lowest and highest pitch and their span; a
+    /// note's duration in ticks; the measure that contains a beat.
+    Number,
+    Notes,
+    Events,
+    Ticks,
+    Seconds,
+    Low,
+    High,
+    Span,
+    Duration,
+    Measure,
+    /// The distinct names among a JSON object's members or an XML element's
+    /// attributes, and the line on which a JSON Lines record or an XML element is.
+    Keys,
+    Line,
+    /// The namespace name in which an XML element's or attribute's name is, and
+    /// the attributes the DTD gives an element by default.
+    Namespace,
+    Defaulted,
+    /// The tag a YAML node has, as its directives resolve it, and the anchor
+    /// it has or, for an alias, names.
+    Tag,
+    Anchor,
+    /// The bytes after a unit's own to the end of the line on which it ends.
+    Tail,
+    /// The bytes an XML reference's entity text takes with every reference
+    /// in it replaced.
+    Replaced,
+    /// A mesh unit's field by the name its file gives it, a vertex's `x`, a
+    /// face's `nz`, its `index` and `corners`, a PLY record's property; the
+    /// name is the clause's own key.
+    Property,
 }
 
 impl Field {
     fn name(self) -> &'static str {
         match self {
+            Field::Keys => "keys",
+            Field::Line => "line",
+            Field::Namespace => "namespace",
+            Field::Defaulted => "defaulted",
+            Field::Tag => "tag",
+            Field::Anchor => "anchor",
+            Field::Tail => "tail",
+            Field::Replaced => "replaced",
+            Field::Property => "property",
             Field::Value => "value",
             Field::Len => "len",
             Field::Age => "age",
@@ -1218,6 +1382,33 @@ impl Field {
             Field::Ext => "ext",
             Field::Lat => "lat",
             Field::Long => "long",
+            Field::Abs => "abs",
+            Field::Ch => "ch",
+            Field::T => "t",
+            Field::R => "r",
+            Field::G => "g",
+            Field::B => "b",
+            Field::A => "a",
+            Field::X => "x",
+            Field::Y => "y",
+            Field::Lum => "lum",
+            Field::Mean => "mean",
+            Field::Min => "min",
+            Field::Max => "max",
+            Field::Range => "range",
+            Field::Grad => "grad",
+            Field::Flat => "flat",
+            Field::Opcode => "opcode",
+            Field::Mnemonic => "mnemonic",
+            Field::Imm => "imm",
+            Field::Disp => "disp",
+            Field::Target => "target",
+            Field::Size => "size",
+            Field::Lock => "lock",
+            Field::Rep => "rep",
+            Field::Rex => "rex",
+            Field::Vex => "vex",
+            Field::Evex => "evex",
             Field::In => "in",
             Field::Contains => "contains",
             Field::Family => "family",
@@ -1229,6 +1420,62 @@ impl Field {
             Field::Period => "period",
             Field::Text => "text",
             Field::Match => "match",
+            Field::Column => "column",
+            Field::Declared => "declared",
+            Field::Type => "type",
+            Field::Origin => "origin",
+            Field::Rowid => "rowid",
+            Field::Cells => "cells",
+            Field::Page => "page",
+            Field::Rank => "rank",
+            Field::Rows => "rows",
+            Field::Pages => "pages",
+            Field::Depth => "depth",
+            Field::Free => "free",
+            Field::Freeblocks => "freeblocks",
+            Field::Fragmented => "fragmented",
+            Field::Deleted => "deleted",
+            Field::Entries => "entries",
+            Field::Peak => "peak",
+            Field::Rms => "rms",
+            Field::Fit => "fit",
+            Field::Flatness => "flatness",
+            Field::Activity => "activity",
+            Field::Current => "current",
+            Field::Bytes => "bytes",
+            Field::Calls => "calls",
+            Field::Branches => "branches",
+            Field::Frame => "frame",
+            Field::Pitch => "pitch",
+            Field::Note => "note",
+            Field::Velocity => "velocity",
+            Field::Channel => "channel",
+            Field::Controller => "controller",
+            Field::Tempo => "tempo",
+            Field::Bpm => "bpm",
+            Field::Numerator => "numerator",
+            Field::Denominator => "denominator",
+            Field::Clocks => "clocks",
+            Field::ThirtySeconds => "thirty_seconds",
+            Field::Key => "key",
+            Field::Sharps => "sharps",
+            Field::Frames => "frames",
+            Field::Subframes => "subframes",
+            Field::Track => "track",
+            Field::Tick => "tick",
+            Field::Time => "time",
+            Field::Delta => "delta",
+            Field::SpecTime => "spec_time",
+            Field::Number => "number",
+            Field::Notes => "notes",
+            Field::Events => "events",
+            Field::Ticks => "ticks",
+            Field::Seconds => "seconds",
+            Field::Low => "low",
+            Field::High => "high",
+            Field::Span => "span",
+            Field::Duration => "duration",
+            Field::Measure => "measure",
         }
     }
 
@@ -1260,7 +1507,7 @@ impl Field {
     }
 }
 
-/// The type of value a field compares in.
+/// The type of value in which a field compares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ty {
     Num,
@@ -1273,11 +1520,22 @@ enum Ty {
     Text,
     /// A number with a unit, compared in its family's base unit.
     Quantity,
-    /// A JSON member's value, compared as whatever it holds: a number
-    /// against a number, anything else as its text.
+    /// A JSON member's value, compared by its value: a number against a
+    /// number, anything else as its text.
     Json,
     /// A declared sub-pattern, matched against decoded content.
     Sub,
+    /// A sample level: a number as the bytes write it, in decibels against
+    /// full scale with `dB`, or as a fraction of full scale with `fs`.
+    Level,
+    /// A time in a sample stream: seconds with `s`, milliseconds with `ms`
+    /// or frames with `f`.
+    Time,
+    /// A pixel's color as hex: `#rrggbb`, `#rrggbbaa`, or four digits per
+    /// channel.
+    Color,
+    /// An instruction's number: decimal, or hex after `0x`, either signed.
+    Hex,
 }
 
 /// The fields a kind has, with the type each reads, in the order the error
@@ -1286,11 +1544,196 @@ enum Ty {
 fn fields_of(kind: TokenKind) -> &'static [(Field, Ty)] {
     use Field as F;
     match kind {
+        TokenKind::Sample(_) => &[(F::Value, Ty::Level), (F::Abs, Ty::Level), (F::Ch, Ty::Num), (F::T, Ty::Time)],
+        TokenKind::Atom(_) => &[(F::Value, Ty::Num), (F::X, Ty::Num), (F::Y, Ty::Num)],
+        TokenKind::Value(_) => &[(F::Value, Ty::Num)],
+        TokenKind::Pixel(_) => &[
+            (F::Value, Ty::Color),
+            (F::R, Ty::Num),
+            (F::G, Ty::Num),
+            (F::B, Ty::Num),
+            (F::A, Ty::Num),
+            (F::X, Ty::Num),
+            (F::Y, Ty::Num),
+            (F::Lum, Ty::Num),
+            (F::Mean, Ty::Num),
+            (F::Min, Ty::Num),
+            (F::Max, Ty::Num),
+            (F::Range, Ty::Num),
+            (F::Grad, Ty::Num),
+            (F::Dir, Ty::Num),
+            (F::Flat, Ty::Num),
+        ],
+        TokenKind::Instruction(_) => &[
+            (F::Len, Ty::Num),
+            (F::Opcode, Ty::Hex),
+            (F::Mnemonic, Ty::Text),
+            (F::Imm, Ty::Hex),
+            (F::Disp, Ty::Hex),
+            (F::Target, Ty::Hex),
+            (F::Size, Ty::Num),
+            (F::Lock, Ty::Num),
+            (F::Rep, Ty::Num),
+            (F::Rex, Ty::Num),
+            (F::Vex, Ty::Num),
+            (F::Evex, Ty::Num),
+        ],
         TokenKind::Number | TokenKind::Percent | TokenKind::Money => {
             &[(F::Value, Ty::Num), (F::In, Ty::Num)]
         }
         TokenKind::ByteSize => &[(F::Value, Ty::Bytes), (F::In, Ty::Bytes)],
         TokenKind::Duration => &[(F::Value, Ty::Duration), (F::In, Ty::Duration)],
+        // A cell's own value in its storage class: a number for an integer
+        // or a real, the text of a text cell; a blob and a `NULL` carry none.
+        TokenKind::Cell(crate::rows::Storage::Integer | crate::rows::Storage::Real) => &[(F::Value, Ty::Num), (F::Len, Ty::Num), (F::Type, Ty::Text)],
+        TokenKind::Cell(crate::rows::Storage::Text) => &[(F::Value, Ty::Text), (F::Len, Ty::Num), (F::Type, Ty::Text)],
+        TokenKind::Cell(crate::rows::Storage::Blob) => &[(F::Len, Ty::Num), (F::Type, Ty::Text)],
+        TokenKind::Cell(crate::rows::Storage::Null) => &[(F::Type, Ty::Text)],
+        TokenKind::Rowid => &[(F::Value, Ty::Num)],
+        // A JSON member's name or a string, an XML comment or end tag, a YAML
+        // anchor, alias or tag: its text with the escapes or references
+        // undone and its length in characters; an XML reference, the name of
+        // the entity it names; a boolean its text.
+        TokenKind::Json(
+            crate::json::ValueKind::Name
+            | crate::json::ValueKind::Str
+            | crate::json::ValueKind::Comment
+            | crate::json::ValueKind::Endtag
+            | crate::json::ValueKind::Anchor
+            | crate::json::ValueKind::Alias
+            | crate::json::ValueKind::Tag
+            | crate::json::ValueKind::Reference,
+        ) => &[(F::Value, Ty::Text), (F::Len, Ty::Num)],
+        TokenKind::Json(crate::json::ValueKind::Bool) => &[(F::Value, Ty::Text)],
+        TokenKind::Json(crate::json::ValueKind::Null) => &[],
+        // An event's own fields by its class, then its position in the stream:
+        // its track, tick, time, delta and the specification's time.
+        TokenKind::Event(crate::events::Class::NoteOn | crate::events::Class::NoteOff) => &[
+            (F::Value, Ty::Text),
+            (F::Pitch, Ty::Num),
+            (F::Note, Ty::Text),
+            (F::Velocity, Ty::Num),
+            (F::Channel, Ty::Num),
+            (F::Track, Ty::Num),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Delta, Ty::Num),
+            (F::SpecTime, Ty::Duration),
+        ],
+        TokenKind::Event(crate::events::Class::Aftertouch) => &[
+            (F::Value, Ty::Num),
+            (F::Pitch, Ty::Num),
+            (F::Note, Ty::Text),
+            (F::Channel, Ty::Num),
+            (F::Track, Ty::Num),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Delta, Ty::Num),
+            (F::SpecTime, Ty::Duration),
+        ],
+        TokenKind::Event(crate::events::Class::Controller) => &[
+            (F::Value, Ty::Num),
+            (F::Controller, Ty::Num),
+            (F::Channel, Ty::Num),
+            (F::Track, Ty::Num),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Delta, Ty::Num),
+            (F::SpecTime, Ty::Duration),
+        ],
+        TokenKind::Event(crate::events::Class::Program | crate::events::Class::Pressure | crate::events::Class::Bend) => &[
+            (F::Value, Ty::Num),
+            (F::Channel, Ty::Num),
+            (F::Track, Ty::Num),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Delta, Ty::Num),
+            (F::SpecTime, Ty::Duration),
+        ],
+        TokenKind::Event(crate::events::Class::Sequence | crate::events::Class::ChannelPrefix | crate::events::Class::Port | crate::events::Class::SystemMessage) => {
+            &[(F::Value, Ty::Num), (F::Track, Ty::Num), (F::Tick, Ty::Num), (F::Time, Ty::Duration), (F::Delta, Ty::Num), (F::SpecTime, Ty::Duration)]
+        }
+        TokenKind::Event(crate::events::Class::Tempo) => &[
+            (F::Value, Ty::Num),
+            (F::Bpm, Ty::Num),
+            (F::Tempo, Ty::Num),
+            (F::Track, Ty::Num),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Delta, Ty::Num),
+            (F::SpecTime, Ty::Duration),
+        ],
+        TokenKind::Event(crate::events::Class::TimeSignature) => &[
+            (F::Value, Ty::Text),
+            (F::Numerator, Ty::Num),
+            (F::Denominator, Ty::Num),
+            (F::Clocks, Ty::Num),
+            (F::ThirtySeconds, Ty::Num),
+            (F::Track, Ty::Num),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Delta, Ty::Num),
+            (F::SpecTime, Ty::Duration),
+        ],
+        TokenKind::Event(crate::events::Class::KeySignature) => &[
+            (F::Value, Ty::Text),
+            (F::Key, Ty::Text),
+            (F::Sharps, Ty::Num),
+            (F::Minor, Ty::Num),
+            (F::Track, Ty::Num),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Delta, Ty::Num),
+            (F::SpecTime, Ty::Duration),
+        ],
+        TokenKind::Event(crate::events::Class::SmpteOffset) => &[
+            (F::Value, Ty::Text),
+            (F::Hour, Ty::Num),
+            (F::Minute, Ty::Num),
+            (F::Second, Ty::Num),
+            (F::Frames, Ty::Num),
+            (F::Subframes, Ty::Num),
+            (F::Track, Ty::Num),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Delta, Ty::Num),
+            (F::SpecTime, Ty::Duration),
+        ],
+        TokenKind::Event(crate::events::Class::Meta) => &[
+            (F::Value, Ty::Text),
+            (F::Type, Ty::Num),
+            (F::Len, Ty::Num),
+            (F::Track, Ty::Num),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Delta, Ty::Num),
+            (F::SpecTime, Ty::Duration),
+        ],
+        TokenKind::Event(crate::events::Class::Sysex | crate::events::Class::Sequencer) => &[
+            (F::Value, Ty::Text),
+            (F::Len, Ty::Num),
+            (F::Track, Ty::Num),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Delta, Ty::Num),
+            (F::SpecTime, Ty::Duration),
+        ],
+        TokenKind::Event(crate::events::Class::EndOfTrack) => {
+            &[(F::Track, Ty::Num), (F::Tick, Ty::Num), (F::Time, Ty::Duration), (F::Delta, Ty::Num), (F::SpecTime, Ty::Duration)]
+        }
+        TokenKind::Event(crate::events::Class::Invalid) => {
+            &[(F::Len, Ty::Num), (F::Track, Ty::Num), (F::Tick, Ty::Num), (F::Time, Ty::Duration), (F::Delta, Ty::Num), (F::SpecTime, Ty::Duration)]
+        }
+        // The text-bearing meta events: the text, its length, and the position.
+        TokenKind::Event(_) => &[
+            (F::Value, Ty::Text),
+            (F::Len, Ty::Num),
+            (F::Track, Ty::Num),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Delta, Ty::Num),
+            (F::SpecTime, Ty::Duration),
+        ],
         TokenKind::Quantity => &[
             (F::Value, Ty::Quantity),
             (F::Unit, Ty::Text),
@@ -1375,9 +1818,154 @@ const HEADER_PARAMETERS: &[&str] = &["alg", "typ", "kid", "cty", "crit", "enc", 
 const DATE_CLAIMS: &[&str] = &["exp", "nbf", "iat"];
 
 /// The field a bare clause on this kind reads.
-fn default_field(kind: TokenKind) -> Option<(Field, Ty)> {
-    let first = *fields_of(kind).first()?;
+/// The field a clause with no name reads among `fields`: the first, where
+/// it is the value.
+fn default_in(fields: &[(Field, Ty)]) -> Option<(Field, Ty)> {
+    let first = *fields.first()?;
     (first.0 == Field::Value).then_some(first)
+}
+
+/// The fields a unit of `role` has for the predicate on `\{ROLE}{...}`, with
+/// the type each reads: a database unit's names and counts, a wave's
+/// measures, a run's or a row's raster measures, a code unit's counts, each
+/// number in the field's own units; a text unit has none, and the patch,
+/// which is computed at a pixel and never a unit to take, none.
+fn fields_of_unit(role: crate::supertoken::Role) -> &'static [(Field, Ty)] {
+    use Field as F;
+    use crate::supertoken::Role;
+    match role {
+        Role::Cell => &[
+            (F::Value, Ty::Num),
+            (F::Text, Ty::Text),
+            (F::Column, Ty::Text),
+            (F::Declared, Ty::Text),
+            (F::Type, Ty::Text),
+            (F::Len, Ty::Num),
+            (F::Bytes, Ty::Num),
+            (F::Rowid, Ty::Num),
+        ],
+        Role::Deleted | Role::Orphan => &[(F::Rowid, Ty::Num), (F::Cells, Ty::Num), (F::Len, Ty::Num), (F::Bytes, Ty::Num), (F::Page, Ty::Num), (F::Origin, Ty::Text), (F::Rank, Ty::Num)],
+        // A JSON object, array, member or record, a table's row and field, an
+        // XML element and attribute, a YAML mapping, sequence, entry and
+        // document: its path, its values, an object's distinct names, a
+        // member's name and its value's type, a record's line and its root's
+        // type, an element's name, child elements, attributes and defaulted
+        // attributes, the namespace of an element's or an attribute's name, a
+        // YAML node's tag and anchor, the depth, the bytes and the tail.
+        Role::Object => &[(F::Len, Ty::Num), (F::Keys, Ty::Num), (F::Depth, Ty::Num), (F::Bytes, Ty::Num), (F::Tail, Ty::Num), (F::Path, Ty::Text), (F::Tag, Ty::Text), (F::Anchor, Ty::Text)],
+        Role::Array => &[(F::Len, Ty::Num), (F::Depth, Ty::Num), (F::Bytes, Ty::Num), (F::Tail, Ty::Num), (F::Path, Ty::Text), (F::Tag, Ty::Text), (F::Anchor, Ty::Text)],
+        Role::Member => &[
+            (F::Name, Ty::Text),
+            (F::Type, Ty::Text),
+            (F::Path, Ty::Text),
+            (F::Namespace, Ty::Text),
+            (F::Tag, Ty::Text),
+            (F::Anchor, Ty::Text),
+            (F::Len, Ty::Num),
+            (F::Depth, Ty::Num),
+            (F::Bytes, Ty::Num),
+            (F::Tail, Ty::Num),
+        ],
+        Role::Record => &[
+            (F::Line, Ty::Num),
+            (F::Type, Ty::Text),
+            (F::Path, Ty::Text),
+            (F::Name, Ty::Text),
+            (F::Namespace, Ty::Text),
+            (F::Defaulted, Ty::Text),
+            (F::Len, Ty::Num),
+            (F::Keys, Ty::Num),
+            (F::Depth, Ty::Num),
+            (F::Bytes, Ty::Num),
+            (F::Tail, Ty::Num),
+        ],
+        // An XML reference kept as written: what its entity's text takes
+        // replaced, its entity's name, its path, its depth and its bytes.
+        Role::Reference => &[(F::Replaced, Ty::Num), (F::Name, Ty::Text), (F::Path, Ty::Text), (F::Depth, Ty::Num), (F::Bytes, Ty::Num), (F::Tail, Ty::Num)],
+        // A mesh unit: its bytes, and its fields by the names its file gives
+        // them, which `parse_unit` reads as properties.
+        Role::Vertex | Role::Face | Role::Element => &[(F::Bytes, Ty::Num), (F::Property, Ty::Num)],
+        Role::Row => &[
+            (F::Rowid, Ty::Num),
+            (F::Cells, Ty::Num),
+            (F::Len, Ty::Num),
+            (F::Bytes, Ty::Num),
+            (F::Page, Ty::Num),
+            (F::Origin, Ty::Text),
+            (F::Rank, Ty::Num),
+            (F::Flatness, Ty::Num),
+            (F::Activity, Ty::Num),
+            (F::Current, Ty::Num),
+        ],
+        Role::Page => &[
+            (F::Page, Ty::Num),
+            (F::Rows, Ty::Num),
+            (F::Len, Ty::Num),
+            (F::Cells, Ty::Num),
+            (F::Bytes, Ty::Num),
+            (F::Free, Ty::Num),
+            (F::Freeblocks, Ty::Num),
+            (F::Fragmented, Ty::Num),
+            (F::Deleted, Ty::Num),
+        ],
+        Role::Subtree => &[(F::Page, Ty::Num), (F::Depth, Ty::Num), (F::Pages, Ty::Num), (F::Rows, Ty::Num), (F::Len, Ty::Num), (F::Cells, Ty::Num), (F::Bytes, Ty::Num)],
+        Role::Key => &[(F::Entries, Ty::Num), (F::Len, Ty::Num), (F::Bytes, Ty::Num)],
+        Role::Measure => &[
+            (F::Events, Ty::Num),
+            (F::Number, Ty::Num),
+            (F::Numerator, Ty::Num),
+            (F::Denominator, Ty::Num),
+            (F::Tempo, Ty::Num),
+            (F::Bpm, Ty::Num),
+            (F::Notes, Ty::Num),
+            (F::Ticks, Ty::Num),
+            (F::Seconds, Ty::Duration),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Track, Ty::Num),
+            (F::Len, Ty::Num),
+        ],
+        Role::Beat => &[
+            (F::Events, Ty::Num),
+            (F::Number, Ty::Num),
+            (F::Measure, Ty::Num),
+            (F::Notes, Ty::Num),
+            (F::Ticks, Ty::Num),
+            (F::Seconds, Ty::Duration),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Len, Ty::Num),
+        ],
+        Role::Chord => &[
+            (F::Notes, Ty::Num),
+            (F::Low, Ty::Num),
+            (F::High, Ty::Num),
+            (F::Span, Ty::Num),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Track, Ty::Num),
+            (F::Len, Ty::Num),
+        ],
+        Role::Note => &[
+            (F::Pitch, Ty::Num),
+            (F::Note, Ty::Text),
+            (F::Velocity, Ty::Num),
+            (F::Duration, Ty::Num),
+            (F::Seconds, Ty::Duration),
+            (F::Channel, Ty::Num),
+            (F::Track, Ty::Num),
+            (F::Tick, Ty::Num),
+            (F::Time, Ty::Duration),
+            (F::Len, Ty::Num),
+        ],
+        Role::Wave => &[(F::Period, Ty::Num), (F::Len, Ty::Num), (F::Peak, Ty::Num), (F::Rms, Ty::Num), (F::Fit, Ty::Num)],
+        Role::Silence | Role::Clip | Role::Steady | Role::Moving => &[(F::Len, Ty::Num)],
+        Role::Blank | Role::Flat | Role::Textured => &[(F::Len, Ty::Num), (F::Flatness, Ty::Num), (F::Activity, Ty::Num), (F::Current, Ty::Num)],
+        Role::Entry | Role::Body | Role::Exit | Role::Pad | Role::Data | Role::Function | Role::Prologue => {
+            &[(F::Len, Ty::Num), (F::Bytes, Ty::Num), (F::Calls, Ty::Num), (F::Branches, Ty::Num), (F::Frame, Ty::Num)]
+        }
+        Role::Patch | Role::Call | Role::Assign | Role::KeyValue | Role::List | Role::Numeric | Role::Plain => &[],
+    }
 }
 
 /// How a clause compares.
@@ -1434,6 +2022,12 @@ enum Value {
     Family(bool),
     /// A quantity, as its family and its value in the family's base unit.
     Quantity(crate::quantity::Family, Decimal),
+    /// A sample level, in the unit it was written in.
+    Level(Decimal, crate::samples::LevelUnit),
+    /// A time in a sample stream, in the unit it was written in.
+    Time(Decimal, crate::samples::TimeUnit),
+    /// A pixel's color.
+    Color(crate::pixels::ColorLiteral),
     /// A set read from a file, written `@file` or `GROUP:@file`.
     Set(SetRef),
     /// A declared sub-pattern, named where the clause was written.
@@ -1441,8 +2035,8 @@ enum Value {
 }
 
 /// A sub-pattern a clause matches against decoded content, resolved from the
-/// declarations when the pattern was parsed and held under the name it was
-/// written with, so two clauses naming one pattern are equal.
+/// declarations when the pattern was parsed and kept under the name with which
+/// it was written, so two clauses naming one pattern are equal.
 #[derive(Clone, Debug)]
 pub struct SubRef {
     name: String,
@@ -1473,7 +2067,7 @@ struct Clause {
     value: Value,
 }
 
-/// A set read from a file when the pattern was parsed, held once and
+/// A set read from a file when the pattern was parsed, kept once and
 /// compared by the text that named it, so two predicates naming one file
 /// the same way are equal.
 #[derive(Clone, Debug)]
@@ -1517,7 +2111,7 @@ enum SetData {
 impl SetRef {
     /// Read the set `spec` names for a field of type `ty`: `@file`, or
     /// `GROUP:@file` for text folded under an orbit group. `base` is the
-    /// directory a relative path is taken from; the current one when none.
+    /// directory from which a relative path is taken; the current one when none.
     fn load(
         spec: &str,
         kind: TokenKind,
@@ -1533,7 +2127,7 @@ impl SetRef {
                     return Err(format!("{spec:?} is not a set: write @file or GROUP:@file"));
                 };
                 let Some(group) = crate::orbit::OrbitGroup::parse(name) else {
-                    return Err(format!("{name:?} is not an orbit group; the groups are case, shape, notation, ip, url, time, path, fold and numeric, and every typed relation is one of the same name"));
+                    return Err(format!("{name:?} is not an orbit group; the groups are case, at a width as case/ascii, case/full or case/lower, shape, notation, ip, url, time, path, fold and numeric, and every typed relation is one of the same name"));
                 };
                 (Some(group), file)
             }
@@ -1632,13 +2226,16 @@ impl SetRef {
             }
             Ty::Instant => return Err("a set of instants is not a comparison this field makes".to_string()),
             Ty::Json => {
-                // A claim is compared as whatever it holds, so a set of them
-                // is a set of the texts they were written as.
+                // A claim is compared by its value, so a set of them is a
+                // set of their written texts.
                 let members = lines_of(&text).map(|(_, line)| line.to_string()).collect();
                 SetData::Text { members, group: None, fold: false }
             }
             Ty::Sub => {
                 return Err("`match` names one declared sub-pattern, not a set".to_string());
+            }
+            Ty::Level | Ty::Time | Ty::Color | Ty::Hex => {
+                return Err(format!("`{}` compares against one written value, not a set", field.name()));
             }
         };
         Ok(SetRef { spec: spec.to_string(), data: std::sync::Arc::new(data) })
@@ -1731,10 +2328,14 @@ fn prefix_mask(bits: u8, v6: bool) -> u128 {
     if keep == 0 { 0 } else { all & !((1u128 << (width - keep)) - 1) }
 }
 
-/// A typed predicate: the clauses a token of the kind must all satisfy.
+/// A typed predicate: the clauses a token of the kind must all satisfy, or,
+/// written on a unit atom, the clauses a supertoken of the role must.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TypedPred {
     kind: TokenKind,
+    /// The role, for a predicate on a unit; the kind is then the word kind,
+    /// which no clause of a unit reads.
+    unit: Option<crate::supertoken::Role>,
     clauses: Vec<Clause>,
 }
 
@@ -1895,52 +2496,21 @@ fn ip_in_cidr(ip: IpAddr, net: IpAddr, bits: u8) -> bool {
     (ip_bits(ip) & mask) == (ip_bits(net) & mask)
 }
 
-/// The issuer a card's leading digits name, from the issuers' published
-/// identification ranges, or `unknown`.
+/// The issuer [`crate::checksum::card_network`] names for a card's ASCII
+/// digits, or `unknown`.
 fn card_issuer(digits: &str) -> &'static str {
-    let lead = |n: usize| -> u32 {
-        match digits.get(..n) {
-            Some(s) => s.bytes().fold(0u32, |a, b| a * 10 + u32::from(b - b'0')),
-            None => 0,
-        }
-    };
-    let (d1, d2, d3, d4, d6) = (lead(1), lead(2), lead(3), lead(4), lead(6));
-    if d2 == 34 || d2 == 37 {
-        return "amex";
-    }
-    if (622_126..=622_925).contains(&d6) || d4 == 6011 || (644..=649).contains(&d3) || d2 == 65 {
-        return "discover";
-    }
-    if (3528..=3589).contains(&d4) {
-        return "jcb";
-    }
-    if (300..=305).contains(&d3) || d4 == 3095 || d2 == 36 || d2 == 38 || d2 == 39 {
-        return "diners";
-    }
-    if (51..=55).contains(&d2) || (2221..=2720).contains(&d4) {
-        return "mastercard";
-    }
-    if d2 == 62 {
-        return "unionpay";
-    }
-    if d1 == 4 {
-        return "visa";
-    }
-    if d2 == 50 || (56..=58).contains(&d2) || d4 == 6304 || d4 == 6759 || (6761..=6763).contains(&d4)
-    {
-        return "maestro";
-    }
-    "unknown"
+    let values: Vec<u8> = digits.bytes().map(|b| b - b'0').collect();
+    crate::checksum::card_network(&values).map_or("unknown", |(issuer, _)| issuer)
 }
 
 /// A token's field read in the type the clause compares in, and the same
 /// value every output surface reports.
 ///
 /// One parse serves both: a predicate comparing on a field and a report
-/// naming that field's value read the token through [`read_field`], so a
+/// naming that field's value read the token through `read_field`, so a
 /// reported value cannot disagree with the predicate that selected it.
 ///
-/// Every arm holds the value exactly. `Num` and the base unit of `Quantity`
+/// Every arm keeps the value exactly. `Num` and the base unit of `Quantity`
 /// are arbitrary-length decimals, and an `Ip` is 128 bits, so rendering any
 /// of them through a float is lossy and the renderer says which spellings
 /// are not.
@@ -1998,7 +2568,7 @@ impl Decode {
 /// differ in what they do about that rather than in what they mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ValueSpelling {
-    /// A JSON number only where a double holds the value exactly; a string
+    /// A JSON number only where a double represents the value exactly; a string
     /// or a small object everywhere else. The default.
     #[default]
     Exact,
@@ -2010,7 +2580,7 @@ pub enum ValueSpelling {
 
 /// The unit a duration's value is reported in.
 ///
-/// The parser holds a duration as exact nanoseconds and every comparison is
+/// The parser keeps a duration as exact nanoseconds and every comparison is
 /// made on those, so nanoseconds is what a report shows unless a caller asks
 /// otherwise. The other two are a convenience for a reader, taken by an
 /// exact decimal shift, so `1500ms` is `1.5` seconds and not `1.4999`.
@@ -2023,7 +2593,7 @@ pub enum DurationUnit {
 }
 
 impl DurationUnit {
-    /// Digits to shift a nanosecond count right by to reach this unit, for a
+    /// The digits by which to shift a nanosecond count right to reach this unit, for a
     /// caller rendering a duration itself rather than through
     /// [`TypedValue::json`].
     #[must_use]
@@ -2046,7 +2616,7 @@ pub struct ValueStyle {
 }
 
 impl ValueStyle {
-    /// The default: exact, and a duration in the nanoseconds it is held in.
+    /// The default: exact, and a duration in the nanoseconds in which it is kept.
     #[must_use]
     pub fn new() -> ValueStyle {
         ValueStyle::default()
@@ -2071,13 +2641,13 @@ pub enum QuotientForm {
 }
 
 /// The most fraction digits a dividend can carry before scaling it into a
-/// `u128` overflows, which is the largest power of ten that type holds.
+/// `u128` overflows, which is the largest power of ten in that type's range.
 const MAX_SCALE_DIGITS: usize = 38;
 
 /// The exact quotient of `sum` by `count`, written in `form`.
 ///
 /// `None` for a count of zero, and for a sum too large to scale into a
-/// `u128`, where the integer division this runs on cannot hold the dividend.
+/// `u128`, where the integer division on which this runs cannot hold the dividend.
 /// A caller is told there is no quotient rather than handed a wrong one.
 /// Nothing here rounds.
 ///
@@ -2092,7 +2662,7 @@ pub fn exact_quotient(sum: &Decimal, count: u64, form: QuotientForm) -> Option<S
     }
     // Scale the dividend past its own fraction so the division runs over
     // integers, and carry that scale into the divisor to place the point.
-    // A positive power is written out as zeros, which a u128 holds only up
+    // A positive power is written out as zeros, which fit in a u128 only up
     // to thirty-nine digits, so a longer one is refused before it is written.
     let (written, scaled_by) = if sum.exp >= 0 {
         if sum.digits.len() as i128 + i128::from(sum.exp) > 39 {
@@ -2224,13 +2794,18 @@ impl Collected {
         self.values.push(v);
     }
 
-    /// How many values this holds.
+    /// Keep every value in `later`, after these, in its order.
+    pub fn append(&mut self, mut later: Collected) {
+        self.values.append(&mut later.values);
+    }
+
+    /// How many values this has.
     #[must_use]
     pub fn len(&self) -> usize {
         self.values.len()
     }
 
-    /// Whether it holds none.
+    /// Whether it has none.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
@@ -2348,7 +2923,7 @@ impl Collected {
                 let a = sorted[lower].as_decimal()?;
                 let b = sorted[lower + 1].as_decimal()?;
                 // a + (b - a) * frac/100, as one exact quotient, with a
-                // duration in the unit the column reports it in.
+                // duration in the unit in which the column reports it.
                 let span = b.add(&a.negated())?;
                 let scaled = a.times(100).add(&span.times(frac))?;
                 let scaled = if kind == TokenKind::Duration {
@@ -2445,13 +3020,15 @@ pub fn aggregable(kind: TokenKind) -> Aggregable {
         | TokenKind::Duration
         | TokenKind::Money
         | TokenKind::Percent
-        | TokenKind::Quantity => Aggregable::Numeric,
+        | TokenKind::Quantity
+        | TokenKind::Sample(_)
+        | TokenKind::Value(_) => Aggregable::Numeric,
         TokenKind::Timestamp | TokenKind::Version | TokenKind::Ip => Aggregable::Ordered,
         _ => Aggregable::Neither,
     }
 }
 
-/// The largest integer a double holds exactly.
+/// The largest integer a double represents exactly.
 const EXACT_IN_A_DOUBLE: i64 = 1 << 53;
 
 /// A JSON string with the six characters that must be escaped in one.
@@ -2473,7 +3050,7 @@ pub(crate) fn json_string(s: &str) -> String {
     out
 }
 
-/// An address as the decimal integer it orders by: 32 bits for v4, 128 for v6.
+/// An address as the decimal integer by which it orders: 32 bits for v4, 128 for v6.
 fn address_int(ip: &IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => u32::from(*v4).to_string(),
@@ -2497,6 +3074,8 @@ impl TypedValue {
                 TokenKind::Percent => "percent",
                 TokenKind::ByteSize => "bytesize",
                 TokenKind::Duration => "duration",
+                TokenKind::Sample(_) => "sample",
+                TokenKind::Value(_) => "value",
                 _ => "number",
             },
         }
@@ -2569,8 +3148,8 @@ impl TypedValue {
             },
             TypedValue::Instant(_) => exact,
             TypedValue::Ip(ip) => match spelling {
-                // A v4 address is 32 bits and a double holds it; a v6
-                // address is 128 bits, more than a double holds exactly.
+                // A v4 address is 32 bits and a double represents it; a v6
+                // address is 128 bits, more than a double represents exactly.
                 ValueSpelling::Natural if ip.is_ipv4() => exact,
                 _ => json_string(&exact),
             },
@@ -2595,8 +3174,8 @@ impl TypedValue {
 }
 
 impl TypedValue {
-    /// This value against another of the same kind, in the order the kind
-    /// sorts by, or `None` where the two are not comparable.
+    /// This value against another of the same kind, in the kind's own order,
+    /// or `None` where the two are not comparable.
     ///
     /// Two values of one kind always are; `None` says the caller mixed kinds,
     /// which a report cannot do because a register binds one kind.
@@ -2623,8 +3202,8 @@ impl TypedValue {
         }
     }
 
-    /// The decimal this value sums and averages as, or `None` for a kind that
-    /// is ordered but not numeric.
+    /// The decimal used when this value is summed or averaged, or `None` for a
+    /// kind that is ordered but not numeric.
     ///
     /// A quantity answers its base unit, so a sum of quantities is a sum
     /// within one family; the caller keeps the family beside it.
@@ -2647,6 +3226,80 @@ impl TypedValue {
 #[must_use]
 pub fn value_of(kind: TokenKind, txt: &str) -> Option<TypedValue> {
     read_field(kind, kind, Field::Value, txt)
+}
+
+/// [`value_of_bytes`] for a token at a position in its stream: an instruction's
+/// value is its listing text, decoded under its section's layout, which its
+/// bytes alone do not carry; any other kind reads as [`value_of_bytes`].
+#[must_use]
+pub fn value_of_token(kind: TokenKind, bytes: &[u8], at: Option<TokenAt<'_>>) -> Option<TypedValue> {
+    use crate::rows::{Storage, Value as Cell};
+    let cell = |value: Cell| match value {
+        Cell::Null => None,
+        Cell::Int(i) => Some(TypedValue::Num(Decimal::from_i64(i))),
+        Cell::Real(r) => decimal_of_f64(r).map(TypedValue::Num),
+        Cell::Text(s) => Some(TypedValue::Text(s)),
+        Cell::Blob(b) => Some(TypedValue::Text(crate::rows::shown(&Cell::Blob(b)))),
+    };
+    match (kind, at) {
+        (TokenKind::Instruction(_), Some(TokenAt::Instruction(a))) => {
+            Some(TypedValue::Text(crate::instructions::shown(a.layout.decode_token(bytes, a.at))))
+        }
+        (TokenKind::Instruction(_), _) => None,
+        // A table's field has its text with the doubled quotes to undo, an
+        // XML head's value is its document's; a JSON value's bytes have all
+        // of it.
+        (TokenKind::Json(_), Some(TokenAt::Field)) => match crate::csv::field_text(bytes) {
+            Ok(text) => Some(TypedValue::Text(text)),
+            Err(_bytes_that_are_no_utf8_give_no_text) => None,
+        },
+        (TokenKind::Json(_), Some(TokenAt::Text(value))) => Some(TypedValue::Text(value.to_string())),
+        (TokenKind::Json(_), _) => value_of_bytes(kind, bytes),
+        // A text cell's value follows its head in the stream; every other
+        // cell is whole in its bytes.
+        (TokenKind::Cell(_), Some(TokenAt::Cell(place))) => crate::rows::cell_at(place.bytes, place.at).and_then(|(value, _)| cell(value)),
+        (TokenKind::Cell(Storage::Text), _) => None,
+        (TokenKind::Cell(_), _) => crate::rows::cell_at(bytes, 0).and_then(|(value, _)| cell(value)),
+        (TokenKind::Rowid, _) => crate::rows::rowid_at(bytes, 0).map(|rowid| TypedValue::Num(Decimal::from_i64(rowid))),
+        // A text event's text follows its head in the stream; every other
+        // event is whole in its record.
+        (TokenKind::Event(_), Some(TokenAt::Event(place))) => crate::events::event_at(place.bytes, place.at).and_then(|e| e.value_of(place.bytes)),
+        (TokenKind::Event(class), _) if class.has_text() => None,
+        (TokenKind::Event(_), _) => crate::events::event_at(bytes, 0).and_then(|e| e.value_of(bytes)),
+        // A pixel's value is its stored channels, at the depth its image
+        // stores them.
+        (TokenKind::Pixel(form), Some(TokenAt::Pixel(a))) => form.hex_at(u32::from(a.layout.depth), bytes).map(TypedValue::Text),
+        _ => value_of_bytes(kind, bytes),
+    }
+}
+
+/// [`value_of`] for a token's bytes: a sample's value is read from its bytes
+/// under its form, and any other kind's from its bytes as text.
+#[must_use]
+pub fn value_of_bytes(kind: TokenKind, bytes: &[u8]) -> Option<TypedValue> {
+    match kind {
+        TokenKind::Sample(form) | TokenKind::Value(form) => sample_decimal(form.value(bytes)?).map(TypedValue::Num),
+        TokenKind::Pixel(form) => form.hex(bytes).map(TypedValue::Text),
+        TokenKind::Atom(form) => form.value(bytes).map(|value| TypedValue::Num(atom_decimal(value))),
+        TokenKind::Json(kind) => json_value(kind, bytes),
+        other => value_of(other, &String::from_utf8_lossy(bytes)),
+    }
+}
+
+/// A JSON token's value: a name's or a string's text with the escapes
+/// undone, a boolean's text; a null carries none, and nor does an XML
+/// comment, end tag or reference or a YAML anchor, alias or tag, whose value
+/// is its document's.
+fn json_value(kind: crate::json::ValueKind, bytes: &[u8]) -> Option<TypedValue> {
+    use crate::json::ValueKind;
+    match kind {
+        ValueKind::Name | ValueKind::Str => match crate::json::unescape(bytes) {
+            Ok(text) => Some(TypedValue::Text(text)),
+            Err(_bytes_that_are_no_string_literal) => None,
+        },
+        ValueKind::Bool => Some(TypedValue::Text(String::from_utf8_lossy(bytes).into_owned())),
+        ValueKind::Null | ValueKind::Comment | ValueKind::Endtag | ValueKind::Anchor | ValueKind::Alias | ValueKind::Tag | ValueKind::Reference => None,
+    }
 }
 
 /// The part of an email address on one side of the `@`.
@@ -2701,6 +3354,39 @@ fn read_field(kind: TokenKind, token: TokenKind, field: Field, txt: &str) -> Opt
         (TokenKind::Word | TokenKind::Quoted, F::Len) => {
             Some(TypedValue::Num(Decimal::from_u128(txt.chars().count() as u128)))
         }
+        // A JSON name or string reads through its escapes, as does the
+        // literal of the value an XML or YAML head reads; a boolean is its
+        // text.
+        (
+            TokenKind::Json(
+                crate::json::ValueKind::Name
+                | crate::json::ValueKind::Str
+                | crate::json::ValueKind::Comment
+                | crate::json::ValueKind::Endtag
+                | crate::json::ValueKind::Anchor
+                | crate::json::ValueKind::Alias
+                | crate::json::ValueKind::Tag
+                | crate::json::ValueKind::Reference,
+            ),
+            F::Value,
+        ) => json_value(crate::json::ValueKind::Str, txt.as_bytes()),
+        (
+            TokenKind::Json(
+                crate::json::ValueKind::Name
+                | crate::json::ValueKind::Str
+                | crate::json::ValueKind::Comment
+                | crate::json::ValueKind::Endtag
+                | crate::json::ValueKind::Anchor
+                | crate::json::ValueKind::Alias
+                | crate::json::ValueKind::Tag
+                | crate::json::ValueKind::Reference,
+            ),
+            F::Len,
+        ) => match json_value(crate::json::ValueKind::Str, txt.as_bytes()) {
+            Some(TypedValue::Text(s)) => Some(TypedValue::Num(Decimal::from_u128(s.chars().count() as u128))),
+            _ => None,
+        },
+        (TokenKind::Json(crate::json::ValueKind::Bool), F::Value) => text(txt.to_string()),
         (
             TokenKind::Word | TokenKind::Quoted | TokenKind::Email | TokenKind::Url | TokenKind::Path,
             F::In,
@@ -2808,12 +3494,12 @@ fn read_field(kind: TokenKind, token: TokenKind, field: Field, txt: &str) -> Opt
     }
 }
 
-fn field_by_name(kind: TokenKind, name: &str) -> Option<(Field, Ty)> {
-    fields_of(kind).iter().copied().find(|(f, _)| f.name() == name)
+fn field_in(fields: &[(Field, Ty)], name: &str) -> Option<(Field, Ty)> {
+    fields.iter().copied().find(|(f, _)| f.name() == name)
 }
 
-fn field_list(kind: TokenKind) -> String {
-    let names: Vec<&str> = fields_of(kind).iter().map(|(f, _)| f.name()).collect();
+fn list_of(fields: &[(Field, Ty)]) -> String {
+    let names: Vec<&str> = fields.iter().map(|(f, _)| f.name()).collect();
     names.join(", ")
 }
 
@@ -2827,10 +3513,13 @@ fn parse_value(
 ) -> Result<Value, String> {
     let raw = raw.trim();
     // `@file`, or `GROUP:@file`: the members are read now, once, and the
-    // clause holds of a token that is one of them.
+    // clause matches a token that is one of them.
     if raw.starts_with('@') || raw.contains(":@") {
         if !matches!(op, Op::Colon | Op::Eq | Op::Ne) {
             return Err(format!("a set takes `{}:` `=` or `!=`, not an ordering", field.name()));
+        }
+        if matches!(ty, Ty::Level | Ty::Time | Ty::Color) {
+            return Err(format!("`{}` compares against one written value, not a set", field.name()));
         }
         return SetRef::load(raw, kind, ty, field, shapes).map(Value::Set);
     }
@@ -2884,7 +3573,7 @@ fn parse_value(
             if let Some((a, b)) = parse_cidr(raw) {
                 return Ok(Value::Cidr(a, b));
             }
-            // A bare address under `in:` is the block holding only it.
+            // A bare address under `in:` is the block that contains only it.
             if field == Field::In
                 && let Some(ip) = parse_ip(raw)
             {
@@ -2899,12 +3588,55 @@ fn parse_value(
         Ty::Quantity => crate::quantity::parse(raw).map(|q| Value::Quantity(q.family, q.base)).ok_or_else(|| {
             format!("{raw:?} is not a quantity; write a number and a unit: 5kg, -40\u{b0}C, 3.2GHz, 40%, 1GiB, 2h")
         }),
-        // A claim is compared as whatever it was written as, so a value that
-        // reads as a number compares numerically and anything else as text.
+        // A claim is compared as it was written, so a value that reads as a
+        // number compares numerically and anything else as text.
         Ty::Json => Ok(match Decimal::parse(raw) {
             Some(d) => Value::Num(d),
             None => Value::Text(raw.to_string()),
         }),
+        Ty::Level => {
+            let (number, unit) = crate::samples::LevelUnit::split(raw);
+            Decimal::parse(number)
+                .map(|d| Value::Level(d, unit))
+                .ok_or_else(|| format!("{raw:?} is not a level; write a number, decibels or a fraction of full scale: 1000, -6dB, 0.5fs"))
+        }
+        Ty::Time => {
+            let Some((number, unit)) = crate::samples::TimeUnit::split(raw) else {
+                return Err(format!("{raw:?} is not a time; write the unit: 1.5s, 500ms, 66150f"));
+            };
+            Decimal::parse(number)
+                .filter(|d| !d.is_negative())
+                .map(|d| Value::Time(d, unit))
+                .ok_or_else(|| format!("{raw:?} is not a time; a time is a number of seconds, milliseconds or frames from the stream's start"))
+        }
+        Ty::Color => {
+            // A number is a pixel's one stored value: a gray pixel's level,
+            // or a palette image's index.
+            if !raw.starts_with('#') && let Some(d) = Decimal::parse(raw) {
+                return Ok(Value::Num(d));
+            }
+            if !matches!(op, Op::Eq | Op::Ne | Op::Colon) {
+                return Err("a color takes `=` or `!=`; the ordering operators compare a channel: r, g, b, a or lum, or a number, the stored value of a gray pixel or a palette index".to_string());
+            }
+            crate::pixels::ColorLiteral::parse(raw)
+                .map(Value::Color)
+                .ok_or_else(|| format!("{raw:?} is not a color; write #rrggbb or #rrggbbaa, at two or four hex digits per channel"))
+        }
+        Ty::Hex => {
+            let (negative, digits) = match raw.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, raw),
+            };
+            let magnitude = match digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+                Some(hex) => match u64::from_str_radix(hex, 16) {
+                    Ok(v) => v.to_string(),
+                    Err(e) => return Err(format!("{raw:?} is not a hex number ({e}); write 0x and hex digits, or a decimal")),
+                },
+                None => digits.to_string(),
+            };
+            let text = if negative { format!("-{magnitude}") } else { magnitude };
+            Decimal::parse(&text).map(Value::Num).ok_or_else(|| format!("{raw:?} is not a number; write a decimal, or 0x and hex digits"))
+        }
         Ty::Text | Ty::Sub => Ok(Value::Text(raw.to_string())),
     }
 }
@@ -2912,8 +3644,8 @@ fn parse_value(
 /// The field a clause on a JSON Web Token names, with the claim it reads and
 /// the byte offset where its operator begins.
 ///
-/// A token names its own claims, so a name the kind has no field for is one
-/// rather than an error: a registered header parameter reads the header,
+/// A token names its own claims, so a name for which the kind has no field is
+/// one rather than an error: a registered header parameter reads the header,
 /// `header.x` and `payload.x` name a half outright, `header` and `payload`
 /// alone are the half's whole text, and every other name is a payload claim.
 /// `text` and `match` are the kind's own fields and are left to those.
@@ -2950,8 +3682,9 @@ impl TypedPred {
     ///
     /// # Errors
     ///
-    /// A clause the kind has no field for, an operator the field's type does
-    /// not order by, or a value that does not read in the field's type.
+    /// A clause for which the kind has no field, an operator by which the
+    /// field's type does not order, or a value that does not read in the
+    /// field's type.
     pub fn parse(kind: TokenKind, body: &str) -> Result<TypedPred, String> {
         TypedPred::parse_in(kind, body, &crate::custom::ShapeSet::new())
     }
@@ -2975,23 +3708,132 @@ impl TypedPred {
             if c.is_empty() {
                 return Err("an empty clause between the commas".to_string());
             }
-            parse_clause(kind, c, &mut clauses, shapes)?;
+            parse_clause(kind, fields_of(kind), c, &mut clauses, shapes)?;
         }
         if clauses.is_empty() {
             return Err("an empty predicate".to_string());
         }
         // Cheapest first, so a token is decoded only once the clauses
         // its own bytes answer have all held. A conjunction answers the same
-        // whatever order it is asked in, and the sort is stable, so clauses
+        // in whatever order it is asked, and the sort is stable, so clauses
         // of equal cost stay in the order they were written.
         clauses.sort_by_key(|c| c.field.cost());
-        Ok(TypedPred { kind, clauses })
+        Ok(TypedPred { kind, unit: None, clauses })
+    }
+
+    /// Parse the body between the braces of `\{ROLE}{...}` for a unit of
+    /// `role`: clauses on the unit's fold and, for a cell, its value; a
+    /// database row's rank in an index is written `rank.NAME`.
+    ///
+    /// # Errors
+    ///
+    /// A role whose units take no predicate, a clause for which the role has no
+    /// field, an operator by which the field's type does not order, or a value
+    /// that does not read in the field's type.
+    pub fn parse_unit(role: crate::supertoken::Role, body: &str, shapes: &crate::custom::ShapeSet) -> Result<TypedPred, String> {
+        let fields = fields_of_unit(role);
+        if fields.is_empty() {
+            return Err(match role {
+                crate::supertoken::Role::Patch => "\\{patch} takes no body: the patch is computed at a pixel, not a unit to take; read it with @super:patch{...}".to_string(),
+                _ => format!("\\{{{}}} takes no body; a unit of text carries no fold", role.label()),
+            });
+        }
+        let mut clauses = Vec::new();
+        for raw in unit_clauses(body) {
+            let c = raw.trim();
+            if c.is_empty() {
+                return Err("an empty clause between the commas".to_string());
+            }
+            if let Some(rest) = c.strip_prefix("rank.") {
+                if !fields.iter().any(|(f, _)| *f == Field::Rank) {
+                    return Err(format!("no field `rank` on a {}; its fields are {}", role.label(), list_of(fields)));
+                }
+                let Some(name_end) = rest.find(['<', '>', '=', '!', ':']) else {
+                    return Err(format!("`{c}`: a rank is `rank.INDEX`, an ordering and a number"));
+                };
+                let (name, tail) = rest.split_at(name_end);
+                if name.is_empty() {
+                    return Err(format!("`{c}`: a rank names its index, `rank.INDEX>0`"));
+                }
+                let from = clauses.len();
+                parse_clause(TokenKind::Word, &[(Field::Rank, Ty::Num)], &format!("rank{tail}"), &mut clauses, shapes)?;
+                for clause in &mut clauses[from..] {
+                    clause.key = name.to_string();
+                }
+                continue;
+            }
+            // A mesh unit's field other than its bytes is named by its file,
+            // `x`, `nz`, `index` or a PLY property, which only the reading can
+            // check: the name is the clause's key.
+            if role.is_mesh()
+                && let Some(name_end) = c.find(['<', '>', '=', '!', ':'])
+                && name_end > 0
+                && c[..name_end].trim() != "bytes"
+            {
+                let (name, tail) = c.split_at(name_end);
+                let from = clauses.len();
+                parse_clause(TokenKind::Word, &[(Field::Property, Ty::Num)], &format!("property{tail}"), &mut clauses, shapes)?;
+                for clause in &mut clauses[from..] {
+                    clause.key = name.trim().to_string();
+                }
+                continue;
+            }
+            parse_clause(TokenKind::Word, fields, c, &mut clauses, shapes)?;
+        }
+        if clauses.is_empty() {
+            return Err("an empty predicate".to_string());
+        }
+        Ok(TypedPred { kind: TokenKind::Word, unit: Some(role), clauses })
+    }
+
+    /// The predicate of a unit atom with no body, which every unit of the
+    /// role satisfies.
+    #[must_use]
+    pub fn unit_only(role: crate::supertoken::Role) -> TypedPred {
+        TypedPred { kind: TokenKind::Word, unit: Some(role), clauses: Vec::new() }
     }
 
     /// The kind the predicate was written on.
     #[must_use]
     pub fn kind(&self) -> TokenKind {
         self.kind
+    }
+
+    /// The role the predicate was written on, for a predicate on a unit.
+    #[must_use]
+    pub fn unit(&self) -> Option<crate::supertoken::Role> {
+        self.unit
+    }
+
+    /// Whether a clause reads a field only an image's unit has: a run's or a
+    /// row's flatness, activity or current.
+    #[must_use]
+    pub fn reads_image_fields(&self) -> bool {
+        self.clauses.iter().any(|c| matches!(c.field, Field::Flatness | Field::Activity | Field::Current))
+    }
+
+    /// Whether a clause reads a field only a database's unit has: a rowid, a
+    /// row's cells or page, its origin, or a rank.
+    #[must_use]
+    pub fn reads_rows_fields(&self) -> bool {
+        self.clauses.iter().any(|c| matches!(c.field, Field::Rowid | Field::Cells | Field::Page | Field::Origin | Field::Rank))
+    }
+
+    /// Whether the unit whose fold is `fold`, spanning `start..end` of
+    /// `bytes`, satisfies every clause; `header` is the database member's
+    /// where the reading is one, for a column's name and an index's, and
+    /// `layout` the stream's, for a length in frames or pixels.
+    #[must_use]
+    pub fn matches_unit(
+        &self,
+        fold: &crate::supertoken::UnitFold<'_>,
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+        header: Option<&crate::rows::Header>,
+        layout: Option<&crate::lens::Layout>,
+    ) -> bool {
+        self.clauses.iter().all(|c| unit_clause_holds(fold, c, bytes, start, end, header, layout))
     }
 
     /// The least value a token can carry and still satisfy this predicate,
@@ -3035,7 +3877,7 @@ impl TypedPred {
                 }
                 (Field::Value, Op::Gt | Op::Ge, Value::Now) => Some(clock.now_secs),
                 // An age below a duration is an instant after now less that
-                // duration. The age is held in nanoseconds.
+                // duration. The age is kept in nanoseconds.
                 (Field::Age, Op::Lt | Op::Le, Value::Num(d)) => {
                     let nanos = d.as_f64()?;
                     Some(clock.now_secs - (nanos / 1e9) as i64)
@@ -3054,6 +3896,67 @@ impl TypedPred {
             .any(|c| c.field == Field::Age || matches!(c.value, Value::Now | Value::Instant(_)))
     }
 
+    /// The least and the greatest whole value a token can have where every
+    /// clause of this predicate on its value holds, from the clauses that
+    /// compare its value with a number: `{>4000}`, `{<=12}`, `{=7}`. `None`
+    /// where no clause bounds the value. A number past the whole numbers a
+    /// float represents exactly bounds nothing, so a bound never leaves out a
+    /// value the clauses take.
+    #[must_use]
+    pub(crate) fn value_bounds(&self) -> Option<(i128, i128)> {
+        let (mut least, mut most, mut bounded) = (i128::MIN, i128::MAX, false);
+        for c in &self.clauses {
+            let (Field::Value, Value::Num(number)) = (c.field, &c.value) else { continue };
+            let Some(f) = number.as_f64().filter(|f| f.is_finite() && f.abs() < 4.0e15) else { continue };
+            let (floor, ceil) = (f.floor() as i128, f.ceil() as i128);
+            match c.op {
+                Op::Gt => least = least.max(floor + 1),
+                Op::Ge => least = least.max(ceil),
+                Op::Lt => most = most.min(ceil - 1),
+                Op::Le => most = most.min(floor),
+                Op::Eq | Op::Colon => {
+                    least = least.max(ceil);
+                    most = most.min(floor);
+                }
+                Op::Ne => continue,
+            }
+            bounded = true;
+        }
+        bounded.then_some((least, most))
+    }
+
+    /// Whether a clause reads a token's place in its stream: a sample's
+    /// channel or time, a pixel's position or the superpixel around it, which
+    /// only an engine holding the stream's layout answers.
+    #[must_use]
+    pub fn reads_place(&self) -> bool {
+        self.clauses.iter().any(|c| {
+            matches!(
+                c.field,
+                Field::Ch
+                    | Field::T
+                    | Field::X
+                    | Field::Y
+                    | Field::Mean
+                    | Field::Min
+                    | Field::Max
+                    | Field::Range
+                    | Field::Grad
+                    | Field::Dir
+                    | Field::Flat
+            )
+        })
+    }
+
+    /// Whether a clause reads a time in seconds or milliseconds, which needs
+    /// the stream's sample rate.
+    #[must_use]
+    pub fn reads_seconds(&self) -> bool {
+        self.clauses.iter().any(|c| {
+            matches!(c.value, Value::Time(_, crate::samples::TimeUnit::Seconds | crate::samples::TimeUnit::Millis))
+        })
+    }
+
     /// Whether a token of the predicate's kind with text `txt` satisfies every
     /// clause. `clock` is called at most once, and only by a clause that
     /// needs it.
@@ -3064,9 +3967,89 @@ impl TypedPred {
 
     /// [`Self::matches`] for a token lexed as `token`: the predicate's own
     /// kind, or under the quantity class a byte size, a duration, a
-    /// percentage or a context-read kind, each read in its own units.
+    /// percentage or a context-read kind, each read in its own units, or
+    /// under the sample class a sample of any form. A sample's channel and
+    /// time clauses need the token's place, which this entry does not carry,
+    /// so they do not hold here; [`Self::matches_at`] carries it.
     #[must_use]
     pub fn matches_as(&self, token: TokenKind, txt: &[u8], clock: impl Fn() -> Clock) -> bool {
+        self.matches_at(token, txt, clock, None)
+    }
+
+    /// [`Self::matches_as`] for a sample, a pixel or an instruction token at
+    /// `at` in its stream, where the engine knows the stream's layout.
+    #[must_use]
+    pub fn matches_at(&self, token: TokenKind, txt: &[u8], clock: impl Fn() -> Clock, at: Option<TokenAt<'_>>) -> bool {
+        if let TokenKind::Sample(form) = token {
+            let at = match at {
+                Some(TokenAt::Sample(at)) => Some(at),
+                Some(TokenAt::Pixel(_) | TokenAt::Instruction(_) | TokenAt::Cell(_) | TokenAt::Event(_) | TokenAt::Field | TokenAt::Text(_) | TokenAt::Atom(_)) | None => None,
+            };
+            return self.clauses.iter().all(|c| sample_clause_holds(form, c, txt, at));
+        }
+        // A value a mesh file writes as a binary number is read under its form.
+        if let TokenKind::Value(form) = token {
+            return self.clauses.iter().all(|c| c.field == Field::Value && form.value(txt).and_then(sample_decimal).is_some_and(|v| num_holds(c, &v)));
+        }
+        if let TokenKind::Pixel(form) = token {
+            let at = match at {
+                Some(TokenAt::Pixel(at)) => Some(at),
+                Some(TokenAt::Sample(_) | TokenAt::Instruction(_) | TokenAt::Cell(_) | TokenAt::Event(_) | TokenAt::Field | TokenAt::Text(_) | TokenAt::Atom(_)) | None => None,
+            };
+            return self.clauses.iter().all(|c| pixel_clause_holds(form, c, txt, at));
+        }
+        if let TokenKind::Atom(form) = token {
+            let at = match at {
+                Some(TokenAt::Atom(at)) => Some(at),
+                Some(TokenAt::Sample(_) | TokenAt::Pixel(_) | TokenAt::Instruction(_) | TokenAt::Cell(_) | TokenAt::Event(_) | TokenAt::Field | TokenAt::Text(_)) | None => None,
+            };
+            return self.clauses.iter().all(|c| atom_clause_holds(form, c, txt, at));
+        }
+        if let TokenKind::Instruction(class) = token {
+            let at = match at {
+                Some(TokenAt::Instruction(at)) => Some(at),
+                Some(TokenAt::Sample(_) | TokenAt::Pixel(_) | TokenAt::Cell(_) | TokenAt::Event(_) | TokenAt::Field | TokenAt::Text(_) | TokenAt::Atom(_)) | None => None,
+            };
+            return self.clauses.iter().all(|c| instruction_clause_holds(class, c, txt, at));
+        }
+        if let TokenKind::Cell(storage) = token {
+            let at = match at {
+                Some(TokenAt::Cell(at)) => Some(at),
+                Some(TokenAt::Sample(_) | TokenAt::Pixel(_) | TokenAt::Instruction(_) | TokenAt::Event(_) | TokenAt::Field | TokenAt::Text(_) | TokenAt::Atom(_)) | None => None,
+            };
+            return self.clauses.iter().all(|c| cell_clause_holds(storage, c, txt, at));
+        }
+        if let TokenKind::Event(_) = token {
+            let at = match at {
+                Some(TokenAt::Event(at)) => Some(at),
+                Some(TokenAt::Sample(_) | TokenAt::Pixel(_) | TokenAt::Instruction(_) | TokenAt::Cell(_) | TokenAt::Field | TokenAt::Text(_) | TokenAt::Atom(_)) | None => None,
+            };
+            return self.clauses.iter().all(|c| event_clause_holds(c, txt, at));
+        }
+        // A table's field has its text with the doubled quotes to undo, and
+        // an XML head's value is its document's; the clauses read either as
+        // the JSON string literal of that text.
+        let literal;
+        let txt = match (token, at) {
+            (TokenKind::Json(_), Some(TokenAt::Field)) => match crate::csv::field_text(txt) {
+                Ok(text) => {
+                    literal = crate::json::literal(&text);
+                    literal.as_bytes()
+                }
+                Err(_bytes_that_are_no_utf8_give_no_text) => return false,
+            },
+            (TokenKind::Json(_), Some(TokenAt::Text(value))) => {
+                literal = crate::json::literal(value);
+                literal.as_bytes()
+            }
+            _ => txt,
+        };
+        if token == TokenKind::Rowid {
+            return self.clauses.iter().all(|c| match (c.field, crate::rows::rowid_at(txt, 0)) {
+                (Field::Value, Some(rowid)) => num_holds(c, &Decimal::from_i64(rowid)),
+                _ => false,
+            });
+        }
         let text = String::from_utf8_lossy(txt);
         let mut cached: Option<Clock> = None;
         let mut read_clock = || match cached {
@@ -3086,6 +4069,7 @@ impl TypedPred {
 
 fn parse_clause(
     kind: TokenKind,
+    fields: &[(Field, Ty)],
     c: &str,
     out: &mut Vec<Clause>,
     shapes: &crate::custom::ShapeSet,
@@ -3102,7 +4086,7 @@ fn parse_clause(
         });
         return Ok(());
     }
-    if fields_of(kind).is_empty() {
+    if fields.is_empty() {
         return Err("this kind has no field a predicate can read".to_string());
     }
     let ident_end =
@@ -3114,19 +4098,19 @@ fn parse_clause(
         Some((f, k, t, at)) => (f, k, t, &c[at..]),
         None => {
             let named = if !ident.is_empty() && after.starts_with(':') && !after.starts_with("::") {
-                Some(field_by_name(kind, ident).ok_or_else(|| {
-                    format!("no field `{ident}` on this kind; its fields are {}", field_list(kind))
+                Some(field_in(fields, ident).ok_or_else(|| {
+                    format!("no field `{ident}` on this kind; its fields are {}", list_of(fields))
                 })?)
             } else if !ident.is_empty() && after.starts_with(['<', '>', '=', '!']) {
-                field_by_name(kind, ident)
+                field_in(fields, ident)
             } else {
                 None
             };
             match named {
                 Some((f, t)) => (f, String::new(), t, after),
                 None => {
-                    let (f, t) = default_field(kind).ok_or_else(|| {
-                        format!("this kind has no single value; name a field: {}", field_list(kind))
+                    let (f, t) = default_in(fields).ok_or_else(|| {
+                        format!("this kind has no single value; name a field: {}", list_of(fields))
                     })?;
                     (f, String::new(), t, c)
                 }
@@ -3194,7 +4178,550 @@ fn parse_clause(
     Ok(())
 }
 
-/// Whether one clause holds of the text of a token lexed as `token`.
+/// The decimal a float writes, or `None` for one that is not finite.
+fn decimal_of_f64(v: f64) -> Option<Decimal> {
+    if !v.is_finite() {
+        return None;
+    }
+    Decimal::parse(&format!("{v}"))
+}
+
+/// The decimal a sample's value is.
+fn sample_decimal(value: crate::samples::SampleValue) -> Option<Decimal> {
+    match value {
+        crate::samples::SampleValue::Int(v) => Some(Decimal::from_i64(v)),
+        crate::samples::SampleValue::Float(v) => decimal_of_f64(v),
+    }
+}
+
+/// Whether one clause holds for a sample token of `form` whose bytes are
+/// `bytes`, at `at` in its stream where the engine knows it. A level in
+/// decibels or as a fraction of full scale reads the amplitude, the value
+/// centered on zero; `abs` reads its magnitude. A channel or a time clause
+/// holds nowhere without the place, and a time in seconds holds nowhere
+/// without the rate.
+fn sample_clause_holds(form: crate::samples::SampleForm, c: &Clause, bytes: &[u8], at: Option<crate::samples::SampleAt>) -> bool {
+    use crate::samples::{LevelUnit, TimeUnit};
+    // Full scale at the stored depth the stream's layout gives, and at the
+    // form's own where a sample is read alone.
+    let layout = match at {
+        Some(a) => a.layout,
+        None => crate::samples::SampleLayout::of(form, std::num::NonZeroU32::MIN, None),
+    };
+    let (Some(value), Some(amplitude)) = (form.value(bytes), layout.amplitude(bytes)) else {
+        return false;
+    };
+    let against = |read: f64, written: &Decimal| written.as_f64().is_some_and(|w| c.op.holds(read.total_cmp(&w)));
+    match (c.field, &c.value) {
+        (Field::Value, Value::Level(d, LevelUnit::Raw)) => sample_decimal(value).is_some_and(|v| c.op.holds(v.compare(d))),
+        (Field::Abs, Value::Level(d, LevelUnit::Raw)) => decimal_of_f64(amplitude.abs()).is_some_and(|v| c.op.holds(v.compare(d))),
+        (Field::Value | Field::Abs, Value::Level(d, LevelUnit::Decibels)) => match layout.decibels(amplitude) {
+            Some(db) => against(db, d),
+            // An amplitude of zero is below every level a decibel figure
+            // writes.
+            None => matches!(c.op, Op::Lt | Op::Le),
+        },
+        (Field::Value, Value::Level(d, LevelUnit::FullScale)) => against(amplitude / layout.full_scale(), d),
+        (Field::Abs, Value::Level(d, LevelUnit::FullScale)) => against(amplitude.abs() / layout.full_scale(), d),
+        (Field::Ch, Value::Num(d)) => at.is_some_and(|a| c.op.holds(Decimal::from_u128(u128::from(a.place.channel)).compare(d))),
+        (Field::T, Value::Time(d, TimeUnit::Frames)) => {
+            at.is_some_and(|a| c.op.holds(Decimal::from_u128(u128::from(a.place.frame)).compare(d)))
+        }
+        (Field::T, Value::Time(d, unit)) => at.and_then(|a| a.layout.seconds(a.place.frame)).is_some_and(|seconds| {
+            let read = if *unit == TimeUnit::Millis { seconds * 1000.0 } else { seconds };
+            against(read, d)
+        }),
+        _ => false,
+    }
+}
+
+/// Where a token is in its stream, for the clauses that read a place: a
+/// sample's frame and channel, or a pixel's column and row with the image
+/// around it.
+#[derive(Clone, Copy, Debug)]
+pub enum TokenAt<'a> {
+    Sample(crate::samples::SampleAt),
+    Pixel(crate::pixels::PixelAt<'a>),
+    Instruction(crate::instructions::InstrAt),
+    Cell(crate::rows::CellPlace<'a>),
+    Event(crate::events::EventPlace<'a>),
+    /// A table's field: a name or a string whose bytes are the field's,
+    /// its doubled quotes to undo.
+    Field,
+    /// The value its document gives a token: an XML name's, a value's or a
+    /// comment's text, the references replaced, which the token's bytes
+    /// alone do not give.
+    Text(&'a str),
+    /// An atom of the bits cut: its layout and its place in its grid.
+    Atom(crate::bits::AtomAt),
+}
+
+/// Whether one clause holds for an atom token whose value `bytes` store in
+/// `form`, at `at` in its grid where the engine knows it: the stored value,
+/// signed where the reading is, and the atom's place in its row and its row.
+fn atom_clause_holds(form: crate::bits::AtomForm, c: &Clause, bytes: &[u8], at: Option<crate::bits::AtomAt>) -> bool {
+    let place = |read: u64| num_holds(c, &Decimal::from_u128(u128::from(read)));
+    match c.field {
+        Field::Value => form.value(bytes).is_some_and(|value| num_holds(c, &atom_decimal(value))),
+        Field::X => at.is_some_and(|a| place(a.place.x)),
+        Field::Y => at.is_some_and(|a| place(a.place.y)),
+        _ => false,
+    }
+}
+
+/// An atom's value as a decimal. An atom takes at most sixty-four bits, so a
+/// negative value is a signed one, inside an `i64`, and any other is inside a
+/// `u128`.
+pub(crate) fn atom_decimal(value: i128) -> Decimal {
+    if value < 0 { Decimal::from_i64(value as i64) } else { Decimal::from_u128(value as u128) }
+}
+
+/// Whether one clause holds for an event token whose bytes are `bytes`, at
+/// `at` in its stream where the engine knows it: every event is whole in its
+/// record but a text event's text, which follows its head in the stream, so
+/// a text value holds nowhere without the place. A time compares in
+/// nanoseconds, as a duration clause is written.
+fn event_clause_holds(c: &Clause, bytes: &[u8], at: Option<crate::events::EventPlace<'_>>) -> bool {
+    use crate::events::{key_name, note_name};
+    let (stream, event) = match at {
+        Some(place) => (place.bytes, crate::events::event_at(place.bytes, place.at)),
+        None => (bytes, crate::events::event_at(bytes, 0)),
+    };
+    let Some(event) = event else { return false };
+    let int = |v: i64| num_holds(c, &Decimal::from_i64(v));
+    let uint = |v: u64| num_holds(c, &Decimal::from_u128(u128::from(v)));
+    let byte = |v: Option<u8>| v.is_some_and(|v| int(i64::from(v)));
+    match c.field {
+        Field::Value => match event.value_of(stream) {
+            Some(TypedValue::Num(d)) => num_holds(c, &d),
+            Some(TypedValue::Text(s)) => text_holds(c, &s),
+            _ => false,
+        },
+        Field::Pitch => byte(event.pitch(stream)),
+        Field::Note => event.pitch(stream).is_some_and(|p| text_holds(c, &note_name(p))),
+        Field::Velocity => byte(event.velocity(stream)),
+        Field::Channel => byte(event.channel(stream)),
+        Field::Controller => byte(event.controller(stream)),
+        Field::Tempo => event.tempo_us(stream).is_some_and(|t| int(i64::from(t))),
+        Field::Bpm => event.tempo_us(stream).and_then(crate::events::bpm_decimal).is_some_and(|d| num_holds(c, &d)),
+        Field::Numerator => event.time_signature(stream).is_some_and(|(n, _, _, _)| int(i64::from(n))),
+        Field::Denominator => event.time_signature(stream).is_some_and(|(_, d, _, _)| int(i64::from(d))),
+        Field::Clocks => event.time_signature(stream).is_some_and(|(_, _, clocks, _)| int(i64::from(clocks))),
+        Field::ThirtySeconds => event.time_signature(stream).is_some_and(|(_, _, _, t)| int(i64::from(t))),
+        Field::Key => event.key_signature(stream).is_some_and(|(sharps, minor)| text_holds(c, &key_name(sharps, minor))),
+        Field::Sharps => event.key_signature(stream).is_some_and(|(sharps, _)| int(i64::from(sharps))),
+        Field::Minor => event.key_signature(stream).is_some_and(|(_, minor)| int(i64::from(minor))),
+        Field::Hour => event.smpte(stream).is_some_and(|[h, ..]| int(i64::from(h & 0x1F))),
+        Field::Minute => event.smpte(stream).is_some_and(|[_, m, ..]| int(i64::from(m))),
+        Field::Second => event.smpte(stream).is_some_and(|[_, _, s, ..]| int(i64::from(s))),
+        Field::Frames => event.smpte(stream).is_some_and(|[_, _, _, f, _]| int(i64::from(f))),
+        Field::Subframes => event.smpte(stream).is_some_and(|[.., sub]| int(i64::from(sub))),
+        Field::Type => byte(event.meta_type(stream)),
+        Field::Len => {
+            let len = if event.class.has_text() {
+                event.text.map(|(s, e)| e - s)
+            } else if event.class == crate::events::Class::Invalid {
+                Some(event.end - event.body)
+            } else {
+                event.payload(stream).map(<[u8]>::len)
+            };
+            len.is_some_and(|n| uint(n as u64))
+        }
+        Field::Track => int(i64::from(event.track)),
+        Field::Tick => uint(event.tick),
+        Field::Delta => uint(event.delta),
+        Field::Time => uint(event.time_ns),
+        Field::SpecTime => uint(event.spec_ns.unwrap_or(event.time_ns)),
+        _ => false,
+    }
+}
+
+/// Whether a clause holds for a cell's value: a number against an integer or
+/// a real, text against text; a blob and a `NULL` satisfy no value clause.
+fn cell_value_holds(c: &Clause, value: &crate::rows::Value) -> bool {
+    match value {
+        crate::rows::Value::Int(i) => num_holds(c, &Decimal::from_i64(*i)),
+        crate::rows::Value::Real(r) => decimal_of_f64(*r).is_some_and(|d| num_holds(c, &d)),
+        crate::rows::Value::Text(s) => text_holds(c, s),
+        crate::rows::Value::Null | crate::rows::Value::Blob(_) => false,
+    }
+}
+
+/// Whether one clause holds for a cell token of `storage` whose bytes are
+/// `bytes`, at `at` in its stream where the engine knows it: an integer, a
+/// real, a blob or a `NULL` is whole in its bytes, and a text cell's value
+/// follows its head in the stream, so a text value holds nowhere without
+/// the place.
+fn cell_clause_holds(storage: crate::rows::Storage, c: &Clause, bytes: &[u8], at: Option<crate::rows::CellPlace<'_>>) -> bool {
+    let cell = match at {
+        Some(place) => crate::rows::cell_at(place.bytes, place.at),
+        None if storage == crate::rows::Storage::Text => None,
+        None => crate::rows::cell_at(bytes, 0),
+    };
+    match c.field {
+        Field::Type => text_holds(c, storage.name()),
+        Field::Value => cell.is_some_and(|(value, _)| cell_value_holds(c, &value)),
+        Field::Len => cell.is_some_and(|(value, _)| {
+            let len = match &value {
+                crate::rows::Value::Text(s) => s.len(),
+                crate::rows::Value::Blob(b) => b.len(),
+                crate::rows::Value::Int(_) | crate::rows::Value::Real(_) => bytes.len().saturating_sub(1),
+                crate::rows::Value::Null => 0,
+            };
+            num_holds(c, &Decimal::from_u128(len as u128))
+        }),
+        _ => false,
+    }
+}
+
+/// Whether one clause of a predicate on a unit holds for the unit whose
+/// fold is `fold`, spanning `start..end` of `bytes`.
+fn unit_clause_holds(
+    fold: &crate::supertoken::UnitFold<'_>,
+    c: &Clause,
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    header: Option<&crate::rows::Header>,
+    layout: Option<&crate::lens::Layout>,
+) -> bool {
+    use crate::lens::Layout;
+    use crate::rows::{Fold, Origin};
+    use crate::supertoken::UnitFold;
+    let int = |read: i64| num_holds(c, &Decimal::from_i64(read));
+    let real = |read: f64| decimal_of_f64(read).is_some_and(|d| num_holds(c, &d));
+    let span = end.saturating_sub(start);
+    // A length in the stream's own units where the fold carries none: the
+    // frames of a sample stream, the pixels of an image.
+    let stream_len = || match layout {
+        Some(Layout::Samples(l)) => Some(span / l.frame_bytes()),
+        Some(Layout::Pixels(l)) => Some(span / l.form.bytes()),
+        _ => None,
+    };
+    match fold {
+        UnitFold::Rows(Fold::Cell(cell)) => {
+            let column = header.and_then(|h| h.columns.get(cell.column as usize));
+            match c.field {
+                Field::Column => column.is_some_and(|col| text_holds(c, &col.name)),
+                Field::Declared => column.is_some_and(|col| text_holds(c, &col.declared)),
+                Field::Type => text_holds(c, cell.storage.name()),
+                Field::Len => int(i64::from(cell.len)),
+                Field::Bytes => int(i64::from(cell.bytes)),
+                Field::Rowid => cell.rowid.is_some_and(int),
+                Field::Value | Field::Text => crate::rows::cell_at(bytes, start).is_some_and(|(value, _)| cell_value_holds(c, &value)),
+                _ => false,
+            }
+        }
+        UnitFold::Rows(Fold::Row(row)) => match c.field {
+            Field::Rowid => row.rowid.is_some_and(int),
+            Field::Cells | Field::Len => int(i64::from(row.cells)),
+            Field::Bytes => int(i64::from(row.bytes)),
+            Field::Page => int(i64::from(row.page)),
+            Field::Origin => text_holds(
+                c,
+                match row.origin {
+                    Origin::Live => "live",
+                    Origin::Deleted => "deleted",
+                    Origin::Orphan => "orphan",
+                },
+            ),
+            Field::Rank => header
+                .and_then(|h| h.indexes.iter().position(|n| *n == c.key))
+                .and_then(|k| row.ranks.get(k))
+                .is_some_and(|&rank| int(i64::from(rank))),
+            _ => false,
+        },
+        UnitFold::Rows(Fold::Page(p)) => match c.field {
+            Field::Page => int(i64::from(p.page)),
+            Field::Rows | Field::Len => int(i64::from(p.rows)),
+            Field::Cells => int(i64::from(p.cells)),
+            Field::Bytes => int(i64::from(p.bytes)),
+            Field::Free => int(i64::from(p.free)),
+            Field::Freeblocks => int(i64::from(p.freeblocks)),
+            Field::Fragmented => int(i64::from(p.fragmented)),
+            Field::Deleted => int(i64::from(p.deleted)),
+            _ => false,
+        },
+        UnitFold::Rows(Fold::Subtree(t)) => match c.field {
+            Field::Page => int(i64::from(t.page)),
+            Field::Depth => int(i64::from(t.depth)),
+            Field::Pages => int(i64::from(t.pages)),
+            Field::Rows | Field::Len => int(i64::from(t.rows)),
+            Field::Cells => int(i64::from(t.cells)),
+            Field::Bytes => int(i64::from(t.bytes)),
+            _ => false,
+        },
+        UnitFold::Rows(Fold::Key(k)) => match c.field {
+            Field::Entries | Field::Len => int(i64::from(k.entries)),
+            Field::Bytes => int(i64::from(k.bytes)),
+            _ => false,
+        },
+        // A music unit's fields are its fold's, a time in seconds compared
+        // against the clause's nanoseconds, a note's name as text.
+        UnitFold::Events(music) => {
+            use crate::ast::UnitField as U;
+            let field = match c.field {
+                Field::Len => U::Len,
+                Field::Events => U::Events,
+                Field::Number => U::Number,
+                Field::Numerator => U::Numerator,
+                Field::Denominator => U::Denominator,
+                Field::Tempo => U::Tempo,
+                Field::Bpm => U::Bpm,
+                Field::Notes => U::Notes,
+                Field::Ticks => U::Ticks,
+                Field::Seconds => U::Seconds,
+                Field::Tick => U::Tick,
+                Field::Time => U::Time,
+                Field::Track => U::Track,
+                Field::Measure => U::Measure,
+                Field::Low => U::Low,
+                Field::High => U::High,
+                Field::Span => U::Span,
+                Field::Pitch => U::Pitch,
+                Field::Velocity => U::Velocity,
+                Field::Duration => U::Duration,
+                Field::Channel => U::Channel,
+                Field::Note => {
+                    return matches!(music, crate::events::Fold::Note(n) if text_holds(c, &crate::events::note_name(n.pitch)));
+                }
+                _ => return false,
+            };
+            match music.field(&field) {
+                Some(v) if field.is_time() => num_holds(c, &Decimal::from_u128((v * 1e9).round() as u128)),
+                Some(v) => real(v),
+                None => false,
+            }
+        }
+        UnitFold::Code(code) => {
+            let field = match c.field {
+                Field::Len => crate::ast::UnitField::Len,
+                Field::Bytes => crate::ast::UnitField::Bytes,
+                Field::Calls => crate::ast::UnitField::Calls,
+                Field::Branches => crate::ast::UnitField::Branches,
+                Field::Frame => crate::ast::UnitField::Frame,
+                _ => return false,
+            };
+            code.field(field).is_some_and(real)
+        }
+        // A JSON unit's counts are its fold's; its path, a member's name and
+        // the type it names are text.
+        UnitFold::Json(json) => {
+            use crate::json::Fold as J;
+            let field = match c.field {
+                Field::Len => crate::ast::UnitField::Len,
+                Field::Keys => crate::ast::UnitField::Keys,
+                Field::Depth => crate::ast::UnitField::Depth,
+                Field::Bytes => crate::ast::UnitField::Bytes,
+                Field::Line => crate::ast::UnitField::Line,
+                Field::Tail => crate::ast::UnitField::Tail,
+                Field::Path => return text_holds(c, &json.path().text()),
+                Field::Type => return text_holds(c, json.kind().name()),
+                Field::Name => return matches!(json, J::Member(m) if text_holds(c, m.name)),
+                _ => return false,
+            };
+            json.field(&field).is_some_and(real)
+        }
+        // An XML unit's counts are its fold's; its path, its name, its
+        // namespace, an attribute's type and an element's defaulted
+        // attributes are text, a clause on those holding where one of them
+        // does.
+        UnitFold::Xml(xml) => {
+            let field = match c.field {
+                Field::Len => crate::ast::UnitField::Len,
+                Field::Keys => crate::ast::UnitField::Keys,
+                Field::Depth => crate::ast::UnitField::Depth,
+                Field::Bytes => crate::ast::UnitField::Bytes,
+                Field::Line => crate::ast::UnitField::Line,
+                Field::Tail => crate::ast::UnitField::Tail,
+                Field::Replaced => crate::ast::UnitField::Replaced,
+                Field::Path => return text_holds(c, &xml.path().text()),
+                Field::Name => return text_holds(c, xml.name()),
+                Field::Namespace => return xml.namespace().is_some_and(|namespace| text_holds(c, namespace)),
+                Field::Type => return xml.kind().is_some_and(|kind| text_holds(c, kind)),
+                Field::Defaulted => return xml.defaulted().iter().any(|name| text_holds(c, name)),
+                _ => return false,
+            };
+            xml.field(&field).is_some_and(real)
+        }
+        // A YAML unit's counts are its fold's; its path, a member's name, the
+        // type it names, and a node's tag and anchor are text.
+        UnitFold::Yaml(yaml) => {
+            let field = match c.field {
+                Field::Len => crate::ast::UnitField::Len,
+                Field::Keys => crate::ast::UnitField::Keys,
+                Field::Depth => crate::ast::UnitField::Depth,
+                Field::Bytes => crate::ast::UnitField::Bytes,
+                Field::Line => crate::ast::UnitField::Line,
+                Field::Tail => crate::ast::UnitField::Tail,
+                Field::Path => return text_holds(c, &yaml.path().text()),
+                Field::Type => return text_holds(c, yaml.kind().name()),
+                Field::Name => return yaml.name().is_some_and(|name| text_holds(c, name)),
+                Field::Tag => return yaml.tag().is_some_and(|tag| text_holds(c, tag)),
+                Field::Anchor => return yaml.anchor().is_some_and(|anchor| text_holds(c, anchor)),
+                _ => return false,
+            };
+            yaml.field(&field).is_some_and(real)
+        }
+        UnitFold::Wave(w) => match c.field {
+            Field::Period => real(w.period as f64),
+            Field::Len => stream_len().is_some_and(|n| real(n as f64)),
+            Field::Peak => real(w.peak),
+            Field::Rms => real(w.rms),
+            Field::Fit => real(w.fit),
+            _ => false,
+        },
+        UnitFold::Pixels(f) => match c.field {
+            Field::Len => stream_len().is_some_and(|n| real(n as f64)),
+            Field::Flatness => real(f64::from(f.flatness())),
+            Field::Activity => real(f64::from(f.activity())),
+            Field::Current => real(f64::from(f.current())),
+            _ => false,
+        },
+        // A mesh unit's fields are its file's, read by name from its bytes;
+        // its bytes are its span.
+        UnitFold::Mesh(mesh) => match c.field {
+            Field::Property => mesh.named(&c.key).is_some_and(real),
+            Field::Bytes => int(span as i64),
+            _ => false,
+        },
+        // A DICOM unit's counts are its fold's; its path, an element's name
+        // and its VR are text, a tag step of the path read in every form a
+        // pattern may write it.
+        UnitFold::Dicom(dicom) => {
+            let field = match c.field {
+                Field::Len => crate::ast::UnitField::Len,
+                Field::Depth => crate::ast::UnitField::Depth,
+                Field::Bytes => crate::ast::UnitField::Bytes,
+                Field::Path => return text_holds(&dicom_path_clause(c), &dicom.path.text()),
+                Field::Name => return text_holds(c, &dicom.name()),
+                Field::Type => return text_holds(c, &dicom.type_name()),
+                _ => return false,
+            };
+            dicom.field(&field).is_some_and(real)
+        }
+        UnitFold::None => c.field == Field::Len && stream_len().is_some_and(|n| real(n as f64)),
+    }
+}
+
+/// The clauses of a unit's body: `body` split at each comma outside
+/// parentheses, so a DICOM path's tag step `(0010,0010)` is one clause's.
+fn unit_clauses(body: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut start) = (Vec::new(), 0usize, 0usize);
+    for (at, c) in body.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(&body[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&body[start..]);
+    out
+}
+
+/// A path clause over a DICOM reading, each tag step its text writes, as
+/// eight hex digits or as `(gggg,eeee)`, written as the reading writes it
+/// ([`crate::dicom::normalized_path`]).
+fn dicom_path_clause(c: &Clause) -> Clause {
+    match &c.value {
+        Value::Text(path) => Clause { value: Value::Text(crate::dicom::normalized_path(path)), ..c.clone() },
+        _ => c.clone(),
+    }
+}
+
+/// Whether one clause holds for an instruction token of `class` whose bytes
+/// are `bytes`, at `at` in its section where the engine knows it. Every
+/// clause reads the decoding, which needs the section's layout, so none
+/// holds without the place.
+fn instruction_clause_holds(class: crate::instructions::Class, c: &Clause, bytes: &[u8], at: Option<crate::instructions::InstrAt>) -> bool {
+    let Some(at) = at else { return false };
+    let instr = at.layout.decode_token(bytes, at.at);
+    let number = |read: i64| match &c.value {
+        Value::Num(d) => Decimal::parse(&read.to_string()).is_some_and(|r| c.op.holds(r.compare(d))),
+        _ => false,
+    };
+    let flag = |held: bool| number(i64::from(held));
+    match c.field {
+        Field::Len => number(i64::from(instr.len)),
+        Field::Opcode => number(i64::from(instr.opcode)),
+        Field::Mnemonic => match &c.value {
+            Value::Text(want) => {
+                let name = instr.mnemonic.unwrap_or(class.name());
+                if c.op == Op::Ne { name != want } else { name == want }
+            }
+            _ => false,
+        },
+        Field::Imm => instr.imm.is_some_and(number),
+        Field::Disp => instr.disp.is_some_and(number),
+        Field::Target => instr.target.is_some_and(number),
+        Field::Size => number(i64::from(instr.size)),
+        Field::Lock => flag(instr.flags.lock),
+        Field::Rep => flag(instr.flags.rep),
+        Field::Rex => flag(instr.flags.rex),
+        Field::Vex => flag(instr.flags.vex),
+        Field::Evex => flag(instr.flags.evex),
+        _ => false,
+    }
+}
+
+/// Whether one clause holds for a pixel token of `form` whose bytes are
+/// `bytes`, at `at` in its image where the engine knows it. A position or a
+/// superpixel clause holds nowhere without the place.
+fn pixel_clause_holds(form: crate::pixels::PixelForm, c: &Clause, bytes: &[u8], at: Option<crate::pixels::PixelAt<'_>>) -> bool {
+    // The bits a channel stores, which the image's layout gives and a pixel
+    // read alone takes as its form's.
+    let depth = match at {
+        Some(a) => u32::from(a.layout.depth),
+        None => form.bits(),
+    };
+    let Some(rgba) = form.rgba_at(depth, bytes) else { return false };
+    let number = |read: u32| c.op.holds(Decimal::from_u128(u128::from(read)).compare(match &c.value {
+        Value::Num(d) => d,
+        _ => return false,
+    }));
+    let real = |read: f64| match &c.value {
+        Value::Num(d) => d.as_f64().is_some_and(|w| c.op.holds(read.total_cmp(&w))),
+        _ => false,
+    };
+    let patch = || at.and_then(|a| crate::pixels::patch(a.bytes, a.layout, a.place.x, a.place.y));
+    match c.field {
+        Field::Value => match &c.value {
+            Value::Color(want) => {
+                let same = form.is_color_at(depth, bytes, want);
+                if c.op == Op::Ne { !same } else { same }
+            }
+            // The one stored value: a palette image's index, behind the
+            // color its token carries, or a gray pixel's level; a pixel of
+            // more channels than one has no one value.
+            Value::Num(_) => match at.and_then(|a| a.layout.index(a.bytes, a.place.x, a.place.y)) {
+                Some(index) => number(index),
+                None => form.channels() == 1 && at.is_none_or(|a| a.layout.indexes.is_none()) && number(rgba[0]),
+            },
+            _ => false,
+        },
+        Field::R => number(rgba[0]),
+        Field::G => number(rgba[1]),
+        Field::B => number(rgba[2]),
+        Field::A => number(rgba[3]),
+        Field::Lum => form.luma(bytes).is_some_and(number),
+        Field::X => at.is_some_and(|a| number(a.place.x)),
+        Field::Y => at.is_some_and(|a| number(a.place.y)),
+        Field::Mean => patch().is_some_and(|p| real(p.mean)),
+        Field::Min => patch().is_some_and(|p| number(p.min)),
+        Field::Max => patch().is_some_and(|p| number(p.max)),
+        Field::Range => patch().is_some_and(|p| number(p.range)),
+        Field::Grad => patch().is_some_and(|p| real(p.grad)),
+        Field::Dir => patch().is_some_and(|p| number(u32::from(p.dir))),
+        Field::Flat => patch().is_some_and(|p| number(u32::from(p.flat))),
+        _ => false,
+    }
+}
+
+/// Whether one clause holds for the text of a token lexed as `token`.
 fn clause_holds(
     kind: TokenKind,
     token: TokenKind,
@@ -3318,7 +4845,7 @@ fn decoded_holds(
             let Value::Sub(sub) = &c.value else {
                 return false;
             };
-            // A literal every match of the sub-pattern must hold, absent from
+            // A literal every match of the sub-pattern must contain, absent from
             // the content, settles the clause without the engine running.
             let found = !crate::prefilter::requires_absent(&sub.pattern, content)
                 && crate::cursor::find(&sub.pattern, content).is_some();
@@ -3343,7 +4870,7 @@ fn decoded_holds(
     }
 }
 
-/// Whether a clause comparing a number holds of one read from content.
+/// Whether a clause comparing a number holds for one read from content.
 fn num_holds(c: &Clause, got: &Decimal) -> bool {
     match &c.value {
         Value::Num(want) => c.op.holds(got.compare(want)),
@@ -3355,7 +4882,7 @@ fn num_holds(c: &Clause, got: &Decimal) -> bool {
     }
 }
 
-/// Whether a clause comparing text holds of text read from content. Decoded
+/// Whether a clause comparing text holds for text read from content. Decoded
 /// content carries no case rule of its own, so nothing here folds.
 fn text_holds(c: &Clause, got: &str) -> bool {
     match &c.value {
@@ -3373,10 +4900,10 @@ fn text_holds(c: &Clause, got: &str) -> bool {
     }
 }
 
-/// Whether a clause holds of a claim's value, compared as what the claim
-/// holds: a NumericDate against an instant or the clock, a number against a
-/// number - including a number a token wrote as a string - and anything else
-/// as its text.
+/// Whether a clause holds for a claim's value, compared by that value: a
+/// NumericDate against an instant or the clock, a number against a number -
+/// including a number a token wrote as a string - and anything else as its
+/// text.
 fn claim_holds(c: &Clause, m: &crate::decoded::Json, clock: &mut dyn FnMut() -> Clock) -> bool {
     use crate::decoded::Json;
     let seconds = |v: &Decimal, secs: i64| c.op.holds(v.compare(&Decimal::from_i64(secs)));
@@ -3464,7 +4991,7 @@ impl Decimal {
 
     /// The float nearest this value: infinity past a float's range and zero
     /// below it. The rounding never reverses an order, so the floats of a
-    /// file's values bound the floats of every value it holds, which is what
+    /// file's values bound the floats of every value in it, which is what
     /// a summary that refuses only certain misses needs.
     #[must_use]
     pub fn nearest_f64(&self) -> f64 {
@@ -3523,10 +5050,12 @@ pub fn lenient_decimal(s: &str) -> Option<Decimal> {
 
 /// The value of a number written as the lexer reads one, a sign allowed
 /// before it: decimal digits with `_` between them, then a fraction and an
-/// exponent (`1_000.5e-3`), or `0x`, `0b` or `0o` and digits of that radix
-/// with `_` between them (`0xFFFF_FFFF`). Exact at any length. `None` for
-/// text that is not such a number, and for an exponent of more than eighteen
-/// digits, which is past the power of ten a [`Decimal`] holds.
+/// exponent (`1_000.5e-3`), `0x`, `0b` or `0o` and digits of that radix
+/// with `_` between them (`0xFFFF_FFFF`), or a hexadecimal floating literal
+/// (`0x1.8p-1`). Exact at any length. `None` for text that is not such a
+/// number, for an exponent of more than eighteen digits, which is past the
+/// range of a [`Decimal`]'s exponent, and for a hexadecimal floating literal
+/// whose value takes more than [`HEX_FLOAT_MAX_DIGITS`] digits.
 #[must_use]
 pub fn number_value(s: &str) -> Option<Decimal> {
     let s = s.trim();
@@ -3540,6 +5069,11 @@ pub fn number_value(s: &str) -> Option<Decimal> {
         [b'0', b'o' | b'O', ..] => 8,
         _ => 10,
     };
+    if radix == 16
+        && let Some(at) = body.find(['p', 'P'])
+    {
+        return hex_float_value(neg, &body[2..at], &body[at + 1..]);
+    }
     if radix != 10 {
         let digits = joined_digits(&body[2..], radix)?;
         return Some(Decimal::scaled(neg, &radix_to_decimal(&digits, radix), 0));
@@ -3563,7 +5097,7 @@ pub fn number_value(s: &str) -> Option<Decimal> {
 }
 
 /// The digit values of `s` in `radix`, most significant first, with one `_`
-/// allowed between two digits; `None` where `s` holds anything else or no
+/// allowed between two digits; `None` where `s` contains anything else or no
 /// digit at all.
 fn joined_digits(s: &str, radix: u32) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len());
@@ -3600,19 +5134,179 @@ fn parse_exponent(s: &str) -> Option<i64> {
     Some(if neg { -v } else { v })
 }
 
+/// The most digits with which the value of a hexadecimal floating literal is
+/// written. Two to a power has about three tenths as many digits as the power,
+/// and five to a power seven tenths, so a literal of a few bytes can name
+/// more digits than memory can hold; a million is the span past which a sum or
+/// an average of two values reports none.
+pub const HEX_FLOAT_MAX_DIGITS: usize = 1_000_000;
+
+/// The value of a hexadecimal floating literal with the sign `neg`, the hex
+/// digits `mantissa` with a point among or before them, and the binary
+/// exponent `exponent`, written in decimal: the digits read as one hex
+/// integer, times two to the exponent less four for each digit after the
+/// point. Exact: two to a power of zero or more is multiplied out, and two
+/// to a negative power is written as five to that power over the same power
+/// of ten. `None` where a part does not read, and where the value takes
+/// more than [`HEX_FLOAT_MAX_DIGITS`] digits, which is decided before they
+/// are written where the power alone takes more.
+fn hex_float_value(neg: bool, mantissa: &str, exponent: &str) -> Option<Decimal> {
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let hex = |part: &str| if part.is_empty() { Some(Vec::new()) } else { joined_digits(part, 16) };
+    let (mut digits, frac) = (hex(int)?, hex(frac)?);
+    if digits.is_empty() && frac.is_empty() {
+        return None;
+    }
+    let shift = parse_exponent(exponent)?.checked_sub(4 * frac.len() as i64)?;
+    digits.extend(frac);
+    let Some(lead) = digits.iter().position(|&d| d != 0) else {
+        return Some(Decimal::scaled(neg, "0", 0));
+    };
+    let digits = &digits[lead..];
+    // The value is at least two to the power of its top bit, so it has more
+    // digits than that power's logarithm.
+    let bits = 4 * (digits.len() as i64 - 1) + i64::from(8 - digits[0].leading_zeros());
+    let log10_5 = 1.0 - std::f64::consts::LOG10_2;
+    let least = (bits - 1) as f64 * std::f64::consts::LOG10_2 + if shift >= 0 { shift as f64 * std::f64::consts::LOG10_2 } else { shift.unsigned_abs() as f64 * log10_5 };
+    if least >= HEX_FLOAT_MAX_DIGITS as f64 + 1.0 {
+        return None;
+    }
+    // Two to the power in steps of 2^29, or five to it in steps of 5^13: the
+    // largest steps whose product with a limb fits sixty-four bits.
+    let mut limbs = radix_limbs(digits, 16);
+    let (base, step) = if shift >= 0 { (2u64, 29u64) } else { (5u64, 13u64) };
+    let mut left = shift.unsigned_abs();
+    while left > 0 {
+        let n = left.min(step);
+        scale_add(&mut limbs, base.pow(n as u32), 0);
+        left -= n;
+    }
+    let text = limbs_to_decimal(&limbs);
+    (text.len() <= HEX_FLOAT_MAX_DIGITS).then(|| Decimal::scaled(neg, &text, shift.min(0)))
+}
+
+/// The float nearest the value of a number written as the lexer reads one:
+/// the value [`number_value`] gives, read as [`Decimal::as_f64`] reads it, so
+/// `None` for text that is not such a number, for a value past a float's range
+/// and for one that rounds to zero. A hexadecimal floating literal's float is
+/// rounded from its digits and binary exponent, so a literal whose exact value
+/// takes a million digits reads in the time its bytes take.
+#[must_use]
+pub fn number_f64(s: &str) -> Option<f64> {
+    match hex_float_parts(s) {
+        Some((neg, mantissa, exponent)) => hex_float_f64(neg, mantissa, exponent),
+        None => number_value(s)?.as_f64(),
+    }
+}
+
+/// The sign, the hex digits with their point, and the binary exponent of a
+/// hexadecimal floating literal, split from `s` as [`number_value`] splits
+/// them; `None` for any other text.
+fn hex_float_parts(s: &str) -> Option<(bool, &str, &str)> {
+    let s = s.trim();
+    let (neg, body) = match s.as_bytes() {
+        [b'-', ..] => (true, &s[1..]),
+        [b'+', ..] => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let at = match body.as_bytes() {
+        [b'0', b'x' | b'X', ..] => body.find(['p', 'P'])?,
+        _ => return None,
+    };
+    Some((neg, &body[2..at], &body[at + 1..]))
+}
+
+/// The float nearest the value of a hexadecimal floating literal, the same
+/// float [`Decimal::as_f64`] gives for [`hex_float_value`]'s value: rounded
+/// to nearest with ties to even from the top sixteen digits and whether any
+/// digit after them is set, `None` past a float's range and where the value
+/// rounds to zero, and zero where every digit is zero. The parts that do not
+/// read are those [`hex_float_value`] refuses.
+fn hex_float_f64(neg: bool, mantissa: &str, exponent: &str) -> Option<f64> {
+    let (int, frac) = match mantissa.split_once('.') {
+        Some(parts) => parts,
+        None => (mantissa, ""),
+    };
+    let hex = |part: &str| if part.is_empty() { Some(Vec::new()) } else { joined_digits(part, 16) };
+    let (mut digits, frac) = (hex(int)?, hex(frac)?);
+    if digits.is_empty() && frac.is_empty() {
+        return None;
+    }
+    let shift = parse_exponent(exponent)?.checked_sub(4 * frac.len() as i64)?;
+    digits.extend(frac);
+    let Some(lead) = digits.iter().position(|&d| d != 0) else {
+        return Some(0.0);
+    };
+    let digits = &digits[lead..];
+    let bits = 4 * (digits.len() as i64 - 1) + i64::from(8 - digits[0].leading_zeros());
+    // The value is at least two to `top` and less than two to the power after.
+    let top = bits - 1 + shift;
+    if !(-1075..=1023).contains(&top) {
+        return None;
+    }
+    // Within a float's range the value is at least two to the -1075, so its
+    // exact digits number at most its bits and 751 more (1074 log10 5 is under
+    // 751). A mantissa long enough for that to pass the bound reads through
+    // the exact value, which the bound decides.
+    if bits + 751 > HEX_FLOAT_MAX_DIGITS as i64 {
+        return hex_float_value(neg, mantissa, exponent)?.as_f64();
+    }
+    let tail = digits.len().saturating_sub(16);
+    let (head, rest) = digits.split_at(digits.len() - tail);
+    let head = head.iter().fold(0u128, |value, &d| (value << 4) | u128::from(d));
+    let rest_set = rest.iter().any(|&d| d != 0);
+    // The powers of two of the head's last bit and of the float's last bit:
+    // 52 below the top bit, and never below the least subnormal's.
+    let head_unit = shift + 4 * tail as i64;
+    let mut unit = (top - 52).max(-1074);
+    let below = unit - head_unit;
+    let mut kept = if below <= 0 {
+        head << -below
+    } else {
+        let half = 1u128 << (below - 1);
+        let past_half = head & (half - 1) != 0 || rest_set;
+        let whole = head >> below;
+        whole + u128::from(head & half != 0 && (past_half || whole & 1 == 1))
+    };
+    if kept == 0 {
+        return None;
+    }
+    if kept == 1 << 53 {
+        kept >>= 1;
+        unit += 1;
+    }
+    let magnitude = if kept >= 1 << 52 {
+        let biased = unit + 1075;
+        if biased >= 2047 {
+            return None;
+        }
+        ((biased as u64) << 52) | ((kept as u64) & ((1 << 52) - 1))
+    } else {
+        kept as u64
+    };
+    Some(f64::from_bits(magnitude | (u64::from(neg) << 63)))
+}
+
+/// A limb of a number kept in decimal: nine digits.
+const LIMB: u64 = 1_000_000_000;
+
 /// The decimal digits of the number whose digit values in `radix` are
-/// `digits`, most significant first, exact at any length. The value is built
-/// in limbs of nine decimal digits, taking a step as many radix digits as fit
-/// a 32-bit multiplier, so a step is one multiply-add a limb.
+/// `digits`, most significant first, exact at any length.
 fn radix_to_decimal(digits: &[u8], radix: u32) -> String {
-    const LIMB: u64 = 1_000_000_000;
+    limbs_to_decimal(&radix_limbs(digits, radix))
+}
+
+/// The number whose digit values in `radix` are `digits`, most significant
+/// first, in limbs of nine decimal digits, least significant first. A step
+/// takes as many radix digits as fit a 32-bit multiplier, so a step is one
+/// multiply-add per limb.
+fn radix_limbs(digits: &[u8], radix: u32) -> Vec<u64> {
     let per_step = match radix {
         16 => 7,
         8 => 10,
         2 => 31,
         _ => 1,
     };
-    // Least significant limb first.
     let mut limbs: Vec<u64> = Vec::new();
     for step in digits.chunks(per_step) {
         let (mut scale, mut add) = (1u64, 0u64);
@@ -3620,17 +5314,29 @@ fn radix_to_decimal(digits: &[u8], radix: u32) -> String {
             scale *= u64::from(radix);
             add = add * u64::from(radix) + u64::from(d);
         }
-        let mut carry = add;
-        for limb in &mut limbs {
-            let v = *limb * scale + carry;
-            *limb = v % LIMB;
-            carry = v / LIMB;
-        }
-        while carry > 0 {
-            limbs.push(carry % LIMB);
-            carry /= LIMB;
-        }
+        scale_add(&mut limbs, scale, add);
     }
+    limbs
+}
+
+/// `limbs` times `scale`, plus `add`, each below 2^31, so a limb's product
+/// and its carry fit sixty-four bits.
+fn scale_add(limbs: &mut Vec<u64>, scale: u64, add: u64) {
+    let mut carry = add;
+    for limb in limbs.iter_mut() {
+        let v = *limb * scale + carry;
+        *limb = v % LIMB;
+        carry = v / LIMB;
+    }
+    while carry > 0 {
+        limbs.push(carry % LIMB);
+        carry /= LIMB;
+    }
+}
+
+/// The decimal digits of the number in `limbs`, least significant limb
+/// first.
+fn limbs_to_decimal(limbs: &[u64]) -> String {
     match limbs.split_last() {
         None => "0".to_string(),
         Some((top, rest)) => {
@@ -3675,14 +5381,13 @@ pub fn canonical_time(s: &str) -> String {
 }
 
 /// Text with compatibility forms decomposed, combining marks removed and case
-/// folded: `Café`, `cafe` and the fullwidth `Ｃａｆé` are one.
+/// folded by Unicode full case folding: `Café`, `cafe` and the fullwidth
+/// `Ｃａｆé` are one, and so are `STRASSE` and its spelling with a sharp s.
 #[must_use]
 pub fn fold_text(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    s.nfkd()
-        .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
-        .collect::<String>()
-        .to_lowercase()
+    let bare: String = s.nfkd().filter(|c| !unicode_normalization::char::is_combining_mark(*c)).collect();
+    crate::casefold::full_text(&bare)
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -3767,7 +5472,7 @@ pub fn canonical_url(s: &str) -> String {
     out
 }
 
-/// A relation a back-reference holds under: the later token equals the bound
+/// A relation under which a back-reference holds: the later token equals the bound
 /// one after both are projected through a typed field, so `=domain e` is the
 /// same mail domain and `=subnet a` the same network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -3896,7 +5601,7 @@ impl Relation {
         }
     }
 
-    /// The kind and field both sides are read through, for a relation that
+    /// The kind and field through which both sides are read, for a relation that
     /// is a plain field equality.
     fn projection(self) -> Option<(TokenKind, Field)> {
         Some(match self {
@@ -3927,14 +5632,14 @@ impl Relation {
         })
     }
 
-    /// The value this relation reads a text at: two texts are in the
+    /// The key this relation reads from a text: two texts are in the
     /// relation exactly when their keys are equal, so one projection serves
     /// the back-reference, the orbit rung and every table keyed on either.
     /// `None` where the text is not of the type the relation reads.
     ///
     /// The calendar relations are the exception and are keyed by
-    /// [`calendar_key`], which is finer than [`related`](Self::related)
-    /// because their pairwise reading is no equivalence.
+    /// `calendar_key`, which is finer than [`related`](Self::related)
+    /// because their pairwise reading is not an equivalence.
     #[must_use]
     pub fn key(self, text: &str) -> Option<String> {
         match self {
@@ -3998,7 +5703,7 @@ impl Relation {
 }
 
 /// Whether two timestamps share the calendar fields the relation names, as
-/// written; a year one of them leaves out is not held against it.
+/// written; a year one of them leaves out does not count as a difference.
 fn same_calendar(rel: Relation, x: &Civil, y: &Civil) -> bool {
     if !x.has_date || !y.has_date {
         return false;
@@ -4066,9 +5771,10 @@ fn read_key(v: &TypedValue, fold: bool) -> String {
 /// The calendar fields a relation names, as written, with a year the text
 /// does not write kept as a value of its own.
 ///
-/// Finer than [`same_calendar`], deliberately: that reading does not hold an
-/// absent year against a written one, which relates `Sep 15` to two years
-/// that do not relate to each other, so it is no equivalence and has no key.
+/// Finer than [`same_calendar`], deliberately: that reading does not count a
+/// missing year as a difference from a written one, which relates `Sep 15` to
+/// two years that do not relate to each other, so it is not an equivalence and
+/// has no key.
 /// A key that dropped the year instead would fold those two years together
 /// and a join across inputs would report a match that is not one.
 fn calendar_key(rel: Relation, c: &Civil) -> Option<String> {
@@ -4159,8 +5865,81 @@ mod tests {
         for none in ["", "e3", "1e", "0x", "0x_1", "0b2", "1__0", "_1", "1_", "1e3a", "1,000", "abc"] {
             assert_eq!(number_value(none), None, "{none:?}");
         }
-        // An exponent of nineteen digits is past the power a value holds.
+        // An exponent of nineteen digits is past the range of a value's exponent.
         assert_eq!(number_value("1e1000000000000000000"), None);
+    }
+
+    /// A hexadecimal floating literal reads exactly, as Python's decimal
+    /// module writes a double's value: the largest double, the smallest,
+    /// and pi as C writes it. A value past a million digits reads no value,
+    /// and neither does a literal the lexer does not read whole.
+    #[test]
+    fn a_hexadecimal_floating_literal_reads_its_exact_value() {
+        let v = |s: &str| number_value(s).unwrap_or_else(|| panic!("{s} reads")).to_text();
+        assert_eq!(v("0x1.8p-1"), "0.75");
+        assert_eq!(v("0x1p10"), "1024");
+        assert_eq!(v("0X1.8P+1"), "3");
+        assert_eq!(v("0x.8p1"), "1");
+        assert_eq!(v("0x1.p3"), "8");
+        assert_eq!(v("0x1_0p-2"), "4");
+        assert_eq!(v("0xA.0p0"), "10");
+        assert_eq!(v("-0x3p-1"), "-1.5");
+        assert_eq!(v("0x0p+999999999"), "0");
+        assert_eq!(v("0x1.921fb54442d18p+1"), "3.141592653589793115997963468544185161590576171875");
+        assert_eq!(
+            v("0x1.fffffffffffffp+1023"),
+            "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368"
+        );
+        let least = v("0x1p-1074");
+        assert!(least.starts_with("4.94065645841246544176568792868221372365059802"), "{least}");
+        assert!(least.ends_with("538682506419718265533447265625e-324"), "{least}");
+        assert_eq!(least.len(), "4.".len() + 750 + "e-324".len());
+        for none in ["0x1p+3321930", "0x1p-1500000", "0x1p999999999999999999", "0x1p1000000000000000000"] {
+            assert_eq!(number_value(none), None, "{none} is past a million digits or the range of a value's exponent");
+        }
+        for none in ["0x1p", "0x.p1", "0xp1", "0x1.8p1_0", "0x1.8p-1f", "0x1_.8p1", "0x1._8p1"] {
+            assert_eq!(number_value(none), None, "{none:?}");
+        }
+    }
+
+    /// A hexadecimal floating literal's float, rounded from its digits, is, bit
+    /// for bit, the float read from its exact value: the extremes of binary16,
+    /// binary32, binary64 and binary128, ties either side of an even last bit,
+    /// the subnormals down past half the least, the largest float and the tie
+    /// past it, and long mantissas whose deciding bit is thousands of digits
+    /// past the float's last. Literals near the million-digit bound read no
+    /// float, as their exact values read none, in milliseconds.
+    #[test]
+    fn a_hexadecimal_floating_literal_rounded_from_its_digits_is_its_exact_value_rounded() {
+        let exact = |s: &str| number_value(s).and_then(|d| d.as_f64()).map(f64::to_bits);
+        let rounded = |s: &str| number_f64(s).map(f64::to_bits);
+        let long = [
+            format!("0x1.{}p0", "f".repeat(4000)),
+            format!("0x{}p-16000", "f".repeat(4000)),
+            format!("0x1.00000000000008{}1p0", "0".repeat(3000)),
+            format!("0x1.00000000000007{}p0", "f".repeat(3000)),
+            format!("-0x1.0000000000001{}p-1075", "0".repeat(2000)),
+        ];
+        let literals = [
+            "0x1p0", "-0x1.8p-1", "0x0p0", "-0x0p+999999999", "0x.8p1", "0x1_0p-2", "0XA.0P0",
+            "0x1.ffcp15", "0x1p-14", "0x1p-24",
+            "0x1.fffffep127", "0x1p-126", "0x1p-149",
+            "0x1.fffffffffffffp1023", "0x1p-1022", "0x1p-1074",
+            "0x1.ffffffffffffffffffffffffffffp16383", "0x1p-16382", "0x1p-16494",
+            "0x1.00000000000008p0", "0x1.00000000000018p0", "0x1.000000000000080001p0", "0x1.00000000000017ffp0",
+            "0x1.fffffffffffff7ffp1023", "0x1.fffffffffffff8p1023", "0x1p1024",
+            "0x0.fffffffffffffp-1022", "0x1.fffffffffffffp-1023", "0x1.8p-1074",
+            "0x1p-1075", "0x1.0000000000001p-1075", "0x1p-1076",
+            "1e3", "0x10", "-2.5", "abc", "0x1p", "0x.p1", "0x1.8p1_0", "0x1p999999999999999999", "0x1p1000000000000000000",
+        ];
+        for s in literals.iter().copied().chain(long.iter().map(String::as_str)) {
+            assert_eq!(rounded(s), exact(s), "{s}");
+        }
+        let start = std::time::Instant::now();
+        for s in ["0x1p+3321000", "0x1p-1430000", "0x1p+3321930", "-0x1.8p+3321000"] {
+            assert_eq!(number_f64(s), None, "{s}");
+        }
+        assert!(start.elapsed() < std::time::Duration::from_millis(50), "{:?}", start.elapsed());
     }
 
     #[test]
@@ -4227,6 +6006,7 @@ mod tests {
         assert_eq!(epoch("2026-01-01T02:00:00+0200"), Some((1_767_225_600, 0)));
         assert_eq!(epoch("2026-01-01 00:00:00"), Some((1_767_225_600, 0)));
         assert_eq!(epoch("2026-01-01t00:00:00.250z"), Some((1_767_225_600, 250_000_000)));
+        assert_eq!(epoch("2026-01-01 00:00:00,250"), Some((1_767_225_600, 250_000_000)));
         assert_eq!(epoch("01/Jan/2026:00:00:00 +0000"), Some((1_767_225_600, 0)));
         assert_eq!(epoch("01/Jan/2026:01:00:00 +0100"), Some((1_767_225_600, 0)));
         let plus_two = Clock::fixed(NOW, 7200);
@@ -4524,7 +6304,7 @@ mod tests {
         assert_eq!(key("hour", "2026-09-15T23:30:00"), Some("2026-09-15T23".to_string()));
         assert_eq!(key("month", "2026-09-30"), Some("2026-09".to_string()));
         assert_eq!(key("year", "2026-09-30"), Some("2026".to_string()));
-        assert_eq!(key("year", "Sep 15 10:00:00"), None, "a year never written is no year");
+        assert_eq!(key("year", "Sep 15 10:00:00"), None, "a year never written is not a year");
         assert!(rel("day").related(b"Sep 15 10:00:00", b"2026-09-15"));
         assert_ne!(key("day", "Sep 15 10:00:00"), key("day", "2026-09-15"));
     }
@@ -4585,6 +6365,19 @@ mod tests {
         assert_eq!(fold_text("Caf\u{E9}"), "cafe");
         assert_eq!(fold_text("\u{FF23}\u{FF41}\u{FF46}\u{E9}"), "cafe");
         assert_eq!(fold_text("na\u{EF}ve"), "naive");
+        // The case step is Unicode full case folding. Each value is what
+        // Python 3.13 gives for the text decomposed with
+        // unicodedata.normalize("NFKD", s), its characters of the categories
+        // Mn, Mc and Me dropped, and str.casefold: the sharp s, small and
+        // capital, a word ending in a final sigma, a dotted capital I, the fi
+        // ligature, the Kelvin sign, and n after an apostrophe.
+        assert_eq!(fold_text("Stra\u{DF}e"), "strasse");
+        assert_eq!(fold_text("STRA\u{1E9E}E"), "strasse");
+        assert_eq!(fold_text("\u{3A3}\u{3BF}\u{3C6}\u{3CC}\u{3C2}"), "\u{3C3}\u{3BF}\u{3C6}\u{3BF}\u{3C3}");
+        assert_eq!(fold_text("\u{130}"), "i");
+        assert_eq!(fold_text("\u{FB01}"), "fi");
+        assert_eq!(fold_text("\u{212A}"), "k");
+        assert_eq!(fold_text("\u{149}"), "\u{2BC}n");
         let dec = |s: &str| Decimal::parse(s).unwrap_or_else(|| panic!("{s} reads"));
         assert_eq!(dec("1234").order(), Some(3));
         assert_eq!(dec("0.05").order(), Some(-2));
@@ -4616,7 +6409,7 @@ mod tests {
         // 24h and a week 7d.
         assert_eq!(exact(TokenKind::ByteSize, "4KB"), "4000");
         assert_eq!(exact(TokenKind::ByteSize, "4KiB"), "4096");
-        // A duration is held and reported as exact nanoseconds, which is what
+        // A duration is kept and reported as exact nanoseconds, which is what
         // every comparison is made on; the other two units are a shift for a
         // reader and stay exact, so 1500ms is 1.5 seconds and not 1.4999.
         assert_eq!(exact(TokenKind::Duration, "90s"), "90000000000");
@@ -4628,7 +6421,7 @@ mod tests {
         assert_eq!(in_unit("2.5s", DurationUnit::Seconds), "\"2.5\"");
         assert_eq!(in_unit("3h20m", DurationUnit::Seconds), "12000");
 
-        // A number as itself, an address as the integer it orders by, a
+        // A number as itself, an address as the integer by which it orders, a
         // timestamp as its epoch second, a version as the lists that decide
         // its order with build metadata absent.
         assert_eq!(exact(TokenKind::Number, "1234"), "1234");
@@ -4640,8 +6433,8 @@ mod tests {
         );
 
         // Why exact is the default, as a test rather than a claim: a double
-        // holds 2^53 and no more, and money carries the digits a double
-        // loses first. Under exact both stay strings that compare as
+        // is exact up to 2^53 and no further, and money carries the digits a
+        // double loses first. Under exact both stay strings that compare as
         // written; under natural both become JSON numbers.
         let big = "9007199254740993";
         assert_eq!(exact(TokenKind::Number, big), format!("\"{big}\""));
@@ -4703,7 +6496,7 @@ mod tests {
         assert_eq!(rep("-10", 3).as_deref(), Some("-3.(3)"));
         assert_eq!(rep("0", 3).as_deref(), Some("0"));
 
-        // No matches is no quotient, rather than a quotient of nothing.
+        // No matches means no quotient, rather than a quotient of nothing.
         assert!(exact_quotient(&d("10"), 0, QuotientForm::Repetend).is_none());
     }
 
@@ -4764,7 +6557,7 @@ mod tests {
         assert!(!Agg::Min.admits(TokenKind::Word));
         assert!(!Agg::Sum.admits(TokenKind::Word));
 
-        // No values is no aggregate, rather than a zero that reads as a sum.
+        // No values means no aggregate, rather than a zero that reads as a sum.
         assert!(report(&Collected::default(), Agg::Sum, n, Percentile::Nearest).is_none());
     }
 

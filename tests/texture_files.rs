@@ -197,3 +197,81 @@ fn a_word_that_names_no_kind_is_refused_rather_than_taken_for_a_path() {
     assert!(e.contains("not \"nonsense\""), "{e}");
     std::fs::remove_dir_all(&dir).expect("remove the tree");
 }
+
+/// Holds `path` so that no other open can read it while the handle lives: on
+/// Windows a handle that shares nothing, elsewhere a mode that grants no
+/// read. `None` where the file can be read all the same, as a superuser's
+/// process reads it.
+#[cfg(windows)]
+fn hold_unreadable(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    Some(std::fs::OpenOptions::new().read(true).share_mode(0).open(path).expect("open the file sharing nothing"))
+}
+
+#[cfg(unix)]
+fn hold_unreadable(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::PermissionsExt;
+    let held = std::fs::File::open(path).expect("open the file before its mode is taken away");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).expect("take the file's read permission away");
+    if std::fs::read(path).is_ok() {
+        return None;
+    }
+    Some(held)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn hold_unreadable(_path: &std::path::Path) -> Option<std::fs::File> {
+    None
+}
+
+/// The tree of three files and a fourth, `locked.txt`, held so that no other
+/// open can read it, with the handle that holds it; no handle where the file
+/// cannot be made unreadable here.
+fn tree_with_an_unreadable_file(named: &str) -> (PathBuf, Option<std::fs::File>) {
+    let dir = tree(named);
+    let locked = dir.join("locked.txt");
+    std::fs::write(&locked, "a line of words that a reader would take for prose\n").expect("write locked.txt");
+    let held = hold_unreadable(&locked);
+    if held.is_none() {
+        eprintln!("{} can be read whatever its mode, so there is nothing to test here", locked.display());
+    }
+    (dir, held)
+}
+
+#[test]
+fn the_listing_reports_a_file_it_cannot_read_and_does_not_list_it() {
+    // With --binary the listing reads no NUL first, and with --no-open the
+    // walk reads no file's head to find an archive, so the texture's read is
+    // the first to meet the file.
+    let (dir, held) = tree_with_an_unreadable_file("unreadable-listing");
+    if held.is_some() {
+        let name = dir.to_string_lossy().into_owned();
+        let out = trex(&["scan", "--files", "--texture", "--binary", "--no-open", &name, "--color", "never"]);
+        drop(held);
+        let (o, e) = (stdout(&out), stderr(&out));
+        assert!(!out.status.success(), "{o}{e}");
+        assert!(e.contains("trex: cannot read ") && e.contains("locked.txt"), "{e}");
+        assert!(!o.contains("locked.txt"), "{o}");
+        assert_eq!(o.lines().count(), 3, "{o}");
+    }
+    std::fs::remove_dir_all(&dir).expect("remove the tree");
+}
+
+#[test]
+fn a_scan_that_keeps_a_texture_reports_a_file_it_cannot_read() {
+    // With --no-open the walk reads no file's head to find an archive, so the
+    // texture's read is the first to meet the file, and the scan's own read
+    // the second.
+    let (dir, held) = tree_with_an_unreadable_file("unreadable-scan");
+    if held.is_some() {
+        let name = dir.to_string_lossy().into_owned();
+        let out = trex(&["scan", ".", &name, "-l", "--texture", "blob", "--no-open", "--color", "never"]);
+        drop(held);
+        let (o, e) = (stdout(&out), stderr(&out));
+        assert!(!out.status.success(), "{o}{e}");
+        assert!(e.contains("trex: cannot read ") && e.contains("locked.txt"), "{e}");
+        assert!(o.contains("payload.b64"), "{o}");
+        assert!(!o.contains("locked.txt"), "{o}");
+    }
+    std::fs::remove_dir_all(&dir).expect("remove the tree");
+}

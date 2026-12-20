@@ -113,13 +113,13 @@ assert_eq!(
 let log = b"2026-09-27T09:00:01Z OPS-1234 opened for C00042 by ann\n2026-09-27T09:05:12Z DB-77 linked to OPS-1234\n2026-09-27T09:07:40Z OPS-1250 opened for C00077 by bob\n2026-09-27T09:12:03Z OPS-1234 closed for C00042\n";
 let pat = trex::parser::parse_with_shapes(r"\{ticket}", &lib).expect("valid pattern");
 let key = trex::Template::parse_report("${0}", &pat.capture_names()).expect("valid key");
-let at = trex::ReportAt { path: "ops.log", line: 0, col: 0, offsets: None, pattern: None, rule: None };
+let at = trex::ReportAt { path: "ops.log", line: 0, col: 0, offsets: None, pattern: None, rule: None, longest_end: None };
 let mut table = Table::new(Vec::new());
 for m in trex::captures_with_shapes(&pat, log, &lib, &trex::scan_with_shapes(&pat, log, &lib)) {
     table.add(key.render_report(&m, log, &at), &m, log);
 }
-let rows: Vec<(&str, u64)> = table.rows(Order::Count).iter().map(|r| (r.key, r.count)).collect();
-assert_eq!(rows, [("OPS-1234", 3), ("DB-77", 1), ("OPS-1250", 1)]);
+let rows: Vec<(&[u8], u64)> = table.rows(Order::Count).iter().map(|r| (r.key, r.count)).collect();
+assert_eq!(rows, [("OPS-1234".as_bytes(), 3), ("DB-77".as_bytes(), 1), ("OPS-1250".as_bytes(), 1)]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}

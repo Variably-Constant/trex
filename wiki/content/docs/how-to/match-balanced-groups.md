@@ -1,5 +1,5 @@
 ---
-title: Match balanced groups and what they hold
+title: Match balanced groups and what they contain
 linkTitle: Match balanced groups
 weight: 13
 ---
@@ -129,7 +129,7 @@ object:
 {{< tab name="CLI" >}}
 ```console
 $ trex scan '\B{ .* \Q::k ":" .* =k ":" .* }' keys.json
-[1..34] "{\"id\": 1, \"name\": \"ann\", \"id\": 7}"  captures: k=""
+[1..34] "{\"id\": 1, \"name\": \"ann\", \"id\": 7}"
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -155,7 +155,8 @@ PS> Select-TrexMatch '\B{ .* \Q::k ":" .* =k ":" .* }' -Path ./keys.json -Raw
 {{< /tab >}}
 {{< /tabs >}}
 
-The binding is dropped when its group closes, so the match reports `k` empty. A plain `\Q:k`
+The binding is dropped when its group closes, so the match has no `k` to report and its line
+names no captures. A plain `\Q:k`
 outside a group reaches across objects instead, from the first `"id"` to one in the third
 object:
 

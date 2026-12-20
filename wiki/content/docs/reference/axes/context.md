@@ -26,9 +26,11 @@ against its column, the window before it, or the tokens since the input last cha
 
 ## Reading the axis
 
-`trex context` reads every fold of an input. Its summary counts the tokens and the supertokens,
+`trex context` summarizes an input's contexts. Its summary counts the tokens and the supertokens,
 gives the record period with every live period, and the share of supertokens at which each lower
-grain's nearest boundary keeps its role's usual offset:
+grain's nearest boundary keeps its role's usual offset. The summary reads no fold, so it is read
+without the folds, as `Contexts::read_without_folds` reads it; `--field`, `--period`,
+`detail=True` and `-Detail` read them:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -41,10 +43,10 @@ trex context (window fold): 81 bytes, 20 tokens, 5 supertokens
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-use trex::context::{ContextConfig, Contexts};
+use trex::context::Contexts;
 
 let log = b"latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;";
-let c = Contexts::read(&trex::lexer::lex(log), log, &ContextConfig::default());
+let c = Contexts::read_without_folds(&trex::lexer::lex(log), log);
 assert_eq!((c.supers.units.len(), c.live_periods.as_slice()), (5, &[4, 8][..]));
 ```
 {{< /tab >}}
@@ -270,15 +272,19 @@ A declared shape or kind changes the tokens the folds hold and the values a key 
 A reading has an identity and an associative combine, so a span's reading is the fold of its
 tokens' readings. The window slides one token at a time and keeps two stacks, suffix folds of
 its older half and a running fold of its newer half, so each step is one combine whatever the
-window's length. It folds at the token rung and, one rung up, over the [supertokens](../../../explanation/architecture/#supertokens), each
+window's length. It folds at the token grain and, one grain up, over the [supertokens](../../../explanation/architecture/#supertokens), each
 unit's reading being the fold of its tokens. The fold carries the magnitude, stress, spectral,
-echo, observation, seam and flow readings.
+echo, observation, seam and flow readings. Each sum a fold holds is kept in integers, the squares of
+the magnitudes among them, so the two stacks give exactly the reading a fold of the same tokens from
+left to right gives, and a spread is zero exactly where the magnitudes are equal. A sum lives only
+while its fold can still grow: each token and unit keeps a `WindowReading`, 140 bytes of finished
+`f32` readings, each sum rounded once, with the methods a `WindowProfile` has.
 
 | Reading | Folds |
 |---|---|
-| `ContextField::at_token[i]` | the window of significant tokens ending at token `i` |
-| `ContextField::of_unit[u]` | unit `u`'s own tokens |
-| `ContextField::at_unit[u]` | the window of units ending at unit `u` |
+| `ContextField::at_token[i]` | The window of significant tokens ending at token `i`. |
+| `ContextField::of_unit[u]` | Unit `u`'s own tokens. |
+| `ContextField::at_unit[u]` | The window of units ending at unit `u`. |
 
 The window is 32 significant tokens, the [observation](../observation/) reader's window, and 8
 units (`ContextConfig`).
@@ -290,11 +296,11 @@ and unbounded in range, one combine when a token joins it.
 
 | Fold | Over |
 |---|---|
-| `enclosing` | the heads of the brackets enclosing the token, outermost first |
-| `echoing` | every earlier occurrence of the token's key |
-| `regime` | the significant tokens since the byte grain's last spectral change-point |
-| `phase` | every earlier significant token at the token's phase of the record period |
-| `value_history` | the values bound by `=` or `:` to earlier occurrences of the token's key |
+| `enclosing` | The heads of the brackets enclosing the token, outermost first. |
+| `echoing` | Every earlier occurrence of the token's key. |
+| `regime` | The significant tokens since the byte grain's last spectral change-point. |
+| `phase` | Every earlier significant token at the token's phase of the record period. |
+| `value_history` | The values bound by `=` or `:` to earlier occurrences of the token's key. |
 
 Each leaves the token itself out, so it is the context before the token.
 
@@ -316,7 +322,7 @@ assert_eq!(related.period, Some(6));
 
 | Item | Signature |
 |---|---|
-| `analyze` / `analyze_with` | `fn(bytes: &[u8]) -> ContextField`, the second with a `&ContextConfig` |
+| `analyze` / `analyze_with` | `fn(bytes: &[u8]) -> ContextField`, the second with a `&ContextConfig`. |
 | `fold_windows` / `fold_windows_parallel` | `fn(toks: &[Token], ctx: &AxisCtx, supers: &SuperContext, cfg: &ContextConfig) -> ContextField` |
 | `relate` / `relate_bytes` | `fn relate(toks, ctx, regime_cuts: &[usize], echo: &EchoField, period: Option<u16>) -> RelationContext` |
 | `record_period` | `fn record_period(toks: &[Token], bytes: &[u8]) -> Option<u16>` |
@@ -327,14 +333,14 @@ assert_eq!(related.period, Some(6));
 
 | Form | Baseline |
 |---|---|
-| `\N{>+1}` `\N{>+2s}` `\N{<-1}` | the window before the token |
-| `\N{>+1:phase}` | the token's column |
-| `\N{>+1:regime}` | since the last regime change |
-| `\N{>+1:echo}` | the token's earlier occurrences |
-| `\N{>+1:enclosing}` | the enclosing heads |
-| `"key":k "=" \N{>+1:k}` | the values bound to earlier occurrences of the key `k` holds |
-| `@phase:k` | column `k` of the record period |
-| `@phase:k/p` `@phase:k#n` | column `k` of the live `p`-token period, or of the `n`-th strongest live period |
+| `\N{>+1}` `\N{>+2s}` `\N{<-1}` | The window before the token. |
+| `\N{>+1:phase}` | The token's column. |
+| `\N{>+1:regime}` | Since the last regime change. |
+| `\N{>+1:echo}` | The token's earlier occurrences. |
+| `\N{>+1:enclosing}` | The enclosing heads. |
+| `"key":k "=" \N{>+1:k}` | The values bound to earlier occurrences of the key in register `k`. |
+| `@phase:k` | Column `k` of the record period. |
+| `@phase:k/p` `@phase:k#n` | Column `k` of the live `p`-token period, or of the `n`-th strongest live period. |
 
 The delta is in orders of magnitude, or in standard deviations of the context with an `s`
 suffix. An empty context is no baseline and matches nothing; a sigma form also needs a context

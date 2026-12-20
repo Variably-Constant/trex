@@ -1,0 +1,7 @@
+# The compiler every build in this tree uses: the release, the gate's checks and
+# the timed rows all run on it, so two builds being compared share one compiler
+# and a released command, wheel and module share one engine hash. The workflows
+# .github/workflows/python-wheels.yml and pwrs-macos.yml name the same version.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt", "llvm-tools", "rust-src"]

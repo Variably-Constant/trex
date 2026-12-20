@@ -127,6 +127,18 @@ fn several_patterns_join_as_an_alternation() {
     assert!(stderr(&out).contains("a pattern is needed"), "{}", stderr(&out));
 }
 
+/// A pattern file written on Windows ends each line with a carriage return
+/// before its line feed, and `-f` reads its patterns as it reads those of a
+/// file with plain line feeds.
+#[test]
+fn a_pattern_file_s_carriage_returns_end_its_lines() {
+    let dir = Dir::new("crlf-patterns");
+    dir.write("pats.txt", "\\I\r\n\r\n\\E\r\n");
+    let out = dir.trex(&["scan", "-f", "pats.txt", "--text", "x 10.0.0.1 bob@x.com"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "[2..10] \"10.0.0.1\"\n[11..20] \"bob@x.com\"\n");
+}
+
 #[test]
 fn files_with_and_without_a_match_and_the_files_alone() {
     let dir = inputs("files");
@@ -246,6 +258,62 @@ fn stats_open_with_ripgrep_s_eight_lines_or_come_as_one() {
     assert!(stderr(&out).contains("--stats prints after the report"), "{}", stderr(&out));
     let out = trex(&["scan", "--stats=all", "\\N", "--text", "1"]);
     assert!(stderr(&out).contains("--stats takes no value but line"), "{}", stderr(&out));
+}
+
+/// A banner line, then thirty stamped entries, every seventh with two trace
+/// lines under its stamped line: 41 lines in 31 records, and a 42 only in
+/// the last line of each of the five traced entries.
+fn container_log() -> String {
+    let mut log = String::from("=== container log ===\n");
+    for i in 0..30 {
+        log.push_str(&format!("2015-10-17 16:52:{:02},{:03} INFO [main] Task {i} started\n", i / 3, (i % 3) * 300));
+        if i % 7 == 0 {
+            log.push_str("java.io.IOException: retry\n\tat org.example.Task.run(Task.java:42)\n");
+        }
+    }
+    log
+}
+
+#[test]
+fn a_logs_entries_play_the_part_of_lines_in_the_reports_that_read_records() {
+    let dir = Dir::new("entries");
+    dir.write("container.log", &container_log());
+    // A match selects its whole entry, and the context counts entries.
+    let out = dir.trex(&["scan", "-C", "1", "--color", "never", "\\N{42..42}", "container.log"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let printed = stdout(&out);
+    assert_eq!(printed.lines().take(6).collect::<Vec<_>>(), [
+        "1-=== container log ===",
+        "2:2015-10-17 16:52:00,000 INFO [main] Task 0 started",
+        "3:java.io.IOException: retry",
+        "4:36: \"42\"",
+        "5-2015-10-17 16:52:00,300 INFO [main] Task 1 started",
+        "--",
+    ]);
+    let out = dir.trex(&["scan", "--passthru", "--color", "never", "-H", "\\N{42..42}", "container.log"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let printed = stdout(&out);
+    assert_eq!(printed.lines().take(5).collect::<Vec<_>>(), [
+        "container.log-1-=== container log ===",
+        "container.log:2:2015-10-17 16:52:00,000 INFO [main] Task 0 started",
+        "container.log:3:java.io.IOException: retry",
+        "container.log:4:\tat org.example.Task.run(Task.java:42)",
+        "container.log-5-2015-10-17 16:52:00,300 INFO [main] Task 1 started",
+    ]);
+    // Inverted, the entries no match touches, every line of each.
+    let out = dir.trex(&["scan", "-v", "\\N{42..42}", "container.log"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let printed = stdout(&out);
+    assert_eq!(printed.lines().count(), 26, "{printed}");
+    assert!(printed.starts_with("=== container log ===\n2015-10-17 16:52:00,300 INFO [main] Task 1 started\n"), "{printed}");
+    assert!(!printed.contains("retry"), "{printed}");
+    // Counted in entries; in lines where a record flag names the line.
+    assert_eq!(stdout(&dir.trex(&["scan", "--count", "\\W", "container.log"])), "31\n");
+    assert_eq!(stdout(&dir.trex(&["scan", "-v", "--count", "\\N{42..42}", "container.log"])), "26\n");
+    assert_eq!(stdout(&dir.trex(&["scan", "--count", "--record", "line", "\\W", "container.log"])), "41\n");
+    // Text that reads as no log keeps its lines.
+    let out = trex(&["scan", "-v", "-C", "1", "\\N", "--text", "a 1\nb\nc 2\nd 3\n"]);
+    assert_eq!(stdout(&out), "a 1\nb\nc 2\n");
 }
 
 #[test]

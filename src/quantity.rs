@@ -24,7 +24,7 @@
 //! is one token at minus forty and `10-20kg` keeps its range dash.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use crate::set_once::SetOnce;
 
 use crate::token::TokenKind;
 use crate::typed::Decimal;
@@ -560,8 +560,8 @@ struct Table {
 }
 
 fn table() -> &'static Table {
-    static TABLE: OnceLock<Table> = OnceLock::new();
-    TABLE.get_or_init(|| {
+    static TABLE: SetOnce<Table> = SetOnce::new();
+    TABLE.get_or_build(|| {
         let mut by_symbol = HashMap::with_capacity(UNITS.len());
         let mut by_first: Vec<Vec<(&'static UnitDef, Reach)>> = vec![Vec::new(); 256];
         for unit in UNITS {

@@ -29,11 +29,11 @@ Every example on this page reads that line, except where a reading needs an inpu
 
 | Quantity | Definition | Reads |
 |---|---|---|
-| magnitude `m(t)` | a number's `log10(\|value\|)`, any other token's `log2(byte_len)` | the scale of each token |
-| gradient | `m[i] - m[i-1]`, the first token `0` | the direction and rate of scale change |
-| energy | `sum(m^2)` over the 16 tokens up to and including this one | where scale concentrates |
-| jump | a token whose `\|gradient\|` is at least the jump threshold, 3 by default | a break in scale |
-| outlier | a token at least `outlier_sigma` standard deviations from the mean magnitude, 2.5 by default | a value out of place in its stream |
+| Magnitude `m(t)` | A number's `log10(\|value\|)`, any other token's `log2(byte_len)`. | The scale of each token. |
+| Gradient | `m[i] - m[i-1]`, the first token `0`. | The direction and rate of scale change. |
+| Energy | `sum(m^2)` over the 16 tokens up to and including this one. | Where scale concentrates. |
+| Jump | A token whose `\|gradient\|` is at least the jump threshold, 3 by default. | A break in scale. |
+| Outlier | A token at least `outlier_sigma` standard deviations from the mean magnitude, 2.5 by default. | A value out of place in its stream. |
 
 A number keeps its own scale whatever its spelling: `0x1F`, `1_000_000` and `2.5e9` are parsed
 for their value. A word, a path or a quoted string reads its length, which is why every
@@ -159,13 +159,13 @@ trex magnitude: 65 bytes, 15 tokens, total energy 141.8, 5 scale-jump(s)
 {{< tab name="Rust" >}}
 ```rust
 let text = b"timeout = 30 ; retries = 5 ; max_bytes = 5000000000 ; port = 8080";
-let field = trex::magnitude::analyze_bytes(text);
-let first: Vec<(&[u8], f32)> = field
-    .spans
+let tokens = trex::tokutil::lex_sig(text);
+let field = trex::magnitude::analyze(&tokens, text);
+let first: Vec<(&[u8], f32)> = tokens
     .iter()
     .zip(&field.frames)
     .take(3)
-    .map(|(&(s, e), f)| (&text[s..e], (f.magnitude * 100.0).round() / 100.0))
+    .map(|(t, f)| (&text[t.span()], (f.magnitude * 100.0).round() / 100.0))
     .collect();
 assert_eq!(first, [(&b"timeout"[..], 2.81), (&b"="[..], 0.0), (&b"30"[..], 1.48)]);
 ```
@@ -262,8 +262,9 @@ trex magnitude: 65 bytes, 15 tokens, total energy 141.8, 5 scale-jump(s)
 {{< tab name="Rust" >}}
 ```rust
 let text = b"timeout = 30 ; retries = 5 ; max_bytes = 5000000000 ; port = 8080";
-let field = trex::magnitude::analyze_bytes(text);
-let outliers: Vec<&[u8]> = field.outliers().into_iter().map(|i| &text[field.spans[i].0..field.spans[i].1]).collect();
+let tokens = trex::tokutil::lex_sig(text);
+let field = trex::magnitude::analyze(&tokens, text);
+let outliers: Vec<&[u8]> = field.outliers().into_iter().map(|i| &text[tokens[i].span()]).collect();
 assert_eq!(outliers, [&b"5000000000"[..]]);
 ```
 {{< /tab >}}
@@ -304,10 +305,11 @@ trex magnitude: 65 bytes, 15 tokens, total energy 141.8, 5 scale-jump(s)
 {{< tab name="Rust" >}}
 ```rust
 let text = b"timeout = 30 ; retries = 5 ; max_bytes = 5000000000 ; port = 8080";
-let field = trex::magnitude::analyze_bytes(text);
+let tokens = trex::tokutil::lex_sig(text);
+let field = trex::magnitude::analyze(&tokens, text);
 let mut order: Vec<usize> = (0..field.frames.len()).collect();
 order.sort_by(|&a, &b| field.frames[b].energy.total_cmp(&field.frames[a].energy));
-let heaviest: Vec<&[u8]> = order.iter().take(2).map(|&i| &text[field.spans[i].0..field.spans[i].1]).collect();
+let heaviest: Vec<&[u8]> = order.iter().take(2).map(|&i| &text[tokens[i].span()]).collect();
 assert_eq!(heaviest, [&b"8080"[..], &b"port"[..]]);
 ```
 {{< /tab >}}
@@ -329,6 +331,197 @@ port 126.55
 ```
 {{< /tab >}}
 {{< /tabs >}}
+
+### Numbers
+
+`--numbers` reads what the numbers share below their values, and it is made only when asked:
+
+- The finest place: the last digit any number writes, its trailing zeros counted, so `12.50`
+  writes to the hundredths and the input has two decimal places.
+- The step: the largest value every number is a whole multiple of, so prices in quarters step by
+  `0.25` and counts in dozens by `12`. It is exact at any size: `1e999999` and `0.001` step by
+  `0.001`.
+- The leading digits: how many nonzero numbers lead with each digit from 1 to 9, and their distance
+  from the leading-digit law (Benford's law), the mean of the nine differences between a digit's
+  share and the law's `log10(1 + 1/d)`. The law gives 1 about 30% of the leads and 9 under 5%.
+  Values that span several orders of magnitude tend toward it; numbers assigned in a narrow range,
+  such as IDs, do not.
+
+A number with a `0x`, `0b` or `0o` prefix reads its value, and its finest place is the units. A
+number whose text does not read as one is counted as unread:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex magnitude --numbers --text 'apples 1.25 ; pears 0.75 ; plums 12.50 ; figs 3.00'
+trex magnitude: 50 bytes, 11 tokens, total energy 22.9, 0 scale-jump(s)
+  peak magnitude: 2.58 at 'apples'
+  numbers: 4 read, 0 unread, 0 zero
+    finest digit 10^-2 (2 decimal places), step 0.25
+    leading digits 1-9: 2 0 1 0 0 0 1 0 0
+    distance from the leading-digit law 0.1147
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let text = b"apples 1.25 ; pears 0.75 ; plums 12.50 ; figs 3.00";
+let numbers = trex::numbers::of_tokens(text, &trex::lexer::lex(text));
+assert_eq!(numbers.step.as_ref().map(trex::numbers::Step::to_text).as_deref(), Some("0.25"));
+assert_eq!((numbers.count, numbers.decimals()), (4, 2));
+assert_eq!(numbers.leading, [2, 0, 1, 0, 0, 0, 1, 0, 0]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> n = trex.axes.magnitude("apples 1.25 ; pears 0.75 ; plums 12.50 ; figs 3.00", numbers=True).numbers
+>>> n.step, n.decimals, n.leading
+(Decimal('0.25'), 2, [2, 0, 1, 0, 0, 0, 1, 0, 0])
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexMagnitude 'apples 1.25 ; pears 0.75 ; plums 12.50 ; figs 3.00' -Numbers).Numbers | Format-List Count, Decimals, Step
+
+Count    : 4
+Decimals : 2
+Step     : 0.25
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+A whole step means every value is whole, and a step of 1 means the values share no factor. Through
+an `Input` the reading is kept with the input's other readings, a profile for each chunk, so a
+later span's numbers are read from it in a few joins.
+
+### Numbers through a lens
+
+A unit of a cut can carry a number too: a PCM sample, each channel of a pixel, a binary value of a
+mesh file or a DICOM data set, an integer or real cell of a database row, a rowid, a field of the
+bits cut, or a MIDI event's value. With `--numbers`, `--lens EXPR` reads those numbers in place of
+the text's: `detect` reads the input through the lens [detection](../../detection/) names, and any
+other [lens expression](../../records/#tokens-through-a-lens) reads it through its own. A lens reads
+a file's own bytes, so the file may be binary.
+
+The reading is the one a text gets, and a float reads as the shortest decimal that reads back to
+it, as a float token's value does. It adds how many numbers each kind of unit gave, and the bits
+the integers use: the lowest and the highest bit any of their magnitudes sets, out of the bits the
+cut stores one in where it declares one width. Samples of 14 bits in a 16-bit stream leave its top
+two bits or its low two unused. Below, the eight 16-bit samples `0 0 8 -16 24 500 -128 64` of a WAV
+written in base64:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex magnitude --numbers --lens detect --text 'UklGRjQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YRAAAAAAAAAACADw/xgA9AGA/0AA'
+trex magnitude: 80 bytes, 1 tokens, total energy 40.0, 0 scale-jump(s)
+  peak magnitude: 6.32 at 'UklGRjQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YRAAAAAAAAAACADw/xgA9AGA/0AA'
+  numbers: 8 read, 0 unread, 2 zero
+    read through base64 wav samples
+    finest digit 10^0 (0 decimal places), step 4
+    leading digits 1-9: 2 1 0 0 1 1 0 1 0
+    distance from the leading-digit law 0.0744
+    by kind: sample 8
+    integers: bits 2 to 8 of 16 used
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let wav = b"UklGRjQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YRAAAAAAAAAACADw/xgA9AGA/0AA";
+let detect = trex::lens::parse("detect").expect("detect is a lens");
+let read = trex::numbers::of_lens_in(&wav[..], &detect, &trex::ShapeSet::new(), &[], false).expect("the WAV reads");
+assert_eq!((read.profile.count, read.profile.or_bits(), read.width), (8, 0x1FC, Some(16)));
+assert_eq!((read.profile.low_zero_bits(), read.profile.high_bits()), (Some(2), Some(9)));
+assert_eq!(read.path, ["base64", "wav", "samples"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> wav = "UklGRjQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YRAAAAAAAAAACADw/xgA9AGA/0AA"
+>>> n = trex.axes.magnitude(wav, numbers=True, lens="detect").numbers
+>>> n.kinds, hex(n.or_bits), n.low_zero_bits, n.high_bits, n.width
+({'sample': 8}, '0x1fc', 2, 9, 16)
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> $wav = 'UklGRjQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YRAAAAAAAAAACADw/xgA9AGA/0AA'
+PS> (Measure-TrexMagnitude $wav -Numbers -Lens detect).Numbers | Format-List Count, Step, OrBits, LowZeroBits, HighBits, Width
+
+Count       : 8
+Step        : 4
+OrBits      : 508
+LowZeroBits : 2
+HighBits    : 9
+Width       : 16
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+With `--grain super` each supertoken of the lens's reading, a run of samples or a row of cells, is
+listed with the numbers of its tile, the supertoken and the units back to the one before it, in the
+cut's positions: samples, pixels or atoms where the cut counts them, else bytes of what it read. A
+cut that makes no supertokens, as the bits cut does, is refused there. A `Trex.Input` or a
+`trex.Input` keeps the lens's reading and its numbers, at each chunk of its bytes and at each
+supertoken's tile, as `Reading::number_profiles` in Rust.
+
+### Each supertoken
+
+`--grain super` adds each [supertoken](../../explanation/architecture/#supertokens)'s reading,
+read over its tile: the supertoken and the bytes back to the one before it, the first tile from
+the input's start and the last to its end. A tile's tokens are its significant tokens, whitespace
+left out, and its reading is their count, their mean and largest magnitude, and their energy; with
+`--numbers`, the numbers it reads. The whole input reads the same at every grain. Below, each line
+is a supertoken, `size` with one number: `log2 4 = 2` beside `log10 12`, `log10 12000000` and
+`log10 3`. The listing shows about 24 supertokens spread evenly, or the first `N` with
+`--limit N`.
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex magnitude --grain super --text 'size 12
+size 12000000
+size 3'
+trex magnitude (super grain): 28 bytes, 6 tokens, 3 supertokens, total energy 63.5, 2 scale-jump(s)
+  peak magnitude: 7.08 at '12000000'
+  each supertoken over its tile (tokens, mean and peak magnitude, energy), every 1 of 3:
+    @     0  size 12        n=2    m=  1.54 max=  2.00 E=    5.2
+    @     8  size 12000000  n=2    m=  4.54 max=  7.08 E=   54.1
+    @    22  size 3         n=2    m=  1.24 max=  2.00 E=    4.2
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::profile::{AxisCtx, MagnitudeProfile, fold_tiles};
+
+let text = b"size 12\nsize 12000000\nsize 3";
+let tokens = trex::lexer::lex(text);
+let units = trex::supertoken::supertokens_from(&tokens, text);
+let tiles: Vec<MagnitudeProfile> = fold_tiles(&units, &tokens, text.len(), &AxisCtx::new(text));
+let means: Vec<f32> = tiles.iter().map(|p| (p.mean() * 100.0).round() / 100.0).collect();
+assert_eq!(means, [1.54, 4.54, 1.24]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [(s.text, round(s.mean, 2)) for s in trex.axes.magnitude("size 12\nsize 12000000\nsize 3", grain="super").supertokens]
+[('size 12', 1.54), ('size 12000000', 4.54), ('size 3', 1.24)]
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexMagnitude "size 12`nsize 12000000`nsize 3" -Grain Super).Supertokens | ForEach-Object { '{0}: {1:N2}' -f $_.Text, $_.Mean }
+size 12: 1.54
+size 12000000: 4.54
+size 3: 1.24
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+In PowerShell `-Grain Super` fills `Supertokens`, and in Python `grain="super"` fills
+`supertokens`: each supertoken's offset in the input's own units and its text, with its tile's
+`tokens`, `mean`, `max` (empty for no tokens), `energy`, and with numbers the numbers it reads. A
+`Trex.Input` or a `trex.Input` keeps the supertokens and their tiles' readings,
+`Read::magnitude_profiles(Grain::Super)` and `number_profiles(Grain::Super)` in Rust.
 
 ## Choosing a threshold
 
@@ -516,42 +709,82 @@ PS> Select-TrexMatch '\N{mag<1}' -InputObject $line -Raw
 
 | Field | Type | Meaning |
 |---|---|---|
-| `magnitude` | `f32` | a number's `log10(\|value\|)`, any other token's `log2(byte_len)` |
-| `gradient` | `f32` | the change from the previous token |
-| `energy` | `f32` | local `sum(m^2)` over the trailing `energy_window` |
+| `magnitude` | `f32` | A number's `log10(\|value\|)`, any other token's `log2(byte_len)`. |
+| `gradient` | `f32` | The change from the previous token. |
+| `energy` | `f32` | The local `sum(m^2)` over the trailing `energy_window`. |
 
-`MagnitudeField`, keyed by byte offset:
+`MagnitudeField`, one frame for each token it was read from:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `n_tokens` | `usize` | token count |
-| `spans` | `Vec<(usize, usize)>` | byte span per token |
-| `frames` | `Vec<MagnitudeFrame>` | one per token |
-| `jumps` | `Vec<usize>` | byte offsets where `\|gradient\|` reaches the threshold |
-| `total_energy` | `f32` | `sum(m^2)` over the whole stream |
+| `n_tokens` | `usize` | The token count. |
+| `frames` | `Vec<MagnitudeFrame>` | One per token, frame `i` the reading of token `i`. |
+| `jumps` | `Vec<usize>` | Byte offsets where `\|gradient\|` reaches the threshold. |
+| `total_energy` | `f32` | `sum(m^2)` over the whole stream, summed exactly, so it is the same in any order of the tokens. |
 
-Query API: `magnitude_at(byte)`, `gradient_at(byte)`, `energy_of(start, end)`, `outliers()`.
+The field keeps no copy of the tokens' spans, so its queries by byte offset take the tokens it
+was read from: `magnitude_at(tokens, byte)`, `gradient_at(tokens, byte)`,
+`energy_of(tokens, start, end)`; and `outliers()`. Through an `Input`, those tokens are
+`read.significant_tokens()`, kept once for the magnitude, stress, flow and shape fields.
 `MagnitudeConfig` holds `energy_window` (16), `jump_threshold` (3) and `outlier_sigma` (2.5);
 `analyze_with(tokens, bytes, &cfg)` reads under it.
+
+`trex::numbers::NumberProfile`, what a span's numbers share, read by `--numbers`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `count` | `u64` | Numbers read, the unread ones among them. |
+| `unread` | `u64` | Numbers whose text does not read as one, and floats of no finite value. |
+| `finest` | `Option<i64>` | The power of ten of the finest digit written, `-2` for `12.50`. |
+| `step` | `Option<Step>` | The largest value every number is a whole multiple of, `Step::to_text()` writing it. |
+| `leading` | `[u64; 9]` | How many nonzero numbers lead with each digit, 1 to 9. |
+| `units` | `Option<Box<UnitNumbers>>` | What units other than text add: `kinds`, how many numbers each kind of unit gave, and `or_bits`, the OR of the integers' magnitudes. `None` where every number is of text. |
+
+`decimals()`, `zeros()` and `leading_law_distance()` read from them, and `of_kind(kind)`,
+`or_bits()`, `low_zero_bits()` and `high_bits()` from `units`. The profile is a monoid, so
+`trex::numbers::of_tokens(bytes, tokens)` reads runs of tokens across the cores and joins them,
+and an `Input` keeps a profile for each chunk, `read.number_profiles(Grain::Byte)`, and for each
+supertoken, `read.number_profiles(Grain::Super)`, with `read.numbers()` for the whole input.
+
+`NumberProfile::of_unit(kind, bytes)` reads one unit of any cut, and
+`trex::numbers::of_lens(&bytes, &expr, &shapes, &fields, tiles)` the numbers of a lens's reading as
+a `LensNumbers`: its `profile`, the `width` an integer of the cut's units is stored in, the `path`
+of lenses applied, and with `tiles` each supertoken's `LensTile`. `of_lens_in` reads them of an
+`Input`, whose kept reading keeps them: `Reading::number_profiles(grain)` and `Reading::numbers()`.
 
 ## Algorithm
 
 One pass over the token stream:
 
-1. magnitude: a number's value parsed (decimal digits, a `0x`, `0b` or `0o` prefix, an exponent,
+1. Magnitude: a number's value parsed (decimal digits, a `0x`, `0b` or `0o` prefix, an exponent,
    underscores between digits) to
-   `log10(|value|)`, else `log2(byte_len)`;
-2. statistics: the stream's mean and standard deviation of `m`, and `total_energy`, in the same
-   scan;
-3. gradient: `m[i] - m[i-1]`, the first token `0`;
-4. jump: `|gradient| >= jump_threshold` records a discontinuity;
-5. energy: local `sum(m^2)` over the trailing `energy_window`.
+   `log10(|value|)`, else `log2(byte_len)`.
+2. Statistics: the stream's mean and standard deviation of `m`, and `total_energy`, in the same
+   scan.
+3. Gradient: `m[i] - m[i-1]`, the first token `0`.
+4. Jump: `|gradient| >= jump_threshold` records a discontinuity.
+5. Energy: the local `sum(m^2)` over the trailing `energy_window`.
+
+`analyze_across_cores` reads the same field, bit for bit, in runs of 4,096 tokens across the cores:
+a run reads its frames from its own tokens and the ones just before them. The mean and standard
+deviation stay `f32` sums in token order, read in one walk. It takes this path from 16,384 tokens.
+At 16 MB, over a lex already made, it took about a quarter of the walk's time. `trex magnitude` reads
+this way from 1 MB of input, since a command's process starts the pool of workers at its first
+dispatch.
+
+`--numbers` reads each number's written digits once more. A value is a whole number times a power
+of ten, and its step is held as the whole number's part prime to ten with the powers of two and of
+five apart. Two steps join by the greatest common divisor of those parts and the lower of each
+power, and the finest places join by the lower one, so no zeros between two scales are written.
+The units of a lens's reading read the same way: an integer is its own whole number, a float is
+read from the shortest decimal that reads back to it, and the integers' magnitudes join by OR.
 
 ## Cost
 
 | Kernel | Per-token cost | Bounded by |
 |---|---|---|
-| magnitude | O(1) | numeric parse of the token text |
-| statistics | O(1) | one accumulation pass |
-| gradient | O(1) | fixed |
-| energy | O(1) amortized | `energy_window` |
+| Magnitude | O(1) | A numeric parse of the token text. |
+| Statistics | O(1) | One accumulation pass. |
+| Gradient | O(1) | Fixed |
+| Energy | O(1) amortized | `energy_window` |
+| Numbers | O(digits) | The number's written digits. A divisor past 2^64 is joined digit by digit. |

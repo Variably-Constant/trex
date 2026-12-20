@@ -2,8 +2,8 @@
 //! takes. Fields are pointed at by marked examples, lines with
 //! `{name:text}` around each value ([`super::marks`]), and by value hints, a
 //! field's name and values it takes. Lines group by the kinds of their
-//! tokens; a group holding a field is a shape, a group holding none joins the
-//! shape its tokens align with, and a group aligning with none is a shape of
+//! tokens; a group with a field is a shape, a group with none joins the shape
+//! with which its tokens align, and a group aligning with none is a shape of
 //! its own whose fields are found between the literals that surround them in
 //! a marked shape. Each shape is one branch of the pattern, verified against
 //! every line and every counter-example before it is returned.
@@ -47,7 +47,7 @@ pub enum Mint {
     #[default]
     Inline,
     /// A shape declared for a field of one word token, `shape kb =
-    /// `KB[0-9]{7}``, read as `\{kb}`; [`Built::declarations`] holds each,
+    /// `KB[0-9]{7}``, read as `\{kb}`; [`Built::declarations`] lists each,
     /// and the pattern reads only under them. A declared shape is tried at
     /// every token's start, so it lexes the whole line it is scanned over.
     /// A word inside a longer field stays an inline byte atom.
@@ -68,13 +68,13 @@ pub struct Field {
     pub hint: Option<Hint>,
     /// The type's name as the mark writes it, `int` or `System.Int32`.
     pub type_name: Option<String>,
-    /// Whether a mark writes the field `{name*:text}`, so a line holding it
+    /// Whether a mark writes the field `{name*:text}`, so a line with it
     /// begins a record.
     pub starts_record: bool,
     /// Whether a line marks the field several times, so its value is every
     /// one of them in order.
     pub list: bool,
-    /// Whether the field is inside records a line repeats, so a line holds
+    /// Whether the field is inside records a line repeats, so a line has
     /// one value of it per record: all of them in the line's row, one in
     /// each record.
     pub repeats: bool,
@@ -132,14 +132,14 @@ impl Field {
     /// The field's value in `m`, a match over `input` resolved with its
     /// lists: for a list field or one that repeats with its records every
     /// binding its register made, in order, and otherwise its one binding,
-    /// each read as [`Field::read`] reads it; `None` where no binding holds
+    /// each read as [`Field::read`] reads it; `None` where no binding has
     /// text.
     ///
     /// # Errors
     ///
     /// The accessor is not one a template knows, as [`Field::read`] says.
     pub fn value_in(&self, m: &crate::Match, input: &str) -> Result<Option<Value>, String> {
-        let read = |s: &crate::Span| -> Result<Option<String>, String> {
+        let read = |s: &crate::WideSpan| -> Result<Option<String>, String> {
             if s.range().is_empty() {
                 return Ok(None);
             }
@@ -147,7 +147,7 @@ impl Field {
         };
         if self.list || self.repeats {
             let once = m.group_span(&self.name);
-            let spans: &[crate::Span] = match m.list(&self.name) {
+            let spans: &[crate::WideSpan] = match m.list(&self.name) {
                 Some(all) => all,
                 None => once.as_slice(),
             };
@@ -167,11 +167,12 @@ impl Field {
 }
 
 /// The values of `fields` in `m`, a match over `input` resolved with its
-/// lists, cut into the records the match holds. Where a field beginning a
+/// lists, cut into the records in the match. Where a field beginning a
 /// record repeats with its records, a record begins at each of its
 /// bindings; each binding of a field that repeats with the records goes to
-/// the record it is in, and a field outside them describes the line, so every record of the match carries it. A record holding a
-/// field several times keeps the first, and every one for a list field.
+/// the record it is in, and a field outside them describes the line, so
+/// every record of the match carries it. A record with a field several
+/// times keeps the first, and every one for a list field.
 /// Otherwise the match's values whole are its one part.
 ///
 /// # Errors
@@ -186,14 +187,14 @@ pub fn record_parts(fields: &[Field], m: &crate::Match, input: &str) -> Result<V
         let whole = fields.iter().map(|f| f.value_in(m, input).map_err(named(f))).collect::<Result<Vec<_>, _>>()?;
         return Ok(vec![whole]);
     };
-    let bindings = |f: &Field| -> Vec<crate::Span> {
-        let spans: Vec<crate::Span> = match m.list(&f.name) {
+    let bindings = |f: &Field| -> Vec<crate::WideSpan> {
+        let spans: Vec<crate::WideSpan> = match m.list(&f.name) {
             Some(all) => all.to_vec(),
             None => m.group_span(&f.name).into_iter().collect(),
         };
         spans.into_iter().filter(|s| !s.range().is_empty()).collect()
     };
-    let starts: Vec<usize> = bindings(&fields[cut]).iter().map(crate::Span::start).collect();
+    let starts: Vec<usize> = bindings(&fields[cut]).iter().map(crate::WideSpan::start).collect();
     let mut texts: Vec<Vec<Vec<String>>> = vec![vec![Vec::new(); fields.len()]; starts.len() + 1];
     for (f, field) in fields.iter().enumerate() {
         for s in bindings(field) {
@@ -229,12 +230,12 @@ pub fn record_parts(fields: &[Field], m: &crate::Match, input: &str) -> Result<V
 /// How a shape reaches a field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
-    /// A line of the shape marks it or holds a hinted value of it.
+    /// A line of the shape marks it or has a hinted value of it.
     Marked,
     /// The literals around it in the shape at this index surround it here
     /// too.
     Anchored(usize),
-    /// The shape does not hold it.
+    /// The shape does not include it.
     Missing,
 }
 
@@ -256,18 +257,18 @@ pub struct Row {
     pub text: String,
     /// The shape the line is of, `None` for a line with no token.
     pub shape: Option<usize>,
-    /// Each field's value, `None` where the line does not hold it.
+    /// Each field's value, `None` where the line does not have it.
     pub values: Vec<Option<Value>>,
 }
 
-/// One record: the lines from one holding a field that begins a record to
-/// the next, or one line where no field begins one.
+/// One record: the lines from one with a field that begins a record to the
+/// next, or one line where no field begins one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
     /// The record's lines, as indexes into [`Built::rows`].
     pub lines: Vec<usize>,
     /// Each field's value, as [`join_record`] joins its lines: the first of
-    /// them that holds one, `None` where none does.
+    /// them that has one, `None` where none does.
     pub values: Vec<Option<Value>>,
 }
 
@@ -283,7 +284,7 @@ pub struct Built {
     /// The marked examples, then every line that is not one of them.
     pub rows: Vec<Row>,
     /// The records of the marked examples, then those of the lines, each
-    /// read in order as `ConvertFrom-String` reads them: a line holding a
+    /// read in order as `ConvertFrom-String` reads them: a line with a
     /// field that begins a record begins one, the lines after it join it,
     /// and a line before the first begins none. Where no field begins a
     /// record, each line with a shape is one.
@@ -298,7 +299,7 @@ pub struct Built {
     /// declares it, `shape kb = `KB[0-9]{7}``; the pattern reads only
     /// under them.
     pub declarations: Vec<String>,
-    /// Each field every value of which a value class of the library holds,
+    /// Each field whose every value is in a value class of the library,
     /// with those classes, `status` with `http_2xx` and `http_status`,
     /// where no counter-example called for one; a `--not` line one of them
     /// refuses prints it in the pattern instead.
@@ -396,15 +397,15 @@ fn joiner(unanchored: bool) -> &'static str {
     if unanchored { " || " } else { " | " }
 }
 
-/// Why no pattern was built. Lines are numbered from zero in the order
-/// [`Built::rows`] holds them: the marked examples, then the lines.
+/// Why no pattern was built. Lines are numbered from zero in the order of
+/// [`Built::rows`]: the marked examples, then the lines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BuildError {
-    /// No line holds a token.
+    /// No line has a token.
     NoLines,
     /// A field's name is not one a capture can take.
     Name(String),
-    /// No line holds a hinted value as whole tokens or as a part an
+    /// No line contains a hinted value as whole tokens or as a part an
     /// accessor reads.
     Absent { field: String, value: String },
     /// A hinted value appears twice in a line and no line of its shape says
@@ -413,19 +414,20 @@ pub enum BuildError {
     /// A marked example marks one field several times with different words
     /// between its values, or marks part of a token more than once.
     Repeated { field: String, line: usize },
-    /// A mark holding marks takes part of a token, or several values.
+    /// A mark containing marks takes part of a token, or several values.
     Nested { field: String, line: usize },
     /// A line marks a field that begins a record more than once, and the
     /// records it cuts the line into differ.
     Records { field: String, line: usize },
-    /// A mark cuts a token where no accessor reads the part it holds.
+    /// A mark cuts a token where no accessor reads the part it marks.
     Split { field: String, line: usize },
     /// Two fields claim the same text in a line.
     Overlap { first: String, second: String, line: usize },
     /// Lines of one shape place a field at different tokens, or the field
     /// is read as tokens in one shape and as part of one in another.
     Disagree { field: String, line: usize },
-    /// A typed mark holds a value its type does not read as one token of.
+    /// A typed mark contains a value that its type does not read as one
+    /// token.
     Mistyped { field: String, hint: Hint, value: String, line: usize },
     /// The pattern built does not parse, which is a defect in its spelling.
     Unparsed { pattern: String, msg: String },
@@ -469,18 +471,18 @@ impl std::fmt::Display for BuildError {
             None => "nothing".to_string(),
         };
         match self {
-            BuildError::NoLines => write!(f, "no line holds a token to build a pattern from"),
+            BuildError::NoLines => write!(f, "no line has a token from which to build a pattern"),
             BuildError::Name(name) => write!(
                 f,
                 "`{name}` is not a field name: a name is a letter or `_`, then letters, digits and `_`"
             ),
             BuildError::Absent { field, value } => write!(
                 f,
-                "no line holds `{value}`, a value of {field}, as whole tokens or as a part an accessor reads"
+                "no line contains `{value}`, a value of {field}, as whole tokens or as a part an accessor reads"
             ),
             BuildError::Twice { field, value, line } => write!(
                 f,
-                "line {} holds `{value}`, a value of {field}, more than once and no line of its shape \
+                "line {} contains `{value}`, a value of {field}, more than once and no line of its shape \
                  says which is the field; mark it in one line",
                 line + 1
             ),
@@ -492,8 +494,8 @@ impl std::fmt::Display for BuildError {
             ),
             BuildError::Nested { field, line } => write!(
                 f,
-                "line {} marks inside {field}, which takes part of a token or several values; a mark holding \
-                 marks takes whole tokens, once in a line",
+                "line {} marks inside {field}, which takes part of a token or several values; a mark \
+                 containing marks takes whole tokens, once in a line",
                 line + 1
             ),
             BuildError::Records { field, line } => write!(
@@ -528,7 +530,7 @@ impl std::fmt::Display for BuildError {
             }
             BuildError::Wrong { line, field, want, got, pattern } => write!(
                 f,
-                "the built pattern `{pattern}` reads {field} from line {} as {}, where the line holds {}",
+                "the built pattern `{pattern}` reads {field} from line {} as {}, where the line has {}",
                 line + 1,
                 shown(got),
                 shown(want)
@@ -536,7 +538,7 @@ impl std::fmt::Display for BuildError {
             BuildError::Matched { counter, pattern } => write!(
                 f,
                 "the built pattern `{pattern}` still matches counter-example {}; nothing the lines \
-                 have in common tells them apart",
+                 have in common distinguishes them",
                 counter + 1
             ),
             BuildError::Undeclared { decl, msg } => write!(f, "the minted `{decl}` cannot be declared: {msg}"),
@@ -559,7 +561,7 @@ enum At {
     Run(Range<usize>),
     /// Part of this token, read by any of these accessors.
     Part(usize, Vec<String>),
-    /// These tokens, holding several values of one field with the same
+    /// These tokens, containing several values of one field with the same
     /// words, these texts, between each two.
     List(Range<usize>, Vec<String>),
 }
@@ -598,7 +600,7 @@ impl At {
     }
 }
 
-/// What a line says of one field before shapes form.
+/// What a line says about one field before shapes form.
 #[derive(Clone, Debug)]
 enum Want {
     /// A mark places it here.
@@ -612,7 +614,7 @@ enum Want {
 struct Line {
     text: String,
     toks: Vec<Tok>,
-    /// Per field, what the marks and the hints say of it here.
+    /// Per field, what the marks and the hints say about it here.
     want: Vec<Option<Want>>,
     /// The records a template marks as repeating in this line: the tokens
     /// they take and the record they repeat.
@@ -626,7 +628,7 @@ impl Line {
 
     /// Where the bytes `span` are among the line's tokens, the space
     /// around them trimmed: the tokens they are, or the part of one token an
-    /// accessor reads. `None` where they cut a token otherwise or hold
+    /// accessor reads. `None` where they cut a token otherwise or cover
     /// nothing.
     fn at_of(&self, span: Range<usize>) -> Option<At> {
         let bytes = self.text.as_bytes();
@@ -660,7 +662,7 @@ impl Line {
         (!run.is_empty()).then(|| &self.text[self.toks[run.start].start..self.toks[run.end - 1].end])
     }
 
-    /// The tokens of each value in the list `run` holds: the runs between
+    /// The tokens of each value of the list in `run`: the runs between
     /// occurrences of the separator words `sep`, empty runs left out.
     fn list_runs(&self, run: &Range<usize>, sep: &[String]) -> Vec<Range<usize>> {
         let mut out = Vec::new();
@@ -681,7 +683,7 @@ impl Line {
         out
     }
 
-    /// The records `run` holds of `body`: the runs between occurrences of
+    /// The records of `body` in `run`: the runs between occurrences of
     /// its separator words, each aligned with the record's elements, as the
     /// tokens each element takes there; `None` where one does not align or
     /// there is none.
@@ -716,8 +718,8 @@ impl Line {
         }
     }
 
-    /// The value a field placed at `at` holds here, `None` where it holds
-    /// no text.
+    /// The value here of a field placed at `at`, `None` where it has no
+    /// text.
     fn value(&self, at: &At) -> Option<Value> {
         match at {
             At::Run(run) => self.run_text(run).map(|v| Value::One(v.to_string())),
@@ -773,7 +775,7 @@ struct Body {
 }
 
 impl Body {
-    /// The fields the record holds, in order.
+    /// The fields in the record, in order.
     fn fields(&self) -> Vec<usize> {
         self.skeleton.iter().filter_map(Elem::field).collect()
     }
@@ -802,7 +804,7 @@ impl Elem {
 #[derive(Clone)]
 struct Forming {
     skeleton: Vec<Elem>,
-    /// Each field whose mark holds marks, with the elements of the skeleton
+    /// Each field whose mark contains marks, with the elements of the skeleton
     /// it spans, outer before inner where two start together.
     spans: Vec<(usize, Range<usize>)>,
     /// The accessors each part field is read with, which every member's
@@ -815,7 +817,7 @@ struct Forming {
 
 impl Forming {
     /// Where field `f` is among a member's tokens `layout`: its
-    /// element's place, or for a field spanning elements the tokens from
+    /// element's position, or for a field spanning elements the tokens from
     /// the first they take to the last; `None` where it takes none.
     fn at_of(&self, layout: &[Range<usize>], f: usize) -> Option<At> {
         if let Some(e) = self.skeleton.iter().position(|el| el.field() == Some(f)) {
@@ -827,7 +829,7 @@ impl Forming {
         Some(At::Run(first.start..last.end))
     }
 
-    /// The value field `f` holds in `line`, whose tokens the shape's
+    /// The value of field `f` in `line`, whose tokens the shape's
     /// elements take as `layout` says: for a field of repeating records,
     /// its value in each record, in order.
     fn value_of(&self, line: &Line, layout: &[Range<usize>], f: usize) -> Option<Value> {
@@ -843,8 +845,8 @@ impl Forming {
     }
 }
 
-/// An alignment's score: the literals it agrees on, then the fewer
-/// fields it leaves empty.
+/// An alignment's score: the literals it matches, then the fewer fields it
+/// leaves empty.
 type Score = (u32, Reverse<u32>);
 
 /// Build the pattern `spec` asks for.
@@ -852,7 +854,7 @@ type Score = (u32, Reverse<u32>);
 /// # Errors
 ///
 /// A field name a capture cannot take, a mark or hint that places no field
-/// or places one ambiguously, lines of one shape that disagree, and a
+/// or places one ambiguously, lines of one shape that differ, and a
 /// pattern failing its own verification; see [`BuildError`].
 pub fn build(spec: &Spec<'_>) -> Result<Built, BuildError> {
     let (names, given) = fields_of(spec)?;
@@ -908,9 +910,9 @@ pub fn build(spec: &Spec<'_>) -> Result<Built, BuildError> {
 type Values = Vec<Option<Value>>;
 
 /// Each marked shape of one group, rebuilt with the fields its marks leave
-/// out that another marked shape holds, carried as a line with no mark
+/// out that another marked shape has, carried as a line with no mark
 /// carries them: by the literals around them at the same occurrence, from a
-/// shape it shares a word with. A mark always wins, so a carried field
+/// shape with which it shares a word. A mark always wins, so a carried field
 /// taking a token a marked one takes, or one the line's records take, is
 /// left out, as is a field inside another the shape does not place.
 fn carry_into_marked(lines: &[Line], groups: &[Group], places: &[Placed], given: &[Given], shapes: &mut [Forming]) {
@@ -959,11 +961,11 @@ fn carry_into_marked(lines: &[Line], groups: &[Group], places: &[Placed], given:
     }
 }
 
-/// Each row's values cut into the records it holds, as [`record_parts`]
-/// cuts a match's.
+/// Each row's values cut into the records in it, as [`record_parts`] cuts a
+/// match's.
 type Parts = Vec<Vec<Values>>;
 
-/// The records `rows`, a sequence of indexes into `built.rows`, hold, read
+/// The records in `rows`, a sequence of indexes into `built.rows`, read
 /// from each row's `parts` as [`records_from`] reads them. A line with no
 /// shape belongs to no record.
 fn records_of(built: &Built, rows: &[usize], parts: &Parts) -> Vec<Record> {
@@ -971,9 +973,9 @@ fn records_of(built: &Built, rows: &[usize], parts: &Parts) -> Vec<Record> {
     records_from(&built.fields, shaped.flat_map(|&r| parts[r].iter().map(move |part| (r, part))))
 }
 
-/// The records a sequence of parts holds, each part a line and one record's
+/// The records in a sequence of parts, each part a line and one record's
 /// values in it as [`record_parts`] cuts a match's, read as
-/// `ConvertFrom-String` reads records: a part holding a field that begins a
+/// `ConvertFrom-String` reads records: a part with a field that begins a
 /// record begins one, a part after it joins it as [`join_record`] joins
 /// one, and a part before the first begins none. Where no field begins a
 /// record, each part is one.
@@ -998,7 +1000,7 @@ pub fn records_from<'a>(fields: &[Field], parts: impl IntoIterator<Item = (usize
 }
 
 /// The records `fields` read from `input` through `pattern` lexed under
-/// `shapes`: each match's values cut into the records it holds as
+/// `shapes`: each match's values cut into the records in it as
 /// [`record_parts`] cuts them, on the line the match starts on, counted from
 /// zero, and those parts made into records as [`records_from`] makes them.
 ///
@@ -1032,9 +1034,9 @@ pub fn read_records(
 
 /// Join `part`, a later line's values, to the open `record`, as
 /// `ConvertFrom-String` does: a field keeps its first value in a record,
-/// but a field holding the one that begins the record, as a mark spanning
-/// the record's lines does, takes its text on each line, joined with a
-/// newline.
+/// but a field whose mark contains the one that begins the record, as a
+/// mark spanning the record's lines does, takes its text on each line,
+/// joined with a newline.
 pub fn join_record(fields: &[Field], record: &mut [Option<Value>], part: &[Option<Value>]) {
     for (f, (mine, theirs)) in record.iter_mut().zip(part).enumerate() {
         let spans = fields.iter().any(|g| g.starts_record && g.parent == Some(f));
@@ -1049,7 +1051,7 @@ pub fn join_record(fields: &[Field], record: &mut [Option<Value>], part: &[Optio
     }
 }
 
-/// What the marks say of a field beyond its name.
+/// What the marks say about a field beyond its name.
 #[derive(Clone, Default)]
 struct Given {
     hint: Option<Hint>,
@@ -1073,7 +1075,7 @@ fn field_names(marked: &Marked) -> Vec<String> {
     full
 }
 
-/// `name` added to the fields with what `said` says of it, or what it says
+/// `name` added to the fields with what `said` says about it, or what it says
 /// merged into the field already there: the first type given, and a record
 /// begun by any mark.
 fn add_field(names: &mut Vec<String>, given: &mut Vec<Given>, name: String, said: Given) {
@@ -1176,7 +1178,7 @@ type Repeat = (Range<usize>, Body, Vec<usize>);
 /// into records of the same fields in the same order, each record reaching
 /// past its last field over the words every record has there, the words
 /// between each record and the next its separator. With the tokens the
-/// records take, the record the first holds, and the marks inside them.
+/// records take, the record of the first, and the marks inside them.
 fn repeated(
     line: &Line,
     example: &Marked,
@@ -1354,7 +1356,7 @@ fn hint(spec: &Spec<'_>, names: &[String], lines: &mut [Line]) -> Result<(), Bui
     Ok(())
 }
 
-/// The lines holding a token, grouped by the kinds of their tokens, the
+/// The lines with a token, grouped by the kinds of their tokens, the
 /// groups in the order of their first lines.
 fn groups_of(lines: &[Line]) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
@@ -1393,10 +1395,10 @@ type Placed = (Vec<Option<At>>, Option<(Range<usize>, Body)>);
 
 /// The position of each field in every line of `group`, from what its lines
 /// say: a mark or a value found once fixes it, and a value found at several
-/// places is the one of them every line of the group has. Two fields share
+/// positions is the one of them every line of the group has. Two fields share
 /// no token unless one's mark is inside the other's, which then takes whole
 /// tokens. The records a marked line repeats are the group's, which every
-/// marked line of it repeats alike and no other field is in.
+/// marked line of it repeats the same way and no other field is in.
 fn places_of(lines: &[Line], group: &Group, names: &[String], given: &[Given]) -> Result<Placed, BuildError> {
     let mut out: Vec<Option<At>> = Vec::with_capacity(names.len());
     for (f, name) in names.iter().enumerate() {
@@ -1485,9 +1487,9 @@ fn places_of(lines: &[Line], group: &Group, names: &[String], given: &[Given]) -
 }
 
 /// The shape a group's lines make with its fields at `at` and the records
-/// they repeat, every line a member, and `reach` for each field it holds. A
-/// field holding a field placed here spans the elements inside it rather
-/// than being one.
+/// they repeat, every line a member, and `reach` for each field it contains.
+/// A field containing a field placed here spans the elements inside it
+/// rather than being one.
 fn forming(
     group: &Group,
     at: &[Option<At>],
@@ -1660,7 +1662,7 @@ fn merge_near(
 /// like element of the other, a field with the same field and a word with a
 /// word of the same kind and text, and the only elements left over are
 /// literal words of one of them, which become optional; `None` otherwise,
-/// where they already have the same elements, or where either holds a field
+/// where they already have the same elements, or where either has a field
 /// spanning others or records repeating.
 fn merged_near(lines: &[Line], a: &Forming, b: &Forming) -> Option<Forming> {
     let records = |s: &Forming| s.skeleton.iter().any(|e| matches!(e, Elem::Records(_)));
@@ -1775,8 +1777,10 @@ fn group_literals(lines: &[Line], group: &Group) -> Vec<Option<String>> {
         .collect()
 }
 
+/// Whether `a` and `b` are one text up to case, by Unicode simple case
+/// folding, as the case orbit compares two tokens.
 fn fold_eq(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    crate::casefold::simple_eq(a.as_bytes(), b.as_bytes())
 }
 
 /// Join each group with no field to the shape it aligns with best, until no
@@ -1833,10 +1837,10 @@ struct Cell {
     from: usize,
 }
 
-/// Offer `slot` the state `from` is at, moved on by `agree` literals and
+/// Offer `slot` the state `from`, moved on by `matching` literals and
 /// `empty` empty fields, arriving from column `column`.
-fn offer(slot: &mut Option<Cell>, from: Cell, agree: u32, empty: u32, column: usize) {
-    let score = (from.score.0 + agree, Reverse((from.score.1).0 + empty));
+fn offer(slot: &mut Option<Cell>, from: Cell, matching: u32, empty: u32, column: usize) {
+    let score = (from.score.0 + matching, Reverse((from.score.1).0 + empty));
     match slot {
         Some(cell) if cell.score > score => {}
         Some(cell) if cell.score == score => cell.ways = (cell.ways + from.ways).min(2),
@@ -1845,7 +1849,7 @@ fn offer(slot: &mut Option<Cell>, from: Cell, agree: u32, empty: u32, column: us
 }
 
 /// The tokens each element of a shape takes among a group's columns: the
-/// alignment agreeing on the most literals, then leaving the fewest fields
+/// alignment matching the most literals, then leaving the fewest fields
 /// empty, where exactly one alignment does. A column element takes one
 /// token of its kind and is refused where both sides are literals that
 /// differ under case; a part takes one token of its kind; a field takes any
@@ -1864,13 +1868,13 @@ fn place(
             let Some(cell) = dp[e][c] else { continue };
             match &skeleton[e] {
                 Elem::Col(kind) if c < n && kinds[c] == *kind => {
-                    let agree = match (&shape_lits[e], &group_lits[c]) {
+                    let matching = match (&shape_lits[e], &group_lits[c]) {
                         (Some(a), Some(b)) if fold_eq(a, b) => Some(1),
                         (Some(_), Some(_)) => None,
                         _ => Some(0),
                     };
-                    if let Some(agree) = agree {
-                        offer(&mut dp[e + 1][c + 1], cell, agree, 0, c);
+                    if let Some(matching) = matching {
+                        offer(&mut dp[e + 1][c + 1], cell, matching, 0, c);
                     }
                 }
                 Elem::Part(_, kind) if c < n && kinds[c] == *kind => offer(&mut dp[e + 1][c + 1], cell, 0, 0, c),
@@ -1922,8 +1926,8 @@ fn occurrence(line: &Line, col: usize, text: &str) -> usize {
 /// in every line of the shape, so a separator the shape repeats places a
 /// field between the same two of its occurrences, and a line cut short
 /// before one places nothing beside it. A shape places fields only in a
-/// group holding one of its word literals: punctuation and the line's
-/// edges alone say nothing of which record a line is.
+/// group with one of its word literals: punctuation and the line's edges
+/// alone say nothing about which record a line is.
 fn carry(
     lines: &[Line],
     group: &Group,
@@ -1941,7 +1945,7 @@ fn carry(
     };
     let mut at: Vec<Option<At>> = vec![None; fields];
     let mut reach = vec![Reach::Missing; fields];
-    // Whether the group holds a literal of shape `s` with a letter or digit.
+    // Whether the group has a literal of shape `s` with a letter or digit.
     let shares_a_word = |s: usize| {
         source_lits[s].iter().flatten().any(|t| {
             t.chars().any(char::is_alphanumeric) && glits.iter().flatten().any(|g| fold_eq(g, t))
@@ -1954,7 +1958,7 @@ fn carry(
             }
             let Some(e) = shape.skeleton.iter().position(|el| el.field() == Some(f)) else { continue };
             // The occurrence of the literal at element `i` in every member
-            // holding it, where they agree.
+            // with it, where they match.
             let occurrence_at = |i: usize, t: &str| -> Option<usize> {
                 let mut seen: Option<usize> = None;
                 for (r, layout) in shape.members.iter().filter(|(_, layout)| !layout[i].is_empty()) {
@@ -2250,9 +2254,9 @@ fn spell_elements(
 }
 
 /// The field a column element `e` of `shape` repeats: one bound earlier in
-/// the branch as one token, whose text the column holds in every member
+/// the branch as one token, whose text the column has in every member
 /// while the field takes at least two values among them, so the equality
-/// has held as the value changed. The nearest such field; none inside a
+/// has stayed true as the value changed. The nearest such field; none inside a
 /// field spanning others, nor for a column inside one.
 fn echoed(lines: &[Line], shape: &Forming, e: usize) -> Option<usize> {
     let inside = |i: usize| shape.spans.iter().any(|(_, span)| span.contains(&i));
@@ -2311,7 +2315,7 @@ enum Run {
 
 /// `text` as its runs: upper-case letters, lower-case letters and digits
 /// each one run, and each punctuation byte a run of its own; `None` for a
-/// text holding any other byte, or a backtick, which ends an inline atom.
+/// text with any other byte, or a backtick, which ends an inline atom.
 fn runs_of(text: &str) -> Option<Vec<(Run, &str)>> {
     let bytes = text.as_bytes();
     let class = |b: u8| match b {
@@ -2438,8 +2442,8 @@ fn classes_of(texts: &[&str]) -> Vec<&'static str> {
         .collect()
 }
 
-/// The shape of the shipped library every value `runs` holds is exactly one
-/// token of, where lexing each value's line with it changes no token
+/// The shape of the shipped library of which every value in `runs` is exactly
+/// one token, where lexing each value's line with it changes no token
 /// outside the value, since a pattern naming it lexes the whole line with
 /// it: the first in the library's order, `cve` for CVE-2023-1234. `runs`
 /// is each value's line and tokens there; `shapes` what the lines are
@@ -2465,7 +2469,7 @@ fn library_kind(lines: &[Line], runs: &[(usize, Range<usize>)], shapes: &ShapeSe
 
 /// Whether a library entry is a shape carrying evidence of its own about
 /// `sample`, a value it is tried on: a letter or digit its byte-pattern
-/// holds as written, as `CVE-` or `AKIA`, or a check on the bytes it reads
+/// contains as written, as `CVE-` or `AKIA`, or a check on the bytes it reads
 /// that refuses `sample` with one letter or digit changed to another of its
 /// class, as a check digit does. A shape of bare character classes, or one
 /// whose check reads only their layout, says nothing a field's own
@@ -2476,8 +2480,18 @@ fn evidenced(entry: &crate::library::Entry, sample: &str) -> bool {
         match p {
             B::Byte(b) => b.is_ascii_alphanumeric(),
             B::Concat(ps) | B::Alt(ps) => ps.iter().any(literal),
-            B::Star(p) | B::Plus(p) | B::Opt(p) | B::Repeat(p, ..) => literal(p),
-            B::Empty | B::Any | B::Class(..) | B::Property(..) | B::Builtin(_) => false,
+            B::Star(p) | B::Plus(p) | B::Opt(p) | B::Repeat(p, ..) | B::Group(p, _) | B::Lazy(p) | B::Atomic(p) => literal(p),
+            B::Empty
+            | B::Any
+            | B::AnyButLineFeed
+            | B::Class(..)
+            | B::Mixed { .. }
+            | B::Property(..)
+            | B::Builtin(_)
+            | B::Look(_)
+            | B::LookAhead { .. }
+            | B::LookBehind { .. }
+            | B::BackRef { .. } => false,
         }
     }
     let crate::library::Form::Shape { pat, guard } = entry.form else { return false };
@@ -2503,8 +2517,8 @@ fn evidenced(entry: &crate::library::Entry, sample: &str) -> bool {
     })
 }
 
-/// A field's text as its capture holds it, from the tokens each member
-/// holding it gives: its kind, with the range its values share as a
+/// A field's text as its capture binds it, from the tokens each member
+/// containing it gives: its kind, with the range its values share as a
 /// candidate; a group of kinds with constant punctuation kept; the class of
 /// the kinds; else free text to the next element, or to the line's end
 /// where the field is last, which the third value says. Never a literal,
@@ -2523,7 +2537,7 @@ fn field_body(
     mint: Mint,
     whole: Option<&str>,
 ) -> (String, Option<String>, bool) {
-    let (first, _) = present.first().expect("a field holds text in a line of its shape");
+    let (first, _) = present.first().expect("a field has text in a line of its shape");
     if present.iter().all(|(kinds, _)| kinds.len() > 1)
         && let Some(name) = library
     {
@@ -2672,7 +2686,7 @@ fn minted_atoms(spec: &Spec<'_>, lines: &[Line], names: &[String], shapes: &[For
 }
 
 /// Spell, order, range and verify the shapes into the built pattern and
-/// its report, with each row's values cut into the records it holds.
+/// its report, with each row's values cut into the records in it.
 fn finish(
     spec: &Spec<'_>,
     lines: &[Line],
@@ -2837,7 +2851,7 @@ fn finish(
 
 /// How a `--format` template writes field `name` of a pattern binding
 /// `bound`: by its position where a report template reads its name as a
-/// field of the report, `[*]` after it for a field holding every binding,
+/// field of the report, `[*]` after it for a field with every binding,
 /// and its accessor after a colon.
 fn template_for(name: &str, bound: &[String], every: bool, accessor: Option<&str>) -> String {
     let reference = match bound.iter().position(|b| b == name) {
@@ -2984,8 +2998,8 @@ fn fields_built(
 }
 
 /// Each field's value as the pattern reads it from `line` lexed under
-/// `shapes`, matched whole, and the values cut into the records the line
-/// holds; `None` where no match holds the whole line.
+/// `shapes`, matched whole, and the values cut into the records in the
+/// line; `None` where no match covers the whole line.
 fn read_back(
     shapes: &ShapeSet,
     line: &Line,
@@ -3092,7 +3106,7 @@ mod tests {
     }
 
     #[test]
-    fn marked_fields_reach_the_shapes_that_hold_them_and_no_other() {
+    fn marked_fields_reach_the_shapes_that_contain_them_and_no_other() {
         let built = build_from(&[MARKED_TITLE], &TITLES, &[], &[]).expect("a pattern is built");
         let month =
             [Some("2023-10"), Some("2023-10"), Some("2023-09"), Some("2020-01"), Some("2023-01"), None, Some("2023-10")];
@@ -3168,7 +3182,7 @@ mod tests {
     #[test]
     fn a_field_is_carried_only_beside_the_same_occurrence_of_its_separator() {
         // Lines cut short mid-write, from leaf_pairs_tip.log: the comma
-        // before `ts` is the fourth in the marked line, so a line holding
+        // before `ts` is the fourth in the marked line, so a line with
         // three or one reads no `ts`, and its other fields are between the
         // commas that surround them in the marked line.
         let built = build_from(
@@ -3237,7 +3251,7 @@ mod tests {
         assert_eq!(column(&deep, "a.b"), some(&[Some("1 2"), Some("3 4")]), "{}", deep.pattern);
         assert_eq!(column(&deep, "a.b.c"), some(&[Some("2"), Some("4")]), "{}", deep.pattern);
         // A line joining the shape reads the fields inside as it reads the
-        // outer one; a line carried by the shape's literals holds no field
+        // outer one; a line carried by the shape's literals has no field
         // whose outer field it does not place.
         let joined = build_from(&["{Line:{n:1} of {m:3}}"], &["page 5 of 9 end"], &[], &[]).expect("a pattern is built");
         assert_eq!(column(&joined, "Line")[1].as_deref(), Some("page 5 of 9 end"), "{}", joined.pattern);
@@ -3595,7 +3609,7 @@ mod tests {
         assert!(refused("fields p {n} {n}").contains("named twice"));
         assert!(refused("fields p {[widget]n}").contains("[widget]"));
         assert!(refused("fields p {u:nosuch}").contains("{u:nosuch}"));
-        assert!(refused("fields p n").contains("holds marks"));
+        assert!(refused("fields p n").contains("contains only marks"));
         assert!(refused("fields p {n}\nfields p {u}").contains("has a fields line already"));
         let mut set = ShapeSet::new();
         set.declare_text(&format!("{base}fields p {{[int]n}} {{u:host}}\n")).expect("the line reads");

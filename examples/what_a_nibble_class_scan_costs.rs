@@ -155,7 +155,7 @@ fn longest_run_nibble(lo: &[u8; 16], hi: &[u8; 16], input: &[u8]) -> usize {
         // it - so reaching this arm is the guarantee that the features the
         // body was compiled for are present. The same discharge `byte_simd`
         // makes for its own paths.
-        if matches!(trex::isa::tier(), trex::isa::Tier::Avx2 | trex::isa::Tier::Avx512) {
+        if trex::isa::tier() >= trex::isa::Tier::V3 {
             return unsafe { longest_run_avx2(lo, hi, input) };
         }
     }

@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::lexer::lex;
-use crate::relation;
+use crate::relation::{self, RelationField};
 use crate::token::Token;
 
 /// The geodesic reading: the relation graph as an adjacency structure, with
@@ -87,10 +87,22 @@ impl Geodesic {
     }
 }
 
+/// [`Geodesic::max_shortcut`] of the stream whose relation field is `field`,
+/// read from its chords, with no graph made.
+#[must_use]
+pub fn max_shortcut(field: &RelationField) -> usize {
+    field.chords.iter().map(|c| c.to.abs_diff(c.from)).fold(0, usize::max)
+}
+
 /// Read the geodesic structure of an already-lexed stream.
 #[must_use]
 pub fn analyze(toks: &[Token], bytes: &[u8]) -> Geodesic {
-    let field = relation::analyze(toks, bytes);
+    of_field(&relation::analyze(toks, bytes))
+}
+
+/// [`analyze`] over `field`, the relation field of the stream.
+#[must_use]
+pub fn of_field(field: &RelationField) -> Geodesic {
     let mut edges: Vec<(usize, usize)> = Vec::new();
     for e in &field.edges {
         if e.from != e.to {

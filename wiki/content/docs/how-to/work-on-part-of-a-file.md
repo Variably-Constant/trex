@@ -97,7 +97,7 @@ let log = b"2026-09-27T09:00:01Z INFO GET /v2/users from 10.0.0.5 took 120ms
 2026-09-27T09:00:04Z ERROR payment for bob@x.com failed: card 4111 1111 1111 1111 declined
 2026-09-27T09:00:05Z INFO GET /v2/users from 10.0.0.5 took 95ms
 ";
-let window = window_of(log, Select::Tail(3), &RecordUnit::Line);
+let window = window_of(log, Select::Tail(3), &RecordUnit::Line).expect("lines read");
 assert_eq!(window.line_base, Some(2));
 let base = window.byte_base.expect("a cut knows its offset in the file");
 let pat = trex::parse(r"\R{>1s}:took").expect("valid pattern");
@@ -147,7 +147,7 @@ let log = b"2026-09-27T09:00:01Z INFO GET /v2/users from 10.0.0.5 took 120ms
 2026-09-27T09:00:04Z ERROR payment for bob@x.com failed: card 4111 1111 1111 1111 declined
 2026-09-27T09:00:05Z INFO GET /v2/users from 10.0.0.5 took 95ms
 ";
-let window = window_of(log, Select::Head(3), &RecordUnit::Line);
+let window = window_of(log, Select::Head(3), &RecordUnit::Line).expect("lines read");
 let pat = trex::parse(r"\R{>1s}:took").expect("valid pattern");
 let tmpl = trex::Template::parse("${took} (slow)", &pat.capture_names()).expect("valid template");
 let out = trex::rewrite(&pat, &tmpl, &window.bytes);
@@ -197,7 +197,7 @@ let log = b"2026-09-27T09:00:01Z INFO GET /v2/users from 10.0.0.5 took 120ms
 2026-09-27T09:00:04Z ERROR payment for bob@x.com failed: card 4111 1111 1111 1111 declined
 2026-09-27T09:00:05Z INFO GET /v2/users from 10.0.0.5 took 95ms
 ";
-let window = window_of(log, Select::parse_range("4..5").expect("a range"), &RecordUnit::Line);
+let window = window_of(log, Select::parse_range("4..5").expect("a range"), &RecordUnit::Line).expect("lines read");
 let part: &[u8] = &window.bytes;
 let pat = trex::parse(r"(\E:email | \{card}:card)").expect("valid pattern");
 let keeps = Keep::parse_list("card:last4, email:domain", &pat.capture_names()).expect("valid fields");

@@ -48,24 +48,27 @@ fn take() -> Vec<String> {
 }
 
 /// Write the notes kept so far to the verbose stream of `ps`.
-pub(crate) fn write(ps: &Pipeline<'_>) -> PsResult<()> {
+pub(crate) fn write(out: &impl Streams) -> PsResult<()> {
     for note in take() {
-        ps.verbose(&note)?;
+        out.verbose(&note)?;
     }
     Ok(())
 }
 
-/// At import the scheduler's notes are kept for the verbose stream rather
-/// than printed to the console.
-#[on_import]
+/// Once the module is imported in any runspace of the process, the scheduler's
+/// notes are kept for the verbose stream rather than printed to the console.
+/// The sink is the process's, so it follows the module's first import and not
+/// each runspace's.
+#[on_load]
 pub(crate) fn keep_notes() -> PsResult<()> {
     trex::notice::set_sink(Some(keep));
     Ok(())
 }
 
-/// At removal no cmdlet is left to write the notes, so the scheduler prints
-/// them to the standard error again, and those still kept are let go.
-#[on_remove]
+/// Once no runspace of the process has the module, no cmdlet is left to write
+/// the notes, so the scheduler prints them to the standard error again, and
+/// those still kept are let go.
+#[on_unload]
 pub(crate) fn release_notes() -> PsResult<()> {
     trex::notice::set_sink(None);
     drop(take());

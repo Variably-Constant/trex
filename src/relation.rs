@@ -57,6 +57,10 @@ use std::collections::HashMap;
 use crate::lexer::lex;
 use crate::token::{Token, TokenKind};
 
+mod report;
+
+pub use report::{MinimalCut, RelationReport, analyze_across_cores, report, report_in};
+
 /// The kind of a directed relation between two token positions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RelationKind {
@@ -271,7 +275,8 @@ impl RelationField {
     }
 }
 
-/// Read the relation field of an already-lexed stream.
+/// Read the relation field of an already-lexed stream. [`report()`] reads the
+/// axis's numbers with no field made.
 #[must_use]
 pub fn analyze(toks: &[Token], bytes: &[u8]) -> RelationField {
     let n = toks.len();
@@ -358,6 +363,21 @@ pub fn analyze(toks: &[Token], bytes: &[u8]) -> RelationField {
 #[must_use]
 pub fn analyze_bytes(bytes: &[u8]) -> RelationField {
     analyze(&lex(bytes), bytes)
+}
+
+/// The relation field of `input`'s lex, handed back to keep as long as the
+/// caller likes. Through an [`Input`](crate::lattice::Input) it is the field
+/// the input's lattice keeps, made on the first ask over the lex the lattice
+/// keeps; over bytes it is made for this call over a lex of them. A kept field
+/// the memory limit drops stops counting against the limit, and a caller still
+/// holding it keeps its memory until letting go.
+#[must_use]
+pub fn analyze_in(input: &(impl crate::lattice::AsInput + ?Sized)) -> std::sync::Arc<RelationField> {
+    use crate::lattice::input::sealed::{Given, Token as Asked};
+    match crate::lattice::AsInput::given(input, Asked(())) {
+        Given::Bytes(bytes) => std::sync::Arc::new(analyze_across_cores(&crate::lattice::whole_lex(bytes), bytes)),
+        Given::Input(input) => std::sync::Arc::clone(input.read().relation_field()),
+    }
 }
 
 #[cfg(test)]

@@ -353,7 +353,7 @@ y
 
 ## Inside a token
 
-A byte-pattern between backticks is a regex over the characters of one token. `\p{L}` matches
+A byte-pattern between backticks matches the characters of one whole token. `\p{L}` matches
 any letter, in any script:
 
 {{< tabs >}}
@@ -387,10 +387,99 @@ wörld
 {{< /tab >}}
 {{< /tabs >}}
 
+`\d`, `\a`, `\u`, `\l` and `\h` match one ASCII digit, letter, uppercase letter, lowercase
+letter or hex digit, and a class can hold them, so `[\u\d]` is an uppercase letter or a digit:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '`[\u\d]{2,}`' --text 'codes AB12, Q7, x9 and IDs'
+[6..10] "AB12"
+[12..14] "Q7"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let pat = trex::parse(r"`[\u\d]{2,}`").expect("valid pattern");
+let text = "codes AB12, Q7, x9 and IDs";
+let found: Vec<&str> = trex::scan(&pat, text.as_bytes()).iter().map(|s| &text[s.range()]).collect();
+assert_eq!(found, ["AB12", "Q7"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> found(r"`[\u\d]{2,}`", "codes AB12, Q7, x9 and IDs")
+['AB12', 'Q7']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '`[\u\d]{2,}`' -InputObject 'codes AB12, Q7, x9 and IDs' -Raw
+AB12
+Q7
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+A class also takes POSIX names such as `[:alnum:]`. A byte-pattern always matches the whole
+token, so it needs no `^` or `$`. [Byte-patterns](../../reference/pattern-syntax/#byte-patterns)
+lists every escape and POSIX name, and the parse errors.
+
+## When a regex is the job
+
+Everything above reads tokens: each atom matches whole tokens, and a byte-pattern between
+backticks stays inside one. Sometimes the job is a plain regular expression instead, a match that
+starts in the middle of a word or runs across the space between two. A raw search reads the
+byte-pattern language over the input's bytes and adds what a regex has beyond it: `^` and `$` at
+each line, capturing groups, lookaround, back-references and atomic groups. Ask for one with
+`--bytes` on the command line, `trex::parse_bytes` in Rust, `bytes=True` in Python and `-Bytes`
+in PowerShell.
+
+Here `(\w+)` captures a word and `\1` asks for the same bytes again, so the search finds a word
+written twice:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan --bytes '\b(\w+) \1\b' --text 'the the cat sat sat on'
+[0..7] "the the"  captures: 1="the"
+[12..19] "sat sat"  captures: 1="sat"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let pat = trex::parse_bytes(r"\b(\w+) \1\b").expect("valid pattern");
+let text = "the the cat sat sat on";
+let found: Vec<&str> = trex::scan(&pat, text.as_bytes()).iter().map(|s| &text[s.range()]).collect();
+assert_eq!(found, ["the the", "sat sat"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [m.text for m in trex.Pattern(r"\b(\w+) \1\b", bytes=True).scan("the the cat sat sat on")]
+['the the', 'sat sat']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '\b(\w+) \1\b' -InputObject 'the the cat sat sat on' -Bytes -Raw
+the the
+sat sat
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+A raw search reports leftmost-first matches, as Perl, Python's `re` and Rust's `regex` do, but
+it never backtracks: like the token engine, it follows every way a match can go at once,
+lookaround and back-references included. It reads a file as its own bytes, so it finds a byte sequence in a
+binary file too, and `trex grep -P` runs one over files and prints lines as GNU grep does.
+[A raw search](../../reference/pattern-syntax/#a-raw-search) lists everything it takes.
+
 ## Shapes you declare
 
 When your data has a kind the lexer does not know, a ticket id or a part number, declare it: a
-name and a bounded byte-pattern, tried before the built-in recognizers and matched by name:
+name and a bounded byte-pattern, tried before the built-in recognizers and matched by name.
+[Your own atoms](../your-own-atoms/) covers declaring, testing and sharing them in full:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -625,9 +714,10 @@ latency = 12000 / latency
 {{< /tabs >}}
 
 The [how-to on outliers](../../how-to/find-outliers/) works through these on a log, and the
-[context reference](../../reference/axes/context/) says what each context holds.
+[context reference](../../reference/axes/context/) says which tokens each context folds.
 
-## You are done
+## Next
 
+[Your own atoms](../your-own-atoms/) declares the kinds your data has that TREX does not ship.
 The [pattern syntax reference](../../reference/pattern-syntax/) is the complete table, and the
 [explanation](../../explanation/) says why none of it backtracks.

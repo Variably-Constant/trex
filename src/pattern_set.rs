@@ -14,7 +14,8 @@
 //! A pattern that a byte route answers costs neither: those routes read the
 //! input's bytes and never reach the lexer, so a set whose patterns are all
 //! byte-routable never lexes at all, and one with a mix lexes once for the
-//! rest.
+//! rest. A raw search among the members is the same: it reads the input's
+//! bytes itself, so it never reaches the lexer either.
 //!
 //! The lex the rest share is a prefix that widens, not the whole input. That
 //! is the difference between a set being worth having and being worse than
@@ -26,6 +27,9 @@
 
 use crate::ast::Pattern;
 use crate::token::Token;
+
+/// The bytes a set's stream pushes at a time over an input past 4 GiB.
+const SET_PIECE: usize = 1 << 24;
 
 /// A set of patterns, asked together.
 pub struct PatternSet {
@@ -45,7 +49,7 @@ pub struct PatternSet {
     /// a filter, or searched for once per member.
     probed: bool,
     /// Those members as one program, built on first use.
-    together: std::sync::OnceLock<Together>,
+    together: crate::set_once::SetOnce<Together>,
 }
 
 impl std::fmt::Debug for PatternSet {
@@ -65,7 +69,7 @@ impl Clone for PatternSet {
             shapes: self.shapes.clone(),
             as_one: self.as_one,
             probed: self.probed,
-            together: std::sync::OnceLock::new(),
+            together: crate::set_once::SetOnce::new(),
         }
     }
 }
@@ -81,12 +85,29 @@ struct Together {
 }
 
 /// How a member of a set was read, which is how its matches' registers are
-/// resolved: over the bytes a route read, over the lex the members shared,
-/// or over a lex of its own under its library kinds.
+/// resolved: over the bytes a route read, over the tokens it was walked on,
+/// or over a lex of its own under its library kinds taken again.
 enum Lexed<'t> {
     Bytes,
     Shared(&'t [crate::token::Token]),
     Own,
+}
+
+/// The lexes a set's scan is handed rather than taking itself.
+#[derive(Clone, Copy)]
+pub(crate) enum Lent<'t> {
+    /// None: the set lexes the input itself.
+    Nothing,
+    /// A lex of the input under no shapes, which the members sharing a lex
+    /// read where the set declares none.
+    Plain(&'t [Token]),
+    /// Every lex the members read, as a stream holds them: `shared`, under the
+    /// set's shapes, and for each member naming library kinds its own, under
+    /// the set's shapes and those kinds, by member index. A byte route answers
+    /// a member only where `routes` says the routes read the input's bytes as
+    /// these lexes do, which they do not where the lexes read the blob runs of
+    /// a longer input.
+    All { shared: &'t [Token], own: &'t [(usize, &'t [Token])], routes: bool },
 }
 
 /// What one input answers for every member at once: a filter over its
@@ -155,8 +176,9 @@ impl SetMatches {
 enum Plan {
     /// A byte route settled it without reaching the lexer.
     Settled(bool),
-    /// It needs a lex of its own: an anchor no prefix can settle, or a
-    /// pattern the single-pass engine does not take.
+    /// It is answered by itself: by a lex of its own, for an anchor no prefix
+    /// can settle or a pattern the single-pass engine does not take, or from
+    /// the input's bytes, for a raw search.
     Alone,
     /// It can be walked over the prefix the rest of the set shares, with the
     /// program already compiled and the token bound a match cannot exceed.
@@ -177,7 +199,7 @@ impl PatternSet {
             shapes: crate::custom::ShapeSet::new(),
             as_one: true,
             probed: false,
-            together: std::sync::OnceLock::new(),
+            together: crate::set_once::SetOnce::new(),
         }
     }
 
@@ -272,21 +294,27 @@ impl PatternSet {
     /// itself, so every span keeps the member that made it. A set built from
     /// a pattern file lexes every member under the file's declarations,
     /// since a shape decides boundaries a byte route never sees.
+    ///
+    /// # Panics
+    ///
+    /// On an input longer than 4 GiB, past what a [`crate::engine::Span`] can
+    /// address; [`Self::scan_matches`] gives usize offsets at any length.
     #[must_use]
     pub fn scan(&self, input: &[u8]) -> Vec<(usize, crate::engine::Span)> {
+        crate::engine::within_span_reach(input.len(), "PatternSet::scan");
         self.scan_from(input, 0)
     }
 
     /// [`Self::scan`] from the first token starting at or after byte `at`,
     /// each member's leftmost, non-overlapping selection re-run from there.
+    ///
+    /// # Panics
+    ///
+    /// On an input longer than 4 GiB, as [`Self::scan`] says.
     #[must_use]
     pub fn scan_from(&self, input: &[u8], at: usize) -> Vec<(usize, crate::engine::Span)> {
-        let mut out: Vec<(usize, crate::engine::Span)> = Vec::new();
-        self.each_member(input, at, false, None, |i, spans, _| {
-            out.extend(spans.into_iter().map(|s| (i, s)));
-        });
-        out.sort_unstable_by_key(|&(i, s)| (s.start(), s.end(), i));
-        out
+        crate::engine::within_span_reach(input.len(), "PatternSet::scan_from");
+        self.scan_lent(input, at, Lent::Nothing)
     }
 
     /// [`Self::scan_from`] over a lex of `input` the caller already holds.
@@ -307,8 +335,15 @@ impl PatternSet {
         at: usize,
         toks: &[Token],
     ) -> Vec<(usize, crate::engine::Span)> {
+        self.scan_lent(input, at, Lent::Plain(toks))
+    }
+
+    /// [`Self::scan_from`] over the lexes `lent` hands it, which a stream
+    /// holding every lex its members read hands as [`Lent::All`].
+    #[must_use]
+    pub(crate) fn scan_lent(&self, input: &[u8], at: usize, lent: Lent<'_>) -> Vec<(usize, crate::engine::Span)> {
         let mut out: Vec<(usize, crate::engine::Span)> = Vec::new();
-        self.each_member(input, at, false, Some(toks), |i, spans, _| {
+        self.each_member(input, at, false, lent, |i, spans, _| {
             out.extend(spans.into_iter().map(|s| (i, s)));
         });
         out.sort_unstable_by_key(|&(i, s)| (s.start(), s.end(), i));
@@ -322,6 +357,9 @@ impl PatternSet {
     /// [`crate::captures_with_lists`] resolves them.
     #[must_use]
     pub fn scan_matches(&self, input: &[u8], lists: bool) -> Vec<(usize, crate::engine::Match)> {
+        if input.len() > u32::MAX as usize {
+            return self.matches_wide(input, lists, SET_PIECE, |_| false);
+        }
         self.resolved(input, false, lists)
     }
 
@@ -334,6 +372,14 @@ impl PatternSet {
     /// pattern file with declarations lexes every member under them.
     #[must_use]
     pub fn first_matches(&self, input: &[u8], lists: bool) -> Vec<(usize, crate::engine::Match)> {
+        if input.len() > u32::MAX as usize {
+            let found = self.matches_wide(input, lists, SET_PIECE, |found| self.every_member_in(found));
+            let mut seen = vec![false; self.pats.len()];
+            let mut out: Vec<(usize, crate::engine::Match)> =
+                found.into_iter().filter(|(i, _)| !std::mem::replace(&mut seen[*i], true)).collect();
+            out.sort_by_key(|(i, m)| (m.start, m.end, *i));
+            return out;
+        }
         let shaped = !self.shapes.is_empty();
         let spans = if shaped { self.first_spans_shaped(input, 0, false) } else { self.first_spans(input) };
         let mut out = Vec::with_capacity(spans.len());
@@ -349,6 +395,135 @@ impl PatternSet {
         }
         out.sort_by_key(|(i, m)| (m.start, m.end, *i));
         out
+    }
+
+    /// The matches of every member over `input`, an input past the 4 GiB a
+    /// span can address, each with the member that made it and its registers
+    /// resolved as [`Self::scan_matches`] resolves them, in the order a scan
+    /// gives them: the input read as a stream a piece at a time, each batch
+    /// the stream commits resolved over the bytes it keeps and moved to the
+    /// input's offsets. No piece is pushed once `enough` says the matches in
+    /// hand answer the call.
+    ///
+    /// # Panics
+    ///
+    /// Where no match of the set can settle before its input ends, since the
+    /// stream then keeps the whole input, past what a span can address.
+    fn matches_wide(
+        &self,
+        input: &[u8],
+        lists: bool,
+        piece: usize,
+        enough: impl Fn(&[(usize, crate::engine::Match)]) -> bool,
+    ) -> Vec<(usize, crate::engine::Match)> {
+        let mut stream = crate::streaming::WholeStream::over_set(self, lists);
+        assert!(
+            stream.commits_early(),
+            "trex: the input is past 4 GiB and this set's matches settle only at its end, so all of it would be read at once, past what a Span can address"
+        );
+        let mut found = Vec::new();
+        while let Some(batch) = stream.next_batch(input, piece) {
+            found.extend(batch);
+            if enough(&found) {
+                return found;
+            }
+        }
+        found
+    }
+
+    /// `committed`, members' spans over the bytes `held`, as matches in the
+    /// order `committed` gives them: each one's registers resolved over those
+    /// bytes under its own member, and every offset moved by where they begin.
+    /// Where `table` holds the input's blob runs, a member reading tokens is
+    /// resolved over a lex of the bytes from their first token on with them,
+    /// under the set's shapes and its own kinds as the stream lexed it, which a
+    /// lex of the bytes alone, finding its own runs, can read otherwise where
+    /// they begin inside a line.
+    pub(crate) fn resolved_held(
+        &self,
+        held: crate::streaming::Held<'_>,
+        table: Option<&[(usize, usize)]>,
+        committed: &[(usize, crate::engine::Span)],
+        lists: bool,
+    ) -> Vec<(usize, crate::engine::Match)> {
+        let shaped = !self.shapes.is_empty();
+        let bytes = held.bytes;
+        let mut members: Vec<usize> = committed.iter().map(|&(i, _)| i).collect();
+        members.sort_unstable();
+        members.dedup();
+        // The lex the members naming no library kind share, taken once and
+        // only where one of them has a match to resolve.
+        let mut shared: Option<Vec<Token>> = None;
+        let mut placed: Vec<(usize, usize, crate::engine::Match)> = Vec::with_capacity(committed.len());
+        for i in members {
+            let at: Vec<usize> = (0..committed.len()).filter(|&k| committed[k].0 == i).collect();
+            let spans: Vec<crate::engine::Span> = at.iter().map(|&k| committed[k].1).collect();
+            let p = &self.pats[i];
+            let resolved = match table {
+                Some(table) if !matches!(p, Pattern::Raw(_)) => {
+                    let kinds = p.library_kinds();
+                    let own;
+                    let toks: &[Token] = if kinds.is_empty() {
+                        shared.get_or_insert_with(|| crate::streaming::lex_held(held, table, &self.shapes))
+                    } else {
+                        own = crate::streaming::lex_held(held, table, &self.shapes.with_library_shapes(&kinds));
+                        &own
+                    };
+                    if lists {
+                        crate::engine::captures_over_with_lists(p, bytes, toks, &spans)
+                    } else {
+                        crate::engine::captures_over(p, bytes, toks, &spans)
+                    }
+                }
+                _ => match (lists, shaped) {
+                    (true, false) => crate::engine::captures_with_lists(p, bytes, &spans),
+                    (false, false) => crate::engine::captures(p, bytes, &spans),
+                    (true, true) => crate::engine::captures_with_shapes_and_lists(p, bytes, &self.shapes, &spans),
+                    (false, true) => crate::engine::captures_with_shapes(p, bytes, &self.shapes, &spans),
+                },
+            };
+            placed.extend(at.into_iter().zip(resolved).map(|(k, m)| (k, i, m.shifted(held.base))));
+        }
+        placed.sort_by_key(|&(k, _, _)| k);
+        placed.into_iter().map(|(_, i, m)| (i, m)).collect()
+    }
+
+    /// Whether `found` has a match of every member.
+    fn every_member_in(&self, found: &[(usize, crate::engine::Match)]) -> bool {
+        let mut seen = vec![false; self.pats.len()];
+        for &(i, _) in found {
+            seen[i] = true;
+        }
+        seen.iter().all(|&s| s)
+    }
+
+    /// [`crate::longest_ends_with_shapes`] for matches of the set: each of
+    /// `matches` read under the member beside it in `members`, on the
+    /// declarations the set lexes its members under. A member's matches are
+    /// ones its walk of the input reports, in order, as [`Self::scan_matches`]
+    /// and [`Self::first_matches`] give them.
+    ///
+    /// # Panics
+    ///
+    /// When a match is not one of its member's over `input`.
+    #[must_use]
+    pub fn longest_ends(&self, input: &[u8], members: &[usize], matches: &[crate::engine::Match]) -> Vec<usize> {
+        let mut ends = vec![0; matches.len()];
+        let mut places: Vec<Vec<usize>> = vec![Vec::new(); self.pats.len()];
+        for (k, &member) in members.iter().enumerate() {
+            places[member].push(k);
+        }
+        for (member, places) in places.iter().enumerate() {
+            if places.is_empty() {
+                continue;
+            }
+            let own: Vec<crate::engine::Match> = places.iter().map(|&k| matches[k].clone()).collect();
+            let found = crate::engine::longest_ends_with_shapes(&self.pats[member], input, &self.shapes, &own);
+            for (&k, end) in places.iter().zip(found) {
+                ends[k] = end;
+            }
+        }
+        ends
     }
 
     /// Each member's first match, found as [`Self::matches`] finds whether
@@ -392,7 +567,7 @@ impl PatternSet {
     /// resolved over the lex it was found on.
     fn resolved(&self, input: &[u8], first: bool, lists: bool) -> Vec<(usize, crate::engine::Match)> {
         let mut out: Vec<(usize, crate::engine::Match)> = Vec::new();
-        self.each_member(input, 0, first, None, |i, spans, lexed| {
+        self.each_member(input, 0, first, Lent::Nothing, |i, spans, lexed| {
             let p = &self.pats[i];
             let matches = match lexed {
                 Lexed::Bytes if lists => crate::engine::captures_with_lists(p, input, &spans),
@@ -422,16 +597,24 @@ impl PatternSet {
         input: &[u8],
         at: usize,
         first: bool,
-        reuse: Option<&[Token]>,
+        lent: Lent<'_>,
         mut emit: F,
     ) where
         F: FnMut(usize, Vec<crate::engine::Span>, Lexed<'_>),
     {
         let shaped = !self.shapes.is_empty();
+        let routes = !matches!(lent, Lent::All { routes: false, .. });
         let mut shared = Vec::new();
         let mut own = Vec::new();
         let probe = self.probe(input);
         for (i, p) in self.pats.iter().enumerate() {
+            // A raw search reads the input's bytes from `at` under no lex and no
+            // shape, and resumes there, as its own `_at` calls do.
+            if let Pattern::Raw(r) = p {
+                let found = r.regex().matches_from(input, at, None).map(|m| crate::byte_search::span(m.start, m.end));
+                emit(i, if first { found.take(1).collect() } else { found.collect() }, Lexed::Bytes);
+                continue;
+            }
             if !p.library_kinds().is_empty() {
                 own.push(i);
                 continue;
@@ -441,6 +624,10 @@ impl PatternSet {
                 continue;
             }
             if crate::prefilter::requires_absent_with(p, input, probe.filter.as_ref()) {
+                continue;
+            }
+            if !routes {
+                shared.push(i);
                 continue;
             }
             // From the start any route answers; from a later position only
@@ -460,21 +647,21 @@ impl PatternSet {
         if !shared.is_empty() {
             // One lex for every member that needs one, read by each rather
             // than copied to it.
-            // A caller holding a lex of these same bytes can lend it, and a
-            // streaming set is handed the one its push already took. The
-            // offer is refused where this set declares shapes, because those
-            // decide boundaries the caller's lex never saw, and a set must
-            // read its members under its own declarations whatever it is
-            // given.
+            // A caller holding a lex of these same bytes can lend it. A plain
+            // lex is refused where this set declares shapes, because those
+            // decide boundaries it never saw, and a set must read its members
+            // under its own declarations whatever it is given; a stream hands
+            // over the lex under the set's own shapes its push already took.
             let lexed;
-            let toks: &[Token] = match (shaped, reuse) {
+            let toks: &[Token] = match (shaped, lent) {
+                (_, Lent::All { shared: given, .. }) => given,
                 (true, _) => {
                     let blobs = crate::lexer::blob_runs(input);
                     lexed = crate::lexer::lex_with_shapes(input, &blobs, &self.shapes, 0);
                     &lexed
                 }
-                (false, Some(lent)) => lent,
-                (false, None) => {
+                (false, Lent::Plain(plain)) => plain,
+                (false, Lent::Nothing) => {
                     lexed = crate::parallel_lex::lex_parallel(input);
                     &lexed
                 }
@@ -505,11 +692,18 @@ impl PatternSet {
             }
         }
         for i in own {
-            let mut spans = crate::engine::scan_with_shapes_from(&self.pats[i], input, &self.shapes, at);
+            let given = match lent {
+                Lent::All { own: lexes, .. } => lexes.iter().find(|&&(member, _)| member == i).map(|&(_, toks)| toks),
+                Lent::Nothing | Lent::Plain(_) => None,
+            };
+            let mut spans = match given {
+                Some(toks) => crate::engine::scan_over_tokens_from(&self.pats[i], input, toks, at),
+                None => crate::engine::scan_with_shapes_from(&self.pats[i], input, &self.shapes, at),
+            };
             if first {
                 spans.truncate(1);
             }
-            emit(i, spans, Lexed::Own);
+            emit(i, spans, given.map_or(Lexed::Own, Lexed::Shared));
         }
     }
 
@@ -518,7 +712,7 @@ impl PatternSet {
     /// in member order; the first of them alone under `any`.
     fn first_spans_shaped(&self, input: &[u8], at: usize, any: bool) -> Vec<(usize, crate::engine::Span)> {
         let mut out = Vec::new();
-        self.each_member(input, at, true, None, |i, spans, _| {
+        self.each_member(input, at, true, Lent::Nothing, |i, spans, _| {
             if let Some(&s) = spans.first() {
                 out.push((i, s));
             }
@@ -531,10 +725,18 @@ impl PatternSet {
     }
 
     /// The most tokens a match of any member can span, for a set every
-    /// member of which is bounded: what a stream over the set commits under.
+    /// member of which is bounded.
     #[must_use]
     pub fn max_tokens(&self) -> Option<usize> {
         self.pats.iter().map(Pattern::max_tokens).try_fold(0usize, |best, m| m.map(|m| best.max(m)))
+    }
+
+    /// The most tokens deciding a match of any member can read, for a set
+    /// every member of which is bounded: what a stream over the set commits
+    /// under.
+    #[must_use]
+    pub(crate) fn tokens_read(&self) -> Option<usize> {
+        self.pats.iter().map(Pattern::tokens_read).try_fold(0usize, |best, m| m.map(|m| best.max(m)))
     }
 
     /// Whether any member depends on input outside a single match span, so a
@@ -542,6 +744,12 @@ impl PatternSet {
     #[must_use]
     pub fn depends_on_whole_input(&self) -> bool {
         self.pats.iter().any(Pattern::depends_on_whole_input)
+    }
+
+    /// Whether a span of any member's can start or end inside a character.
+    #[must_use]
+    pub fn can_split_a_character(&self) -> bool {
+        self.pats.iter().any(Pattern::can_split_a_character)
     }
 
     /// Whether any member depends on input beyond the lines its match spans,
@@ -579,7 +787,7 @@ impl PatternSet {
     #[must_use]
     pub fn walked_as_one(mut self, on: bool) -> Self {
         self.as_one = on;
-        self.together = std::sync::OnceLock::new();
+        self.together = crate::set_once::SetOnce::new();
         self
     }
 
@@ -597,7 +805,7 @@ impl PatternSet {
 
     /// The union of the members it takes, built once.
     fn together(&self) -> &Together {
-        self.together.get_or_init(|| {
+        self.together.get_or_build(|| {
             let mut place = vec![None; self.pats.len()];
             let mut members: Vec<&Pattern> = Vec::new();
             if self.as_one {
@@ -717,6 +925,13 @@ impl PatternSet {
     /// first and costs nothing; what is left shares one lex.
     #[must_use]
     pub fn matches(&self, input: &[u8]) -> Vec<usize> {
+        if input.len() > u32::MAX as usize {
+            let mut out: Vec<usize> =
+                self.matches_wide(input, false, SET_PIECE, |found| self.every_member_in(found)).into_iter().map(|(i, _)| i).collect();
+            out.sort_unstable();
+            out.dedup();
+            return out;
+        }
         if !self.shapes.is_empty() {
             return self.first_spans_shaped(input, 0, false).into_iter().map(|(i, _)| i).collect();
         }
@@ -750,6 +965,9 @@ impl PatternSet {
     /// moment one member matches.
     #[must_use]
     pub fn is_match(&self, input: &[u8]) -> bool {
+        if input.len() > u32::MAX as usize {
+            return !self.matches_wide(input, false, SET_PIECE, |found| !found.is_empty()).is_empty();
+        }
         if !self.shapes.is_empty() {
             return !self.first_spans_shaped(input, 0, true).is_empty();
         }
@@ -799,8 +1017,19 @@ impl PatternSet {
     /// [`Self::matches`] shares. A prefix grows forward from the start of the
     /// input, which is the wrong shape for a question anchored partway through
     /// it: the bytes a member would settle from are the ones already passed.
+    ///
+    /// # Panics
+    ///
+    /// On an input longer than 4 GiB where a member is a token pattern, which
+    /// is read as a stream from the input's start; [`Self::scan_matches`]
+    /// gives every match with usize offsets. A set of raw searches answers at
+    /// any length.
     #[must_use]
     pub fn matches_at(&self, input: &[u8], at: usize) -> SetMatches {
+        assert!(
+            input.len() <= u32::MAX as usize || self.pats.iter().all(|p| matches!(p, Pattern::Raw(_))),
+            "trex::PatternSet::matches_at: past 4 GiB a token pattern is read as a stream from the input's start, which an anchored call cannot take; scan_matches gives every match with usize offsets"
+        );
         let mut bits = vec![false; self.pats.len()];
         if !self.shapes.is_empty() {
             for (i, _) in self.first_spans_shaped(input, at, false) {
@@ -811,6 +1040,12 @@ impl PatternSet {
         let mut open = Vec::new();
         let probe = self.probe(input);
         for (i, p) in self.pats.iter().enumerate() {
+            // A raw search resumes at `at`, and reads the bytes before it only
+            // where an assertion looks back.
+            if let Some(first) = crate::engine::raw_first(p, input, at) {
+                bits[i] = first.is_some();
+                continue;
+            }
             if !p.library_kinds().is_empty() {
                 open.push(i);
                 continue;
@@ -870,6 +1105,10 @@ impl PatternSet {
     }
 
     /// Whether any pattern in the set matches at or after byte `at`.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::matches_at`] says.
     #[must_use]
     pub fn is_match_at(&self, input: &[u8], at: usize) -> bool {
         self.matches_at(input, at).matched_any()
@@ -885,8 +1124,13 @@ impl PatternSet {
     /// A token set's saving is the shared lex rather than a shared automaton,
     /// so each member is still walked as itself and its match keeps its span.
     /// The position costs nothing beyond the walk that decided the verdict.
+    ///
+    /// # Panics
+    ///
+    /// On an input longer than 4 GiB, as [`Self::scan`] says.
     #[must_use]
     pub fn matches_with_spans(&self, input: &[u8]) -> Vec<(usize, crate::engine::Span)> {
+        crate::engine::within_span_reach(input.len(), "PatternSet::matches_with_spans");
         if !self.shapes.is_empty() {
             return self.first_spans_shaped(input, 0, false);
         }
@@ -948,9 +1192,11 @@ impl PatternSet {
     /// How a member is to be answered, decided once so the compile that
     /// decides it is also the compile that runs.
     fn plan(&self, index: usize, pattern: &Pattern, input: &[u8], probe: &Probe) -> Plan {
+        // A raw search reads the input's bytes, which no route, no shared lex
+        // and no union reads for it.
         // A library kind lives only in a lex under the library's shapes, which
         // neither a route nor the shared lex produces.
-        if !pattern.library_kinds().is_empty() {
+        if matches!(pattern, Pattern::Raw(_)) || !pattern.library_kinds().is_empty() {
             return Plan::Alone;
         }
         if let Some(settled) = self.without_a_lex(pattern, input, probe) {
@@ -1123,6 +1369,99 @@ mod tests {
         PatternSet::new(
             SOURCES.iter().map(|s| crate::parse(s).expect("pattern parses")).collect(),
         )
+    }
+
+    /// The stream a set takes past 4 GiB gives the matches a scan of the
+    /// whole input gives, each with its member and registers, both where one
+    /// window serves every member and where the members settle apart beside a
+    /// raw search, however small its pieces are.
+    #[test]
+    fn a_sets_stream_past_four_gib_gives_what_the_whole_input_gives() {
+        let input = corpus();
+        let parsed = |sources: &[&str]| -> Vec<Pattern> { sources.iter().map(|s| crate::parse(s).expect("pattern parses")).collect() };
+        let one_window = PatternSet::new(parsed(&["\"alpha\"", "\\N", "\"let\" \\W \"=\"", "\\W \"=\""]));
+        let mut apart = parsed(&["\"alpha\"", "`cond_[0-9]+`"]);
+        apart.push(crate::parse_bytes("val|value").expect("a raw search parses"));
+        for (what, set) in [("one window", one_window), ("apart", PatternSet::new(apart))] {
+            for lists in [false, true] {
+                let whole = set.scan_matches(&input, lists);
+                assert!(!whole.is_empty(), "{what}: the corpus has matches");
+                for piece in [7, 64, 4096] {
+                    assert_eq!(set.matches_wide(&input, lists, piece, |_| false), whole, "{what}, lists {lists}, pieces of {piece}");
+                }
+            }
+        }
+    }
+
+    /// The stream a set takes past 4 GiB cuts inside a line with no break and
+    /// gives what a scan of the whole input gives, registers included, for
+    /// members sharing a lex, members under declared shapes, a member naming a
+    /// library kind, members anchored to a line's start or end, and members
+    /// beside a raw search, however small its pieces are.
+    #[test]
+    fn a_sets_stream_over_a_line_with_no_break_gives_what_the_whole_input_gives() {
+        let mut input = vec![0u8; 3000];
+        let placed: [(usize, &[u8]); 6] = [
+            (0, b"  first word 7 "),
+            (400, b"\x01word 42 needle\x1b"),
+            (900, b"ABC-1234 9"),
+            (1300, b" 978-0-306-40615-7 5 needle "),
+            (1800, b"needle    x"),
+            (2900, b"word 99 needle"),
+        ];
+        for (at, bytes) in placed {
+            input[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        input.extend_from_slice(b" last   ");
+        let parsed = |sources: &[&str]| -> Vec<Pattern> { sources.iter().map(|s| crate::parse(s).expect("pattern parses")).collect() };
+        let mut shapes = crate::custom::ShapeSet::new();
+        shapes.declare("order = `[A-Z]{3}-[0-9]{4}`", crate::custom::Precedence::Before).expect("declare the shape");
+        let shaped: Vec<Pattern> = ["\\{order}:o \\N?", "\\W:w \\N:n"]
+            .iter()
+            .map(|s| crate::parser::parse_with_shapes(s, &shapes).expect("pattern parses"))
+            .collect();
+        let sets = [
+            ("shared", PatternSet::new(parsed(&["\"needle\"", "\\W:w \\N:n", "\\N"]))),
+            ("shaped", PatternSet::new(shaped).under(shapes)),
+            ("a library kind", PatternSet::new(parsed(&["\\{isbn}:i \\N?", "\"needle\""]))),
+            ("anchored", PatternSet::new(parsed(&["^ \\W:w", "\\W:w $", "\"needle\" \\W?"]))),
+            ("beside a raw search", {
+                let mut members = parsed(&["\"needle\"", "\\W:w \\N:n"]);
+                members.push(crate::parse_bytes("needle|word [0-9]+").expect("a raw search parses"));
+                PatternSet::new(members)
+            }),
+        ];
+        for (what, set) in sets {
+            for lists in [false, true] {
+                let whole = set.scan_matches(&input, lists);
+                assert!(!whole.is_empty(), "{what}: the input has matches");
+                for piece in [7, 64, 4096] {
+                    assert_eq!(set.matches_wide(&input, lists, piece, |_| false), whole, "{what}, lists {lists}, pieces of {piece}");
+                }
+            }
+        }
+    }
+
+    /// Each match's longest end is the one its member gives alone, over every
+    /// route a member takes, a raw search's among them, for every match and
+    /// for each member's first.
+    #[test]
+    fn a_sets_longest_ends_are_each_members_own() {
+        let input = corpus();
+        let mut pats: Vec<Pattern> = SOURCES.iter().map(|s| crate::parse(s).expect("pattern parses")).collect();
+        pats.push(crate::parse_bytes("val|value").expect("a raw search parses"));
+        let set = PatternSet::new(pats);
+        for found in [set.scan_matches(&input, false), set.first_matches(&input, false)] {
+            let (members, matches): (Vec<usize>, Vec<crate::engine::Match>) = found.into_iter().unzip();
+            let ends = set.longest_ends(&input, &members, &matches);
+            assert_eq!(ends.len(), matches.len());
+            for (i, p) in set.patterns().iter().enumerate() {
+                let own: Vec<crate::engine::Match> =
+                    members.iter().zip(&matches).filter(|&(&k, _)| k == i).map(|(_, m)| m.clone()).collect();
+                let got: Vec<usize> = members.iter().zip(&ends).filter(|&(&k, _)| k == i).map(|(_, &end)| end).collect();
+                assert_eq!(got, crate::longest_ends(p, &input, &own), "member {i}");
+            }
+        }
     }
 
     #[test]
@@ -1309,5 +1648,68 @@ mod tests {
         let set = built();
         assert_eq!(set.matches(b""), Vec::<usize>::new());
         assert!(!set.is_match(b""));
+    }
+
+    /// A set holding raw searches beside token patterns reports for every
+    /// member what it reports alone, and for each raw member what its search
+    /// finds from every offset, under declared shapes as well.
+    #[test]
+    fn a_raw_member_answers_as_its_search_does() {
+        let input = b"aab ab x1 22 \xff\xfe aab\nend";
+        let sources = [
+            ("a+b", true),
+            ("\\W", false),
+            ("x*", true),
+            ("\\N", false),
+            ("(\\xFF)(z)?", true),
+            ("(\\w)\\1(?=\\s)", true),
+            ("(?<=a)b", true),
+            ("(?>a|ab)b?", true),
+            ("\\d++(?!\\d)", true),
+        ];
+        let pats: Vec<Pattern> =
+            sources.iter().map(|&(s, raw)| if raw { crate::parse_bytes(s) } else { crate::parse(s) }.expect(s)).collect();
+        let set = PatternSet::new(pats.clone());
+        let mut spans: Vec<(usize, crate::engine::Span)> =
+            pats.iter().enumerate().flat_map(|(i, p)| crate::scan(p, input).into_iter().map(move |s| (i, s))).collect();
+        spans.sort_unstable_by_key(|&(i, s)| (s.start(), s.end(), i));
+        assert_eq!(set.scan(input), spans);
+        let mut resolved: Vec<(usize, crate::engine::Match)> = pats
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| crate::captures(p, input, &crate::scan(p, input)).into_iter().map(move |m| (i, m)))
+            .collect();
+        resolved.sort_by_key(|(i, m)| (m.start, m.end, *i));
+        assert_eq!(set.scan_matches(input, false), resolved);
+        let hits: Vec<usize> = (0..pats.len()).filter(|&i| crate::is_match(&pats[i], input)).collect();
+        assert_eq!(set.matches(input), hits);
+        assert_eq!(set.is_match(input), !hits.is_empty());
+        let firsts: Vec<(usize, crate::engine::Span)> =
+            pats.iter().enumerate().filter_map(|(i, p)| crate::find(p, input).map(|s| (i, s))).collect();
+        assert_eq!(set.matches_with_spans(input), firsts);
+        let mut first_matches: Vec<(usize, crate::engine::Match)> =
+            pats.iter().enumerate().filter_map(|(i, p)| crate::captures_first(p, input).map(|m| (i, m))).collect();
+        first_matches.sort_by_key(|(i, m)| (m.start, m.end, *i));
+        assert_eq!(set.first_matches(input, false), first_matches);
+        let mut shapes = crate::custom::ShapeSet::new();
+        shapes.declare("order = `[A-Z]{3}-[0-9]{4}`", crate::custom::Precedence::Before).expect("declare the shape");
+        let shaped = PatternSet::new(pats.clone()).under(shapes);
+        for at in 0..=input.len() {
+            let from = set.scan_from(input, at);
+            let shaped_from = shaped.scan_from(input, at);
+            for (i, p) in pats.iter().enumerate() {
+                let Pattern::Raw(r) = p else { continue };
+                let own: Vec<crate::engine::Span> =
+                    r.regex().matches_from(input, at, None).map(|m| crate::byte_search::span(m.start, m.end)).collect();
+                let of = |found: &[(usize, crate::engine::Span)]| -> Vec<crate::engine::Span> {
+                    found.iter().filter(|&&(k, _)| k == i).map(|&(_, s)| s).collect()
+                };
+                assert_eq!(of(&from), own, "member {i} from {at}");
+                assert_eq!(of(&shaped_from), own, "member {i} from {at}, shaped");
+                let first = r.regex().find_at(input, at).is_some();
+                assert_eq!(set.matches_at(input, at).matched(i), first, "member {i} at {at}");
+                assert_eq!(shaped.matches_at(input, at).matched(i), first, "member {i} at {at}, shaped");
+            }
+        }
     }
 }

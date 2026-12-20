@@ -39,14 +39,14 @@ The export finished without errors.
 
 | Vantage | Window | Reads |
 |---|---|---|
-| causal | `[t-w, t]` | the past only |
-| anti-causal | `(t, t+w]` | the future only |
-| centered | `[t-w/2, t+w/2]` | both |
+| Causal | `[t-w, t]` | The past only. |
+| Anti-causal | `(t, t+w]` | The future only. |
+| Centered | `[t-w/2, t+w/2]` | Both. |
 
 | Reading | Meaning |
 |---|---|
-| disagreement | `\|causal - anticausal\|` at the point, from 0 to 1 |
-| contested point | a local maximum of disagreement that reaches the threshold, 0.2 by default |
+| Disagreement | `\|causal - anticausal\|` at the point, from 0 to 1. |
+| Contested point | A local maximum of disagreement that reaches the threshold, 0.2 by default. |
 
 The windows are 32 bytes. Of two contested points closer than the minimum gap, 8 bytes by
 default, the stronger is kept, a tie keeping the earlier, so the strongest point of a change is
@@ -469,9 +469,9 @@ grain`, and holds it in `${@ambiguous.cut}`.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `causal` | `f32` | entropy of the window behind |
-| `anticausal` | `f32` | entropy of the window ahead |
-| `centered` | `f32` | entropy of the window around |
+| `causal` | `f32` | The entropy of the window behind. |
+| `anticausal` | `f32` | The entropy of the window ahead. |
+| `centered` | `f32` | The entropy of the window around. |
 | `disagreement` | `f32` | `\|causal - anticausal\|` |
 
 `ObservationField` holds a frame at every byte and `contested`, the contested byte offsets.
@@ -486,3 +486,9 @@ normalized entropy; the disagreement is the difference between the causal and an
 readings. Contested points are the local maxima of disagreement that reach the threshold,
 spaced by the minimum gap, the stronger of two close points kept. The windows slide by one
 byte, so the pass is O(1) per byte after the first window.
+
+`analyze_across_cores` reads the same field, bit for bit, in runs across the cores: a window's
+entropy depends only on the counts it holds, so a run fills its windows with the bytes before its
+first position and reads on from there. It takes this path from 16 KB. At 16 MB it took 0.10 to 0.15
+of the walk's time. `trex observe` reads this way at the byte grain from 256 KB of input, since a
+command's process starts the pool of workers at its first dispatch.

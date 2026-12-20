@@ -115,7 +115,10 @@ fn enable_vt() -> bool {
             Ok(()) => true,
             Err(_refused) => false,
         },
-        Err(_not_a_console) => false,
+        Err(why) => {
+            crate::trace::event(format_args!("the standard output as a console: {why}; escape codes are not switched on"));
+            false
+        }
     }
 }
 
@@ -778,12 +781,18 @@ impl Painter {
     /// lines is painted as the line it is.
     #[must_use]
     pub fn paint_kinds(&self, input: &[u8], span: std::ops::Range<usize>, tokens: &[Token]) -> String {
-        let plain = || String::from_utf8_lossy(&input[span.clone()]).into_owned();
+        String::from_utf8_lossy(&self.paint_kinds_bytes(input, span, tokens)).into_owned()
+    }
+
+    /// [`Self::paint_kinds`] with the input's bytes kept as they are, UTF-8
+    /// or not, for a report writing to a file or a pipe.
+    #[must_use]
+    pub fn paint_kinds_bytes(&self, input: &[u8], span: std::ops::Range<usize>, tokens: &[Token]) -> Vec<u8> {
         if !self.paints_kinds() {
-            return plain();
+            return input[span].to_vec();
         }
         let first = tokens.partition_point(|t| t.end() <= span.start);
-        let mut out = String::with_capacity(span.len());
+        let mut out = Vec::with_capacity(span.len());
         let mut at = span.start;
         for token in &tokens[first..] {
             if token.start() >= span.end {
@@ -799,15 +808,15 @@ impl Painter {
             if from < at {
                 continue;
             }
-            out.push_str(&String::from_utf8_lossy(&input[at..from]));
-            out.push_str("\x1b[");
-            out.push_str(&sgr);
-            out.push('m');
-            out.push_str(&String::from_utf8_lossy(&input[from..to]));
-            out.push_str("\x1b[0m");
+            out.extend_from_slice(&input[at..from]);
+            out.extend_from_slice(b"\x1b[");
+            out.extend_from_slice(sgr.as_bytes());
+            out.push(b'm');
+            out.extend_from_slice(&input[from..to]);
+            out.extend_from_slice(b"\x1b[0m");
             at = to;
         }
-        out.push_str(&String::from_utf8_lossy(&input[at..span.end]));
+        out.extend_from_slice(&input[at..span.end]);
         out
     }
 
@@ -819,6 +828,20 @@ impl Painter {
             return text.to_string();
         }
         format!("\x1b[{sgr}m{text}\x1b[0m")
+    }
+
+    /// `bytes`, UTF-8 or not, in the role's style, or as they are where
+    /// nothing paints them.
+    #[must_use]
+    pub fn paint_bytes(&self, role: Role, bytes: &[u8]) -> Vec<u8> {
+        let sgr = self.palette.style(role).sgr(self.depth);
+        if sgr.is_empty() {
+            return bytes.to_vec();
+        }
+        let mut out = format!("\x1b[{sgr}m").into_bytes();
+        out.extend_from_slice(bytes);
+        out.extend_from_slice(b"\x1b[0m");
+        out
     }
 }
 

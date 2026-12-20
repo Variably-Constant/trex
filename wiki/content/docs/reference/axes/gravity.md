@@ -50,10 +50,10 @@ which need a longer input: Moby-Dick, which the TREX repository holds as
 
 | Reading | Definition | Reads |
 |---|---|---|
-| strain | the mean of `-log2 g` between the unit and each unit before it within the reach: 64 bytes, 32 tokens or 16 supertokens | how hard the unit's past pushes it away, in bits |
-| bound | the mean of `log2 g` over the pairs of units that straddle the cut before the unit, each within eight units of it | how strongly the input holds together across the cut, in bits per pair |
-| percentile | the share of the input's own readings below the unit's, in percent | how a reading ranks in its input |
-| class | the type's gravity class, from 0 to 15, or none where no significant pair places the type | which types the field treats alike |
+| Strain | The mean of `-log2 g` between the unit and each unit before it within the reach: 64 bytes, 32 tokens or 16 supertokens. | How hard the unit's past pushes it away, in bits. |
+| Bound | The mean of `log2 g` over the pairs of units that straddle the cut before the unit, each within eight units of it. | How strongly the input holds together across the cut, in bits per pair. |
+| Percentile | The share of the input's own readings below the unit's, in percent. | How a reading ranks in its input. |
+| Class | The type's gravity class, from 0 to 15, or none where no significant pair places the type. | Which types the field treats alike. |
 
 `g` for a type `a` and a type `b` at gap `d` is the count of `a` followed `d` units later by `b`
 against the count chance would give, each with one pair added, so a pair never seen reads as a
@@ -459,6 +459,113 @@ A byte's percentile of 100 is a rounding of the share below it: 254 of the 255 b
 reading are below the `1`. The supertoken percentile of 88 is the most the nine lines allow,
 seven of the eight readings below the highest.
 
+### Types by their text
+
+A token's type is its kind by default, so the words of the log are one type and its numbers
+another. `--group` types each significant token by its text instead, up to a symmetry: the groups
+are the ones [orbit](../orbit/#the-groups) takes. The 255 commonest texts are types of their own,
+and every other text is one type more, so the pair field reads which texts follow which. Under
+`identity`, each text itself, the log's 54 tokens are 30 types, and the unit under the most strain
+is the log's first `INFO`. Under `e8`, which reads a text's counts of character kinds, they are 10:
+the nine timestamps are one type, `sdb` is one with the five row counts, and `sda` with `disk` and
+`rows`, and `sda` is the unit under the most strain, at 0.30 bits where its kind gave 0.68. Types by
+text are read at the token grain, so the byte and supertoken grains refuse a group. Moby-Dick's
+264,698 tokens are 256 types under `identity`, and the 16 classes its field places them in put `his`
+with `he` and `and` with `to` and `in`:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex gravity --group identity app.log
+trex gravity (token grain, typed by identity): 256 bytes, 54 tokens, 30 types, 0 gravity class(es)
+  most strain: -0.82 bits at 'INFO' (byte 9, percentile 98)
+  weakest cut: 0.89 bits per pair before 'INFO' (byte 9, percentile 0)
+
+$ trex gravity --group e8 app.log
+trex gravity (token grain, typed by e8): 256 bytes, 54 tokens, 10 types, 0 gravity class(es)
+  most strain: 0.30 bits at 'sda' (byte 109, percentile 98)
+  weakest cut: 0.83 bits per pair before 'disk' (byte 104, percentile 0)
+
+$ trex gravity --grain byte --group identity app.log
+trex gravity: --group types tokens by their text, which the token grain reads; --grain token reads them
+
+$ trex gravity --group identity --classes moby.txt
+trex gravity (token grain, typed by identity): 1234609 bytes, 264698 tokens, 256 types, 16 gravity class(es)
+  most strain: 0.45 bits at '*' (byte 1, percentile 100)
+  weakest cut: -0.38 bits per pair before 'and' (byte 15286, percentile 0)
+  gravity classes (16):
+... class 0, of the most common words ...
+    class  1: 7973 tokens of '.'
+    class  2: 13813 tokens of 'the'
+    class  3: 19233 tokens of ','
+    class  4: 1767 tokens of '!'
+    class  5: 3093 tokens of '“', '”'
+    class  6: 6592 tokens of 'of'
+    class  7: 2120 tokens of 'I'
+    class  8: 4134 tokens of 'his', 'he'
+... classes 9 to 12, of single marks and one chapter word ...
+    class 13: 14578 tokens of 'and', 'to', 'in'
+    class 14: 627 tokens of 'me'
+    class 15: 7166 tokens of 'a', '-'
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::gravity::Readings;
+use trex::orbit::OrbitGroup;
+
+let log = b"12:00:01 INFO start job=17
+12:00:02 INFO read rows=1200
+12:00:03 INFO read rows=1180
+12:00:04 WARN slow disk=sda
+12:00:05 INFO read rows=1210
+12:00:06 INFO write rows=3590
+12:00:07 ERROR lost disk=sdb
+12:00:08 INFO read rows=1190
+12:00:09 INFO done job=17
+";
+let r = Readings::read_orbits(OrbitGroup::Identity, log, &trex::lexer::lex(log));
+assert_eq!((r.len(), r.types()), (54, 30));
+let (s, e) = r.span_of(r.most_strained(1)[0]);
+assert_eq!(&log[s..e], b"INFO");
+
+let text = std::fs::read("tests/documented/moby.txt").expect("Moby-Dick, which tests/documented holds");
+let words = Readings::read_orbits(OrbitGroup::Identity, &text, &trex::lexer::lex(&text));
+assert_eq!((words.types(), words.classes().len()), (256, 16));
+let his = words.type_named("his").expect("his is among the kept texts");
+let he = words.type_named("he").expect("he is among the kept texts");
+assert!(words.kin(his, he));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> g = trex.axes.gravity(path="app.log", group="identity")
+>>> g.units, g.types, g.strained[0].text
+(54, 30, 'INFO')
+>>> m = trex.axes.gravity(path="moby.txt", group="identity")
+>>> m.units, m.types, len(m.classes)
+(264698, 256, 16)
+>>> [(c.class_, c.types) for c in m.classes if "his" in c.types]
+[(8, ['his', 'he'])]
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Measure-TrexGravity -Path ./app.log -Group identity | Select-Object Grain, Units, Types | Format-List
+
+Grain : Token
+Units : 54
+Types : 30
+
+PS> (Measure-TrexGravity -Path ./moby.txt -Group identity).Classes | Where-Object { $_.Types -ccontains 'his' } | Format-Table Class, Units, @{ Name = 'Types'; Expression = { $_.Types -join ' ' } }
+
+Class Units Types
+----- ----- -----
+    8  4134 his he
+```
+{{< /tab >}}
+{{< /tabs >}}
+
 ## Choosing a threshold
 
 Every gravity anchor compares a reading with a threshold written one of two ways. A percentile,
@@ -635,10 +742,10 @@ the token, each over the field of its own grain.
 
 | Anchor | Holds where |
 |---|---|
-| `@strain>k`, `@strain:byte>k`, `@strain:super>=k` | the unit's strain is above `k`, a percentile or a value in bits |
-| `@bound<k`, `@bound:byte<k`, `@bound:super<=k` | the bound of the cut before the unit is below `k`; at `:super` only at a token that opens its supertoken |
-| `@kin("x")`, `@kin:byte("e")`, `@kin:super("f(x)")` | the unit is of `x`'s type or of a type the field places in one class with it; `x` is one byte at `:byte`, and otherwise the first token or supertoken it forms |
-| `=kin name`, `=kin:byte name`, `=kin:super name` | a later token whose unit is kin, in the same sense, to the unit the value bound to `name` starts in |
+| `@strain>k`, `@strain:byte>k`, `@strain:super>=k` | The unit's strain is above `k`, a percentile or a value in bits. |
+| `@bound<k`, `@bound:byte<k`, `@bound:super<=k` | The bound of the cut before the unit is below `k`; at `:super` only at a token that opens its supertoken. |
+| `@kin("x")`, `@kin:byte("e")`, `@kin:super("f(x)")` | The unit is of `x`'s type or of a type the field places in one class with it. `x` is one byte at `:byte`, and otherwise the first token or supertoken it forms. |
+| `=kin name`, `=kin:byte name`, `=kin:super name` | A later token whose unit is kin, in the same sense, to the unit the value bound to `name` starts in. |
 
 An example the input never holds names no type and matches nothing, and where the field places no
 class, kin is the type alone. Over Moby-Dick, `@kin:byte("e")` takes the words whose first byte
@@ -788,7 +895,7 @@ let log = b"12:00:01 INFO start job=17
 12:00:09 INFO done job=17
 ";
 let bind = RecordUnit::parse("bind:1").expect("a unit");
-assert_eq!(bind.records(log), [(0, 103), (103, 156), (156, 157), (157, 191), (191, 256)]);
+assert_eq!(bind.records(log).expect("the bonds' records read"), [(0, 103), (103, 156), (156, 157), (157, 191), (191, 256)]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -799,7 +906,7 @@ assert_eq!(bind.records(log), [(0, 103), (103, 156), (156, 157), (157, 191), (19
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Get-TrexRecord (Get-Content ./app.log -Raw) -Unit bind:1 | Select-Object Start, Length
+PS> Get-TrexRecord (Get-Content ./app.log -Raw) -Record bind:1 | Select-Object Start, Length
 
 Start Length
 ----- ------
@@ -822,54 +929,54 @@ the seam cuts the log at every token, 90 records. `auto` takes the seam's cuts h
 
 | Field | Type | Meaning |
 |---|---|---|
-| `strain` | `Vec<Option<f32>>` | each unit's strain in bits; `None` at the first unit |
-| `binding` | `Vec<Option<f32>>` | the bound of the cut before each unit in bits per pair; `None` at the first unit |
-| `class` | `Vec<u16>` | each type's class; `UNPLACED` (16) where no significant pair places it |
+| `strain` | `Vec<Option<f32>>` | Each unit's strain in bits, `None` at the first unit. |
+| `binding` | `Vec<Option<f32>>` | The bound of the cut before each unit in bits per pair, `None` at the first unit. |
+| `class` | `Vec<u16>` | Each type's class, `UNPLACED` (16) where no significant pair places it. |
 
 | Method | Returns |
 |---|---|
-| `read(grain, bytes, toks)` | the readings of `bytes` at `grain`, over the lex `toks` |
-| `grain()`, `len()`, `is_empty()`, `types()` | the grain, how many units it holds, and how many distinct types they are of |
-| `span_of(unit)`, `start_of(unit)` | the bytes a unit spans, and the offset it starts at, which is the offset of the cut before it |
-| `unit_at(byte)`, `unit_starting_at(byte)` | the unit holding a byte, and the unit starting at it |
-| `type_of(unit)`, `type_named(key)`, `type_label(ty)` | a unit's type, the type a key names, and a type's label |
-| `class_of(ty)`, `kin(a, b)` | a type's class, and whether two types are the same or share a class |
-| `reading_of(unit)` | a `UnitReading`: `strain` and `bound`, each with its percentile |
-| `most_strained(k)`, `weakest_cuts(k)` | the units under the most strain, and the units after the weakest cuts |
-| `classes()` | each `GravityClass`: `class`, its `types` most frequent first, and the `units` of them |
-| `strain_percentile(p)`, `binding_percentile(p)` | the reading at percentile `p`, by the nearest rank |
-| `strain_rank(value)`, `binding_rank(value)` | the share of readings below `value`, in percent |
+| `read(grain, bytes, toks)` | The readings of `bytes` at `grain`, over the lex `toks`. |
+| `grain()`, `len()`, `is_empty()`, `types()` | The grain, how many units it has, and how many distinct types they are of. |
+| `span_of(unit)`, `start_of(unit)` | The bytes a unit spans, and the offset it starts at, which is the offset of the cut before it. |
+| `unit_at(byte)`, `unit_starting_at(byte)` | The unit that contains a byte, and the unit starting at it. |
+| `type_of(unit)`, `type_named(key)`, `type_label(ty)` | A unit's type, the type a key names, and a type's label. |
+| `class_of(ty)`, `kin(a, b)` | A type's class, and whether two types are the same or share a class. |
+| `reading_of(unit)` | A `UnitReading`: `strain` and `bound`, each with its percentile. |
+| `most_strained(k)`, `weakest_cuts(k)` | The units under the most strain, and the units after the weakest cuts. |
+| `classes()` | Each `GravityClass`: `class`, its `types` most frequent first, and the `units` of them. |
+| `strain_percentile(p)`, `binding_percentile(p)` | The reading at percentile `p`, by the nearest rank. |
+| `strain_rank(value)`, `binding_rank(value)` | The share of readings below `value`, in percent. |
 
 `Field::learn(seq, types, reach)` learns the field over any stream of type numbers, and
 `strain`, `binding` and `geometry` read it, for a caller with a stream of its own.
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `BYTE_REACH`, `TOKEN_REACH`, `UNIT_REACH` | 64, 32, 16 | the gaps each grain's field reads to |
-| `BIND_REACH` | 8 | how far either side of a cut its bound reaches |
-| `TOP_TYPES` | 255 | the types a token or supertoken grain keeps by frequency; every other type is one more |
-| `Z_CELL` | 4 | Poisson standard deviations past which a pair is significant |
-| `MIN_EXPECTED` | 5 | the pairs chance must give before a pair's significance is read |
-| `GEOMETRY_DIMS` | 8 | the dimensions the placed types are arranged in |
-| `GEOMETRY_CLASSES` | 16 | the classes; fewer placed types than this places none |
+| `BYTE_REACH`, `TOKEN_REACH`, `UNIT_REACH` | 64, 32, 16 | The gaps each grain's field reads to. |
+| `BIND_REACH` | 8 | How far either side of a cut its bound reaches. |
+| `TOP_TYPES` | 255 | The types a token or supertoken grain keeps by frequency. Every other type is one more. |
+| `Z_CELL` | 4 | Poisson standard deviations past which a pair is significant. |
+| `MIN_EXPECTED` | 5 | The pairs chance must give before a pair's significance is read. |
+| `GEOMETRY_DIMS` | 8 | The dimensions the placed types are arranged in. |
+| `GEOMETRY_CLASSES` | 16 | The classes. Fewer placed types than this places none. |
 
 ## Algorithm
 
 One pass learns the field and one reads it:
 
-1. types: each unit's type is its byte at the byte grain; at the token grain the token's kind,
+1. Types: each unit's type is its byte at the byte grain; at the token grain the token's kind,
    a punctuation mark told apart by up to three characters of its text; at the supertoken grain
    the unit's role and the kinds of up to its first six tokens. The 255 most frequent types are
    kept and the rest are one type.
-2. the field: for each gap `d` up to the reach, the count of each pair of types `d` apart, and the
+2. The field: for each gap `d` up to the reach, the count of each pair of types `d` apart, and the
    count chance gives it, how often the first type opens a pair at that gap times how often the
    second closes one, over the pairs the gap fits. `g = (count + 1) / (expected + 1)`, and
    `-log2 g` is the pair's potential.
-3. strain: each unit's mean potential against the units before it within the reach.
-4. bound: each cut's mean `log2 g` over the pairs straddling it within eight units. A cut at least
+3. Strain: each unit's mean potential against the units before it within the reach.
+4. Bound: each cut's mean `log2 g` over the pairs straddling it within eight units. A cut at least
    eight units from both ends has 36 such pairs and one near an end fewer; the mean reads both on
    one scale.
-5. geometry: the pairs whose count is more than four Poisson standard deviations from what
+5. Geometry: the pairs whose count is more than four Poisson standard deviations from what
    chance gives, where chance gives at least five, place their two types. With at least 16 types
    placed, each pair of placed types takes the mean of `ln g` over every gap and both orders, a
    pair that is not significant counting zero; the eight leading eigenvectors of that matrix,
@@ -880,10 +987,10 @@ One pass learns the field and one reads it:
 
 | Kernel | Per-unit cost | Bounded by |
 |---|---|---|
-| field | O(reach) | the reach: 64, 32 or 16 gaps |
-| strain | O(reach) | the reach |
-| bound | 36 pairs | `BIND_REACH` |
-| geometry | once an input, over every pair of types at every gap, then the eigenvectors and k-means over the placed types | at most 256 types |
+| Field | O(reach) | The reach: 64, 32 or 16 gaps. |
+| Strain | O(reach) | The reach. |
+| Bound | 36 pairs | `BIND_REACH` |
+| Geometry | Once an input, over every pair of types at every gap, then the eigenvectors and k-means over the placed types. | At most 256 types. |
 
 Measured against the parallel lex of the same input, on ten 16 MB inputs of different kinds, the
 byte field costs 129 to 188 times the lex, the token field 16 to 62 times and the supertoken field

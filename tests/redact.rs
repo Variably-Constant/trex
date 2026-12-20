@@ -54,6 +54,27 @@ fn without_keep_the_whole_match_is_masked() {
     assert_eq!(stdout(&out), "see ******************");
 }
 
+/// An address ending a sentence is masked like any other, and the punctuation
+/// closing the text stays readable.
+#[test]
+fn an_address_ending_a_sentence_is_masked() {
+    let pattern = "(\\E | \\I | \\C | \\U | \\L)";
+    let cases = [
+        ("Write to bob@corp.example. Next", "Write to ****************. Next"),
+        ("Server 10.1.2.3. Next", "Server ********. Next"),
+        ("Block 10.0.0.0/8. Next", "Block **********. Next"),
+        ("See https://a.example/x. Next", "See *******************. Next"),
+        ("(see https://a.example/x), next", "(see *******************), next"),
+        ("Open /var/log/a.log. Next", "Open **************. Next"),
+        ("Mail bob@corp.example", "Mail ****************"),
+    ];
+    for (text, masked) in cases {
+        let out = trex(&["redact", pattern, "--text", text]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out), masked);
+    }
+}
+
 #[test]
 fn the_mask_is_a_character_per_character_or_a_token_per_run() {
     let text = "paid with 4111 1111 1111 1111 today";

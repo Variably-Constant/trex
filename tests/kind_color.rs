@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 fn trex(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_trex")).args(args).output().expect("run trex")
@@ -21,19 +22,24 @@ fn stderr(out: &Output) -> String {
 }
 
 /// A log holding one token of several kinds, written where this test can
-/// reach it.
+/// reach it. The tests run at once, so the log is written once, before any
+/// of them reads it.
 fn fixture() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("trex/kindcolor-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create the fixture directory");
-    let path = dir.join("app.log");
-    std::fs::write(
-        &path,
-        "2026-09-16T12:04:00Z GET https://api.internal/v2 from 10.0.1.4 took 4.2ms 1.5KiB\n\
-         card 4111 1111 1111 1111 seen in \"user record\"\n\
-         plain words with no values at all\n",
-    )
-    .expect("write the fixture");
-    path
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("trex/kindcolor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the fixture directory");
+        let path = dir.join("app.log");
+        std::fs::write(
+            &path,
+            "2026-09-16T12:04:00Z GET https://api.internal/v2 from 10.0.1.4 took 4.2ms 1.5KiB\n\
+             card 4111 1111 1111 1111 seen in \"user record\"\n\
+             plain words with no values at all\n",
+        )
+        .expect("write the fixture");
+        path
+    })
+    .clone()
 }
 
 /// Every line a passthru prints at `depth`, with the given extra flags. The

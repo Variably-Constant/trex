@@ -1,13 +1,13 @@
 //! The stress axis - TREX's structural-load substrate.
 //!
-//! Material science reads a body by the internal FORCES it holds under load:
+//! Material science reads a body by the internal forces it carries under load:
 //! stress (force concentration), strain (deformation), fracture (sudden
-//! release). A token stream holds an analogous load - the UNRESOLVED CONTEXT at
-//! each point: how deeply nested it is, how long its open structures have been
-//! held, how much total tension is outstanding. The stress axis reads it.
+//! release). A token stream carries an analogous load - the unresolved context
+//! at each point: how deeply nested it is, how long its open structures have
+//! been held, how much total tension is outstanding. The stress axis reads it.
 //!
-//! Distinct from every other axis: `magnitude` reads a value's SCALE, `shape`
-//! reads the structural FORM, `spectral` the temporal texture, `orbit` the
+//! Distinct from every other axis: `magnitude` reads a value's scale, `shape`
+//! reads the structural form, `spectral` the temporal texture, `orbit` the
 //! symmetry. Stress reads the structural load - the depth of nesting, the strain
 //! of held-open spans, and the fracture points where a deep structure suddenly
 //! closes. A flat stream carries zero stress; a deeply nested one carries a lot,
@@ -15,13 +15,13 @@
 //! loaded.
 //!
 //! Built on the lexer's bracket pairing (`TokenKind::Open` / `Close`): the open
-//! stack at each token IS the load it holds. Documented in
+//! stack at each token is its load. Documented in
 //! `wiki/content/docs/reference/axes/stress.md`.
 
 use crate::token::{Token, TokenKind};
 
 /// Knobs for the stress reader.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StressConfig {
     /// A stress peak (local depth maximum) must reach at least this depth.
     pub peak_min_depth: u16,
@@ -51,13 +51,13 @@ pub struct StressFrame {
     pub load: f32,
 }
 
-/// The structural-load side table, keyed by byte offset.
+/// The structural-load side table: one frame for each token it was read from.
+/// It keeps no copy of their spans, so its queries by byte offset take those
+/// tokens.
 #[derive(Clone, Debug, Default)]
 pub struct StressField {
     /// Token count.
     pub n_tokens: usize,
-    /// Byte span per token - the byte-offset key.
-    pub spans: Vec<(usize, usize)>,
     /// One frame per token.
     pub frames: Vec<StressFrame>,
     /// Stress-peak byte offsets: local depth maxima at or above
@@ -71,28 +71,28 @@ pub struct StressField {
 }
 
 impl StressField {
-    /// The token index covering `byte`, or `None` if the field is empty.
-    fn token_at(&self, byte: usize) -> Option<usize> {
-        if self.spans.is_empty() {
-            return None;
-        }
-        let i = self.spans.partition_point(|&(s, _)| s <= byte);
-        Some(i.saturating_sub(1))
-    }
-
-    /// The nesting depth at `byte`.
+    /// The nesting depth at `byte`. `tokens` are the ones the field was read
+    /// from.
+    ///
+    /// # Panics
+    ///
+    /// `tokens` are not as many as the field's frames.
     #[must_use]
-    pub fn depth_at(&self, byte: usize) -> u16 {
-        self.token_at(byte)
+    pub fn depth_at(&self, tokens: &[Token], byte: usize) -> u16 {
+        crate::token::covering(self.n_tokens, tokens, byte)
             .and_then(|i| self.frames.get(i))
             .map_or(0, |f| f.depth)
     }
 
-
-    /// The outstanding structural load at `byte`.
+    /// The outstanding structural load at `byte`. `tokens` are the ones the
+    /// field was read from.
+    ///
+    /// # Panics
+    ///
+    /// `tokens` are not as many as the field's frames.
     #[must_use]
-    pub fn load_at(&self, byte: usize) -> f32 {
-        self.token_at(byte)
+    pub fn load_at(&self, tokens: &[Token], byte: usize) -> f32 {
+        crate::token::covering(self.n_tokens, tokens, byte)
             .and_then(|i| self.frames.get(i))
             .map_or(0.0, |f| f.load)
     }
@@ -100,14 +100,14 @@ impl StressField {
 
 /// The nesting depth of every token, in token order.
 ///
-/// This is the one reading the structural anchors take. It carries neither the
-/// byte-offset side table that keys [`StressField`] nor the strain, load, peak
-/// and fracture readings, so a caller that holds a token index and wants only
-/// its depth reads a `u16` per token instead of a frame plus a span per token.
+/// This is the one reading the structural anchors take. It carries none of the
+/// strain, load, peak and fracture readings of a [`StressField`], so a caller
+/// that has a token index and wants only its depth reads a `u16` per token
+/// instead of a frame per token.
 #[must_use]
 pub fn depths(tokens: &[Token]) -> Vec<u16> {
     let mut out: Vec<u16> = Vec::with_capacity(tokens.len());
-    // The count of open brackets IS the depth, so the stack of indices that
+    // The count of open brackets is the depth, so the stack of indices that
     // `analyze_with` keeps for strain and load reduces to a counter here. A
     // close resolves its own level first, and only a bracket the lexer paired
     // carries structure.
@@ -144,7 +144,6 @@ pub fn analyze_with(tokens: &[Token], _bytes: &[u8], cfg: &StressConfig) -> Stre
     let n = tokens.len();
     let mut field = StressField {
         n_tokens: n,
-        spans: Vec::with_capacity(n),
         frames: Vec::with_capacity(n),
         peaks: Vec::new(),
         fractures: Vec::new(),
@@ -153,11 +152,8 @@ pub fn analyze_with(tokens: &[Token], _bytes: &[u8], cfg: &StressConfig) -> Stre
     if n == 0 {
         return field;
     }
-    for t in tokens {
-        field.spans.push((t.start(), t.end()));
-    }
 
-    // The open-bracket stack (token indices) IS the load held at each point,
+    // The open-bracket stack (token indices) is the load held at each point,
     // and `stack_sum` is the sum of those indices, so the load is an identity
     // rather than a walk: `sum over open of (i - open) == depth * i -
     // stack_sum`. Every index on the stack is below `i`, so the difference is
@@ -188,7 +184,7 @@ pub fn analyze_with(tokens: &[Token], _bytes: &[u8], cfg: &StressConfig) -> Stre
         let load = (stack.len() as u64 * i as u64 - stack_sum) as f32;
         field.max_depth = field.max_depth.max(depth);
 
-        // fracture: the START of a release cascade from a deep level - a depth
+        // fracture: the start of a release cascade from a deep level - a depth
         // decrease whose prior depth was deep, not one already mid-cascade.
         let decreasing = depth < prev_depth;
         if decreasing && !was_decreasing && prev_depth >= cfg.fracture_min_depth {
@@ -217,12 +213,210 @@ pub fn analyze_with(tokens: &[Token], _bytes: &[u8], cfg: &StressConfig) -> Stre
         let left = i.checked_sub(1).map_or(0, |j| frames[j].depth);
         let right = frames.get(i + 1).map_or(0, |f| f.depth);
         if d >= left && d >= right && (d > left || d > right) {
-            field.peaks.push(field.spans[i].0);
+            field.peaks.push(tokens[i].start());
         }
     }
 
     field.frames = frames;
     field
+}
+
+/// The stress field of `input`'s significant tokens under `cfg`, read across the
+/// cores from the size at which that is faster, handed back to keep as long as
+/// the caller likes. Through an [`Input`](crate::lattice::Input) under the
+/// default settings it is the field the input's lattice keeps, made on the first
+/// ask; under other settings it is made for this call over the kept lex. A kept
+/// field the memory limit drops stops counting against the limit, and a caller
+/// that still has it keeps its memory until letting it go.
+#[must_use]
+pub fn analyze_in(input: &(impl crate::lattice::AsInput + ?Sized), cfg: &StressConfig) -> std::sync::Arc<StressField> {
+    use crate::lattice::input::sealed::{Given, Token as Asked};
+    match crate::lattice::AsInput::given(input, Asked(())) {
+        Given::Bytes(bytes) => std::sync::Arc::new(analyze_across_cores_with(&crate::lattice::input::significant_lex(bytes), bytes, cfg)),
+        Given::Input(input) => {
+            let read = input.read();
+            if *cfg == StressConfig::default() {
+                std::sync::Arc::clone(read.stress_field())
+            } else {
+                std::sync::Arc::new(analyze_across_cores_with(read.significant_tokens(), read.bytes(), cfg))
+            }
+        }
+    }
+}
+
+/// Below this many tokens [`analyze_across_cores`] reads the field in one
+/// walk, which is cheap against the three dispatches the runs take. Timed with
+/// the arms taking turns in one process, the runs took 2.1 to 2.5 of the walk's
+/// time up to 48,000 tokens, 0.92 at 190,000 and 0.53 to 0.64 from 800,000 up.
+const ACROSS_FROM: usize = 1 << 18;
+
+/// The tokens each run of [`analyze_across_cores`] reads.
+const LEAF: usize = 1 << 13;
+
+/// About how many nanoseconds a token takes in each of the three passes over the
+/// runs, which only says how they are shared: what it does to the stack, its frame,
+/// and whether it is a peak or a fracture.
+const STACK_TOKEN_NS: usize = 3;
+const FRAME_TOKEN_NS: usize = 10;
+const MARK_TOKEN_NS: usize = 5;
+
+/// Whether `t` opens a level: an open bracket the lexer paired.
+fn opens(t: &Token) -> bool {
+    matches!(t.kind, TokenKind::Open(_)) && t.mate().is_some()
+}
+
+/// Whether `t` closes a level: a close bracket the lexer paired.
+fn closes(t: &Token) -> bool {
+    matches!(t.kind, TokenKind::Close(_)) && t.mate().is_some()
+}
+
+/// What a run of tokens does to the stack of open brackets it is read on:
+/// how many brackets it closes that it did not open, each closing the
+/// innermost one open before it, and the brackets it opens and leaves open,
+/// by token index.
+#[derive(Clone, Default)]
+struct StackEffect {
+    closes: usize,
+    opens: Vec<usize>,
+}
+
+/// The stack of open brackets a run is read on, as much of it as the run
+/// reads: how many brackets are open, the sum of their token indices, and the
+/// innermost of them, outermost first, as many as the run closes and one more.
+#[derive(Clone, Default)]
+struct StackBelow {
+    len: usize,
+    sum: u64,
+    innermost: Vec<usize>,
+}
+
+/// [`analyze`] read in runs across the cores: the same field, bit for bit.
+#[must_use]
+pub fn analyze_across_cores(tokens: &[Token], bytes: &[u8]) -> StressField {
+    analyze_across_cores_with(tokens, bytes, &StressConfig::default())
+}
+
+/// [`analyze_with`] read in runs across the cores: the same field, bit for
+/// bit.
+///
+/// A token's depth, strain and load are read from the stack of brackets open
+/// at it. A run's tokens change that stack in one way whatever is under them:
+/// they close some of the brackets open before the run, innermost first, and
+/// leave some of their own open. Each run's change is read across the cores,
+/// then one walk over the runs gives the stack each run starts on, and each
+/// run reads its frames from that stack. A peak is read from a frame and its
+/// two neighbors and a fracture from a frame and the two before it.
+#[must_use]
+pub fn analyze_across_cores_with(tokens: &[Token], bytes: &[u8], cfg: &StressConfig) -> StressField {
+    if tokens.len() < ACROSS_FROM {
+        return analyze_with(tokens, bytes, cfg);
+    }
+    analyze_in_runs(tokens, cfg, LEAF)
+}
+
+/// [`analyze_across_cores_with`] in runs of `leaf` tokens.
+fn analyze_in_runs(tokens: &[Token], cfg: &StressConfig, leaf: usize) -> StressField {
+    use crate::filled::{filled_in_runs_taking, made_taking};
+
+    let n = tokens.len();
+    let runs = n.div_ceil(leaf);
+    let stacks = crate::trace::phase("the stress field: what each run does to the stack");
+    let effects = made_taking(runs, leaf.saturating_mul(STACK_TOKEN_NS), |r| {
+        let from = r * leaf;
+        let mut effect = StackEffect::default();
+        for (i, t) in tokens.iter().enumerate().take((from + leaf).min(n)).skip(from) {
+            if closes(t) && effect.opens.pop().is_none() {
+                effect.closes += 1;
+            }
+            if opens(t) {
+                effect.opens.push(i);
+            }
+        }
+        effect
+    });
+    drop(stacks);
+    let walking = crate::trace::phase("the stress field: the stack under each run");
+    let mut below = Vec::with_capacity(runs);
+    let (mut stack, mut sum) = (Vec::<usize>::new(), 0u64);
+    for effect in &effects {
+        let reads = (effect.closes + 1).min(stack.len());
+        below.push(StackBelow { len: stack.len(), sum, innermost: stack[stack.len() - reads..].to_vec() });
+        for _ in 0..effect.closes {
+            if let Some(open) = stack.pop() {
+                sum -= open as u64;
+            }
+        }
+        for &open in &effect.opens {
+            stack.push(open);
+            sum += open as u64;
+        }
+    }
+    drop(effects);
+    drop(walking);
+    let reading = crate::trace::phase("the stress field: the frames");
+    let (frames, deepest) = filled_in_runs_taking(n, leaf, FRAME_TOKEN_NS, |from, slots| frames_on(tokens, from, &below[from / leaf], slots));
+    drop(reading);
+    let marking = crate::trace::phase("the stress field: the peaks and fractures");
+    let depth = |i: usize| frames[i].depth;
+    // Each run's peaks and fractures, the runs in token order.
+    let marks: Vec<(Vec<usize>, Vec<usize>)> = made_taking(runs, leaf.saturating_mul(MARK_TOKEN_NS), |r| {
+        let from = r * leaf;
+        let (mut peaks, mut fractures) = (Vec::new(), Vec::new());
+        for (i, t) in tokens.iter().enumerate().take((from + leaf).min(n)).skip(from) {
+            let d = depth(i);
+            let before = i.checked_sub(1).map_or(0, depth);
+            let earlier = i.checked_sub(2).map_or(0, depth);
+            if d < before && !(i >= 1 && before < earlier) && before >= cfg.fracture_min_depth {
+                fractures.push(t.start());
+            }
+            let after = if i + 1 < n { depth(i + 1) } else { 0 };
+            if d >= cfg.peak_min_depth && d >= before && d >= after && (d > before || d > after) {
+                peaks.push(t.start());
+            }
+        }
+        (peaks, fractures)
+    });
+    drop(marking);
+    StressField {
+        n_tokens: n,
+        max_depth: deepest.into_iter().max().unwrap_or(0),
+        frames,
+        peaks: marks.iter().flat_map(|(peaks, _)| peaks.iter().copied()).collect(),
+        fractures: marks.iter().flat_map(|(_, fractures)| fractures.iter().copied()).collect(),
+    }
+}
+
+/// The frames of tokens `from..from + out.len()` into `out`, read on the stack
+/// `below` that the brackets before `from` leave open, and the greatest depth among
+/// them.
+fn frames_on(tokens: &[Token], from: usize, below: &StackBelow, out: &mut crate::filled::Slots<'_, StressFrame>) -> u16 {
+    let mut deepest = 0u16;
+    let (mut closed, mut closed_sum) = (0usize, 0u64);
+    let (mut own, mut own_sum) = (Vec::<usize>::new(), 0u64);
+    for (i, t) in tokens.iter().enumerate().take(from + out.len()).skip(from) {
+        if closes(t) {
+            if let Some(open) = own.pop() {
+                own_sum -= open as u64;
+            } else if closed < below.len {
+                closed_sum += below.innermost[below.innermost.len() - 1 - closed] as u64;
+                closed += 1;
+            }
+        }
+        let len = below.len - closed + own.len();
+        let innermost = own.last().copied().or_else(|| (below.len > closed).then(|| below.innermost[below.innermost.len() - 1 - closed]));
+        let sum = below.sum - closed_sum + own_sum;
+        deepest = deepest.max(len as u16);
+        out.push(StressFrame {
+            depth: len as u16,
+            strain: innermost.map_or(0.0, |open| (i - open) as f32),
+            load: (len as u64 * i as u64 - sum) as f32,
+        });
+        if opens(t) {
+            own.push(i);
+            own_sum += i as u64;
+        }
+    }
+    deepest
 }
 
 #[cfg(test)]
@@ -249,6 +443,68 @@ mod tests {
         out
     }
 
+    /// Brackets of every kind the stress axis reads: nesting that rises and
+    /// falls across thousands of tokens, pairs of two kinds that cross, brackets
+    /// the lexer leaves unpaired, and one level held open to the end.
+    fn brackets(len: usize) -> Vec<u8> {
+        let mut out = String::from("{ start ");
+        let mut i = 0u64;
+        while out.len() < len {
+            i += 1;
+            let depth = (i % 40) as usize;
+            match i % 6 {
+                0 => out.push_str(&format!("{}x_{i}{}\n", "(".repeat(depth), ")".repeat(depth))),
+                1 => out.push_str(&"[ a ".repeat(depth)),
+                2 => out.push_str(&" b ]".repeat(depth)),
+                3 => out.push_str("( [ ) ] ( ] [ )\n"),
+                4 => out.push_str(&format!("f(g({i}), h[{}]) ) ) ]\n", i * 3)),
+                _ => out.push_str("the quiet { meadow ( held } its ) breath\n"),
+            }
+        }
+        out.into_bytes()
+    }
+
+    /// The field read in runs is the field read in one walk, bit for bit, at
+    /// runs that cut it anywhere: every frame, the peaks, the fractures and
+    /// the deepest level.
+    #[test]
+    fn the_field_read_in_runs_is_the_field_read_in_one_walk() {
+        let bytes = brackets(300_000);
+        let sig = crate::tokutil::lex_sig(&bytes);
+        let walk = analyze(&sig, &bytes);
+        assert!(walk.max_depth >= 30 && !walk.peaks.is_empty() && !walk.fractures.is_empty(), "the text exercises the axis");
+        let bits = |f: &StressField| -> Vec<(u16, u32, u32)> { f.frames.iter().map(|fr| (fr.depth, fr.strain.to_bits(), fr.load.to_bits())).collect() };
+        for leaf in [1, 2, 3, 17, 640, 4096, LEAF] {
+            let runs = analyze_in_runs(&sig, &StressConfig::default(), leaf);
+            assert_eq!(bits(&runs), bits(&walk), "frames, runs of {leaf}");
+            assert_eq!(runs.n_tokens, walk.n_tokens, "tokens, runs of {leaf}");
+            assert_eq!(runs.peaks, walk.peaks, "peaks, runs of {leaf}");
+            assert_eq!(runs.fractures, walk.fractures, "fractures, runs of {leaf}");
+            assert_eq!(runs.max_depth, walk.max_depth, "deepest level, runs of {leaf}");
+        }
+        // Settings a command's flags give.
+        for cfg in [StressConfig { peak_min_depth: 0, fracture_min_depth: 0 }, StressConfig { peak_min_depth: 7, fracture_min_depth: 11 }] {
+            let walk = analyze_with(&sig, &bytes, &cfg);
+            let runs = analyze_in_runs(&sig, &cfg, 64);
+            assert_eq!(bits(&runs), bits(&walk), "frames under {cfg:?}");
+            assert_eq!(runs.peaks, walk.peaks, "peaks under {cfg:?}");
+            assert_eq!(runs.fractures, walk.fractures, "fractures under {cfg:?}");
+        }
+        // A stream cut out of a longer one: closes whose opens come before its
+        // start pop nothing.
+        let cut = &sig[sig.len() / 3..sig.len() / 2];
+        let cut_walk = analyze(cut, &bytes);
+        for leaf in [1, 5, 300] {
+            let runs = analyze_in_runs(cut, &StressConfig::default(), leaf);
+            assert_eq!(bits(&runs), bits(&cut_walk), "frames of the cut, runs of {leaf}");
+            assert_eq!(runs.peaks, cut_walk.peaks);
+            assert_eq!(runs.fractures, cut_walk.fractures);
+        }
+        let small = &sig[..100];
+        assert_eq!(bits(&analyze_across_cores(small, &bytes)), bits(&analyze(small, &bytes)), "a short stream is read in one walk");
+        assert_eq!(bits(&analyze_across_cores(&sig, &bytes)), bits(&walk));
+    }
+
     #[test]
     fn the_load_identity_equals_the_summed_stack() {
         let src = b"a(b(c(d(e f) g) h) i) j (k (l m)) n";
@@ -260,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn a_deep_stream_loads_past_what_an_f32_sum_holds() {
+    fn a_deep_stream_loads_past_what_an_f32_sum_can_represent() {
         // Six thousand nested pairs put the load an order past 2^24, where an
         // f32 running sum stops representing integers exactly. The identity is
         // integer, so the reading is the exact sum rounded once.
@@ -305,16 +561,16 @@ mod tests {
     }
 
     #[test]
-    fn an_unpaired_bracket_holds_nothing_open() {
+    fn an_unpaired_bracket_keeps_nothing_open() {
         // Free-text data carries brackets that never close. Pushing one holds
         // every later token at a level that never resolves, so the depth never
         // returns and the load climbs to the end of the stream.
         let f = field("alpha [BETA,GAMMA, delta epsilon zeta eta");
         assert_eq!(f.max_depth, 0, "an unpaired opener is text, not a level");
-        assert!(f.frames.iter().all(|fr| fr.load == 0.0), "so it holds nothing open");
+        assert!(f.frames.iter().all(|fr| fr.load == 0.0), "so it keeps nothing open");
         assert!(f.frames.iter().all(|fr| fr.depth == 0), "and nothing is under it");
 
-        // A pair beside one still carries what it holds.
+        // A pair beside one still carries its contents.
         let g = field("alpha (beta gamma) delta [EPSILON, zeta");
         assert!(g.max_depth >= 1, "the pair still nests its contents");
     }
@@ -352,11 +608,14 @@ mod tests {
 
     #[test]
     fn depth_at_byte_tracks_nesting() {
-        let f = field("a(b(c)d)e");
+        let text = b"a(b(c)d)e";
+        let toks = crate::tokutil::lex_sig(text);
+        let f = analyze(&toks, text);
         // Inside the inner bracket `c` is deeper than the trailing `e`.
         let c_pos = 4; // 'c'
         let e_pos = 8; // 'e'
-        assert!(f.depth_at(c_pos) > f.depth_at(e_pos));
+        assert!(f.depth_at(&toks, c_pos) > f.depth_at(&toks, e_pos));
+        assert_eq!(f.load_at(&toks, c_pos).to_bits(), f.frames[4].load.to_bits(), "the load of the token covering the byte");
     }
 
     #[test]
@@ -366,6 +625,6 @@ mod tests {
         assert!(f.frames.is_empty());
         assert!(f.peaks.is_empty());
         assert_eq!(f.max_depth, 0);
-        assert_eq!(f.depth_at(0), 0);
+        assert_eq!(f.depth_at(&[], 0), 0);
     }
 }

@@ -1,15 +1,15 @@
-//! The marks of a marked example: `{name:text}` around the text a field
-//! holds, read as Windows PowerShell's `ConvertFrom-String` reads a template,
+//! The marks of a marked example: `{name:text}` around a field's text, read
+//! as Windows PowerShell's `ConvertFrom-String` reads a template,
 //! so a template saved for it reads the same here.
 //!
 //! A mark opens with `{`, an optional `[type]` hint, the field's name, an
 //! optional `*` saying the field begins a record, and `:`. Everything up to
-//! the `}` that closes it is the field's text, and that text may hold marks
-//! of its own, which name the parts of the field. `\{`, `\}` and `\\` are a
-//! literal brace and a literal backslash, and a backslash before anything
-//! else is itself, so a Windows path reads as written. A `{` that opens no
-//! mark and a `}` that closes none are refused rather than read as text,
-//! since `ConvertFrom-String` reads neither as text either.
+//! the `}` that closes it is the field's text, and that text may contain
+//! marks of its own, which name the parts of the field. `\{`, `\}` and `\\`
+//! are a literal brace and a literal backslash, and a backslash before
+//! anything else is itself, so a Windows path reads as written. A `{` that
+//! opens no mark and a `}` that closes none are refused rather than read as
+//! text, since `ConvertFrom-String` reads neither as text either.
 
 use crate::token::TokenKind;
 
@@ -20,7 +20,7 @@ pub struct Marked {
     /// resolved.
     pub text: String,
     /// The marks in the order they open, so a mark inside another follows
-    /// the one holding it.
+    /// the one containing it.
     pub marks: Vec<Mark>,
 }
 
@@ -165,7 +165,7 @@ type Header = (Option<(Hint, String)>, String, bool, usize);
 /// The header of a mark opening at the start of `rest`, the text just after a
 /// `{`; `Ok(None)` where `rest` opens no header at all, and an error where it
 /// opens one and gets it wrong, which is a `[type]` naming no known type. The
-/// brackets are a type only where what they hold reads as a type's name, so
+/// brackets are a type only where their contents read as a type's name, so
 /// `{[1,2]}` opens no mark rather than naming a type.
 fn header(rest: &str) -> Result<Option<Header>, String> {
     let bytes = rest.as_bytes();
@@ -276,7 +276,10 @@ pub fn field_marks(src: &str) -> Result<Vec<FieldMark>, MarkError> {
         }
         let err = |at: usize, msg: String| MarkError { col: column(src, at), msg };
         if bytes[i] != b'{' {
-            return Err(err(i, "a fields line holds marks, {name}, {[type]name}, {name*} or {name:accessor}".to_string()));
+            return Err(err(
+                i,
+                "a fields line contains only marks: {name}, {[type]name}, {name*} or {name:accessor}".to_string(),
+            ));
         }
         let open = i;
         let Some(close) = src[open..].find('}').map(|c| open + c) else {
@@ -340,8 +343,8 @@ pub fn field_marks(src: &str) -> Result<Vec<FieldMark>, MarkError> {
 /// # Errors
 ///
 /// A `{` that opens no mark, a `}` that closes none, a mark never closed, a
-/// mark holding no text, and a `[type]` naming no type a mark knows, each
-/// with its column.
+/// mark with no text, and a `[type]` naming no type a mark knows, each with
+/// its column.
 pub fn parse(src: &str) -> Result<Marked, MarkError> {
     scan(src).map(|(marked, _)| marked)
 }
@@ -402,7 +405,7 @@ fn scan(src: &str) -> Result<(Marked, Vec<usize>), MarkError> {
                 if marks[m].span.is_empty() {
                     return Err(MarkError {
                         col,
-                        msg: format!("the mark {{{}:}} holds no text, so nothing places the field", marks[m].name),
+                        msg: format!("the mark {{{}:}} has no text, so nothing places the field", marks[m].name),
                     });
                 }
                 i += 1;
@@ -421,16 +424,16 @@ fn scan(src: &str) -> Result<(Marked, Vec<usize>), MarkError> {
 
 /// Read a template of marked lines, as `ConvertFrom-String` reads one given
 /// as a single text: each line a marked example, a blank line left out, a
-/// carriage return before a newline left off. A mark spanning lines holds
-/// on each line it covers the part of it that line holds, the marks inside
-/// it nested under it there, and where it is starred the record it begins
-/// begins at the first mark inside it, so the lines it spans are one record.
+/// carriage return before a newline left off. A mark spanning lines has, on
+/// each line it covers, the part of it on that line, with the marks inside
+/// it nested under it there; where it is starred, its record begins at the
+/// first mark inside it, so the lines it spans are one record.
 ///
 /// # Errors
 ///
 /// As [`parse`], with the line of the fault, counted from zero among
 /// all the lines, and the column on that line; and a starred mark spanning
-/// lines that holds no mark on its first line, since nothing there says
+/// lines that has no mark on its first line, since nothing there says
 /// which line of the input begins its record.
 pub fn parse_lines(src: &str) -> Result<Vec<Marked>, (usize, MarkError)> {
     let place = |at: usize, msg: String| {
@@ -455,7 +458,7 @@ pub fn parse_lines(src: &str) -> Result<Vec<Marked>, (usize, MarkError)> {
         let Some(first) = first.filter(|_| on_first_line) else {
             let msg = format!(
                 "the starred mark {{{}*:...}} spans lines, so its record begins at a mark inside it on its first line, \
-                 and it holds none there",
+                 and it has none there",
                 whole.marks[k].name
             );
             return Err(place(open, msg));
@@ -475,9 +478,9 @@ pub fn parse_lines(src: &str) -> Result<Vec<Marked>, (usize, MarkError)> {
     Ok(out)
 }
 
-/// The line of `whole` that bytes `range` of its text hold, as a marked
-/// example of its own: each mark holding text there, clipped to the line,
-/// a mark inside another nested under that one's part of the line.
+/// The line of `whole` containing bytes `range` of its text, as a marked
+/// example of its own: each mark with text there, clipped to the line, a
+/// mark inside another nested under that one's part of the line.
 fn line_of(whole: &Marked, range: std::ops::Range<usize>) -> Marked {
     let mut marks: Vec<Mark> = Vec::new();
     let mut here: Vec<Option<usize>> = vec![None; whole.marks.len()];
@@ -571,15 +574,15 @@ mod tests {
         assert_eq!(never.col, 3);
         assert!(never.msg.contains("never closed"), "{}", never.msg);
         let empty = parse("a {x:} b").expect_err("empty");
-        assert!(empty.msg.contains("holds no text"), "{}", empty.msg);
+        assert!(empty.msg.contains("has no text"), "{}", empty.msg);
         let unknown = parse("a {[widget]x:1} b").expect_err("an unknown type");
         assert!(unknown.msg.contains("[widget]"), "{}", unknown.msg);
-        let json = parse("list {[1,2]} end").expect_err("brackets holding no type");
+        let json = parse("list {[1,2]} end").expect_err("brackets with no type");
         assert!(json.msg.contains("opens no mark"), "{}", json.msg);
     }
 
     #[test]
-    fn a_mark_spanning_lines_holds_its_part_of_each_and_its_record_begins_at_its_first_inner_mark() {
+    fn a_mark_spanning_lines_has_its_part_on_each_and_its_record_begins_at_its_first_inner_mark() {
         let lines = parse_lines("{Person*:Name: {Name:Phoebe Cat}\r\n\r\nPhone: {Phone:425-123-6789}}\n").expect("reads");
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["Name: Phoebe Cat", "Phone: 425-123-6789"]);
@@ -612,7 +615,7 @@ mod tests {
         assert!(e.msg.contains("{Addr*:...} spans lines"), "{}", e.msg);
         let (line, e) = parse_lines("x\nsee {P*:head\n{Name:a}}").expect_err("no mark on its first line");
         assert_eq!((line, e.col), (1, 5));
-        let lines = parse_lines("{P*:\n{Name:a}\n{Phone:b}}").expect("the mark's first line holding text holds Name");
+        let lines = parse_lines("{P*:\n{Name:a}\n{Phone:b}}").expect("the mark's first line with text has Name");
         assert_eq!(lines.len(), 2);
         assert!(lines[0].marks[1].starts_record && !lines[0].marks[0].starts_record);
         assert!(!lines[1].marks[1].starts_record);

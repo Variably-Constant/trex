@@ -42,6 +42,18 @@ PS> Select-TrexMatch '\N' -InputObject 'n 42' -Backend Cpu -Raw
 `--cpu` never probes a device. A build with `--no-default-features` carries no device code at
 all.
 
+## Cap the CPU's instruction set
+
+Each SIMD kernel has a body for every rung of the CPU's instruction set, and a scan runs the
+highest rung the CPU has: the x86-64 levels from `x86-64` (SSE2) to `x86-64-v4` (AVX-512), or
+NEON on arm64. `TREX_CPU_MAX` caps the rung for the whole process, so one machine can run any
+rung's bodies: `scalar`, `x86-64`, `x86-64-v2`, `x86-64-v3` or `x86-64-v4` on x86-64, `scalar` or
+`neon` on arm64, and `native` for no cap. A cap above the CPU's own rung runs at the CPU's. Any
+other value is an error at the first call that reads the rung, and the message names the values
+it takes. `TREX_CPU_EXTRAS=none` turns off the extensions no rung includes, such as carry-less
+multiply and AVX-512 VNNI, which otherwise run wherever the CPU has them and the cap allows the
+rung under them. Every rung finds the same matches.
+
 ## Use the device
 
 For a pattern that reads only each token's kind, with a CUDA device present, the
@@ -60,7 +72,7 @@ warns and falls back to the CPU where the device is absent or cannot take the pa
 
 The device backend is on Windows and Linux, the systems NVIDIA ships a CUDA toolkit for. TREX's
 releases for them are built with CUDA 12.0 and load their kernel on an NVIDIA driver of the 525
-series or later; the macOS and FreeBSD releases run every scan on the CPU.
+series or later; the macOS release runs every scan on the CPU.
 
 ## Feed the input in pieces
 

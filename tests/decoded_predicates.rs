@@ -3,22 +3,17 @@
 //! through the front door and, forced by a committed choice, through the
 //! set-reachability engine, and the two must agree.
 
-use std::sync::{Mutex, MutexGuard};
-
 use trex::{parse, scan};
 
 /// The instant every test reads: 2026-09-15T00:00:00Z, UTC.
 const NOW: i64 = 1_789_430_400;
 
-/// The clock is a process-wide setting, so the tests that set it run one at
-/// a time.
-static CLOCK: Mutex<()> = Mutex::new(());
-
-fn hold_clock() -> MutexGuard<'static, ()> {
-    let guard = CLOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+/// Set the process's clock to [`NOW`], in UTC. The clock is a process-wide
+/// setting, and every test here that reads it sets these same values, so tests
+/// that set them at once agree.
+fn set_clock() {
     trex::set_now(Some(NOW));
     trex::set_tz_offset(0);
-    guard
 }
 
 /// `{"alg":"none"}` over `{"sub":"123","exp":1789430400}`: the unsigned
@@ -99,7 +94,7 @@ fn a_claim_reads_the_decoded_payload() {
 
 #[test]
 fn a_date_claim_compares_against_the_clock_and_an_instant() {
-    let _clock = hold_clock();
+    set_clock();
     let line = tokens();
     // One token expires at the clock's instant, the other a day after it.
     assert!(found("\\{jwt}{exp<now}", &line).is_empty());

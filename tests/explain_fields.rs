@@ -50,7 +50,7 @@ fn the_three_whole_match_names_read_the_explanation() {
             "--text",
             "pay 4111 1111 1111 1111 now",
         ]),
-        "creditcard: 13 to 19 digits in an issuer's grouping, passing the Luhn check\n"
+        "creditcard: 13 to 19 digits with a card network's prefix and length, passing the Luhn check\n"
     );
     // The route is the rung that answered, and it is the same rung
     // `--explain` names, because both read the one trace the scan recorded.

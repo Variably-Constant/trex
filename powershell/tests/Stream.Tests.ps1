@@ -14,7 +14,7 @@ Describe 'Stream scanners' {
     }
 
     It 'finds over small chunks what one scan of the whole finds' {
-        $text = 'from 10.0.0.1 to bob@x.com and 10.0.0.22 end, é 10.9.8.7'
+        $text = "from 10.0.0.1 to bob@x.com and 10.0.0.22 end, $([char]0xE9) 10.9.8.7"
         $whole = Select-TrexMatch '\I' -InputObject $text
         $s = New-TrexStreamScanner '\I'
         $found = @()
@@ -30,6 +30,15 @@ Describe 'Stream scanners' {
         $s = New-TrexStreamScanner '\E', '\I'
         $found = @($s.Push('bob@x.com from 10.0.0.1')) + @($s.Finish())
         $found.Pattern | Should -Be @('\E', '\I')
+    }
+
+    It 'refuses a Trex.Input as a chunk, which would read as its name' {
+        $s = [Trex.StreamScanner]::new('\N')
+        { $s.Push((New-TrexInput 'a 1')) } | Should -Throw '*was handed a Trex.Input*'
+        # The refusal leaves the stream as it was: the chunks that follow are scanned.
+        $found = @($s.Push('a 1 ')) + @($s.Finish())
+        $found.Text | Should -Be @('1')
+        $found.Start | Should -Be @(2)
     }
 
     It 'refuses a chunk after the stream is finished' {

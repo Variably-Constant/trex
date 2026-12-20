@@ -48,12 +48,12 @@ input of its own.
 
 | Reading | Definition | Reads |
 |---|---|---|
-| silhouette | the token's kind, with a word's shape (Pascal, snake, camel, SCREAM, short for four characters or fewer, or word) or a punctuation mark's glyph | what form of token is here |
-| period | the lag, in tokens, at which the silhouettes of the window behind the token repeat most, where at least half of them do; 0 otherwise | the length of a repeating record |
-| period strength | the share of the window's silhouettes equal to the one a period before | how regularly it repeats |
-| novelty | `1 / (1 + n)`, `n` the times the run of three silhouettes ending at the token was seen before | how new the local form is |
-| change point | a token whose run of three silhouettes is new, at least four tokens after the last change point | where the form changes |
-| template region | a run of tokens whose period strength reaches the template strength, 0.6 by default | where the input repeats like a table |
+| Silhouette | The token's kind, with a word's shape (Pascal, snake, camel, SCREAM, short for four characters or fewer, or word) or a punctuation mark's glyph. | What form of token is here. |
+| Period | The lag, in tokens, at which the silhouettes of the window behind the token repeat most, where at least half of them do; 0 otherwise. | The length of a repeating record. |
+| Period strength | The share of the window's silhouettes equal to the one a period before. | How regularly it repeats. |
+| Novelty | `1 / (1 + n)`, `n` the times the run of three silhouettes ending at the token was seen before. | How new the local form is. |
+| Change point | A token whose run of three silhouettes is new, at least four tokens after the last change point. | Where the form changes. |
+| Template region | A run of tokens whose period strength reaches the template strength, 0.6 by default. | Where the input repeats like a table. |
 
 The window is a token and the 256 before it, and the period is read again every eight tokens, so
 a token's period is the one its own stretch of the input repeats at.
@@ -74,8 +74,9 @@ trex shape: 64 bytes, 30 tokens, 1 template region(s), 4 change-point(s)
 {{< tab name="Rust" >}}
 ```rust
 let csv = b"name,score,rank\nann,12,3\nbo,1200,1\ncyrus,7,22\ndee,450,4\neve,3,9\n";
-let field = trex::shape::analyze_bytes(csv);
-assert_eq!((field.n_tokens, field.shape_regions().len(), field.boundaries.len()), (30, 1, 4));
+let tokens = trex::tokutil::lex_sig(csv);
+let field = trex::shape::analyze(&tokens, csv);
+assert_eq!((field.n_tokens, field.shape_regions(&tokens).len(), field.boundaries.len()), (30, 1, 4));
 let strongest = field
     .frames
     .iter()
@@ -201,8 +202,9 @@ trex shape: 64 bytes, 30 tokens, 1 template region(s), 4 change-point(s)
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let field = trex::shape::analyze_bytes(b"name,score,rank\nann,12,3\nbo,1200,1\ncyrus,7,22\ndee,450,4\neve,3,9\n");
-assert_eq!(field.shape_regions(), [(40, 63, 5)]);
+let csv = b"name,score,rank\nann,12,3\nbo,1200,1\ncyrus,7,22\ndee,450,4\neve,3,9\n";
+let tokens = trex::tokutil::lex_sig(csv);
+assert_eq!(trex::shape::analyze(&tokens, csv).shape_regions(&tokens), [(40, 63, 5)]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -296,7 +298,7 @@ trex shape: 47 bytes, 12 tokens, 1 template region(s), 1 change-point(s)
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-use trex::orbit::OrbitGroup;
+use trex::orbit::{CaseFold, OrbitGroup};
 
 let text = b"the cat sat THE CAT SAT the cat sat THE CAT SAT";
 let dominant = |group| {
@@ -309,7 +311,7 @@ let dominant = |group| {
         .expect("a period");
     strongest.period
 };
-assert_eq!((dominant(OrbitGroup::Identity), dominant(OrbitGroup::Case)), (6, 3));
+assert_eq!((dominant(OrbitGroup::Identity), dominant(OrbitGroup::Case(CaseFold::Simple))), (6, 3));
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -335,6 +337,64 @@ case                  3
 The identity group reads period 6, the literal tokens repeating with the case cycle; the case
 group reads period 3, the phrase with its case folded away.
 
+### Each supertoken
+
+`--grain super` adds each [supertoken](../../explanation/architecture/#supertokens)'s reading,
+read over its tile: the supertoken and the bytes back to the one before it, the first tile from
+the input's start and the last to its end. A tile's reading is the shape class of each of its
+significant tokens in order, the lexer's own shapes, as a token's frame gives its class; the
+listing shows the first four of a tile's classes and counts the rest. Below, the three records
+are one shape token for token, so their tiles list one sequence of classes. The whole input reads
+the same at every grain. The listing shows about 24 supertokens spread evenly, or the first `N`
+with `--limit N`.
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex shape --grain super --text 'id=1 ok
+id=2 ok
+id=3 fail'
+trex shape (super grain): 25 bytes, 12 tokens, 3 supertokens, 1 template region(s), 2 change-point(s)
+  dominant shape-period: 4 tokens  (strength 1.00)
+  each supertoken over its tile (tokens, their shape classes in order), every 1 of 3:
+    @     0  id=1 ok        n=4    00010005 0008003d 00000000 00010005
+    @     8  id=2 ok        n=4    00010005 0008003d 00000000 00010005
+    @    16  id=3 fail      n=4    00010005 0008003d 00000000 00010005
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::profile::{AxisCtx, ShapeProfile, fold_tiles};
+
+let text = b"id=1 ok\nid=2 ok\nid=3 fail";
+let tokens = trex::lexer::lex(text);
+let units = trex::supertoken::supertokens_from(&tokens, text);
+let tiles: Vec<ShapeProfile> = fold_tiles(&units, &tokens, text.len(), &AxisCtx::new(text));
+assert_eq!(tiles.len(), 3);
+assert!(tiles.iter().all(|tile| tile.silhouette.len() == 4 && tile.silhouette == tiles[0].silhouette));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [(s.text, ["%08x" % c for c in s.classes]) for s in trex.axes.shape("id=1 ok\nid=2 ok\nid=3 fail", grain="super").supertokens][:1]
+[('id=1 ok', ['00010005', '0008003d', '00000000', '00010005'])]
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexShape "id=1 ok`nid=2 ok`nid=3 fail" -Grain Super).Supertokens | ForEach-Object { '{0}: {1}' -f $_.Text, (($_.Classes | ForEach-Object { '{0:x8}' -f $_ }) -join ' ') }
+id=1 ok: 00010005 0008003d 00000000 00010005
+id=2 ok: 00010005 0008003d 00000000 00010005
+id=3 fail: 00010005 0008003d 00000000 00010005
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+In PowerShell `-Grain Super` fills `Supertokens`, and in Python `grain="super"` fills
+`supertokens`: each supertoken's offset in the input's own units and its text, with its tile's
+shape classes. A `Trex.Input` or a `trex.Input` keeps the supertokens; the classes are read for the
+call, as `fold_tiles` reads them in Rust.
+
 ## Choosing a threshold
 
 A template region holds the tokens whose period strength reaches the template strength,
@@ -358,7 +418,8 @@ use trex::shape::{ShapeConfig, analyze_with};
 
 let csv = b"name,score,rank\nann,12,3\nbo,1200,1\ncyrus,7,22\ndee,450,4\neve,3,9\n";
 let cfg = ShapeConfig { template_strength: 0.9, ..ShapeConfig::default() };
-assert!(analyze_with(&trex::tokutil::lex_sig(csv), csv, &cfg).shape_regions().is_empty());
+let tokens = trex::tokutil::lex_sig(csv);
+assert!(analyze_with(&tokens, csv, &cfg).shape_regions(&tokens).is_empty());
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -461,7 +522,7 @@ let csv = "name,score,rank\nann,12,3\nbo,1200,1\ncyrus,7,22\ndee,450,4\neve,3,9\
 let pat = trex::parse(r#"#"W,N,N""#).expect("valid pattern");
 let rows: Vec<&str> = trex::scan(&pat, csv.as_bytes()).iter().map(|s| &csv[s.range()]).collect();
 assert_eq!(rows, ["ann,12,3", "bo,1200,1", "cyrus,7,22", "dee,450,4", "eve,3,9"]);
-assert_eq!(RecordUnit::Shape.records(csv.as_bytes()), [(0, 4), (4, 16), (16, 23), (23, 35), (35, 64)]);
+assert_eq!(RecordUnit::Shape.records(csv.as_bytes()).expect("the shape's records read"), [(0, 4), (4, 16), (16, 23), (23, 35), (35, 64)]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -482,7 +543,7 @@ cyrus,7,22
 dee,450,4
 eve,3,9
 
-PS> Get-TrexRecord (Get-Content ./scores.csv -Raw) -Unit shape | Select-Object Start, Length
+PS> Get-TrexRecord (Get-Content ./scores.csv -Raw) -Record shape | Select-Object Start, Length
 
 Start Length
 ----- ------
@@ -626,28 +687,30 @@ fewer whatever their bytes; `、` and `。` are two glyphs as `,` and `.` are.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `class` | `u32` | the token's `ShapeClass` |
-| `period` | `u16` | the dominant shape period of the window behind the token, `0` for none |
-| `period_strength` | `f32` | the share of the window's silhouettes equal to the one a period before, `[0,1]` |
-| `novelty` | `f32` | `1 / (1 + n)` for the run of three silhouettes ending at the token, `1` for a first sighting |
+| `class` | `u32` | The token's `ShapeClass`. |
+| `period` | `u16` | The dominant shape period of the window behind the token, `0` for none. |
+| `period_strength` | `f32` | The share of the window's silhouettes equal to the one a period before, `[0,1]`. |
+| `novelty` | `f32` | `1 / (1 + n)` for the run of three silhouettes ending at the token, `1` for a first sighting. |
 
-`ShapeField`, keyed by byte offset:
+`ShapeField`, one frame for each token it was read from:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `n_tokens` | `usize` | token count |
-| `spans` | `Vec<(usize, usize)>` | byte span per token |
-| `frames` | `Vec<ShapeFrame>` | one per token |
-| `boundaries` | `Vec<usize>` | shape change-point byte offsets |
+| `n_tokens` | `usize` | The token count. |
+| `frames` | `Vec<ShapeFrame>` | One per token, frame `i` the reading of token `i`. |
+| `boundaries` | `Vec<usize>` | Shape change-point byte offsets. |
+
+The field keeps no copy of the tokens' spans, so each method that reads a byte offset or answers
+in byte spans takes `tokens`, the tokens it was read from:
 
 | Method | Returns |
 |---|---|
-| `class_at(byte)` | the shape class of the token covering `byte` |
-| `period_at(byte)` | the dominant shape period and strength at `byte` |
-| `in_template(byte)` | whether `byte` is inside a template region |
-| `shape_regions()` | the template regions as byte spans with their period |
-| `template_spans()` | the template regions reached back over the periods before them that already repeat |
-| `table_spans(input)` | the template spans a table is made of |
+| `class_at(tokens, byte)` | The shape class of the token covering `byte`. |
+| `period_at(tokens, byte)` | The dominant shape period and strength at `byte`. |
+| `in_template(tokens, byte)` | Whether `byte` is inside a template region. |
+| `shape_regions(tokens)` | The template regions as byte spans with their period. |
+| `template_spans(tokens)` | The template regions reached back over the periods before them that already repeat. |
+| `table_spans(tokens, input)` | The template spans a table is made of. |
 
 `analyze(tokens, bytes)` and `analyze_bytes(bytes)` read with the default `ShapeConfig`, and
 `analyze_with(tokens, bytes, &cfg)` under one; `analyze_over`, `analyze_over_with` and
@@ -655,33 +718,40 @@ fewer whatever their bytes; `、` and `。` are two glyphs as `,` and `.` are.
 
 | `ShapeConfig` field | Default | Meaning |
 |---|---|---|
-| `max_lag` | 64 | the longest lag the period search tries |
-| `period_window` | 256 | the tokens behind a token the period is read over |
-| `period_hop` | 8 | the period is read again every this many tokens and held between |
-| `novelty_k` | 3 | the silhouettes in the run novelty counts |
-| `novelty_window` | 4096 | the runs the novelty counts span |
-| `template_strength` | 0.6 | the period strength a template region needs |
-| `cp_min_gap` | 4 | the tokens between two change points at least |
+| `max_lag` | 64 | The longest lag the period search tries. |
+| `period_window` | 256 | The tokens behind a token the period is read over. |
+| `period_hop` | 8 | The period is read again every this many tokens and kept between. |
+| `novelty_k` | 3 | The silhouettes in the run novelty counts. |
+| `novelty_window` | 4096 | The runs the novelty counts span. |
+| `template_strength` | 0.6 | The period strength a template region needs. |
+| `cp_min_gap` | 4 | The fewest tokens between two change points. |
 
 ## Algorithms
 
 One pass over the token stream (`analyze`):
 
-- silhouette: `(TokenKind, word shape or punct glyph)` folded into a `u32`, O(1) a token;
-- shape periodicity: every `period_hop` tokens, over the `period_window` silhouettes behind the
+- Silhouette: `(TokenKind, word shape or punct glyph)` folded into a `u32`, O(1) a token.
+- Shape periodicity: every `period_hop` tokens, over the `period_window` silhouettes behind the
   token, the share of positions whose silhouette equals the one a lag back, for each lag up to
   `max_lag` and half the window; the period is the lag with the largest share where the share
-  reaches 0.5, and every token until the next reading takes it;
-- shape novelty: a count of each run of `novelty_k` silhouettes over the last `novelty_window`
-  runs, `novelty = 1 / (1 + count before this one)`, `1` for the first `novelty_k - 1` tokens;
-- shape change point: a token whose novelty is above 0.5, a run never seen in the window, at
+  reaches 0.5, and every token until the next reading takes it.
+- Shape novelty: a count of each run of `novelty_k` silhouettes over the last `novelty_window`
+  runs, `novelty = 1 / (1 + count before this one)`, `1` for the first `novelty_k - 1` tokens.
+- Shape change point: a token whose novelty is above 0.5, a run never seen in the window, at
   least `cp_min_gap` tokens after the last change point and never at the first token.
+
+`analyze_across_cores` reads the same field, bit for bit, in runs across the cores: a run fills its
+novelty window with the tokens before its first one and reads the period at the last hop before it.
+The change points carry the distance since the last one, so they are read in one walk over the
+novelties. It takes this path from 4,096 tokens. At 16 MB, its lex included, it took 0.17 to 0.18 of
+the time of the lexer's walk and the axis's. `trex shape` reads this way from 256 KB of input, since a
+command's process starts the pool of workers at its first dispatch.
 
 ## Cost
 
 | Kernel | Per-token cost | Bounded by |
 |---|---|---|
-| silhouette | O(1) | fixed |
-| novelty | O(1) amortized | `novelty_window` |
-| periodicity | O(1) amortized | `period_window` and `max_lag`, read every `period_hop` tokens |
-| change-point | O(1) | fixed |
+| Silhouette | O(1) | Fixed |
+| Novelty | O(1) amortized | `novelty_window` |
+| Periodicity | O(1) amortized | `period_window` and `max_lag`, read every `period_hop` tokens. |
+| Change-point | O(1) | Fixed |

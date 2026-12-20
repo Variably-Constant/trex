@@ -2,7 +2,7 @@
 //! readers that fetch only that much of it.
 //!
 //! A head stops reading after the last record it keeps, a tail reads a file
-//! backward from its end until it holds the records it keeps, and a range
+//! backward from its end until it has the records it keeps, and a range
 //! reads up to its last record. Lines are found with the vector byte search,
 //! and paragraphs from the lines around them, so neither reads past what it
 //! selects. An input whose mark declares UTF-16 or UTF-32 is read the same
@@ -100,15 +100,18 @@ pub struct Asked {
     /// text it decodes to, for a report that prints byte offsets or a follow
     /// that continues them: the text ahead of the tail is decoded in one pass
     /// across the cores. A tail whose lines are numbered is placed in the
-    /// same pass, and every other window knows its place without it.
+    /// same pass, and every other window knows its position without it.
     pub offsets: bool,
-    /// Read a window holding a NUL byte as text, decoded as a full read of
+    /// Read a window with a NUL byte as text, decoded as a full read of
     /// the input decodes it, rather than handing it back marked binary.
     pub binary: bool,
     /// Count the UTF-16 code units of the text ahead of the window, for a
     /// surface that indexes text in UTF-16; a file's tail read with it has
     /// the lines ahead of it counted in the same pass.
     pub units: bool,
+    /// Read the input as the bytes it is: a byte order mark stays among them
+    /// and nothing is decoded, so every offset is the input's own.
+    pub undecoded: bool,
 }
 
 /// The bytes a selection took from an input, their offset in it, and
@@ -118,17 +121,17 @@ pub struct Window {
     /// Whole records, the last with its newline where it has one.
     pub bytes: Vec<u8>,
     /// Where `bytes` begins in the input's text; `None` only for the tail of
-    /// a file whose mark declares UTF-16 or UTF-32, where its place was not
-    /// asked for.
+    /// a file whose mark declares UTF-16 or UTF-32, where its position was
+    /// not asked for.
     pub byte_base: Option<usize>,
     /// How many lines of the input come before `bytes`: always known for a
     /// head, a range and a stream, and for a file's tail where its lines
     /// were asked to be numbered.
     pub line_base: Option<usize>,
-    /// How many UTF-16 code units the input's text holds before `bytes`,
+    /// How many UTF-16 code units the input's text has before `bytes`,
     /// where they were asked to be counted.
     pub unit_base: Option<usize>,
-    /// Whether the bytes read hold a NUL byte and no byte order mark declares
+    /// Whether the bytes read contain a NUL byte and no byte order mark declares
     /// them text, which marks the input binary: the window's own bytes where
     /// it was read alone, the whole input's where it was read whole.
     pub binary: bool,
@@ -143,27 +146,105 @@ pub struct Window {
 
 /// The byte range of `input` that `select` names under `unit`: whole
 /// records, the last carrying its newline where it has one.
-#[must_use]
-pub fn range_of(input: &[u8], select: Select, unit: &RecordUnit) -> Range<usize> {
-    if *unit == RecordUnit::Line {
+///
+/// # Errors
+///
+/// What the unit's records report: see [`RecordUnit::records`].
+pub fn range_of(input: &[u8], select: Select, unit: &RecordUnit) -> Result<Range<usize>, String> {
+    Ok(if *unit == RecordUnit::Line {
         line_range(input, select)
     } else {
-        record_range(input, select, &unit.records(input))
-    }
+        record_range(input, select, &unit.records(input)?)
+    })
 }
 
 /// `input`, a text already decoded, cut to what `select` names under `unit`,
 /// with the lines and the UTF-16 code units before the cut counted.
-#[must_use]
-pub fn window_of(input: &[u8], select: Select, unit: &RecordUnit) -> Window {
-    cut(input, select, unit, Count { units: true, chars: false }).window
+///
+/// # Errors
+///
+/// What the unit's records report: see [`RecordUnit::records`].
+pub fn window_of(input: &[u8], select: Select, unit: &RecordUnit) -> Result<Window, String> {
+    cut(input, select, unit, Count { units: true, chars: false }).map(|counted| counted.window)
+}
+
+/// The window `select` names under `unit` of `input`, a text already decoded,
+/// which is bytes or a [`crate::lattice::Input`]: the window [`window_of`] cuts
+/// from the bytes. Through an `Input`, a window of lines is found from the
+/// readings its lattice keeps, each made on first need across the cores and
+/// kept: the line feeds of each chunk say which chunk contains the line at
+/// which a window starts or ends and how many lines come before it, and the
+/// UTF-16 code units of each chunk say how many come before it, so only the
+/// bytes of the chunks at the window's two ends are searched or counted.
+/// Every other unit is cut from the bytes, since its records are found from
+/// all of them.
+///
+/// # Errors
+///
+/// What the unit's records report: see [`RecordUnit::records`].
+pub fn window_in(input: &(impl crate::lattice::AsInput + ?Sized), select: Select, unit: &RecordUnit) -> Result<Window, String> {
+    use crate::lattice::input::sealed::{Given, Token};
+    match crate::lattice::AsInput::given(input, Token(())) {
+        Given::Bytes(bytes) => window_of(bytes, select, unit),
+        Given::Input(input) if *unit == RecordUnit::Line => {
+            let read = input.read();
+            let bytes = read.bytes();
+            let feeds = read.feeds();
+            let r = kept_line_range(bytes, feeds, select);
+            let units = read.utf16_units();
+            let whole = (r.start / crate::lattice::CHUNK).min(units.chunks());
+            let unit_base = units.prefix(whole).0 as usize + crate::encoding::utf16_units(&bytes[whole * crate::lattice::CHUNK..r.start]);
+            Ok(Window {
+                line_base: Some(feeds.feeds_before(bytes, r.start) as usize),
+                unit_base: Some(unit_base),
+                byte_base: Some(r.start),
+                bytes: bytes[r].to_vec(),
+                binary: false,
+                input_len: bytes.len(),
+                encoding: Encoding::Utf8,
+            })
+        }
+        Given::Input(input) => window_of(input.bytes(), select, unit),
+    }
+}
+
+/// [`line_range`] over `input`, its line feeds found from `feeds`, the
+/// pyramid of its line feeds.
+fn kept_line_range(input: &[u8], feeds: &crate::lattice::Pyramid<crate::lattice::Feeds>, select: Select) -> Range<usize> {
+    let after_line = |n: usize| {
+        if n == 0 {
+            return 0;
+        }
+        feeds.nth_feed(input, n as u64).map_or(input.len(), |at| at + 1)
+    };
+    match select {
+        Select::Head(n) => 0..after_line(n),
+        Select::Tail(n) => {
+            if n == 0 {
+                return input.len()..input.len();
+            }
+            // A newline ending the input ends its last line rather than
+            // opening an empty one.
+            let back = n + usize::from(input.last() == Some(&b'\n'));
+            feeds.nth_feed_back(input, back as u64).map_or(0, |at| at + 1)..input.len()
+        }
+        Select::Range { from, to } => {
+            let start = after_line(from.map_or(0, |a| a - 1));
+            let end = to.map_or(input.len(), after_line);
+            start..end.max(start)
+        }
+    }
 }
 
 /// [`window_of`], the text before the cut counted as `count` asks.
-fn cut(input: &[u8], select: Select, unit: &RecordUnit, count: Count) -> Counted {
-    let r = range_of(input, select, unit);
+///
+/// # Errors
+///
+/// What the unit's records report: see [`RecordUnit::records`].
+fn cut(input: &[u8], select: Select, unit: &RecordUnit, count: Count) -> Result<Counted, String> {
+    let r = range_of(input, select, unit)?;
     let (lines, gone) = ahead(&input[..r.start], count);
-    Counted {
+    Ok(Counted {
         window: Window {
             line_base: Some(lines),
             unit_base: gone.units,
@@ -174,10 +255,10 @@ fn cut(input: &[u8], select: Select, unit: &RecordUnit, count: Count) -> Counted
             encoding: Encoding::Utf8,
         },
         chars: gone.chars,
-    }
+    })
 }
 
-/// The newlines of `prefix`, the text ahead of a window of text held in
+/// The newlines of `prefix`, the text ahead of a window of text kept in
 /// memory whole, split across the cores from 4 MiB, and its UTF-16 code units
 /// and characters where `count` asks for them.
 fn ahead(prefix: &[u8], count: Count) -> (usize, Tally) {
@@ -185,7 +266,7 @@ fn ahead(prefix: &[u8], count: Count) -> (usize, Tally) {
 }
 
 /// The byte just past line `n` of `input`, its newline included, or the
-/// input's end where it holds fewer; 0 for `n` of 0.
+/// input's end where it has fewer; 0 for `n` of 0.
 fn after_line(input: &[u8], n: usize) -> usize {
     if n == 0 {
         return 0;
@@ -194,7 +275,7 @@ fn after_line(input: &[u8], n: usize) -> usize {
 }
 
 /// Where the last `n` lines of `input` begin: after the newline ahead of
-/// them, or at its start where it holds no more than `n`. A newline ending
+/// them, or at its start where it has no more than `n`. A newline ending
 /// the input ends its last line rather than opening an empty one.
 fn tail_start(input: &[u8], n: usize) -> usize {
     if n == 0 {
@@ -267,7 +348,7 @@ impl Tally {
         Tally { units: count.units.then_some(0), chars: count.chars.then_some(0) }
     }
 
-    /// What `bytes` hold, counted as `count` asks.
+    /// What is in `bytes`, counted as `count` asks.
     fn of(bytes: &[u8], count: Count) -> Tally {
         let mut tally = Tally::new(count);
         tally.add(bytes);
@@ -295,7 +376,7 @@ impl Tally {
     }
 }
 
-/// How many characters the UTF-8 text `bytes` holds: the bytes that open
+/// How many characters are in the UTF-8 text `bytes`: the bytes that open
 /// one, so a character cut between two pieces counts once, in the piece it
 /// opens in.
 fn chars_in(bytes: &[u8]) -> usize {
@@ -315,6 +396,13 @@ impl Ask {
     fn count(self) -> Count {
         Count { units: self.asked.units, chars: self.chars }
     }
+
+    /// The encoding an input is read in, from `opening`, its first bytes, and
+    /// how long its mark is: the one the mark declares, or for an input read
+    /// undecoded, none.
+    fn declared(self, opening: &[u8]) -> (Encoding, usize) {
+        if self.asked.undecoded { (Encoding::Utf8, 0) } else { Encoding::declared(opening) }
+    }
 }
 
 /// A window, and the characters of its input's text ahead of it where they
@@ -325,7 +413,7 @@ struct Counted {
     chars: Option<usize>,
 }
 
-/// What an input holds ahead of a window: its newlines where they were
+/// What an input has ahead of a window: its newlines where they were
 /// counted, and its UTF-16 code units and characters where they were.
 #[derive(Clone, Copy, Debug, Default)]
 struct Ahead {
@@ -337,7 +425,7 @@ impl Ahead {
     /// Nothing ahead: a window at the input's start.
     const NONE: Ahead = Ahead { lines: Some(0), gone: Tally { units: Some(0), chars: Some(0) } };
 
-    /// What `prefix`, the text a reader read ahead of a window, holds,
+    /// What is in `prefix`, the text a reader read ahead of a window,
     /// counted in one pass as `count` asks.
     fn of(prefix: &[u8], count: Count) -> Ahead {
         Ahead { lines: Some(count_byte(prefix, b'\n')), gone: Tally::of(prefix, count) }
@@ -362,17 +450,24 @@ fn local(bytes: Vec<u8>, byte_base: usize, before: Ahead, input_len: usize) -> C
 }
 
 /// The window `select` names under `unit` of `raw`, a whole input as read,
-/// decoded as a full read decodes it; nothing but the mark where the input
-/// is binary and is not to be read as text.
-fn whole(raw: Vec<u8>, select: Select, unit: &RecordUnit, ask: Ask) -> Counted {
+/// decoded as a full read decodes it, or left as it is where it is read
+/// undecoded; nothing but the mark where the input is binary and is not to
+/// be read as text.
+///
+/// # Errors
+///
+/// What the unit's records report, as an [`io::Error`] carrying its message:
+/// see [`RecordUnit::records`].
+fn whole(raw: Vec<u8>, select: Select, unit: &RecordUnit, ask: Ask) -> io::Result<Counted> {
     let binary = crate::files::is_binary(&raw);
-    let encoding = Encoding::declared(&raw).0;
+    let encoding = ask.declared(&raw).0;
     let input_len = raw.len();
     if binary && !ask.asked.binary {
-        return Counted { window: Window { binary, input_len, encoding, ..Window::default() }, chars: None };
+        return Ok(Counted { window: Window { binary, input_len, encoding, ..Window::default() }, chars: None });
     }
-    let counted = cut(&crate::encoding::decode(raw), select, unit, ask.count());
-    Counted { window: Window { binary, input_len, encoding, ..counted.window }, chars: counted.chars }
+    let text = if ask.asked.undecoded { raw } else { crate::encoding::decode(raw) };
+    let counted = cut(&text, select, unit, ask.count()).map_err(io::Error::other)?;
+    Ok(Counted { window: Window { binary, input_len, encoding, ..counted.window }, chars: counted.chars })
 }
 
 /// Append up to `want` more bytes of `reader` to `buf`, fewer only at its
@@ -399,11 +494,13 @@ fn read_more(reader: &mut impl Read, buf: &mut Vec<u8>, want: usize) -> io::Resu
 /// UTF-16 or UTF-32 tail.
 ///
 /// A unit whose records come from the whole input is read whole, decoded as
-/// a full read decodes it, and cut in memory. A UTF-8 window holding a NUL
+/// a full read decodes it, and cut in memory. A UTF-8 window with a NUL
 /// byte is binary, or BOM-less UTF-16, every ASCII character of which carries
 /// one, since only a UTF-16 or UTF-32 mark declares a NUL text: it comes back
 /// marked binary, or, where `asked.binary` asks for such input as text, the
-/// file is read whole and decoded.
+/// file is read whole and decoded. A file read undecoded is read the way a
+/// file with no mark is, and a window with a NUL byte keeps its bytes and
+/// comes back marked binary.
 ///
 /// # Errors
 ///
@@ -437,7 +534,7 @@ fn read_counted(path: &Path, select: Select, unit: &RecordUnit, ask: Ask) -> io:
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?;
     let mut opening = Vec::with_capacity(4);
     read_more(&mut file, &mut opening, 4)?;
-    let (encoding, mark) = Encoding::declared(&opening);
+    let (encoding, mark) = ask.declared(&opening);
     if *unit == RecordUnit::Line || *unit == RecordUnit::Paragraph {
         if encoding != Encoding::Utf8 {
             return read_encoded(&mut file, len, encoding, mark, select, unit, ask);
@@ -453,7 +550,7 @@ fn read_counted(path: &Path, select: Select, unit: &RecordUnit, ask: Ask) -> io:
         if !counted.window.bytes.contains(&0) {
             return Ok(counted);
         }
-        if !ask.asked.binary {
+        if !ask.asked.binary || ask.asked.undecoded {
             counted.window.binary = true;
             return Ok(counted);
         }
@@ -461,7 +558,7 @@ fn read_counted(path: &Path, select: Select, unit: &RecordUnit, ask: Ask) -> io:
     file.seek(SeekFrom::Start(0))?;
     let mut raw = Vec::with_capacity(len);
     file.read_to_end(&mut raw)?;
-    Ok(whole(raw, select, unit, ask))
+    whole(raw, select, unit, ask)
 }
 
 /// The lines of an open file `select` names; `file` is at `origin`, where
@@ -496,7 +593,7 @@ fn read_lines(file: &mut std::fs::File, origin: usize, len: usize, select: Selec
     }
 }
 
-/// What a file's text, from `origin` past any mark, holds ahead of a tail
+/// What a file's text, from `origin` past any mark, has ahead of a tail
 /// that begins at `end`: nothing counted unless `ask` asks for its lines,
 /// its units or its characters, and all of them in one pass where it does.
 fn ahead_of_tail(file: &std::fs::File, origin: usize, end: usize, ask: Ask) -> io::Result<Ahead> {
@@ -508,8 +605,8 @@ fn ahead_of_tail(file: &std::fs::File, origin: usize, end: usize, ask: Ask) -> i
     Ok(Ahead { lines: Some(lines), gone })
 }
 
-/// Read on into `bytes`, which holds the start of the lines being read,
-/// until it holds `n` newlines, and cut it just past the `n`th; the whole
+/// Read on into `bytes`, which has the start of the lines being read,
+/// until it has `n` newlines, and cut it just past the `n`th; the whole
 /// rest of the file where it has fewer.
 fn read_through_line(file: &mut std::fs::File, bytes: &mut Vec<u8>, n: usize) -> io::Result<()> {
     if n == 0 {
@@ -564,7 +661,7 @@ fn skip_lines(file: &mut std::fs::File, skip: usize, count: Count) -> io::Result
     }
 }
 
-/// The last `n` lines of the text an open file `len` bytes long holds from
+/// The last `n` lines of the text in an open file `len` bytes long, from
 /// `origin` past any mark, read backward from its end, and where they begin
 /// in the file.
 fn read_tail_lines(file: &mut std::fs::File, origin: usize, len: usize, n: usize) -> io::Result<(usize, Vec<u8>)> {
@@ -599,7 +696,7 @@ fn read_tail_lines(file: &mut std::fs::File, origin: usize, len: usize, n: usize
     Ok((origin, held))
 }
 
-/// How many newlines the bytes of an open file from `from` to `end` hold,
+/// How many newlines are in the bytes of an open file from `from` to `end`,
 /// and their UTF-16 code units and characters where `count` asks, counted a
 /// block of `block` bytes at a time across the cores.
 fn count_lines_in_blocks(
@@ -641,13 +738,10 @@ fn in_blocks<T: Default + Send>(
         return Ok(vec![each(&bytes)]);
     }
     crate::trace::rung(rung, "blocks", blocks);
-    let leaves = u32::try_from(blocks).map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidInput, format!("{blocks} blocks ahead of the tail are more than a count reads: {e}"))
-    })?;
     let mut answers: Vec<io::Result<T>> = (0..blocks).map(|_| Ok(T::default())).collect();
-    // The byte scan's own profile, as `count_byte_across` takes it: a block
-    // costs a read and one pass over its bytes.
-    let plan = flynnel::JobPlan::set_profile(0, leaves, flynnel::DispatchProfile::Streaming);
+    // A block costs a read and one pass over its bytes, about a third of a
+    // nanosecond a byte.
+    let plan = crate::filled::plan_taking(blocks, block / 3);
     flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf(&plan, &mut answers, 1, |base, slots| {
         let mut held = vec![0u8; block];
         for (k, slot) in slots.iter_mut().enumerate() {
@@ -701,13 +795,12 @@ fn read_exact_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> io::Result<()
 /// `origin`, where its UTF-8 text begins past any mark, and is `len` bytes
 /// long. Offsets are the text's, counted from `origin`.
 ///
-/// A head or a range reads forward until the records it has read hold one
-/// past its last, so the last it keeps is whole; a tail reads backward
-/// from the file's end, from a line start, until it holds one more record
+/// A head or a range reads forward until the records it has read include
+/// one past its last, so the last it keeps is whole; a tail reads backward
+/// from the file's end, from a line start, until it has one more record
 /// than it keeps or a blank line ahead of its first, so the first it keeps
 /// is whole.
 fn read_paragraphs(file: &mut std::fs::File, origin: usize, len: usize, select: Select, ask: Ask) -> io::Result<Counted> {
-    let unit = RecordUnit::Paragraph;
     if let Select::Tail(n) = select {
         let mut start = len;
         let mut held: Vec<u8> = Vec::new();
@@ -722,7 +815,7 @@ fn read_paragraphs(file: &mut std::fs::File, origin: usize, len: usize, select: 
             start = from;
             // From a line start, so no line is read in part.
             let cut = if start == origin { 0 } else { nth_byte(&held, b'\n', 1).map_or(held.len(), |at| at + 1) };
-            let records = unit.records(&held[cut..]);
+            let records = crate::records::paragraphs(&held[cut..]);
             let whole = start == origin
                 || records.len() > n
                 || (records.len() == n && records.first().is_some_and(|r| r.0 > 0));
@@ -743,11 +836,11 @@ fn read_paragraphs(file: &mut std::fs::File, origin: usize, len: usize, select: 
     let mut want = FIRST_READ;
     loop {
         let got = read_more(file, &mut buf, want)?;
-        let records = unit.records(&buf);
+        let records = crate::records::paragraphs(&buf);
         if got == 0 || last.is_some_and(|b| records.len() > b) {
             let r = record_range(&buf, select, &records);
             let before = Ahead::of(&buf[..r.start], ask.count());
-            // Read to its end, the file is as long as what was read of it.
+            // A file read to its end is as long as what was read of it.
             let input_len = if got == 0 { origin + buf.len() } else { len };
             return Ok(local(buf[r.clone()].to_vec(), r.start, before, input_len));
         }
@@ -813,7 +906,7 @@ impl<R: Read> Read for Decoding<R> {
 /// range reads forward through the decoder to its last record, as a stream
 /// is read; a tail reads backward from the file's end in whole code units,
 /// and only its window is decoded. Offsets are those of the text the file
-/// decodes to, which a tail learns only where `asked` asks for its place.
+/// decodes to, which a tail learns only where `asked` asks for its position.
 fn read_encoded(
     file: &mut std::fs::File,
     len: usize,
@@ -833,7 +926,7 @@ fn read_encoded(
         } else {
             stream_paragraphs(&mut text, select, ask.count())?
         };
-        // Read to its end, the file is as long as what was read of it.
+        // A file read to its end is as long as what was read of it.
         c.window.input_len = if text.ended { mark + text.taken } else { len };
         c
     };
@@ -844,7 +937,7 @@ fn read_encoded(
 /// The last `n` records of an open file `len` bytes long whose opening
 /// `mark` declares `encoding`, UTF-16 or UTF-32, read backward from the
 /// file's end in whole code units and decoded alone. What the text ahead of
-/// them decodes to is counted only where `ask` asks for their place, their
+/// them decodes to is counted only where `ask` asks for their position, their
 /// line numbers, their characters or, in UTF-32, their UTF-16 code units; a
 /// UTF-16 tail's code units ahead are half its bytes ahead.
 fn tail_encoded(
@@ -857,7 +950,7 @@ fn tail_encoded(
     ask: Ask,
 ) -> io::Result<Counted> {
     let width = encoding.unit_width();
-    // A part of a unit at the end is no text, as a full read drops it.
+    // A part of a unit at the end is not text, as a full read drops it.
     let end = mark + (len - mark) / width * width;
     let (start, bytes) = if *unit == RecordUnit::Line {
         let (start, raw) = tail_units(file, encoding, mark, end, n)?;
@@ -890,7 +983,7 @@ fn tail_encoded(
     })
 }
 
-/// The last `n` lines of the text an open file holds from `mark` to `end`,
+/// The last `n` lines of the text in an open file from `mark` to `end`,
 /// code units in `encoding` read backward from `end` in whole units, as the
 /// file's bytes, and where they begin; a newline ending the text ends its
 /// last line rather than opening one.
@@ -925,9 +1018,9 @@ fn tail_units(file: &std::fs::File, encoding: Encoding, mark: usize, end: usize,
     Ok((mark, held))
 }
 
-/// The last `n` paragraphs of the text an open file holds from `mark` to
+/// The last `n` paragraphs of the text in an open file from `mark` to
 /// `end`, code units in `encoding`, read backward from `end` in whole units
-/// until what was read holds one more paragraph than the tail keeps or a
+/// until what was read has one more paragraph than the tail keeps or a
 /// blank line ahead of its first, as [`read_paragraphs`] reads UTF-8: where
 /// the tail begins in the file, and its text decoded.
 fn tail_paragraphs_encoded(
@@ -937,7 +1030,6 @@ fn tail_paragraphs_encoded(
     end: usize,
     n: usize,
 ) -> io::Result<(usize, Vec<u8>)> {
-    let unit = RecordUnit::Paragraph;
     let width = encoding.unit_width();
     let newline = encoding.newline();
     let mut start = end;
@@ -953,7 +1045,7 @@ fn tail_paragraphs_encoded(
         let text = decode_units(&held, encoding);
         // From a line start, so no line is read in part.
         let cut = if start == mark { 0 } else { nth_byte(&text, b'\n', 1).map_or(text.len(), |at| at + 1) };
-        let records = unit.records(&text[cut..]);
+        let records = crate::records::paragraphs(&text[cut..]);
         let whole = start == mark
             || records.len() > n
             || (records.len() == n && records.first().is_some_and(|r| r.0 > 0));
@@ -998,7 +1090,7 @@ struct BlockText {
     opens_low: bool,
 }
 
-/// What the text an open file holds from `mark` to `end`, code units in
+/// What the text in an open file from `mark` to `end`, code units in
 /// `encoding`, decodes to, counted a block of `block` bytes at a time across
 /// the cores; `block` is a whole number of units.
 fn count_encoded_ahead(file: &std::fs::File, encoding: Encoding, mark: usize, end: usize, block: usize) -> io::Result<Decoded> {
@@ -1050,7 +1142,7 @@ fn utf16_block(bytes: &[u8], unit: impl Fn([u8; 2]) -> u16) -> BlockText {
     let low = |u: u16| (0xDC00..0xE000).contains(&u);
     let mut decoded = Decoded { units: units.len(), chars: units.len(), ..Decoded::default() };
     // Outside the surrogates a unit is one character of one, two or three
-    // bytes, counted without a branch; a block holding a surrogate is walked
+    // bytes, counted without a branch; a block with a surrogate is walked
     // unit by unit below, a pair being one character and a lone one U+FFFD.
     let mut surrogates = 0usize;
     for u in units.iter().map(|c| unit(*c)) {
@@ -1090,7 +1182,7 @@ fn utf16_block(bytes: &[u8], unit: impl Fn([u8; 2]) -> u16) -> BlockText {
 }
 
 /// What `bytes`, whole UTF-32 code units in the byte order `unit` reads,
-/// decode to on their own, a value that is no character dropped. Each byte
+/// decode to on their own, a value that is not a character dropped. Each byte
 /// order is its own loop, so `unit` is inlined.
 fn utf32_block(bytes: &[u8], unit: impl Fn([u8; 4]) -> u32) -> BlockText {
     let mut decoded = Decoded::default();
@@ -1149,8 +1241,8 @@ fn nth_unit_back(bytes: &[u8], newline: &[u8], k: usize) -> Option<usize> {
     None
 }
 
-/// How many newline units `bytes`, whole code units as wide as `newline`,
-/// hold, found as [`nth_unit`] finds them.
+/// How many newline units are in `bytes`, whole code units as wide as
+/// `newline`, found as [`nth_unit`] finds them.
 fn count_units(bytes: &[u8], newline: &[u8]) -> usize {
     let mut count = 0;
     let mut from = 0;
@@ -1168,9 +1260,11 @@ fn count_units(bytes: &[u8], newline: &[u8]) -> usize {
 /// any mark. A stream whose mark declares UTF-16 or UTF-32 is decoded as it
 /// arrives, as a full read decodes it. A unit other than a line or a
 /// paragraph, whose records are found from all of the input, reads the whole
-/// stream. A UTF-8 window holding a NUL byte comes back marked binary, and
+/// stream. A UTF-8 window with a NUL byte comes back marked binary, and
 /// with no mark is decoded where `asked.binary` asks for such input as text;
-/// the stream behind it has gone by, so only the window itself is decoded.
+/// the stream behind it has gone by, so only the window itself is decoded. A
+/// stream read undecoded is read the way one with no mark is, and a window
+/// with a NUL byte keeps its bytes and comes back marked binary.
 ///
 /// # Errors
 ///
@@ -1179,11 +1273,11 @@ pub fn read_stream(mut reader: impl Read, select: Select, unit: &RecordUnit, ask
     let ask = Ask { asked, chars: false };
     let mut opening = Vec::with_capacity(4);
     read_more(&mut reader, &mut opening, 4)?;
-    let (encoding, mark) = Encoding::declared(&opening);
+    let (encoding, mark) = ask.declared(&opening);
     if *unit != RecordUnit::Line && *unit != RecordUnit::Paragraph {
         let mut raw = opening;
         reader.read_to_end(&mut raw)?;
-        return Ok(whole(raw, select, unit, ask).window);
+        return whole(raw, select, unit, ask).map(|counted| counted.window);
     }
     let past_mark = opening.split_off(mark);
     if encoding != Encoding::Utf8 {
@@ -1208,7 +1302,7 @@ pub fn read_stream(mut reader: impl Read, select: Select, unit: &RecordUnit, ask
         window.binary = true;
         // Text a UTF-8 mark declared stays the bytes it is, as a full read
         // decodes it.
-        if asked.binary && mark == 0 {
+        if asked.binary && !asked.undecoded && mark == 0 {
             window.bytes = crate::encoding::decode(std::mem::take(&mut window.bytes));
         }
     }
@@ -1221,7 +1315,6 @@ pub fn read_stream(mut reader: impl Read, select: Select, unit: &RecordUnit, ask
 /// UTF-16 code units and the characters ahead of the window are counted
 /// where `count` asks.
 fn stream_paragraphs(reader: &mut impl Read, select: Select, count: Count) -> io::Result<Counted> {
-    let unit = RecordUnit::Paragraph;
     let last = match select {
         Select::Head(n) => Some(n),
         Select::Range { to, .. } => to,
@@ -1233,7 +1326,7 @@ fn stream_paragraphs(reader: &mut impl Read, select: Select, count: Count) -> io
     let mut gone = Tally::new(count);
     loop {
         let got = read_more(reader, &mut held, FIRST_READ)?;
-        let records = unit.records(&held);
+        let records = crate::records::paragraphs(&held);
         if got == 0 || last.is_some_and(|b| records.len() > b) {
             let r = record_range(&held, select, &records);
             let line_base = dropped_lines + count_byte(&held[..r.start], b'\n');
@@ -1321,8 +1414,8 @@ fn stream_lines(reader: &mut impl Read, select: Select, count: Count) -> io::Res
     }
 }
 
-/// Read a stream into `bytes`, which holds the start of the lines being
-/// read, until it holds `n` newlines, cut just past the `n`th; the whole
+/// Read a stream into `bytes`, which has the start of the lines being
+/// read, until it has `n` newlines, cut just past the `n`th; the whole
 /// stream where it has fewer.
 fn stream_through_line(reader: &mut impl Read, bytes: &mut Vec<u8>, n: usize) -> io::Result<()> {
     if n == 0 {
@@ -1348,8 +1441,60 @@ fn stream_through_line(reader: &mut impl Read, bytes: &mut Vec<u8>, n: usize) ->
 mod tests {
     use super::*;
 
+    /// Lines of every length, blank lines among them, and characters past ASCII,
+    /// `lines` of them from `seed`, ending in a newline or not.
+    fn lines_of(lines: usize, seed: u64, last_newline: bool) -> Vec<u8> {
+        let words = ["a", "the whale", "caf\u{e9} \u{20ac}", "\u{1f600} x", "", "a long line of words, numbers 12 and 3.4"];
+        let mut state = seed;
+        let mut out = String::new();
+        for k in 0..lines {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            out.push_str(&words[(state >> 59) as usize % words.len()].repeat(1 + (state >> 61) as usize));
+            if k + 1 < lines || last_newline {
+                out.push('\n');
+            }
+        }
+        out.into_bytes()
+    }
+
+    /// A window of lines read through an input's lattice is the window cut from
+    /// its bytes, with the same position and the same lines and UTF-16 units before
+    /// it, for heads, tails and ranges of every size, across chunk edges and past
+    /// the input's ends, and so is a window of another unit.
+    #[test]
+    fn a_window_through_the_lattice_is_the_window_of_the_bytes() {
+        for (lines, last_newline) in [(0, false), (1, true), (3, false), (400, true), (5_000, false), (5_000, true)] {
+            let text = lines_of(lines, lines as u64 + 1, last_newline);
+            let input = crate::lattice::Input::new(&text);
+            let mut selects = Vec::new();
+            for n in [0, 1, 2, 7, 99, 1_000, 4_999, 5_000, 5_001, 9_000] {
+                selects.push(Select::Head(n));
+                selects.push(Select::Tail(n));
+                selects.push(Select::Range { from: Some(n.max(1)), to: None });
+                selects.push(Select::Range { from: None, to: Some(n.max(1)) });
+                selects.push(Select::Range { from: Some(n.max(1)), to: Some(n.max(1) + 37) });
+            }
+            for select in selects {
+                let want = window_of(&text, select, &RecordUnit::Line).expect("lines cut");
+                let through = window_in(&input, select, &RecordUnit::Line).expect("lines cut through the lattice");
+                assert_eq!(through, want, "{lines} lines: {select:?}");
+                let of_bytes = window_in(text.as_slice(), select, &RecordUnit::Line).expect("lines cut from the bytes");
+                assert_eq!(of_bytes, want, "{lines} lines, bytes: {select:?}");
+            }
+            let paragraphs = window_of(&text, Select::Head(3), &RecordUnit::Paragraph).expect("paragraphs cut");
+            let through = window_in(&input, Select::Head(3), &RecordUnit::Paragraph).expect("paragraphs cut through the lattice");
+            assert_eq!(through, paragraphs, "{lines} lines, paragraphs");
+        }
+    }
+
+    /// The window `select` names under `unit` of `input`, cut as
+    /// [`window_of`] cuts it.
+    fn cut_of(input: &[u8], select: Select, unit: &RecordUnit) -> Window {
+        window_of(input, select, unit).expect("the unit's records read")
+    }
+
     fn text(input: &[u8], select: Select, unit: &RecordUnit) -> String {
-        String::from_utf8_lossy(&window_of(input, select, unit).bytes).into_owned()
+        String::from_utf8_lossy(&cut_of(input, select, unit).bytes).into_owned()
     }
 
     #[test]
@@ -1371,17 +1516,17 @@ mod tests {
     #[test]
     fn a_range_takes_its_lines_and_knows_the_lines_before_it() {
         let input = b"one\ntwo\nthree\nfour\n";
-        let w = window_of(input, Select::parse_range("2..3").expect("a range"), &RecordUnit::Line);
+        let w = cut_of(input, Select::parse_range("2..3").expect("a range"), &RecordUnit::Line);
         assert_eq!(w.bytes, b"two\nthree\n");
         assert_eq!((w.byte_base, w.line_base), (Some(4), Some(1)));
-        let w = window_of(input, Select::parse_range("3..").expect("a range"), &RecordUnit::Line);
+        let w = cut_of(input, Select::parse_range("3..").expect("a range"), &RecordUnit::Line);
         assert_eq!(w.bytes, b"three\nfour\n");
         assert_eq!(w.line_base, Some(2));
-        let w = window_of(input, Select::parse_range("..1").expect("a range"), &RecordUnit::Line);
+        let w = cut_of(input, Select::parse_range("..1").expect("a range"), &RecordUnit::Line);
         assert_eq!(w.bytes, b"one\n");
-        let w = window_of(input, Select::parse_range("9..").expect("a range"), &RecordUnit::Line);
+        let w = cut_of(input, Select::parse_range("9..").expect("a range"), &RecordUnit::Line);
         assert!(w.bytes.is_empty());
-        let w = window_of(input, Select::Tail(1), &RecordUnit::Line);
+        let w = cut_of(input, Select::Tail(1), &RecordUnit::Line);
         assert_eq!((w.byte_base, w.line_base), (Some(14), Some(3)));
     }
 
@@ -1399,15 +1544,15 @@ mod tests {
         assert_eq!(text(input, Select::Head(1), &RecordUnit::Paragraph), "a one\na two\n");
         assert_eq!(text(input, Select::Tail(1), &RecordUnit::Paragraph), "c one\nc two\n");
         assert_eq!(text(input, Select::Range { from: Some(2), to: Some(2) }, &RecordUnit::Paragraph), "b one\n");
-        let w = window_of(input, Select::Tail(2), &RecordUnit::Paragraph);
+        let w = cut_of(input, Select::Tail(2), &RecordUnit::Paragraph);
         assert_eq!(w.line_base, Some(3));
     }
 
-    /// A file read through the readers holds the window an in-memory cut of
-    /// the whole file holds, for every selection over lines and paragraphs,
-    /// with reads that must grow past the first one.
+    /// A file read through the readers gives the window that an in-memory
+    /// cut of the whole file gives, for every selection over lines and
+    /// paragraphs, with reads that must grow past the first one.
     #[test]
-    fn a_file_read_from_either_end_holds_what_the_whole_file_holds() {
+    fn a_file_read_from_either_end_gives_what_the_whole_file_gives() {
         let dir = std::env::temp_dir().join(format!("trex-window-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create the directory");
         let path = dir.join("lines.txt");
@@ -1434,7 +1579,7 @@ mod tests {
         let counted = Asked { numbers: true, units: true, ..Asked::default() };
         for unit in [RecordUnit::Line, RecordUnit::Paragraph] {
             for select in selects {
-                let whole = window_of(input, select, &unit);
+                let whole = cut_of(input, select, &unit);
                 let read = read_file(&path, select, &unit, counted).expect("read the file");
                 assert_eq!(read, whole, "{select:?} over {unit:?}");
                 // A stream is not measured, so it says where its window ends
@@ -1456,7 +1601,7 @@ mod tests {
     /// the newlines a count of the whole prefix finds, whatever the blocks'
     /// size and wherever the prefix begins and ends.
     #[test]
-    fn the_lines_counted_in_blocks_are_the_lines_the_prefix_holds() {
+    fn the_lines_counted_in_blocks_are_the_lines_in_the_prefix() {
         let dir = std::env::temp_dir().join(format!("trex-window-count-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create the directory");
         let path = dir.join("lines.txt");
@@ -1501,12 +1646,12 @@ mod tests {
         [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be, Encoding::Utf32Le, Encoding::Utf32Be];
 
     /// A file opening with any mark, read from the end nearest its window,
-    /// holds the window the whole file decoded and cut holds, at the same
-    /// place in its text, for every selection over lines and paragraphs and
-    /// with reads that must grow past the first; a stream of it holds the
-    /// same window.
+    /// gives the window that the whole file decoded and cut gives, at the
+    /// same position in its text, for every selection over lines and
+    /// paragraphs and with reads that must grow past the first; a stream of
+    /// it gives the same window.
     #[test]
-    fn a_marked_file_read_from_either_end_holds_what_the_whole_file_decoded_holds() {
+    fn a_marked_file_read_from_either_end_gives_what_the_whole_file_decoded_gives() {
         let dir = std::env::temp_dir().join(format!("trex-window-marked-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create the directory");
         let mut body = String::new();
@@ -1534,7 +1679,7 @@ mod tests {
             std::fs::write(&path, &raw).expect("write the file");
             for unit in [RecordUnit::Line, RecordUnit::Paragraph] {
                 for select in selects {
-                    let whole = whole(raw.clone(), select, &unit, Ask { asked: placed, chars: false }).window;
+                    let whole = whole(raw.clone(), select, &unit, Ask { asked: placed, chars: false }).expect("the whole input cuts").window;
                     let read = read_file(&path, select, &unit, placed).expect("read the file");
                     assert_eq!(read, whole, "{encoding:?}: {select:?} over {unit:?}");
                     let streamed = read_stream(raw.as_slice(), select, &unit, placed).expect("read the stream");
@@ -1545,10 +1690,10 @@ mod tests {
                     );
                 }
             }
-            // A tail not asked for its place holds the same text and knows
-            // its place only where its text is UTF-8 or its units were asked
-            // for in UTF-32.
-            let tail = whole(raw.clone(), Select::Tail(5), &RecordUnit::Line, Ask { asked: placed, chars: false }).window;
+            // A tail not asked for its position has the same text and knows
+            // its position only where its text is UTF-8 or its units were
+            // asked for in UTF-32.
+            let tail = whole(raw.clone(), Select::Tail(5), &RecordUnit::Line, Ask { asked: placed, chars: false }).expect("the whole input cuts").window;
             let bare = read_file(&path, Select::Tail(5), &RecordUnit::Line, Asked::default()).expect("read the file");
             assert_eq!(bare.bytes, tail.bytes, "{encoding:?}");
             let known = encoding == Encoding::Utf8;
@@ -1561,7 +1706,7 @@ mod tests {
     }
 
     /// What the text ahead of an encoded tail decodes to, counted a block at
-    /// a time, is what the prefix decoded whole holds, wherever a surrogate
+    /// a time, is what the whole prefix decodes to, wherever a surrogate
     /// pair or a lone surrogate is relative to the blocks' edges.
     #[test]
     fn the_text_ahead_counted_in_blocks_is_the_prefix_decoded_whole() {
@@ -1629,7 +1774,7 @@ mod tests {
     }
 
     /// Ahead of a window of text beyond ASCII, the UTF-16 code units counted
-    /// are those of the text a UTF-16 string of the whole input holds there,
+    /// are those of the text in a UTF-16 string of the whole input up to there,
     /// read from either end of a file or from a stream.
     #[test]
     fn the_units_ahead_of_a_window_are_the_whole_text_s() {
@@ -1641,7 +1786,7 @@ mod tests {
         let asked = Asked { units: true, ..Asked::default() };
         for select in [Select::Tail(2), Select::Range { from: Some(3), to: None }, Select::Head(1)] {
             let read = read_file(&path, select, &RecordUnit::Line, asked).expect("read the file");
-            let prefix = &body[..read.byte_base.expect("a UTF-8 window knows its place")];
+            let prefix = &body[..read.byte_base.expect("a UTF-8 window knows its position")];
             assert_eq!(read.unit_base, Some(prefix.encode_utf16().count()), "{select:?}");
             let streamed = read_stream(body.as_bytes(), select, &RecordUnit::Line, asked).expect("read the stream");
             assert_eq!(streamed.unit_base, read.unit_base, "{select:?} from a stream");
@@ -1650,8 +1795,8 @@ mod tests {
     }
 
     /// Ahead of a window of a file opening with any mark, read from either
-    /// end, the characters counted are those the whole file decoded holds
-    /// there, and the window is the one a read that counts none holds.
+    /// end, the characters counted are those of the whole file decoded, up
+    /// to there, and the window is the one a read that counts none gives.
     #[test]
     fn the_characters_ahead_of_a_window_are_the_whole_text_s() {
         let dir = std::env::temp_dir().join(format!("trex-window-chars-{}", std::process::id()));
@@ -1690,7 +1835,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("remove the directory");
     }
 
-    /// A window holding a NUL byte comes back marked binary without the rest
+    /// A window with a NUL byte comes back marked binary without the rest
     /// of the file read, or read whole and decoded where binary input is read
     /// as text; a file opening with a byte order mark is read as the text it
     /// declares, its tail placed in that text only where it is asked to be,
@@ -1739,7 +1884,7 @@ mod tests {
     }
 
     /// The newline units the byte search finds are the ones a walk over every
-    /// unit finds, in text whose other units hold the newline byte, whole or
+    /// unit finds, in text whose other units contain the newline byte, whole or
     /// straddling two of them.
     #[test]
     fn the_newline_units_found_by_the_byte_search_are_those_a_walk_finds() {
@@ -1758,6 +1903,68 @@ mod tests {
                 assert_eq!(nth_unit(&bytes, newline, k), walked.get(k - 1).copied(), "{encoding:?} {k}");
                 assert_eq!(nth_unit_back(&bytes, newline, k), walked.iter().rev().nth(k - 1).copied(), "{encoding:?} {k}");
             }
+        }
+    }
+
+    /// One round of what a window of a file's last ten lines costs, for a
+    /// runner that calls it once a round: over each file `TREX_WINDOW_FILES`
+    /// lists, separated by `;`, the window [`window_of`] cuts, the count of the
+    /// newlines ahead of it and the count of the UTF-16 code units ahead of it,
+    /// each five times, the files in an order the round `TREX_ROUND` names
+    /// rotates. Each line gives the median of the five in milliseconds, and a
+    /// line for each file gives the lines and units ahead of its window, which
+    /// every build gives alike.
+    #[test]
+    #[ignore = "a timing round over the files TREX_WINDOW_FILES lists, by TREX_ROUND"]
+    fn where_a_tail_of_ten_lines_spends_its_time() {
+        let files = match std::env::var("TREX_WINDOW_FILES") {
+            Ok(files) => files,
+            Err(why) => panic!("TREX_WINDOW_FILES names the files to time: {why}"),
+        };
+        let round: usize = match std::env::var("TREX_ROUND") {
+            Ok(round) => match round.parse() {
+                Ok(round) => round,
+                Err(why) => panic!("TREX_ROUND is a count, not {round:?}: {why}"),
+            },
+            Err(why) => panic!("TREX_ROUND names the round: {why}"),
+        };
+        let paths: Vec<&str> = files.split(';').filter(|path| !path.is_empty()).collect();
+        // The median of five runs of `run`, in milliseconds.
+        let median = |run: &dyn Fn()| {
+            let mut times = [0.0f64; 5];
+            for time in &mut times {
+                let clock = std::time::Instant::now();
+                run();
+                *time = clock.elapsed().as_secs_f64() * 1e3;
+            }
+            times.sort_by(f64::total_cmp);
+            times[2]
+        };
+        for k in 0..paths.len() {
+            let path = paths[(round + k) % paths.len()];
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(why) => panic!("{path}: {why}"),
+            };
+            let name = Path::new(path).file_name().map_or_else(|| path.to_string(), |name| name.to_string_lossy().into_owned());
+            let window = match window_of(&bytes, Select::Tail(10), &RecordUnit::Line) {
+                Ok(window) => window,
+                Err(why) => panic!("{path}: the tail was not cut: {why}"),
+            };
+            let ahead = &bytes[..window.byte_base.expect("a window of text in memory says where it starts")];
+            println!("found\ttail 10 {name}\t{:?} lines and {:?} units ahead", window.line_base, window.unit_base);
+            let tail = median(&|| {
+                std::hint::black_box(window_of(std::hint::black_box(&bytes), Select::Tail(10), &RecordUnit::Line).is_ok());
+            });
+            let newlines = median(&|| {
+                std::hint::black_box(count_byte_split(std::hint::black_box(ahead), b'\n'));
+            });
+            let units = median(&|| {
+                std::hint::black_box(crate::encoding::utf16_units(std::hint::black_box(ahead)));
+            });
+            println!("arm\ttail 10 {name}\t{tail:.3}");
+            println!("arm\tnewlines ahead {name}\t{newlines:.3}");
+            println!("arm\tunits ahead {name}\t{units:.3}");
         }
     }
 }

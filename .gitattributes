@@ -15,3 +15,8 @@ tests/documented/moby.txt -text
 # coder, whose code lengths differ from every figure measured with these bytes.
 _corpus/prior_en.txt -text
 _corpus/baked_model.br -text
+
+# The parallel corpus, held as _corpus/parallel/build.py wrote it: its tests
+# splice text in at byte offsets, and MANIFEST.sha256 holds each file's hash,
+# ten of the Benchmarks Game programs with the CRLF line ends of their archive.
+_corpus/parallel/** -text

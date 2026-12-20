@@ -123,6 +123,93 @@ fn a_tree_is_walked_under_ignore_rules_and_reported_by_path_line_and_column() {
     assert!(got.contains("ROOT/blob.bin:1:7: \"7000\"\n"), "{got}");
 }
 
+/// A ustar tar of `entries`, each a name and its bytes.
+fn tar_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, data) in entries {
+        let mut header = vec![0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        header[156] = b'0';
+        header[257..265].copy_from_slice(b"ustar\x0000");
+        let sum: usize =
+            header.iter().enumerate().map(|(i, &c)| if (148..156).contains(&i) { 32 } else { usize::from(c) }).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    out.extend_from_slice(&[0u8; 1024]);
+    out
+}
+
+/// An archive in a tree is walked as a directory is: each member is an input
+/// named under the file, a scan reports it by that name, `--files` lists it,
+/// `--no-open` keeps the archive one file, an in-place rewrite refuses to
+/// write a member in words, and `detect` reads each member.
+#[test]
+fn an_archive_is_walked_as_a_directory_is() {
+    let t = Tree::new("archive");
+    t.write("bundle.tar", &tar_of(&[("docs/a.txt", b"alpha 10\nbeta 20\n"), ("b.txt", b"gamma 300\n")]));
+    t.write("plain.log", b"delta 4000\n");
+    let root = t.path().to_string_lossy().into_owned();
+
+    let out = trex(&["scan", "--files", &root]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(relative(&stdout(&out), t.path()), "ROOT/bundle.tar/docs/a.txt\nROOT/bundle.tar/b.txt\nROOT/plain.log\n");
+
+    let out = trex(&["scan", "\\N{>=20}", &root]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let got = relative(&stdout(&out), t.path());
+    assert!(got.contains("ROOT/bundle.tar/docs/a.txt:2:6: \"20\"\n"), "{got}");
+    assert!(got.contains("ROOT/bundle.tar/b.txt:1:7: \"300\"\n"), "{got}");
+    assert!(got.contains("ROOT/plain.log:1:7: \"4000\"\n"), "{got}");
+
+    // Kept whole, the archive holds NUL bytes and is binary, so the listing
+    // drops it unless `--binary` asks for it.
+    let out = trex(&["scan", "--files", "--no-open", &root]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(relative(&stdout(&out), t.path()), "ROOT/plain.log\n");
+    let out = trex(&["scan", "--files", "--no-open", "--binary", &root]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(relative(&stdout(&out), t.path()), "ROOT/bundle.tar\nROOT/plain.log\n");
+
+    let out = trex(&["rewrite", "\\N{>=20}", "X", &root, "--in-place"]);
+    assert!(!out.status.success(), "a member with a match cannot be written");
+    let said = relative(&stderr(&out), t.path());
+    assert!(said.contains("ROOT/bundle.tar/docs/a.txt: a member of an archive is read, not written\n"), "{said}");
+    assert!(said.contains("ROOT/bundle.tar/b.txt: a member of an archive is read, not written\n"), "{said}");
+    assert_eq!(t.read("plain.log"), b"delta X\n", "the file beside the archive is rewritten");
+
+    let out = trex(&["detect", &t.path().join("bundle.tar").to_string_lossy()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let got = relative(&stdout(&out), t.path());
+    assert!(got.starts_with("ROOT/bundle.tar: [0..") && got.lines().next().is_some_and(|l| l.contains("] archive/tar (confirmed) ")), "{got}");
+    assert!(got.contains("ROOT/bundle.tar/docs/a.txt: "), "{got}");
+    assert!(got.contains("ROOT/bundle.tar/b.txt: "), "{got}");
+    let out = trex(&["detect", &t.path().join("bundle.tar").to_string_lossy(), "--no-open"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let got = relative(&stdout(&out), t.path());
+    assert!(got.contains("archive/tar"), "{got}");
+}
+
+/// An executable opens into its sections as an archive opens into its
+/// members: the trex binary itself lists a `.text` under its own name, and
+/// `--no-open` keeps it one file.
+#[test]
+fn an_executable_is_walked_as_its_sections() {
+    let exe = env!("CARGO_BIN_EXE_trex");
+    let out = trex(&["scan", "--files", "--binary", exe]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let listed = stdout(&out).replace('\\', "/");
+    let name = std::path::Path::new(exe).file_name().expect("a file name").to_string_lossy().into_owned();
+    assert!(listed.lines().any(|l| l.ends_with(&format!("{name}/.text"))), "{listed}");
+    let out = trex(&["scan", "--files", "--binary", "--no-open", exe]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).lines().count(), 1, "{}", stdout(&out));
+}
+
 #[test]
 fn context_lines_surround_each_match_once() {
     let t = sample_tree("context");

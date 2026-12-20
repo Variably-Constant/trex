@@ -7,7 +7,7 @@
 
 use pwrs::prelude::*;
 
-use crate::axes::each_input;
+use crate::axes::each_given;
 use crate::common::arg_err;
 
 /// Which filter a prefilter is.
@@ -37,7 +37,8 @@ impl FilterKind {
                 ErrorCategory::NotImplemented,
                 "TrexFilterKind",
                 format!("trex reports a filter the module does not know: {other}"),
-            )),
+            )
+            .with_exception("System.NotSupportedException")),
         }
     }
 }
@@ -136,11 +137,11 @@ pub struct TrexFilterCheck {
 
 /// Adds one input to the one corpus a cmdlet reads, after a newline where
 /// an input came before it.
-fn gather(corpus: &mut Vec<u8>, text: &str) {
+fn gather(corpus: &mut Vec<u8>, bytes: &[u8]) {
     if !corpus.is_empty() {
         corpus.push(b'\n');
     }
-    corpus.extend_from_slice(text.as_bytes());
+    corpus.extend_from_slice(bytes);
 }
 
 /// Builds a presence filter over a corpus, as an object whose MightContain
@@ -153,20 +154,27 @@ fn gather(corpus: &mut Vec<u8>, text: &str) {
 /// # Examples
 /// $seen = New-TrexPrefilter -Path ./access.log -Filter Xor
 /// 'ERROR', 'CRITICAL' | Where-Object { $seen.MightContain($_) }
-#[cmdlet(verb = "New", noun = "TrexPrefilter", alias = "New-TxPrefilter", default_parameter_set = "Path", output = ["Trex.Prefilter"])]
+#[cmdlet(verb = "New", noun = "TrexPrefilter", alias = "New-TxPrefilter", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/streams/#new-trexprefilter", default_parameter_set = "Path", output = ["Trex.Prefilter"])]
 #[derive(Default)]
 pub struct NewTrexPrefilter {
     /// The corpus files; wildcards expand, and every file is read into the
     /// one corpus.
-    #[param(mandatory, position = 0, set = "Path")]
+    #[param(mandatory, position = 0, set = "Path", supports_wildcards)]
     pub path: Vec<String>,
     /// The corpus files, read as written, as Get-ChildItem pipes them.
     #[param(mandatory, set = "LiteralPath", literal_path)]
     pub literal_path: Vec<String>,
     /// The corpus as text; every string piped in is read into the one
     /// corpus.
-    #[param(mandatory, set = "Text", value_from_pipeline, allow_empty_string)]
-    pub input_object: String,
+    #[param(mandatory, set = "Text", attribute(type = "System.Management.Automation.AllowEmptyStringAttribute"))]
+    pub input_object: PsString,
+    /// A string piped in, read as the text -InputObject takes.
+    #[param(mandatory, set = "Piped", value_from_pipeline, dont_show, allow_empty_string)]
+    pub piped_line: String,
+    /// A Trex.Input from New-TrexInput, read as the string it was made from
+    /// into the one corpus, as every input piped in is.
+    #[param(mandatory, set = "Input", value_from_pipeline)]
+    pub input: Option<PsProxy<crate::input::TrexInput>>,
     /// Which filter to build: Bloom when absent.
     #[param]
     pub filter: Option<FilterKind>,
@@ -176,8 +184,8 @@ pub struct NewTrexPrefilter {
 impl Cmdlet for NewTrexPrefilter {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let corpus = &mut self.corpus;
-        each_input(ps, &self.input_object, &self.path, &self.literal_path, |input| {
-            gather(corpus, &input.text);
+        each_given(ps, crate::remembered::Handed::of(&self.input_object, &self.piped_line),&self.input, &self.path, &self.literal_path, |input| {
+            gather(corpus, input.text.bytes());
             Ok(())
         })
     }
@@ -201,20 +209,27 @@ impl Cmdlet for NewTrexPrefilter {
 /// # Examples
 /// Test-TrexPrefilter -Path ./access.log -Literal ERROR, CRITICAL
 /// Test-TrexPrefilter -Path ./access.log -Verify
-#[cmdlet(verb = "Test", noun = "TrexPrefilter", alias = "Test-TxPrefilter", default_parameter_set = "Path", output = ["Trex.LiteralTest", "Trex.FilterCheck"])]
+#[cmdlet(verb = "Test", noun = "TrexPrefilter", alias = "Test-TxPrefilter", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/streams/#test-trexprefilter", default_parameter_set = "Path", output = ["Trex.LiteralTest", "Trex.FilterCheck"])]
 #[derive(Default)]
 pub struct TestTrexPrefilter {
     /// The corpus files; wildcards expand, and every file is read into the
     /// one corpus.
-    #[param(mandatory, position = 0, set = "Path")]
+    #[param(mandatory, position = 0, set = "Path", supports_wildcards)]
     pub path: Vec<String>,
     /// The corpus files, read as written, as Get-ChildItem pipes them.
     #[param(mandatory, set = "LiteralPath", literal_path)]
     pub literal_path: Vec<String>,
     /// The corpus as text; every string piped in is read into the one
     /// corpus.
-    #[param(mandatory, set = "Text", value_from_pipeline, allow_empty_string)]
-    pub input_object: String,
+    #[param(mandatory, set = "Text", attribute(type = "System.Management.Automation.AllowEmptyStringAttribute"))]
+    pub input_object: PsString,
+    /// A string piped in, read as the text -InputObject takes.
+    #[param(mandatory, set = "Piped", value_from_pipeline, dont_show, allow_empty_string)]
+    pub piped_line: String,
+    /// A Trex.Input from New-TrexInput, read as the string it was made from
+    /// into the one corpus, as every input piped in is.
+    #[param(mandatory, set = "Input", value_from_pipeline)]
+    pub input: Option<PsProxy<crate::input::TrexInput>>,
     /// The literals to test.
     #[param]
     pub literal: Vec<String>,
@@ -240,8 +255,8 @@ impl Cmdlet for TestTrexPrefilter {
 
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let corpus = &mut self.corpus;
-        each_input(ps, &self.input_object, &self.path, &self.literal_path, |input| {
-            gather(corpus, &input.text);
+        each_given(ps, crate::remembered::Handed::of(&self.input_object, &self.piped_line),&self.input, &self.path, &self.literal_path, |input| {
+            gather(corpus, input.text.bytes());
             Ok(())
         })
     }

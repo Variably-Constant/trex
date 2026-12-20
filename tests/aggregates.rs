@@ -54,6 +54,26 @@ fn a_sum_and_an_average_read_in_the_kinds_base_unit() {
     assert!(rat.contains("7000/3"), "{rat}");
 }
 
+/// An average whose exact repeating decimal is longer than a format's width
+/// can pad prints whole in the table: 1 over 65,537 repeats 65,536 digits,
+/// since 10 is a primitive root of the prime 65,537.
+#[test]
+fn an_average_longer_than_a_format_width_prints_whole() {
+    let mut text = String::from("a 1\n");
+    for _ in 1..65_537 {
+        text.push_str("a 0\n");
+    }
+    let path = std::env::temp_dir().join(format!("trex-aggregates-long-average-{}.txt", std::process::id()));
+    std::fs::write(&path, &text).expect("the input writes");
+    let out = trex(&["count-by", "\\W:h \\N:v", "${h}", path.to_str().expect("the path is UTF-8"), "--avg", "${v}"]);
+    std::fs::remove_file(&path).expect("the input is removed");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let table = stdout(&out);
+    let row = table.lines().find(|line| line.starts_with('a')).expect("the key's row");
+    let cell = row.split_whitespace().last().expect("the average's cell");
+    assert!(cell.starts_with("0.(") && cell.ends_with(')') && cell.len() > 65_535, "a cell of {} characters", cell.len());
+}
+
 #[test]
 fn min_and_max_read_the_ends_of_the_order() {
     let table = ok(&[

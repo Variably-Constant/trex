@@ -1,0 +1,12 @@
+# How trex links on Windows with Microsoft's toolchain: the C runtime goes
+# into the binary, as ripgrep's does, so a start maps no vcruntime140.dll and,
+# beside the libraries build.rs delay-loads, no ucrtbase.dll either, and the
+# binary needs no Visual C++ redistributable. The Python and PowerShell
+# libraries built from this tree take the C runtime in the same way.
+#
+# A target's `rustflags` replace `build.rustflags` from any other config, so
+# the target-cpu=native the development hosts set in `build.rustflags` is
+# listed here too. A `RUSTFLAGS` in the environment replaces both, so a
+# release build that sets one adds +crt-static to it itself.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-cpu=native", "-C", "target-feature=+crt-static"]

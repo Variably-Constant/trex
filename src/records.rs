@@ -62,12 +62,16 @@ pub enum RecordUnit {
     Start(Pattern),
     /// Each match of the pattern.
     Span(Pattern),
+    /// A log's entries where the input reads as a log whose entries run
+    /// several lines, as [`crate::measured::log_entries`] cuts them, each
+    /// line before the first entry a record of its own; the lines elsewhere.
+    Entry,
 }
 
 impl RecordUnit {
     /// The unit `--record` names: `line`, `paragraph`, `file`, `period`,
-    /// `seam`, `bind`, `bind:Q`, `auto`, `texture`, `shape`, `block`, `unit`
-    /// or `unit:ROLE`.
+    /// `seam`, `bind`, `bind:Q`, `auto`, `texture`, `shape`, `block`, `unit`,
+    /// `unit:ROLE` or `entry`.
     ///
     /// # Errors
     ///
@@ -86,6 +90,7 @@ impl RecordUnit {
             "shape" => RecordUnit::Shape,
             "block" => RecordUnit::Block,
             "unit" => RecordUnit::Unit(None),
+            "entry" => RecordUnit::Entry,
             other => {
                 if let Some(share) = other.strip_prefix("bind:") {
                     return match share.parse::<f64>() {
@@ -100,7 +105,7 @@ impl RecordUnit {
                     })?)),
                     None => {
                         return Err(format!(
-                            "{other:?} is not a record unit; write line, paragraph, file, period, seam, bind, bind:Q, auto, texture, shape, block, unit or unit:ROLE"
+                            "{other:?} is not a record unit; write line, paragraph, file, period, seam, bind, bind:Q, auto, texture, shape, block, unit, unit:ROLE or entry"
                         ));
                     }
                 }
@@ -109,9 +114,13 @@ impl RecordUnit {
     }
 
     /// The records of `input` under this unit, as ascending byte spans.
-    #[must_use]
-    pub fn records(&self, input: &[u8]) -> Vec<(usize, usize)> {
-        match self {
+    ///
+    /// # Errors
+    ///
+    /// For [`RecordUnit::Entry`], what [`crate::measured::log_entries`]
+    /// reports; every other unit reads its records without one.
+    pub fn records(&self, input: &[u8]) -> Result<Vec<(usize, usize)>, String> {
+        Ok(match self {
             RecordUnit::Line => lines(input),
             RecordUnit::Paragraph => paragraphs(input),
             RecordUnit::File => {
@@ -145,7 +154,8 @@ impl RecordUnit {
                 }
             }
             RecordUnit::Texture => {
-                let field = crate::spectral::analyze(input);
+                use crate::spectral::{Needs, SpectralConfig};
+                let field = crate::spectral::analyze_needing(input, &SpectralConfig::default(), Needs::boundaries());
                 crate::spectral::regions(&field).into_iter().map(|(s, e, _)| (s, e)).collect()
             }
             RecordUnit::Shape => {
@@ -170,7 +180,11 @@ impl RecordUnit {
             RecordUnit::Span(pattern) => {
                 crate::engine::scan(pattern, input).iter().map(|s| (s.start(), s.end())).collect()
             }
-        }
+            RecordUnit::Entry => match crate::measured::log_entries(input)? {
+                Some(entries) => entries.records(input),
+                None => lines(input),
+            },
+        })
     }
 }
 
@@ -202,7 +216,7 @@ fn blocks(input: &[u8]) -> Vec<(usize, usize)> {
 
 /// Each line of `input` without its newline; an input ending in a newline
 /// has no empty record after it.
-fn lines(input: &[u8]) -> Vec<(usize, usize)> {
+pub(crate) fn lines(input: &[u8]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut start = 0;
     for (i, &b) in input.iter().enumerate() {
@@ -219,7 +233,7 @@ fn lines(input: &[u8]) -> Vec<(usize, usize)> {
 
 /// Each run of lines holding something other than whitespace, from the
 /// first's start to the last's end.
-fn paragraphs(input: &[u8]) -> Vec<(usize, usize)> {
+pub(crate) fn paragraphs(input: &[u8]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut open: Option<(usize, usize)> = None;
     for (s, e) in lines(input) {
@@ -265,12 +279,7 @@ fn periods(input: &[u8]) -> Vec<(usize, usize)> {
 /// The `count` byte cuts the input's pair field binds least, ascending; ties
 /// go to the earlier cut. The first byte has no cut before it.
 fn bind_cuts(input: &[u8], count: usize) -> Vec<usize> {
-    let r = crate::gravity::Readings::read(crate::ast::Grain::Byte, input, &[]);
-    let mut order: Vec<(usize, f32)> =
-        r.binding.iter().enumerate().filter_map(|(t, b)| b.map(|b| (t, b))).collect();
-    order.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-    order.truncate(count);
-    let mut cuts: Vec<usize> = order.into_iter().map(|(t, _)| t).collect();
+    let mut cuts = crate::gravity::Readings::read(crate::ast::Grain::Byte, input, &[]).weakest_cuts(count);
     cuts.sort_unstable();
     cuts
 }
@@ -294,8 +303,8 @@ fn between_cuts(cuts: &[usize], len: usize) -> Vec<(usize, usize)> {
     edges.windows(2).map(|w| (w[0], w[1])).filter(|(s, e)| e > s).collect()
 }
 
-/// How many of its patterns a record must hold for a record query to keep
-/// it.
+/// How many of its patterns a record must contain for a record query to
+/// keep it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quantifier {
     /// Every pattern present.
@@ -310,7 +319,7 @@ pub enum Quantifier {
 
 /// A record-level query: the quantifier, the patterns it holds a record to
 /// (given one by one, or as the members of a set, each under its name), the
-/// patterns a record must not hold, and what a record is.
+/// patterns a record must not contain, and what a record is.
 pub struct Query {
     pub quantifier: Quantifier,
     pub positives: Vec<Pattern>,
@@ -370,9 +379,12 @@ impl Query {
     /// overlaps the record; nothing is lexed a second time per record. The
     /// matches within each record kept are listed only where `want_spans`
     /// asks.
-    #[must_use]
-    pub fn hits(&self, input: &[u8], shapes: &crate::custom::ShapeSet, want_spans: bool) -> Vec<RecordHit> {
-        let records = self.unit.records(input);
+    ///
+    /// # Errors
+    ///
+    /// What the query's unit reports: see [`RecordUnit::records`].
+    pub fn hits(&self, input: &[u8], shapes: &crate::custom::ShapeSet, want_spans: bool) -> Result<Vec<RecordHit>, String> {
+        let records = self.unit.records(input)?;
         let positives = self.positive_count();
         let found = self.found(input, shapes);
         let mut hits = Vec::new();
@@ -423,7 +435,7 @@ impl Query {
                 hits.push(RecordHit { start: s, end: e, present, spans });
             }
         }
-        hits
+        Ok(hits)
     }
 }
 
@@ -431,32 +443,59 @@ impl Query {
 mod tests {
     use super::*;
 
+    /// The records `unit` cuts `input` into.
+    fn of(unit: &RecordUnit, input: &[u8]) -> Vec<(usize, usize)> {
+        unit.records(input).expect("the unit's records read")
+    }
+
     #[test]
     fn lines_paragraphs_and_the_file_cut_where_they_say() {
         let text = b"a 1\n\n  \nb 2\nc 3\n";
-        assert_eq!(RecordUnit::Line.records(text), vec![(0, 3), (4, 4), (5, 7), (8, 11), (12, 15)]);
-        assert_eq!(RecordUnit::Paragraph.records(text), vec![(0, 3), (8, 15)]);
-        assert_eq!(RecordUnit::File.records(text), vec![(0, 16)]);
-        assert!(RecordUnit::File.records(b"").is_empty());
-        assert_eq!(RecordUnit::Line.records(b"x"), vec![(0, 1)]);
+        assert_eq!(of(&RecordUnit::Line, text), vec![(0, 3), (4, 4), (5, 7), (8, 11), (12, 15)]);
+        assert_eq!(of(&RecordUnit::Paragraph, text), vec![(0, 3), (8, 15)]);
+        assert_eq!(of(&RecordUnit::File, text), vec![(0, 16)]);
+        assert!(of(&RecordUnit::File, b"").is_empty());
+        assert_eq!(of(&RecordUnit::Line, b"x"), vec![(0, 1)]);
+    }
+
+    /// The entry unit cuts a log whose entries run several lines into its
+    /// entries, each line before the first entry a record of its own, and
+    /// any other text into its lines.
+    #[test]
+    fn the_entry_unit_cuts_a_log_into_its_entries_and_other_text_into_lines() {
+        assert_eq!(RecordUnit::parse("entry").expect("a unit"), RecordUnit::Entry);
+        let mut log = String::from("=== container log ===\n");
+        for i in 0..30 {
+            log.push_str(&format!("2015-10-17 16:52:{:02},{:03} INFO [main] Task {i} started\n", i / 3, (i % 3) * 300));
+            if i % 7 == 0 {
+                log.push_str("java.io.IOException: retry\n\tat org.example.Task.run(Task.java:42)\n");
+            }
+        }
+        let entries = crate::measured::log_entries(log.as_bytes()).expect("the reading runs").expect("entries");
+        let records = of(&RecordUnit::Entry, log.as_bytes());
+        assert_eq!(records, entries.records(log.as_bytes()));
+        assert_eq!(records.len(), 31);
+        assert_eq!(&log[records[0].0..records[0].1], "=== container log ===");
+        let text = b"a 1\n\n  \nb 2\nc 3\n";
+        assert_eq!(of(&RecordUnit::Entry, text), of(&RecordUnit::Line, text));
     }
 
     #[test]
     fn a_pattern_starts_or_spans_a_record() {
         let text = b"head\nT 1 a\n  b\nT 2 c\n";
         let start = RecordUnit::Start(crate::parse("\"T\" \\N").expect("a pattern"));
-        assert_eq!(start.records(text), vec![(5, 15), (15, 21)]);
+        assert_eq!(of(&start, text), vec![(5, 15), (15, 21)]);
         let span = RecordUnit::Span(crate::parse("\"T\" \\N").expect("a pattern"));
-        assert_eq!(span.records(text), vec![(5, 8), (15, 18)]);
+        assert_eq!(of(&span, text), vec![(5, 8), (15, 18)]);
     }
 
     #[test]
     fn a_unit_is_a_supertoken_of_the_role_named() {
         let text = b"x = 1\nfoo(2)\ny = 3\n";
         // A call's argument list is a unit of its own, inside the brackets.
-        let all = RecordUnit::Unit(None).records(text);
+        let all = of(&RecordUnit::Unit(None), text);
         assert_eq!(all, vec![(0, 5), (6, 9), (10, 11), (13, 18)]);
-        let assigns = RecordUnit::Unit(Some(Role::Assign)).records(text);
+        let assigns = of(&RecordUnit::Unit(Some(Role::Assign)), text);
         assert_eq!(assigns, vec![(0, 5), (13, 18)]);
         assert_eq!(RecordUnit::parse("unit:assign").expect("a role"), RecordUnit::Unit(Some(Role::Assign)));
         assert!(RecordUnit::parse("unit:verb").expect_err("no such role").contains("is not a unit role"));
@@ -466,8 +505,8 @@ mod tests {
     #[test]
     fn a_periodic_stream_cuts_at_its_period_and_an_aperiodic_one_stays_whole() {
         let text = b"a 1\nb 2\nc 3\nd 4\ne 5\nf 6\n";
-        assert_eq!(RecordUnit::Period.records(text), vec![(0, 3), (4, 7), (8, 11), (12, 15), (16, 19), (20, 23)]);
-        assert_eq!(RecordUnit::Period.records(b"just words here"), vec![(0, 15)]);
+        assert_eq!(of(&RecordUnit::Period, text), vec![(0, 3), (4, 7), (8, 11), (12, 15), (16, 19), (20, 23)]);
+        assert_eq!(of(&RecordUnit::Period, b"just words here"), vec![(0, 15)]);
     }
 
     #[test]
@@ -481,7 +520,7 @@ mod tests {
             RecordUnit::Texture,
             RecordUnit::Shape,
         ] {
-            let records = unit.records(text);
+            let records = of(&unit, text);
             assert!(!records.is_empty(), "{unit:?}");
             let mut last = 0;
             for (s, e) in &records {
@@ -495,11 +534,11 @@ mod tests {
     fn bind_cuts_as_often_as_the_seam_and_bind_q_at_its_share() {
         let text = "alpha beta; gamma(delta) = 12\n".repeat(40);
         let bytes = text.as_bytes();
-        let seam = RecordUnit::Seam.records(bytes).len();
-        let bind = RecordUnit::Bind(None).records(bytes).len();
+        let seam = of(&RecordUnit::Seam, bytes).len();
+        let bind = of(&RecordUnit::Bind(None), bytes).len();
         assert!(bind.abs_diff(seam) <= 2, "as many cuts as the seam makes, so as many records: {bind} against {seam}");
-        let few = RecordUnit::Bind(Some(1.0)).records(bytes).len();
-        let many = RecordUnit::Bind(Some(20.0)).records(bytes).len();
+        let few = of(&RecordUnit::Bind(Some(1.0)), bytes).len();
+        let many = of(&RecordUnit::Bind(Some(20.0)), bytes).len();
         assert!(few < many, "a larger share cuts more: {few} against {many}");
         assert_eq!(RecordUnit::parse("bind").expect("a unit"), RecordUnit::Bind(None));
         assert_eq!(RecordUnit::parse("bind:5").expect("a share"), RecordUnit::Bind(Some(5.0)));
@@ -512,9 +551,9 @@ mod tests {
     fn auto_takes_the_cuts_that_land_on_more_line_starts() {
         let text = "alpha beta; gamma(delta) = 12\n".repeat(40);
         let bytes = text.as_bytes();
-        let auto = RecordUnit::Auto.records(bytes);
-        let seam = RecordUnit::Seam.records(bytes);
-        let bind = RecordUnit::Bind(None).records(bytes);
+        let auto = of(&RecordUnit::Auto, bytes);
+        let seam = of(&RecordUnit::Seam, bytes);
+        let bind = of(&RecordUnit::Bind(None), bytes);
         assert!(auto == seam || auto == bind, "auto is one of the two it chooses between");
     }
 }

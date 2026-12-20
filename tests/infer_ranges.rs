@@ -37,9 +37,9 @@ fn refused(args: &[&str]) -> String {
 
 #[test]
 fn without_a_counter_example_a_position_reports_its_bare_kind() {
-    // However well the values agree. Two numbers are a sample of two, and
-    // with nothing to tell them from there is no evidence a range around
-    // them means anything.
+    // However close the values are. Two numbers are a sample of two, and
+    // with no counter-example there is no evidence a range around them
+    // means anything.
     assert_eq!(inferred(&["code 200", "code 204"]), "\"code\" \\N");
     assert_eq!(inferred(&["from 10.0.1.4", "from 10.0.9.7"]), "\"from\" \\I");
     assert_eq!(inferred(&["v 1.2.0", "v 1.9.3"]), "\"v\" \\V");
@@ -64,7 +64,7 @@ fn a_counter_example_rules_a_range_in_and_the_range_rounds_outward() {
 }
 
 #[test]
-fn a_timestamp_rounds_to_the_calendar_unit_holding_every_example() {
+fn a_timestamp_rounds_to_the_calendar_unit_containing_every_example() {
     assert_eq!(
         inferred(&[
             "at 2026-09-16T12:04:00Z",
@@ -94,8 +94,8 @@ fn an_orbit_rung_folds_two_spellings_of_one_text_and_needs_no_counter_example() 
     // that wants the evidence, so folding is not gated.
     assert_eq!(inferred(&["GET /a", "get /a"]), "(?orbit:case \"get\") \"/\" \"a\"");
     // `shape` would fold `cat` and `dog` to one consonant-vowel-consonant
-    // span, which would match words no example resembled, so it is not a
-    // rung inference folds to.
+    // span, which would match words no example resembled, so inference does
+    // not fold to it.
     assert_eq!(inferred(&["user cat", "user dog"]), "\"user\" \\W");
 }
 
@@ -106,7 +106,7 @@ fn a_counter_example_nothing_separates_is_refused_rather_than_answered() {
     // said it must miss would be the wrong answer, not a near miss.
     let e = refused(&["code 200", "code 204", "--not", "code 201"]);
     assert!(e.contains("still matches counter-example 1"), "{e}");
-    assert!(e.contains("nothing the examples have in common tells them apart"), "{e}");
+    assert!(e.contains("nothing the examples have in common distinguishes them"), "{e}");
 }
 
 #[test]

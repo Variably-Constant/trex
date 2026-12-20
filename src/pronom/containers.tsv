@@ -1,0 +1,1119 @@
+# TREX's PRONOM table, written by tools/pronom_table.py (--fetch --version 125 --container 20260119).
+# Source: DROID_SignatureFile_V125.xml (version 125, sha256 c7c328dd0e131947667e9b94294c5d47e0b6ec8ec3040b7fd542ac605ecc6ec5)
+#         container-signature-20260119.xml (version 40, sha256 48e15783e236d1d4d7f3480cfdfd4cd26ab7fc245b08cce976e09e409750f7ff)
+# Format types from the PRONOM export and the registry's format pages.
+# Contains public sector information licensed under the Open Government Licence v3.0.
+# container	id	ZIP|OLE2	puids	description
+# file	container id	path	signatures
+# signature	id	anchor	sequence
+# trigger	ZIP|OLE2	puid
+container	1000	OLE2	fmt/39	Microsoft Word 6.0/95 OLE2
+file	1000	WordDocument	
+file	1000	CompObj	c1000.1.306
+container	1020	OLE2	fmt/40	Microsoft Word 97 OLE2
+file	1020	WordDocument	
+file	1020	CompObj	c1020.1.300
+container	1030	ZIP	fmt/412	Microsoft Word OOXML
+file	1030	[Content_Types].xml	c1030.0.302
+container	1040	ZIP	fmt/412	Microsoft Word OOXML (little endian unicode)
+file	1040	[Content_Types].xml	c1040.0.302
+container	1050	ZIP	fmt/412	Microsoft Word OOXML (big endian unicode)
+file	1050	[Content_Types].xml	c1050.0.302
+container	1060	ZIP	fmt/523	Microsoft Word Macro enabled OOXML
+file	1060	[Content_Types].xml	c1060.0.1060
+container	1070	ZIP	fmt/597	Microsoft Word OOXML Template
+file	1070	[Content_Types].xml	c1070.0.1070
+container	1080	ZIP	fmt/599	Microsoft Word OOXML Macro-Enabled Document Template
+file	1080	[Content_Types].xml	c1080.0.1080
+container	1090	OLE2	fmt/609	Microsoft Word (Generic) 6.0-2003 OLE2
+file	1090	WordDocument	
+container	1100	OLE2	x-fmt/45	Microsoft Word 97 OLE2 Template
+file	1100	WordDocument	
+file	1100	CompObj	c1100.1.1100
+file	1100	WordDocument	c1100.2.1100
+container	1105	OLE2	fmt/755	Microsoft Word 97 OLE2 Template Password Protected
+file	1105	WordDocument	
+file	1105	CompObj	c1105.1.1105
+file	1105	WordDocument	c1105.2.1105
+container	1110	OLE2	fmt/754	Microsoft Word 97 OLE2 Password Protected
+file	1110	WordDocument	
+file	1110	CompObj	c1110.1.1110
+file	1110	WordDocument	c1110.2.1110
+container	1200	ZIP	fmt/1827	Microsoft Word OOXML Strict
+file	1200	word/document.xml	c1200.0.1200
+container	2000	OLE2	fmt/59	Microsoft Excel 5.0/95 OLE2
+file	2000	Book	c2000.0.2000
+container	2010	OLE2	fmt/61	Microsoft Excel 97 OLE2
+file	2010	Workbook	c2010.0.2010
+container	2020	OLE2	fmt/61	Microsoft Excel 97 OLE2
+file	2020	Book	c2020.0.2020
+container	2030	ZIP	fmt/214	Microsoft Excel OOXML
+file	2030	[Content_Types].xml	c2030.0.317
+container	2040	ZIP	fmt/214	Microsoft Excel OOXML (little endian)
+file	2040	[Content_Types].xml	c2040.0.317
+container	2050	ZIP	fmt/214	Microsoft Excel OOXML (big endian)
+file	2050	[Content_Types].xml	c2050.0.317
+container	2060	ZIP	fmt/445	Microsoft Excel Macro enabled OOXML (big endian)
+file	2060	[Content_Types].xml	c2060.0.318
+container	2070	ZIP	fmt/595	Microsoft Excel Non-XML Binary Workbook(big endian)
+file	2070	[Content_Types].xml	c2070.0.2070
+container	2080	ZIP	fmt/598	Microsoft Excel OOXML Template (big endian)
+file	2080	[Content_Types].xml	c2080.0.2080
+container	2090	ZIP	fmt/627	Microsoft Excel Macro-Enabled Template
+file	2090	[Content_Types].xml	c2090.0.2090
+container	2100	ZIP	fmt/628	Microsoft Excel Macro-enabled add-in
+file	2100	[Content_Types].xml	c2100.0.2200
+container	2110	OLE2	x-fmt/17	Microsoft Excel 97-2003 Template OLE2
+file	2110	Workbook	c2110.0.2110
+container	2200	ZIP	fmt/1828	Microsoft Excel OOXML Strict
+file	2200	xl/workbook.xml	c2200.0.2200
+container	3000	OLE2	fmt/126	Microsoft Powerpoint 2000 OLE2
+file	3000	PowerPoint Document	
+container	3010	ZIP	fmt/215	Microsoft Powerpoint 2007 OOXML
+file	3010	[Content_Types].xml	c3010.0.318
+container	3020	ZIP	fmt/215	Microsoft Powerpoint 2007 OOXML little endian
+file	3020	[Content_Types].xml	c3020.0.318
+container	3030	ZIP	fmt/215	Microsoft Powerpoint 2007 OOXML big endian
+file	3030	[Content_Types].xml	c3030.0.318
+container	3040	ZIP	fmt/487	Macro Enabled Microsoft Powerpoint 2007 OOXML
+file	3040	[Content_Types].xml	c3040.0.3040
+container	3050	ZIP	fmt/524	Microsoft Office Theme OOXML
+file	3050	[Content_Types].xml	c3050.0.3050
+container	3060	ZIP	fmt/629	Microsoft PowerPoint show
+file	3060	[Content_Types].xml	c3060.0.3060
+container	3070	ZIP	fmt/630	Microsoft PowerPoint Macro-enabled show
+file	3070	[Content_Types].xml	c3070.0.3070
+container	3080	ZIP	fmt/631	Microsoft PowerPoint Template
+file	3080	[Content_Types].xml	c3080.0.3080
+container	3090	ZIP	fmt/632	Microsoft PowerPoint Macro-enabled template
+file	3090	[Content_Types].xml	c3090.0.3090
+container	3100	ZIP	fmt/633	Microsoft PowerPoint Macro-enabled add-in
+file	3100	[Content_Types].xml	c3100.0.3100
+container	3110	ZIP	fmt/636	Microsoft PowerPoint Macro-enabled slide
+file	3110	[Content_Types].xml	c3110.0.3110
+container	3120	OLE2	fmt/125	Microsoft Powerpoint 95 OLE2
+file	3120	Header	c3120.0.3120
+file	3120	PersistentStorage Directory	c3120.1.3121
+file	3120	PowerPoint Document	
+container	3130	OLE2	x-fmt/88	Microsoft Powerpoint 4 OLE2
+file	3130	PP40	
+container	3200	ZIP	fmt/1829	Microsoft PowerPoint OOXML Strict
+file	3200	ppt/presentation.xml	c3200.0.3200
+container	4000	OLE2	x-fmt/243	Microsoft Project 4.0 OLE2
+file	4000	CompObj	c4000.0.310
+container	4010	OLE2	x-fmt/245	Microsoft Project 98 OLE2
+file	4010	Props8	
+container	4020	OLE2	x-fmt/245	Microsoft Project 98 OLE2
+file	4020	CompObj	c4020.0.312
+container	4030	OLE2	x-fmt/247	Microsoft Project 2000-2003 OLE2
+file	4030	Props9	
+container	4040	OLE2	x-fmt/247	Microsoft Project 2000-2003 OLE2
+file	4040	CompObj	c4040.0.313
+container	4050	OLE2	fmt/440	Microsoft Project 2007 OLE2
+file	4050	Props12	
+container	4060	OLE2	fmt/440	Microsoft Project 2007 OLE2
+file	4060	CompObj	c4060.0.313
+container	4070	OLE2	fmt/725	Microsoft Project 2010 OLE2
+file	4070	Props14	
+container	4080	OLE2	fmt/725	Microsoft Project 2010 OLE2
+file	4080	CompObj	c4080.0.4080
+container	4090	OLE2	x-fmt/244	Microsoft Project 95 OLE2
+file	4090	CompObj	c4090.0.4090
+container	5000	OLE2	x-fmt/252	Microsoft Publisher 2.0
+file	5000	Contents	c5000.0.5000
+container	5010	OLE2	x-fmt/253	Microsoft Publisher 95
+file	5010	Contents	c5010.0.5010
+container	5011	OLE2	x-fmt/254	Microsoft Publisher 97
+file	5011	Contents	c5011.0.5011
+container	5012	OLE2	x-fmt/255	Microsoft Publisher 98
+file	5012	Contents	c5012.0.5012
+container	5013	OLE2	x-fmt/256	Microsoft Publisher 2000
+file	5013	Contents	c5013.0.5013
+container	5020	OLE2	x-fmt/257	Microsoft Publisher 2002
+file	5020	Contents	c5020.0.5020
+container	5021	OLE2	fmt/1512	Microsoft Publisher 2003
+file	5021	Contents	c5021.0.5021
+file	5021	DocumentSummaryInformation	c5021.1.5022
+container	5024	OLE2	fmt/1513	Microsoft Publisher 2007
+file	5024	Contents	c5024.0.5024
+file	5024	DocumentSummaryInformation	c5024.1.5025
+container	5026	OLE2	fmt/1514	Microsoft Publisher 2010
+file	5026	Contents	c5026.0.5026
+file	5026	DocumentSummaryInformation	c5026.1.5027
+container	5030	OLE2	fmt/1515	Microsoft Publisher 2013
+file	5030	Contents	c5030.0.5030
+file	5030	DocumentSummaryInformation	c5030.1.5031
+container	5035	OLE2	fmt/1516	Microsoft Publisher 2016-2019
+file	5035	Contents	c5035.0.5035
+file	5035	DocumentSummaryInformation	c5035.1.5036
+container	5500	OLE2	fmt/240	Microsoft Office Binder File for Windows 97-2000
+file	5500	Binder	
+container	6000	ZIP	fmt/136	Open Document Text 1.0
+file	6000	META-INF/manifest.xml	c6000.0.319
+file	6000	content.xml	c6000.1.323
+container	6005	ZIP	fmt/136	Open Document Text 1.0
+file	6005	META-INF/manifest.xml	c6005.0.319
+file	6005	content.xml	c6005.1.323
+container	6010	ZIP	fmt/290	Open Document Text 1.1
+file	6010	META-INF/manifest.xml	c6010.0.319
+file	6010	content.xml	c6010.1.324
+container	6020	ZIP	fmt/291	Open Document Text 1.2
+file	6020	META-INF/manifest.xml	c6020.0.319
+file	6020	content.xml	c6020.1.325
+container	6030	ZIP	fmt/1756	Open Document Text 1.3
+file	6030	META-INF/manifest.xml	c6030.0.6030
+file	6030	content.xml	c6030.1.6031
+container	6040	ZIP	fmt/2044	Open Document Text 1.4
+file	6040	META-INF/manifest.xml	c6040.0.6040
+file	6040	content.xml	c6040.1.6041
+container	7000	ZIP	fmt/137	Open Document Spreadsheet 1.0
+file	7000	META-INF/manifest.xml	c7000.0.320
+file	7000	content.xml	c7000.1.323
+container	7005	ZIP	fmt/137	Open Document Spreadsheet 1.0
+file	7005	META-INF/manifest.xml	c7005.0.320
+file	7005	content.xml	c7005.1.323
+container	7010	ZIP	fmt/294	Open Document Spreadsheet 1.1
+file	7010	META-INF/manifest.xml	c7010.0.320
+file	7010	content.xml	c7010.1.324
+container	7020	ZIP	fmt/295	Open Document Spreadsheet 1.2
+file	7020	META-INF/manifest.xml	c7020.0.320
+file	7020	content.xml	c7020.1.325
+container	7030	ZIP	fmt/1755	Open Document Spreadsheet 1.3
+file	7030	META-INF/manifest.xml	c7030.0.7030
+file	7030	content.xml	c7030.1.7031
+container	7040	ZIP	fmt/2045	Open Document Spreadsheet 1.4
+file	7040	META-INF/manifest.xml	c7040.0.7040
+file	7040	content.xml	c7040.1.7041
+container	8000	ZIP	fmt/138	Open Document Presentation 1.0
+file	8000	META-INF/manifest.xml	c8000.0.321
+file	8000	content.xml	c8000.1.323
+container	8010	ZIP	fmt/292	Open Document Presentation 1.1
+file	8010	META-INF/manifest.xml	c8010.0.321
+file	8010	content.xml	c8010.1.324
+container	8020	ZIP	fmt/293	Open Document Presentation 1.2
+file	8020	META-INF/manifest.xml	c8020.0.321
+file	8020	content.xml	c8020.1.325
+container	8030	ZIP	fmt/1754	Open Document Presentation 1.3
+file	8030	META-INF/manifest.xml	c8030.0.8030
+file	8030	content.xml	c8030.1.8031
+container	8040	ZIP	fmt/2046	Open Document Presentation 1.4
+file	8040	META-INF/manifest.xml	c8040.0.8040
+file	8040	content.xml	c8040.1.8041
+container	9000	ZIP	fmt/140	Open Document Database 1.0
+file	9000	META-INF/manifest.xml	c9000.0.322
+file	9000	content.xml	c9000.1.323
+container	9010	ZIP	fmt/444	Open Document Database 1.1
+file	9010	META-INF/manifest.xml	c9010.0.322
+file	9010	content.xml	c9010.1.324
+container	9020	ZIP	fmt/424	Open Document Database 1.2
+file	9020	META-INF/manifest.xml	c9020.0.322
+file	9020	content.xml	c9020.1.325
+container	9030	ZIP	fmt/1752	Open Document Database 1.3
+file	9030	META-INF/manifest.xml	c9030.0.9030
+file	9030	content.xml	c9030.1.9031
+container	9040	ZIP	fmt/2047	Open Document Database 1.4
+file	9040	META-INF/manifest.xml	c9040.0.9040
+file	9040	content.xml	c9040.1.9041
+container	9500	ZIP	fmt/139	Open Document Graphics 1.0
+file	9500	META-INF/manifest.xml	c9500.0.9500
+file	9500	content.xml	c9500.1.9501
+container	9510	ZIP	fmt/296	Open Document Graphics 1.1
+file	9510	META-INF/manifest.xml	c9510.0.9510
+file	9510	content.xml	c9510.1.9511
+container	9520	ZIP	fmt/297	Open Document Graphics 1.2
+file	9520	META-INF/manifest.xml	c9520.0.9520
+file	9520	content.xml	c9520.1.9521
+container	9530	ZIP	fmt/1753	Open Document Graphics 1.3
+file	9530	META-INF/manifest.xml	c9530.0.9530
+file	9530	content.xml	c9530.1.9531
+container	9540	ZIP	fmt/2048	Open Document Graphics 1.4
+file	9540	META-INF/manifest.xml	c9540.0.9540
+file	9540	content.xml	c9540.1.9541
+container	10000	ZIP	x-fmt/412	Java Archive Format
+file	10000	META-INF/MANIFEST.MF	c10000.0.400
+container	12000	OLE2	x-fmt/430	Microsoft Outlook Email Message
+file	12000	__properties_version1.0	
+file	12000	__nameid_version1.0	
+container	13000	OLE2	fmt/442	Microsoft Visio Document (generic)
+file	13000	VisioDocument	c13000.0.302
+container	13010	OLE2	x-fmt/258	Microsoft Visio Document 2000-2002
+file	13010	VisioDocument	c13010.0.302
+container	13020	OLE2	fmt/443	Microsoft Visio Document 2003-2010
+file	13020	VisioDocument	c13020.0.302
+container	13030	ZIP	fmt/924	Microsoft Visio Document 2013
+file	13030	[Content_Types].xml	c13030.0.13030
+container	13040	ZIP	fmt/925	Microsoft Visio Stencil 2013
+file	13040	[Content_Types].xml	c13040.0.13040
+container	13050	ZIP	fmt/926	Microsoft Visio Template 2013
+file	13050	[Content_Types].xml	c13050.0.13050
+container	13060	ZIP	fmt/927	Microsoft Visio Macro-Enabled Document 2013
+file	13060	[Content_Types].xml	c13060.0.13060
+container	13070	ZIP	fmt/928	Microsoft Visio Macro-Enabled Stencil 2013
+file	13070	[Content_Types].xml	c13070.0.13070
+container	13080	ZIP	fmt/929	Microsoft Visio Macro-Enabled Template 2013
+file	13080	[Content_Types].xml	c13080.0.13080
+container	13090	OLE2	fmt/1509	Microsoft Visio Document 3
+file	13090	VisioDocument	c13090.0.13090
+container	13100	OLE2	fmt/1510	Microsoft Visio Document 4
+file	13100	VisioDocument	c13100.0.13100
+container	13110	OLE2	x-fmt/113	Microsoft Visio Document 5
+file	13110	VisioDocument	c13110.0.13110
+container	14000	ZIP	fmt/482	Apple iBook Format
+file	14000	mimetype	c14000.0.14000
+container	14010	ZIP	fmt/483	ePub format
+file	14010	mimetype	c14010.0.14010
+container	15000	OLE2	fmt/233	Microsoft Works Word Processor for Windows 3-4 Document
+file	15000	CompObj	c15000.0.5000
+container	15010	OLE2	fmt/258	Microsoft Works Word Processor 5-6 Document
+file	15010	CompObj	c15010.0.5001
+container	15020	OLE2	fmt/901	Microsoft Works Spreadsheet 6-9
+file	15020	Workbook	c15020.0.15020
+container	15025	OLE2	fmt/901	Microsoft Works Spreadsheet 6-9
+file	15025	Workbook	c15025.0.15025
+container	16000	OLE2	fmt/494	Microsoft Office 2007 and later encrypted document
+file	16000	EncryptedPackage	
+container	16010	OLE2	fmt/682	Microsoft Thumbs.db XP
+file	16010	Catalog	c16010.0.16010
+container	16020	OLE2	fmt/1303	Microsoft Shell Scrap Object File
+file	16020	ITEM000FMT	c16020.0.16020
+file	16020	ITEM000FMT#3	
+container	17000	OLE2	x-fmt/56	Kodak FlashPix Image
+file	17000	CompObj	c17000.0.17000
+container	17005	OLE2	x-fmt/56	Kodak FlashPix Image
+file	17005	CompObj	c17005.0.17005
+container	17010	OLE2	fmt/594	Microsoft PhotoDraw
+file	17010	CompObj	c17010.0.17010
+container	17015	OLE2	fmt/936	Microsoft Picture It! Image File
+file	17015	CompObj	c17015.0.17015
+container	17020	OLE2	x-fmt/151	Micrografx Designer
+file	17020	DesignerDoc	c17020.0.17020
+container	18000	OLE2	fmt/502	Bentley V8 DGN
+file	18000	Dgn~H	
+container	18010	ZIP	fmt/829	3MF 3D Manufacturing Format
+file	18010	[Content_Types].xml	c18010.0.18010
+container	19000	ZIP	fmt/617	GeoGebra 2
+file	19000	geogebra.xml	c19000.0.19000
+container	19010	ZIP	fmt/619	GeoGebra 1.X
+file	19010	geogebra.xml	c19010.0.19010
+container	19020	ZIP	fmt/620	GeoGebra 3
+file	19020	geogebra.xml	c19020.0.19020
+container	19030	ZIP	fmt/621	GeoGebra 4
+file	19030	geogebra.xml	c19030.0.19030
+container	19040	ZIP	fmt/622	GeoGebra 5
+file	19040	geogebra.xml	c19040.0.19040
+container	19050	ZIP	fmt/274	SPSS Output File (spv)
+file	19050	outputViewer0000000000.xml	c19050.0.19050
+container	19060	ZIP	fmt/274	SPSS Output File (spv)
+file	19060	outputViewer0000000000_heading.xml	c19060.0.19060
+container	19070	ZIP	fmt/724	Keyhole Markup Language
+file	19070	doc.kml	c19070.0.19070
+container	20000	ZIP	fmt/657	Open XML Paper Specification Variant 1
+file	20000	FixedDocumentSequence.fdseq	
+container	20010	ZIP	fmt/657	Open XML Paper Specification Variant 2
+file	20010	FixedDocSeq.fdseq	
+container	21000	ZIP	fmt/646	Apple iWorks Keynote 09
+file	21000	index.apxl	c21000.0.21000
+container	21010	ZIP	fmt/1187	Apple iWorks Template 13
+file	21010	Metadata/BuildVersionHistory.plist	c21010.0.21010
+container	21020	ZIP	fmt/1440	Apple iWorks Numbers 09
+file	21020	index.xml	c21020.0.21020
+container	21030	ZIP	fmt/1439	Apple iWorks Pages 09
+file	21030	index.xml	c21030.0.21030
+container	21040	ZIP	fmt/1441	Apple iWorks Document 14
+file	21040	Metadata/Properties.plist	
+file	21040	Index/Document.iwa	c21040.1.21040
+container	22040	OLE2	fmt/672	Serif PagePlus Publication 4
+file	22040	SummaryInformation	c22040.0.22040
+container	22050	OLE2	fmt/673	Serif PagePlus Publication 5
+file	22050	SummaryInformation	c22050.0.22050
+container	22060	OLE2	fmt/674	Serif PagePlus Publication 6
+file	22060	SummaryInformation	c22060.0.22060
+container	22070	OLE2	fmt/675	Serif PagePlus Publication 7
+file	22070	SummaryInformation	c22070.0.22070
+container	22080	OLE2	fmt/676	Serif PagePlus Publication 8
+file	22080	SummaryInformation	c22080.0.22080
+container	22085	OLE2	fmt/676	Serif PagePlus Publication 8
+file	22085	SummaryInformation	c22085.0.22085
+container	22090	OLE2	fmt/677	Serif PagePlus Publication 9
+file	22090	SummaryInformation	c22090.0.22090
+container	22100	OLE2	fmt/678	Serif PagePlus Publication 10
+file	22100	SummaryInformation	c22100.0.22100
+container	22110	OLE2	fmt/679	Serif PagePlus Publication 11
+file	22110	SummaryInformation	c22110.0.22110
+container	22120	OLE2	fmt/680	Serif PagePlus Publication 12
+file	22120	SummaryInformation	c22120.0.22120
+container	22130	ZIP	fmt/1529	Serif PagePlus Publication X3
+file	22130	Root.xml	
+file	22130	summary.xml	c22130.1.22130
+container	22140	ZIP	fmt/1530	Serif PagePlus Publication X4
+file	22140	Root.xml	
+file	22140	summary.xml	c22140.1.22140
+container	22150	ZIP	fmt/1531	Serif PagePlus Publication X5
+file	22150	Root.xml	
+file	22150	summary.xml	c22150.1.22150
+container	22160	ZIP	fmt/1532	Serif PagePlus Publication X6
+file	22160	Root.xml	
+file	22160	summary.xml	c22160.1.22160
+container	22170	ZIP	fmt/1533	Serif PagePlus Publication X7
+file	22170	Root.xml	
+file	22170	summary.xml	c22170.1.22170
+container	22180	ZIP	fmt/1534	Serif PagePlus Publication X8
+file	22180	Root.xml	
+file	22180	summary.xml	c22180.1.22180
+container	22190	ZIP	fmt/1535	Serif PagePlus Publication X9
+file	22190	Root.xml	
+file	22190	summary.xml	c22190.1.22190
+container	22200	OLE2	fmt/681	Serif PagePlus Publication Home Office
+file	22200	SummaryInformation	c22200.0.22200
+container	22210	OLE2	fmt/1536	Serif PagePlus Publication SE
+file	22210	SummaryInformation	c22210.0.22210
+container	22220	OLE2	fmt/671	Serif PagePlus Publication Generic
+file	22220	FileInfo	c22220.0.22220
+container	22500	OLE2	fmt/827	Serif DrawPlus Drawing 3
+file	22500	SummaryInformation	c22500.0.22500
+container	22510	OLE2	fmt/852	Serif DrawPlus Drawing 4
+file	22510	SummaryInformation	c22510.0.22510
+container	22520	OLE2	fmt/853	Serif DrawPlus Drawing 5
+file	22520	SummaryInformation	c22520.0.22520
+container	22530	OLE2	fmt/1519	Serif DrawPlus Drawing 6
+file	22530	SummaryInformation	c22530.0.22530
+container	22540	OLE2	fmt/1520	Serif DrawPlus Drawing 7
+file	22540	SummaryInformation	c22540.0.22540
+container	22550	OLE2	fmt/1521	Serif DrawPlus Drawing 8
+file	22550	SummaryInformation	c22550.0.22550
+container	22560	OLE2	fmt/1522	Serif DrawPlus Drawing X2
+file	22560	SummaryInformation	c22560.0.22560
+container	22570	ZIP	fmt/1523	Serif DrawPlus Drawing X3
+file	22570	Root.xml	
+file	22570	summary.xml	c22570.1.22570
+container	22580	ZIP	fmt/1524	Serif DrawPlus Drawing X4
+file	22580	Root.xml	
+file	22580	summary.xml	c22580.1.22580
+container	22590	ZIP	fmt/1525	Serif DrawPlus Drawing X5
+file	22590	Root.xml	
+file	22590	summary.xml	c22590.1.22590
+container	22600	ZIP	fmt/1526	Serif DrawPlus Drawing X6
+file	22600	Root.xml	
+file	22600	summary.xml	c22600.1.22600
+container	22610	ZIP	fmt/1527	Serif DrawPlus Drawing X8
+file	22610	Root.xml	
+file	22610	summary.xml	c22610.1.22610
+container	22620	OLE2	fmt/1528	Serif DrawPlus Drawing Generic
+file	22620	DocInfo	c22620.0.22620
+container	22800	OLE2	fmt/1517	Serif PhotoPlus Image 5-X2
+file	22800	SCFFPreview	
+file	22800	Contents	c22800.1.22800
+container	22810	ZIP	fmt/1518	Serif PhotoPlus Image X3 Onwards
+file	22810	Root.xml	
+file	22810	document.xml	c22810.1.22810
+container	23000	OLE2	fmt/812	StarOffice Writer 3.x OLE2
+file	23000	StarWriterDocument	c23000.0.23000
+container	23010	OLE2	fmt/813	StarOffice Writer 4.x OLE2
+file	23010	StarWriterDocument	c23010.0.23010
+container	23020	OLE2	x-fmt/400	StarOffice Writer 5.x OLE2
+file	23020	StarWriterDocument	c23020.0.23020
+container	23100	OLE2	fmt/810	StarOffice Draw 3.x OLE2
+file	23100	CompObj	c23100.0.23100
+container	23105	OLE2	fmt/810	StarOffice Draw 3.x OLE2
+file	23105	CompObj	c23105.0.23105
+container	23110	OLE2	fmt/811	StarOffice Draw 4.x OLE2
+file	23110	CompObj	c23110.0.23110
+container	23120	OLE2	x-fmt/401	StarOffice Draw 5.x OLE2
+file	23120	CompObj	c23120.0.23120
+container	23125	OLE2	x-fmt/401	StarOffice Draw 5.x OLE2
+file	23125	CompObj	c23125.0.23125
+container	23200	OLE2	fmt/814	StarOffice Impress 3.x OLE2
+file	23200	CompObj	c23200.0.23200
+container	23210	OLE2	fmt/815	StarOffice Impress 4.x OLE2
+file	23210	CompObj	c23210.0.23210
+container	23220	OLE2	x-fmt/360	StarOffice Impress 5.x OLE2
+file	23220	CompObj	c23220.0.23220
+container	23300	OLE2	fmt/808	StarOffice Calc 3.x OLE2
+file	23300	CompObj	c23300.0.23300
+container	23310	OLE2	fmt/809	StarOffice Calc 4.x OLE2
+file	23310	CompObj	c23310.0.23310
+container	23320	OLE2	x-fmt/359	StarOffice Calc 5.x OLE2
+file	23320	CompObj	c23320.0.23320
+container	24000	OLE2	fmt/836	Quattro Pro Spreadsheet 7-8
+file	24000	PerfectOffice_MAIN	c24000.0.24000
+container	24010	OLE2	fmt/837	Quattro Pro Spreadsheet 9
+file	24010	NativeContent_MAIN	c24010.0.24010
+container	24100	OLE2	fmt/877	Corel Presentation
+file	24100	PerfectOffice_MAIN	c24100.0.24100
+container	24200	OLE2	fmt/892	Compound WordPerfect for Windows Document 6 onwards
+file	24200	PerfectOffice_MAIN	c24200.0.24200
+container	25000	OLE2	fmt/876	PageMaker Document (Generic)
+file	25000	PageMaker	
+container	25100	OLE2	x-fmt/174	PageMaker PC Document Version 6
+file	25100	PageMaker	c25100.0.300
+container	25101	OLE2	fmt/1719	PageMaker Mac Document Version 6
+file	25101	PageMaker	c25101.0.300
+container	25200	OLE2	x-fmt/181	PageMaker PC Document Version 6.5
+file	25200	PageMaker	c25200.0.300
+container	25201	OLE2	fmt/1718	PageMaker Mac Document Version 6.5
+file	25201	PageMaker	c25201.0.300
+container	26000	OLE2	fmt/893	i2 Analysts Notebook
+file	26000	SummaryInformation	c26000.0.26000
+container	27000	OLE2	fmt/916	ESRI ArcMap Document
+file	27000	DataGraphs	
+file	27000	Maps	
+file	27000	PageLayout	
+file	27000	StyleGallery	
+file	27000	TableProperties	
+container	27020	OLE2	fmt/988	ESRI ArcScene Document
+file	27020	DataGraphsT	
+file	27020	Scene	
+file	27020	StyleGallery	
+file	27020	TableProperties	
+file	27020	View	c27020.4.27020
+container	27040	OLE2	fmt/989	ESRI ArcGlobe Document
+file	27040	DataGraphsT	
+file	27040	Scene	
+file	27040	StyleGallery	
+file	27040	TableProperties	
+file	27040	3D Analyst	
+file	27040	View	c27040.5.27040
+container	28000	ZIP	fmt/937	Adobe Air 1.0
+file	28000	mimetype	c28000.0.28000
+file	28000	META-INF/AIR/application.xml	c28000.1.28000
+container	28010	ZIP	fmt/942	Adobe Air 1.5
+file	28010	mimetype	c28010.0.28010
+file	28010	META-INF/AIR/application.xml	c28010.1.28010
+container	28020	ZIP	fmt/943	Adobe Air 2.0
+file	28020	mimetype	c28020.0.28020
+file	28020	META-INF/AIR/application.xml	c28020.1.28020
+container	28030	ZIP	fmt/1859	Adobe Air 2.5
+file	28030	mimetype	c28030.0.28030
+file	28030	META-INF/AIR/application.xml	c28030.1.28030
+container	28100	ZIP	fmt/1184	InDesign Markup Language Package
+file	28100	mimetype	c28100.0.28100
+container	28200	ZIP	fmt/1190	Adobe SWC Package
+file	28200	catalog.xml	c28200.0.28200
+container	29000	OLE2	fmt/971	Microsoft Windows Movie Maker File
+file	29000	ProducerData	
+file	29000	WmtoolsValid	
+container	30000	ZIP	fmt/977	AutoCAD Design Web Format(DWFx)
+file	30000	DWFDocumentSequence.dwfseq	
+container	30020	OLE2	fmt/978	3DS Max
+file	30020	DocumentSummaryInformation	c30020.0.30020
+container	30030	OLE2	fmt/978	3DS Max (nullbytes)
+file	30030	DocumentSummaryInformation	c30030.0.30030
+container	30040	OLE2	fmt/978	3DS Max 2
+file	30040	DocumentSummaryInformation	c30040.0.30040
+container	31000	ZIP	fmt/161	SIARD 1.0
+file	31000	header/metadata.xml	c31000.0.31000
+container	31010	ZIP	fmt/995	SIARD 2.0
+file	31010	header/metadata.xml	c31010.0.31010
+container	31020	ZIP	fmt/1196	SIARD 2.1
+file	31020	header/siardversion/2.1/	
+container	31030	ZIP	fmt/1777	SIARD 2.2
+file	31030	header/siardversion/2.2/	
+container	32000	ZIP	fmt/998	Open Raster Image Format
+file	32000	mimetype	c32000.0.32000
+container	32010	ZIP	fmt/999	Krita Document Format
+file	32010	mimetype	c32010.0.32010
+container	33000	OLE2	fmt/1084	Hangul Word Processor Document 5
+file	33000	FileHeader	c33000.0.33000
+container	34000	OLE2	fmt/1125	JASCO JWS Format OLE2
+file	34000	DataInfo	c34000.0.34000
+container	35000	OLE2	fmt/1213	Zoner Callisto Metafile 2
+file	35000	Callisto_doc.zmf	
+container	36000	OLE2	fmt/1293	602Text Document
+file	36000	CompObj	c36000.0.36000
+container	36010	OLE2	fmt/1294	602Tab Spreadsheet
+file	36010	MagicTab	
+container	37000	OLE2	fmt/1295	Calendar Creator 3-4 Event
+file	37000	Action	
+file	37000	SummaryInformation	c37000.1.37000
+container	37010	OLE2	fmt/1296	Calendar Creator 4
+file	37010	Version4	
+file	37010	Contents	c37010.1.37010
+container	37020	OLE2	fmt/1297	Calendar Creator 5
+file	37020	Contents	c37020.0.37020
+container	37030	OLE2	fmt/1298	Calendar Creator 7
+file	37030	CC7Update	
+file	37030	Contents	c37030.1.37030
+container	38000	OLE2	fmt/1300	Broderbund The Print Shop/PrintMaster/American Greetings Project
+file	38000	PMW Document	c38000.0.38000
+container	39000	ZIP	fmt/1251	Electronically Certified Document (EDOC)
+file	39000	mimetype	c39000.0.39000
+file	39000	META-INF/edoc-signatures-S1.xml	
+file	39000	META-INF/manifest.xml	
+container	39500	ZIP	fmt/1340	BDOC 1
+file	39500	mimetype	c39500.0.39500
+container	39510	ZIP	fmt/1342	BDOC 2.x
+file	39510	mimetype	c39510.0.39510
+file	39510	META-INF/signatures1.xml	
+container	39515	ZIP	fmt/1342	BDOC 2.x
+file	39515	mimetype	c39515.0.39515
+file	39515	META-INF/signatures0.xml	
+container	39600	ZIP	fmt/1341	Associated Signature Container Simple (ASiC-S)
+file	39600	mimetype	c39600.0.39600
+container	39700	ZIP	fmt/1564	Associated Signature Container Extended (ASiC-E)
+file	39700	mimetype	c39700.0.39700
+container	40000	ZIP	fmt/1242	ZFO (Form) File
+file	40000	form.fo	
+container	41000	OLE2	fmt/1330	Avery DesignPro Document 4
+file	41000	SummaryInformation	
+file	41000	Contents	c41000.1.41000
+container	41010	OLE2	fmt/1331	Avery DesignPro Document 5
+file	41010	SummaryInformation	
+file	41010	Contents	c41010.1.41010
+container	42000	OLE2	fmt/1332	HP Photo Album
+file	42000	AlbumAttributesStream	c42000.0.300
+container	43000	OLE2	fmt/1346	AutoDesk Revit File 4
+file	43000	Formats	
+file	43000	Contents	
+container	43010	OLE2	fmt/1347	AutoDesk Revit Project File 2010
+file	43010	Formats	
+file	43010	BasicFileInfo	c43010.1.43010
+container	43020	OLE2	fmt/1348	AutoDesk Revit Family File 2008
+file	43020	Formats	
+file	43020	BasicFileInfo	c43020.1.43020
+container	43030	OLE2	fmt/1349	AutoDesk Revit Family File 2010
+file	43030	Formats	
+file	43030	BasicFileInfo	c43030.1.43030
+file	43030	PartAtom	c43030.2.43031
+container	43040	OLE2	fmt/1350	AutoDesk Revit Project File 2019
+file	43040	Formats	
+file	43040	BasicFileInfo	c43040.1.43040
+container	43050	OLE2	fmt/1351	AutoDesk Revit Family File 2019
+file	43050	Formats	
+file	43050	BasicFileInfo	c43050.1.43050
+file	43050	PartAtom	c43050.2.43051
+container	44000	OLE2	fmt/1352	FamilyTree Maker Database 1-4
+file	44000	NAME.NDX	
+file	44000	GENERAL.DB	c44000.1.44000
+container	44010	OLE2	fmt/1353	FamilyTree Maker Database 5-16
+file	44010	NAME.NDX	
+file	44010	GENERAL.DB	c44010.1.44010
+container	45000	OLE2	fmt/1360	Picture Publisher Bitmap Version 6-10
+file	45000	Contents	c45000.0.45000
+container	46000	OLE2	fmt/1362	Microsoft MapPoint Document
+file	46000	Highlights	
+file	46000	Journey	c46000.1.46000
+container	47000	OLE2	fmt/1366	ESRI Published Map Format
+file	47000	Supplemental Stream	c47000.0.47000
+container	48000	OLE2	fmt/1371	Omnipage 10 Document
+file	48000	PageManager/page1	
+file	48000	Version/Data	c48000.1.48000
+container	48010	OLE2	fmt/1372	Omnipage 12 Document
+file	48010	PageManager/page1	
+file	48010	Version/Data	c48010.1.48010
+container	48020	OLE2	fmt/1373	Omnipage 18 Document
+file	48020	Document/Page1	
+file	48020	Document/Data	c48020.1.48020
+container	49000	OLE2	fmt/1386	Muvee AutoProducer Project File
+file	49000	Muveon	
+container	49010	OLE2	fmt/1387	Muvee AutoProducer Project File
+file	49010	Muveonv60	
+container	50000	OLE2	fmt/1397	Faro Laser Scan File
+file	50000	Main	c50000.0.50000
+container	50010	OLE2	fmt/1398	Faro WorkSpace File
+file	50010	FrontEnd	c50010.0.50010
+container	51000	OLE2	fmt/1400	Ichitaro Document 8
+file	51000	JSRV_SummaryInformation	
+file	51000	Header	c51000.1.51000
+container	52000	OLE2	fmt/1416	GST Publisher
+file	52000	Contents	c52000.0.52000
+container	52100	OLE2	fmt/1878	GST Art 1
+file	52100	CONTENTS	c52100.0.52000
+container	52150	OLE2	fmt/1878	GST Art 2
+file	52150	Contents	c52150.0.52000
+container	53000	OLE2	fmt/1417	Corel PrintHouse Document 1
+file	53000	Contents	c53000.0.53000
+container	53001	OLE2	fmt/1417	Corel PrintHouse Document 1
+file	53001	Contents	c53001.0.53001
+container	53010	OLE2	fmt/1418	Corel PrintHouse Document 2
+file	53010	Contents	
+file	53010	Header	c53010.1.53010
+container	53011	OLE2	fmt/1418	Corel PrintHouse Document 2
+file	53011	Contents	
+file	53011	Header	c53011.1.53011
+container	53020	OLE2	fmt/1419	Corel PrintHouse/Office Document 3
+file	53020	Contents	
+file	53020	Header	c53020.1.53020
+container	53021	OLE2	fmt/1419	Corel PrintHouse/Office Document 3
+file	53021	Contents	
+file	53021	Header	c53021.1.53021
+container	53030	OLE2	fmt/1420	Corel PrintHouse/Office Document 4
+file	53030	Contents	
+file	53030	Header	c53030.1.53030
+container	53031	OLE2	fmt/1420	Corel PrintHouse/Office Document 4
+file	53031	Contents	
+file	53031	Header	c53031.1.53031
+container	53040	OLE2	fmt/1421	Corel PrintHouse/Office Document 5
+file	53040	Contents	
+file	53040	Header	c53040.1.53040
+container	53041	OLE2	fmt/1421	Corel PrintHouse/Office Document 5
+file	53041	Contents	
+file	53041	Header	c53041.1.53041
+container	53050	OLE2	fmt/1422	Corel PhotoHouse Image
+file	53050	CGOContents	
+file	53050	Header	c53050.1.53050
+container	54000	OLE2	fmt/1432	Minitab Worksheet 12
+file	54000	Worksheet	c54000.0.54000
+container	54010	OLE2	fmt/1433	Minitab Worksheet 13
+file	54010	Worksheet	c54010.0.54010
+container	54020	OLE2	fmt/1434	Minitab Project 12-13
+file	54020	Index	c54020.0.54020
+container	54030	OLE2	fmt/1435	Minitab Worksheet 14
+file	54030	WorksheetInfo	c54030.0.54030
+container	54040	OLE2	fmt/1436	Minitab Project 14
+file	54040	ProjectInfo	c54040.0.54040
+container	54050	OLE2	fmt/1437	Minitab Worksheet 15+
+file	54050	WorksheetInfo	c54050.0.54050
+container	54060	OLE2	fmt/1438	Minitab Project 15+
+file	54060	ProjectInfo	c54060.0.54060
+container	55000	OLE2	fmt/1492	HGW Presentation
+file	55000	HgwPrsData	c55000.0.55000
+container	56000	OLE2	fmt/1493	NTI JewelCase Maker File
+file	56000	Contents	c56000.0.56000
+container	57000	ZIP	fmt/1502	Agisoft Project Archive
+file	57000	doc.xml	c57000.0.57000
+container	58000	ZIP	fmt/1571	ISDOCX Information System Document (version 6.0.1)
+file	58000	manifest.xml	c58000.0.58000
+container	59000	OLE2	fmt/1644	Roxio Label Creator Project File v4-5
+file	59000	Contents	c59000.0.59000
+container	59010	OLE2	fmt/1645	Roxio Label Creator Project File v6-7
+file	59010	Contents	c59010.0.59010
+container	60000	OLE2	fmt/1648	Crystal Reports File
+file	60000	Contents	
+file	60000	SummaryInformation	c60000.1.60000
+container	60001	OLE2	fmt/1648	Crystal Reports File
+file	60001	Contents	
+file	60001	SummaryInformation	c60001.1.60001
+container	70000	ZIP	fmt/1682	EndNote Library vX-X9 type 1
+file	70000	refs.MYD	
+file	70000	refs.frm	c70000.1.70000
+container	70001	ZIP	fmt/1682	EndNote Library vX-X9 type 2
+file	70001	refs.MYD	
+file	70001	refs.FRM	c70001.1.70001
+container	70010	ZIP	fmt/1683	EndNote Compressed Library vX-X9
+file	70010	rdb/refs.MYD	
+file	70010	rdb/refs.frm	c70010.1.70010
+container	70020	ZIP	fmt/1685	EndNote Compressed Library v20+
+file	70020	sdb/pdb.eni	
+file	70020	sdb/sdb.eni	
+container	80000	ZIP	fmt/1840	Web Archive Collection Zipped
+file	80000	datapackage.json	c80000.0.80000
+container	90000	OLE2	fmt/1852	Camtasia Recording File
+file	90000	Screen_Stream.avi	
+file	90000	manifest.camxml	c90000.1.90000
+container	100000	ZIP	fmt/1856	Enhanced Image Package
+file	100000	manifest.xml	c100000.0.100000
+container	101000	ZIP	fmt/429	CorelDraw X4
+file	101000	content/riffData.cdr	c101000.0.101000
+container	101010	ZIP	fmt/430	CorelDraw X5
+file	101010	content/riffData.cdr	c101010.0.101010
+container	101020	ZIP	fmt/1925	CorelDRAW Drawing X6
+file	101020	content/root.dat	c101020.0.101020
+container	101030	ZIP	fmt/1926	CorelDRAW Drawing X7
+file	101030	mimetype	
+file	101030	content/root.dat	c101030.1.101030
+container	101040	ZIP	fmt/1927	CorelDRAW Drawing X8
+file	101040	mimetype	
+file	101040	content/root.dat	c101040.1.101040
+container	101050	ZIP	fmt/1928	CorelDRAW Drawing 2017
+file	101050	mimetype	
+file	101050	content/root.dat	c101050.1.101050
+container	101060	ZIP	fmt/1929	CorelDRAW Drawing 2018
+file	101060	mimetype	
+file	101060	content/root.dat	c101060.1.101060
+container	101070	ZIP	fmt/1930	CorelDRAW Drawing 2019
+file	101070	mimetype	
+file	101070	content/root.dat	c101070.1.101070
+container	101080	ZIP	fmt/1931	CorelDRAW Drawing 2020
+file	101080	mimetype	
+file	101080	content/root.dat	c101080.1.101080
+container	101090	ZIP	fmt/1932	CorelDRAW Drawing 2021
+file	101090	mimetype	
+file	101090	content/root.dat	c101090.1.101090
+container	101100	ZIP	fmt/1933	CorelDRAW Drawing 2022
+file	101100	mimetype	
+file	101100	content/root.dat	c101100.1.101100
+container	101110	ZIP	fmt/1934	CorelDRAW Drawing 2023
+file	101110	mimetype	
+file	101110	content/root.dat	c101110.1.101110
+container	110000	ZIP	fmt/1974	Finale Notation file
+file	110000	NotationMetadata.xml	
+file	110000	mimetype	c110000.1.300
+container	111000	ZIP	fmt/2005	Compressed MusicXML file
+file	111000	mimetype	c111000.0.300
+container	112000	OLE2	fmt/1959	Melco Project File
+file	112000	EdsIV Object	c112000.0.300
+container	101120	ZIP	fmt/2041	Android Package File
+file	101120	classes.dex	
+file	101120	AndroidManifest.xml	c101120.1.101120
+container	101130	ZIP	fmt/2042	Android App Bundle File
+file	101130	base/manifest/AndroidManifest.xml	c101130.0.101120
+container	101140	ZIP	fmt/2043	Android Archive File
+file	101140	AndroidManifest.xml	c101140.0.101130
+container	101150	ZIP	fmt/2063	DaVinci Resolve Timeline
+file	101150	project.xml	c101150.0.101150
+container	101160	ZIP	fmt/2064	DaVinci Resolve Project
+file	101160	Gallery.xml	
+file	101160	project.xml	c101160.1.101160
+container	101170	ZIP	fmt/2086	FWBackup
+file	101170	BackupSettings/BackupSettings.xml	
+file	101170	ConfigurationSettings/Settings.xml	
+file	101170	WritingSystemStore/idchangelog.xml	
+signature	c1000.1.306	BOF	{40-1024}10000000576F72642E446F63756D656E742E[36:37]00
+signature	c1020.1.300	BOF	{40-1024}10000000576F72642E446F63756D656E742E3800
+signature	c1030.0.302	BOF	{0-32768}436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6F70656E786D6C666F726D6174732D6F6666696365646F63756D656E742E776F726470726F63657373696E676D6C2E646F63756D656E742E6D61696E2B786D6C22
+signature	c1040.0.302	BOF	{0-32768}43006F006E00740065006E00740054007900700065003D0022006100700070006C00690063006100740069006F006E002F0076006E0064002E006F00700065006E0078006D006C0066006F0072006D006100740073002D006F006600660069006300650064006F00630075006D0065006E0074002E0077006F0072006400700072006F00630065007300730069006E0067006D006C002E0064006F00630075006D0065006E0074002E006D00610069006E002B0078006D006C002200
+signature	c1050.0.302	BOF	{0-32768}0043006F006E00740065006E00740054007900700065003D0022006100700070006C00690063006100740069006F006E002F0076006E0064002E006F00700065006E0078006D006C0066006F0072006D006100740073002D006F006600660069006300650064006F00630075006D0065006E0074002E0077006F0072006400700072006F00630065007300730069006E0067006D006C002E0064006F00630075006D0065006E0074002E006D00610069006E002B0078006D006C0022
+signature	c1060.0.1060	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D776F72642E646F63756D656E742E6D6163726F456E61626C65642E6D61696E2B786D6C22
+signature	c1070.0.1070	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6F70656E786D6C666F726D6174732D6F6666696365646F63756D656E742E776F726470726F63657373696E676D6C2E74656D706C6174652E6D61696E2B786D6C22
+signature	c1080.0.1080	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D776F72642E74656D706C6174652E6D6163726F456E61626C656454656D706C6174652E6D61696E2B786D6C22
+signature	c1100.1.1100	BOF	{40-1024}10000000576F72642E446F63756D656E742E3800
+signature	c1100.2.1100	BOF	{10}[&01]
+signature	c1105.1.1105	BOF	{40-1024}10000000576F72642E446F63756D656E742E3800
+signature	c1105.2.1105	BOF	{10}[&01][&01]
+signature	c1110.1.1110	BOF	{40-1024}10000000576F72642E446F63756D656E742E3800
+signature	c1110.2.1110	BOF	{11}[&01]
+signature	c1200.0.1200	BOF	{0-2048}786D6C6E733A773D22687474703A2F2F7075726C2E6F636C632E6F72672F6F6F786D6C2F776F726470726F63657373696E676D6C2F6D61696E22
+signature	c2000.0.2000	BOF	0908{0-4}00050500
+signature	c2010.0.2010	BOF	0908{0-4}00060500
+signature	c2020.0.2020	BOF	0908{0-4}00060500
+signature	c2030.0.317	BOF	{0-40000}436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6F70656E786D6C666F726D6174732D6F6666696365646F63756D656E742E73707265616473686565746D6C2E73686565742E6D61696E2B786D6C22
+signature	c2040.0.317	BOF	{0-32768}43006F006E00740065006E00740054007900700065003D0022006100700070006C00690063006100740069006F006E002F0076006E0064002E006F00700065006E0078006D006C0066006F0072006D006100740073002D006F006600660069006300650064006F00630075006D0065006E0074002E00730070007200650061006400730068006500650074006D006C002E00730068006500650074002E006D00610069006E002B0078006D006C002200
+signature	c2050.0.317	BOF	{0-32768}0043006F006E00740065006E00740054007900700065003D0022006100700070006C00690063006100740069006F006E002F0076006E0064002E006F00700065006E0078006D006C0066006F0072006D006100740073002D006F006600660069006300650064006F00630075006D0065006E0074002E00730070007200650061006400730068006500650074006D006C002E00730068006500650074002E006D00610069006E002B0078006D006C0022
+signature	c2060.0.318	BOF	{0-32768}436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D657863656C2E73686565742E6D6163726F456E61626C65642E6D61696E2B786D6C22
+signature	c2070.0.2070	BOF	{0-4096}436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D657863656C2E73686565742E62696E6172792E6D6163726F456E61626C65642E6D61696E22
+signature	c2080.0.2080	BOF	{0-1024}436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6F70656E786D6C666F726D6174732D6F6666696365646F63756D656E742E73707265616473686565746D6C2E74656D706C6174652E6D61696E2B786D6C22
+signature	c2090.0.2090	BOF	{40-2048}436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D657863656C2E74656D706C6174652E6D6163726F456E61626C65642E6D61696E2B786D6C22
+signature	c2100.0.2200	BOF	{100-2048}436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D657863656C2E616464696E2E6D6163726F456E61626C65642E6D61696E2B786D6C22
+signature	c2110.0.2110	BOF	0908{0-4}00060500{0-32}60000000E1000200B004
+signature	c2200.0.2200	BOF	{0-2048}786D6C6E733D22687474703A2F2F7075726C2E6F636C632E6F72672F6F6F786D6C2F73707265616473686565746D6C2F6D61696E22
+signature	c3010.0.318	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6F70656E786D6C666F726D6174732D6F6666696365646F63756D656E742E70726573656E746174696F6E6D6C2E70726573656E746174696F6E2E6D61696E2B786D6C22
+signature	c3020.0.318	VAR	43006F006E00740065006E00740054007900700065003D0022006100700070006C00690063006100740069006F006E002F0076006E0064002E006F00700065006E0078006D006C0066006F0072006D006100740073002D006F006600660069006300650064006F00630075006D0065006E0074002E00700072006500730065006E0074006100740069006F006E006D006C002E00700072006500730065006E0074006100740069006F006E002E006D00610069006E002B0078006D006C002200
+signature	c3030.0.318	VAR	0043006F006E00740065006E00740054007900700065003D0022006100700070006C00690063006100740069006F006E002F0076006E0064002E006F00700065006E0078006D006C0066006F0072006D006100740073002D006F006600660069006300650064006F00630075006D0065006E0074002E00700072006500730065006E0074006100740069006F006E006D006C002E00700072006500730065006E0074006100740069006F006E002E006D00610069006E002B0078006D006C0022
+signature	c3040.0.3040	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D706F776572706F696E742E70726573656E746174696F6E2E6D6163726F456E61626C65642E6D61696E2B786D6C22
+signature	c3050.0.3050	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6F70656E786D6C666F726D6174732D6F6666696365646F63756D656E742E7468656D654D616E616765722B786D6C22
+signature	c3060.0.3060	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6F70656E786D6C666F726D6174732D6F6666696365646F63756D656E742E70726573656E746174696F6E6D6C2E736C69646573686F772E6D61696E2B786D6C22
+signature	c3070.0.3070	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D706F776572706F696E742E736C69646573686F772E6D6163726F456E61626C65642E6D61696E2B786D6C22
+signature	c3080.0.3080	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6F70656E786D6C666F726D6174732D6F6666696365646F63756D656E742E70726573656E746174696F6E6D6C2E74656D706C6174652E6D61696E2B786D6C22
+signature	c3090.0.3090	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D706F776572706F696E742E74656D706C6174652E6D6163726F456E61626C65642E6D61696E2B786D6C22
+signature	c3100.0.3100	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D706F776572706F696E742E616464696E2E6D6163726F456E61626C65642E6D61696E2B786D6C22
+signature	c3110.0.3110	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D706F776572706F696E742E736C6964652E6D6163726F456E61626C65642E313222
+signature	c3120.0.3120	BOF	4D6963726F736F66742028522920506F776572506F696E74202852292057696E646F777320200007(00|01)0000F00300005F
+signature	c3120.1.3121	BOF	{0-64}506F776572506F696E7420446F63756D656E74
+signature	c3200.0.3200	BOF	{0-2048}786D6C6E733A703D22687474703A2F2F7075726C2E6F636C632E6F72672F6F6F786D6C2F70726573656E746174696F6E6D6C2F6D61696E22
+signature	c4000.0.310	BOF	{40-1024}140000004D5350726F6A6563742E446F6346696C652E3400
+signature	c4020.0.312	BOF	{40-1024}0F0000004D5350726F6A6563742E4D50503800
+signature	c4040.0.313	BOF	{40-1064}0F0000004D5350726F6A6563742E4D50503900
+signature	c4060.0.313	BOF	{40-1064}0F0000004D5350726F6A6563742E4D5050313200
+signature	c4080.0.4080	BOF	{40-1064}0F0000004D5350726F6A6563742E4D5050313400
+signature	c4090.0.4090	BOF	{40-1024}140000004D5350726F6A6563742E446F6346696C652E3400
+signature	c4090.0.4090	BOF	{40-1024}160000004D5350726F6A6563742E50726F6A6563742E345F3100
+signature	c5000.0.5000	BOF	E8AC2200
+signature	c5000.0.5000	BOF	{12-24}C002
+signature	c5010.0.5010	BOF	E8AC2200
+signature	c5010.0.5010	BOF	{12-24}7D00
+signature	c5011.0.5011	BOF	E8AC2200
+signature	c5011.0.5011	BOF	{12-24}8800
+signature	c5012.0.5012	BOF	E8AC2200
+signature	c5012.0.5012	BOF	{12-24}6802
+signature	c5013.0.5013	BOF	E8AC2200
+signature	c5013.0.5013	BOF	{12-24}CD02
+signature	c5020.0.5020	BOF	E8AC2C00
+signature	c5020.0.5020	BOF	{12-24}0E00
+signature	c5021.0.5021	BOF	E8AC2C00
+signature	c5021.1.5022	BOF	{0-1024}03000000
+signature	c5024.0.5024	BOF	E8AC2C00
+signature	c5024.1.5025	BOF	{0-1024}03000000
+signature	c5026.0.5026	BOF	E8AC2C00
+signature	c5026.1.5027	BOF	{0-1024}03000000
+signature	c5030.0.5030	BOF	E8AC2C00
+signature	c5030.1.5031	BOF	{0-1024}03000000
+signature	c5035.0.5035	BOF	E8AC2C00
+signature	c5035.1.5036	BOF	{0-1024}03000000
+signature	c6000.0.319	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E74657874
+signature	c6000.1.323	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E30(22|27)
+signature	c6005.0.319	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E73756E2E786D6C2E777269746572
+signature	c6005.1.323	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E30(22|27)
+signature	c6010.0.319	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E74657874
+signature	c6010.1.324	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74
+signature	c6020.0.319	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E74657874
+signature	c6020.1.325	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E32(22|27)
+signature	c6030.0.6030	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E74657874
+signature	c6030.1.6031	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E33(22|27)
+signature	c6040.0.6040	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E74657874
+signature	c6040.1.6041	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E34(22|27)
+signature	c7000.0.320	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E7370726561647368656574
+signature	c7000.1.323	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E30(22|27)
+signature	c7005.0.320	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E73756E2E786D6C2E63616C63
+signature	c7005.1.323	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E30(22|27)
+signature	c7010.0.320	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E7370726561647368656574
+signature	c7010.1.324	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74
+signature	c7020.0.320	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E7370726561647368656574
+signature	c7020.1.325	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E32(22|27)
+signature	c7030.0.7030	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E7370726561647368656574
+signature	c7030.1.7031	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E33(22|27)
+signature	c7040.0.7040	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E7370726561647368656574
+signature	c7040.1.7041	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E34(22|27)
+signature	c8000.0.321	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E70726573656E746174696F6E
+signature	c8000.1.323	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E30(22|27)
+signature	c8010.0.321	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E70726573656E746174696F6E
+signature	c8010.1.324	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74
+signature	c8020.0.321	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E70726573656E746174696F6E
+signature	c8020.1.325	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E32(22|27)
+signature	c8030.0.8030	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E70726573656E746174696F6E
+signature	c8030.1.8031	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E33(22|27)
+signature	c8040.0.8040	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E70726573656E746174696F6E
+signature	c8040.1.8041	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E34(22|27)
+signature	c9000.0.322	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E62617365
+signature	c9000.1.323	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E30(22|27)
+signature	c9010.0.322	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E62617365
+signature	c9010.1.324	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74
+signature	c9020.0.322	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E62617365
+signature	c9020.1.325	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E32(22|27)
+signature	c9030.0.9030	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E62617365
+signature	c9030.1.9031	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E33(22|27)
+signature	c9040.0.9040	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E62617365
+signature	c9040.1.9041	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E34(22|27)
+signature	c9500.0.9500	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E6772617068696373
+signature	c9500.1.9501	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E30(22|27)
+signature	c9510.0.9510	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E6772617068696373
+signature	c9510.1.9511	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74
+signature	c9520.0.9520	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E6772617068696373
+signature	c9520.1.9521	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E32(22|27)
+signature	c9530.0.9530	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E6772617068696373
+signature	c9530.1.9531	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E33(22|27)
+signature	c9540.0.9540	BOF	{0-1024}6D616E69666573743A6D656469612D747970653D226170706C69636174696F6E2F766E642E6F617369732E6F70656E646F63756D656E742E6772617068696373
+signature	c9540.1.9541	BOF	{0-128}6F66666963653A646F63756D656E742D636F6E74656E74{0-*}6F66666963653A76657273696F6E3D(22|27)312E34(22|27)
+signature	c10000.0.400	BOF	4D616E69666573742D56657273696F6E3A
+signature	c13000.0.302	BOF	566973696F2028544D292044726177696E670D0A
+signature	c13010.0.302	BOF	566973696F2028544D292044726177696E670D0A
+signature	c13020.0.302	BOF	566973696F2028544D292044726177696E670D0A
+signature	c13030.0.13030	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D766973696F2E64726177696E672E6D61696E2B786D6C22
+signature	c13040.0.13040	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D766973696F2E7374656E63696C2E6D61696E2B786D6C22
+signature	c13050.0.13050	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D766973696F2E74656D706C6174652E6D61696E2B786D6C22
+signature	c13060.0.13060	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D766973696F2E64726177696E672E6D6163726F456E61626C65642E6D61696E2B786D6C22
+signature	c13070.0.13070	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D766973696F2E7374656E63696C2E6D6163726F456E61626C65642E6D61696E2B786D6C22
+signature	c13080.0.13080	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D766973696F2E74656D706C6174652E6D6163726F456E61626C65642E6D61696E2B786D6C22
+signature	c13090.0.13090	BOF	566973696F2028544D292044726177696E670D0A
+signature	c13100.0.13100	BOF	566973696F2028544D292044726177696E670D0A
+signature	c13110.0.13110	BOF	566973696F2028544D292044726177696E670D0A
+signature	c14000.0.14000	BOF	{0-1024}6170706C69636174696F6E2F782D69626F6F6B732B7A6970
+signature	c14010.0.14010	BOF	{0-1024}6170706C69636174696F6E2F657075622B7A6970
+signature	c15000.0.5000	BOF	{28-1024}0000004D6963726F736F667420576F726B7300
+signature	c15010.0.5001	BOF	{28-1024}0000005175696C6C39362053746F72792047726F757020436C61737300
+signature	c15020.0.15020	BOF	{1-128}4D5320576F726B73
+signature	c15025.0.15025	BOF	{1-128}4D005300200057006F0072006B0073
+signature	c16010.0.16010	BOF	10000700[00:FF][00:FF]00
+signature	c16020.0.16020	BOF	02002333
+signature	c17000.0.17000	BOF	{12-64}466C617368506978204F626A656374
+signature	c17005.0.17005	BOF	{12-64}35363631363730302D433135342D313143452D383535332D303041413030413146393542
+signature	c17010.0.17010	BOF	{32}4D6963726F736F66742050686F746F447261772076657273696F6E20312050696374757265
+signature	c17015.0.17015	BOF	{32}4D6963726F736F66742050696374757265204974212076657273696F6E20312050696374757265
+signature	c17020.0.17020	BOF	44455349474E4552444F43
+signature	c18010.0.18010	VAR	436F6E74656E74547970653D226170706C69636174696F6E2F766E642E6D732D7061636B6167652E33646D616E75666163747572696E672D33646D6F64656C2B786D6C22
+signature	c19000.0.19000	BOF	{40-64}67656F676562726120666F726D61743D2232
+signature	c19010.0.19010	BOF	{40-64}67656F676562726120666F726D61743D2231
+signature	c19020.0.19020	BOF	{40-64}67656F676562726120666F726D61743D2233
+signature	c19030.0.19030	BOF	{40-64}67656F676562726120666F726D61743D2234
+signature	c19040.0.19040	BOF	{40-64}67656F676562726120666F726D61743D2235
+signature	c19050.0.19050	BOF	{1-256}786D6C2E737073732E636F6D2F737073732F766965776572
+signature	c19060.0.19060	BOF	{1-256}786D6C2E737073732E636F6D2F737073732F766965776572
+signature	c19070.0.19070	BOF	{1-64}6B6D6C20786D6C6E733D
+signature	c21000.0.21000	VAR	786D6C6E733A6B65793D22687474703A2F2F646576656C6F7065722E6170706C652E636F6D2F6E616D657370616365732F6B65796E6F74653222206B65793A76657273696F6E3D22393230303831303234303022
+signature	c21010.0.21010	BOF	{0-1024}22687474703A2F2F7777772E6170706C652E636F6D2F445444732F50726F70657274794C6973742D312E302E64746422{0-1024}54656D706C6174653A20426C616E6B2028323031342D30372D30392031313A313529{0-1024}4D352E352E322D323132302D31
+signature	c21020.0.21020	VAR	786D6C6E733A6C733D22687474703A2F2F646576656C6F7065722E6170706C652E636F6D2F6E616D657370616365732F6C7322206C733A76657273696F6E3D22393230303831303234303022
+signature	c21030.0.21030	VAR	786D6C6E733A736C3D22687474703A2F2F646576656C6F7065722E6170706C652E636F6D2F6E616D657370616365732F736C2220736C3A76657273696F6E3D22393230303831303234303022
+signature	c21040.1.21040	VAR	120301000518
+signature	c22040.0.22040	BOF	{0-1024}53657269662050616765506C75732034
+signature	c22050.0.22050	BOF	{0-1024}53657269662050616765506C75732035
+signature	c22060.0.22060	BOF	{0-1024}53657269662050616765506C75732036
+signature	c22070.0.22070	BOF	{0-1024}53657269662050616765506C75732037
+signature	c22080.0.22080	BOF	{0-1024}53657269662050616765506C75732038
+signature	c22085.0.22085	BOF	{0-1024}53657269662050616765506C7573205044462045646974696F6E2038
+signature	c22090.0.22090	BOF	{0-1024}53657269662050616765506C75732039
+signature	c22100.0.22100	BOF	{0-1024}53657269662050616765506C7573203130
+signature	c22110.0.22110	BOF	{0-1024}53657269662050616765506C7573203131
+signature	c22120.0.22120	BOF	{0-1024}53657269662050616765506C7573203132
+signature	c22130.1.22130	BOF	{0-64}5365726966584D4C2076657273696F6E3D22312E3022
+signature	c22130.1.22130	BOF	{0-128}53657269662050616765506C7573203133
+signature	c22140.1.22140	BOF	{0-64}5365726966584D4C2076657273696F6E3D22312E3022
+signature	c22140.1.22140	BOF	{0-128}53657269662050616765506C7573203134
+signature	c22150.1.22150	BOF	{0-64}5365726966584D4C2076657273696F6E3D22312E3022
+signature	c22150.1.22150	BOF	{0-128}53657269662050616765506C7573203135
+signature	c22160.1.22160	BOF	{0-64}5365726966584D4C2076657273696F6E3D22312E3022
+signature	c22160.1.22160	BOF	{0-128}53657269662050616765506C7573203136
+signature	c22170.1.22170	BOF	{0-64}5365726966584D4C2076657273696F6E3D22312E3022
+signature	c22170.1.22170	BOF	{0-128}53657269662050616765506C7573203137
+signature	c22180.1.22180	BOF	{0-64}5365726966584D4C2076657273696F6E3D22312E3022
+signature	c22180.1.22180	BOF	{0-128}53657269662050616765506C7573203138
+signature	c22190.1.22190	BOF	{0-64}5365726966584D4C2076657273696F6E3D22312E3022
+signature	c22190.1.22190	BOF	{0-128}53657269662050616765506C7573203139
+signature	c22200.0.22200	BOF	{0-1024}53657269662050616765506C757320486F6D652F4F6666696365
+signature	c22210.0.22210	BOF	{0-1024}53657269662050616765506C7573205345
+signature	c22220.0.22220	BOF	CE19CE19
+signature	c22500.0.22500	BOF	{0-1024}53657269662044726177506C75732033
+signature	c22510.0.22510	BOF	{0-1024}53657269662044726177506C75732034
+signature	c22520.0.22520	BOF	{0-1024}53657269662044726177506C75732035
+signature	c22530.0.22530	BOF	{0-1024}44726177506C75732036
+signature	c22540.0.22540	BOF	{0-1024}44726177506C75732037
+signature	c22550.0.22550	BOF	{0-1024}44726177506C75732038
+signature	c22560.0.22560	BOF	{0-1024}44726177506C75732039
+signature	c22570.1.22570	BOF	{0-64}5365726966584D4C2076657273696F6E3D22312E3022
+signature	c22570.1.22570	BOF	{0-128}53657269662044726177506C7573203130
+signature	c22580.1.22580	BOF	{0-64}5365726966584D4C2076657273696F6E3D22312E3022
+signature	c22580.1.22580	BOF	{0-128}53657269662044726177506C7573203131
+signature	c22590.1.22590	BOF	{0-64}5365726966584D4C2076657273696F6E3D22312E3022
+signature	c22590.1.22590	BOF	{0-128}53657269662044726177506C7573203132
+signature	c22600.1.22600	BOF	{0-64}5365726966584D4C2076657273696F6E3D22312E3022
+signature	c22600.1.22600	BOF	{0-128}53657269662044726177506C7573203133
+signature	c22610.1.22610	BOF	{0-64}5365726966584D4C2076657273696F6E3D22312E3022
+signature	c22610.1.22610	BOF	{0-128}53657269662044726177506C7573203134
+signature	c22620.0.22620	BOF	{0-24}436F6D7072657373696F6E46696C65
+signature	c22800.1.22800	BOF	{0-24}436F6D7072657373696F6E46696C65
+signature	c22810.1.22810	BOF	{0-64}5365726966584D4C2076657273696F6E3D22312E3022{0-64}446F6353697A653D
+signature	c23000.0.23000	BOF	535733484452
+signature	c23010.0.23010	BOF	535734484452
+signature	c23020.0.23020	BOF	535735484452
+signature	c23100.0.23100	BOF	{0-128}537461724472617720332E30
+signature	c23100.0.23100	BOF	{0-128}5374617244726177446F63756D656E74
+signature	c23105.0.23105	BOF	{0-128}647261775F53746172447261775F3330
+signature	c23110.0.23110	BOF	{0-128}53746172496D707265737320342E30
+signature	c23110.0.23110	BOF	{0-128}5374617244726177446F63756D656E74
+signature	c23120.0.23120	BOF	{0-128}44726177696E67
+signature	c23120.0.23120	BOF	{0-128}537461724472617720352E30
+signature	c23125.0.23125	BOF	{0-128}647261775F53746172447261775F3530
+signature	c23200.0.23200	BOF	{0-128}50726573656E746174696F6E
+signature	c23200.0.23200	BOF	{0-128}5374617244726177446F63756D656E7400000000
+signature	c23210.0.23210	BOF	{0-128}50726573656E746174696F6E
+signature	c23210.0.23210	BOF	{0-128}5374617244726177446F63756D656E7420342E30
+signature	c23220.0.23220	BOF	{0-128}50726573656E746174696F6E
+signature	c23220.0.23220	BOF	{0-128}53746172496D707265737320352E30
+signature	c23300.0.23300	BOF	{0-128}5374617243616C63446F63756D656E74
+signature	c23310.0.23310	BOF	{0-128}5374617243616C6320342E30
+signature	c23320.0.23320	BOF	{0-128}5374617243616C6320352E30
+signature	c24000.0.24000	BOF	000002000710
+signature	c24010.0.24010	BOF	{4}51505739
+signature	c24100.0.24100	BOF	FF575043
+signature	c24100.0.24100	BOF	{8}0F0F02
+signature	c24200.0.24200	BOF	FF575043
+signature	c24200.0.24200	BOF	{8}010A0202
+signature	c25100.0.300	BOF	{6-128}FF99{0-128}4D500006
+signature	c25101.0.300	BOF	{6-128}99FF{0-128}504D0600
+signature	c25200.0.300	BOF	{6-128}FF99{0-128}4D503206
+signature	c25201.0.300	BOF	{6-128}99FF{0-128}504D0632
+signature	c26000.0.26000	BOF	{0-2048}41006E0061006C007900730074002700730020004E006F007400650062006F006F006B00
+signature	c27020.4.27020	BOF	{8}5300630065006E006500200076006900650077
+signature	c27040.5.27040	BOF	{8}47006C006F0062006500200076006900650077
+signature	c28000.0.28000	BOF	6170706C69636174696F6E2F766E642E61646F62652E6169722D6170706C69636174696F6E2D696E7374616C6C65722D7061636B6167652B7A6970
+signature	c28000.1.28000	BOF	{50-80}786D6C6E733D22687474703A2F2F6E732E61646F62652E636F6D2F6169722F6170706C69636174696F6E2F312E3022
+signature	c28010.0.28010	BOF	6170706C69636174696F6E2F766E642E61646F62652E6169722D6170706C69636174696F6E2D696E7374616C6C65722D7061636B6167652B7A6970
+signature	c28010.1.28010	BOF	{50-80}786D6C6E733D22687474703A2F2F6E732E61646F62652E636F6D2F6169722F6170706C69636174696F6E2F312E3522
+signature	c28020.0.28020	BOF	6170706C69636174696F6E2F766E642E61646F62652E6169722D6170706C69636174696F6E2D696E7374616C6C65722D7061636B6167652B7A6970
+signature	c28020.1.28020	BOF	{50-80}786D6C6E733D22687474703A2F2F6E732E61646F62652E636F6D2F6169722F6170706C69636174696F6E2F322E3022
+signature	c28030.0.28030	BOF	6170706C69636174696F6E2F766E642E61646F62652E6169722D6170706C69636174696F6E2D696E7374616C6C65722D7061636B6167652B7A6970
+signature	c28030.1.28030	BOF	{50-80}786D6C6E733D22687474703A2F2F6E732E61646F62652E636F6D2F6169722F6170706C69636174696F6E2F322E3522
+signature	c28100.0.28100	BOF	6170706C69636174696F6E2F766E642E61646F62652E696E64657369676E2D69646D6C2D7061636B616765
+signature	c28200.0.28200	BOF	3C3F786D6C2076657273696F6E3D22312E3022203F3E
+signature	c28200.0.28200	BOF	{23-50}3C73776320786D6C6E733D22687474703A2F2F7777772E61646F62652E636F6D2F666C6173682F737763636174616C6F672F
+signature	c30020.0.30020	BOF	{0-1024}336473204D61782056657273696F6E
+signature	c30030.0.30030	BOF	{0-1024}33006400730020004D00610078002000560065007200730069006F006E
+signature	c30040.0.30040	BOF	{0-1024}336473206D61782056657273696F6E
+signature	c31000.0.31000	BOF	{50-256}786D6C6E733D22687474703A2F2F7777772E6261722E61646D696E2E63682F786D6C6E732F73696172642F312E302F6D657461646174612E78736422
+signature	c31010.0.31010	BOF	{50-256}786D6C6E733D22687474703A2F2F7777772E6261722E61646D696E2E63682F786D6C6E732F73696172642F322E302F6D657461646174612E78736422
+signature	c32000.0.32000	BOF	696D6167652F6F70656E726173746572
+signature	c32010.0.32010	BOF	6170706C69636174696F6E2F782D6B72697461
+signature	c33000.0.33000	BOF	48575020446F63756D656E742046696C65
+signature	c34000.0.34000	BOF	03000000010000000000000001000000
+signature	c36000.0.36000	BOF	{40-512}363032546578742E446F63756D656E74
+signature	c37000.1.37000	BOF	{256-1024}43616C656E6461722043726561746F72
+signature	c37010.1.37010	BOF	{12-256}43434C61796F7574
+signature	c37020.0.37020	BOF	B20D000001
+signature	c37030.1.37030	BOF	B70D000001
+signature	c38000.0.38000	BOF	5072696E744D617374657220476F6C6420446F63756D656E74
+signature	c39000.0.39000	BOF	6170706C69636174696F6E2F766E642E657473692E617369632D652B7A6970
+signature	c39500.0.39500	BOF	6170706C69636174696F6E2F766E642E62646F632D312E30
+signature	c39510.0.39510	BOF	6170706C69636174696F6E2F766E642E657473692E617369632D652B7A6970
+signature	c39515.0.39515	BOF	6170706C69636174696F6E2F766E642E657473692E617369632D652B7A6970
+signature	c39600.0.39600	BOF	6170706C69636174696F6E2F766E642E657473692E617369632D732B7A6970
+signature	c39700.0.39700	BOF	6170706C69636174696F6E2F766E642E657473692E617369632D652B7A6970
+signature	c41000.1.41000	BOF	2341445A05000000FFFF0204
+signature	c41010.1.41010	BOF	2341445A05000000FFFF0205
+signature	c42000.0.300	BOF	30002020
+signature	c43010.1.43010	BOF	{0-1024}5200650076006900740020004200750069006C0064003A00
+signature	c43020.1.43020	BOF	{0-1024}5200650076006900740020004200750069006C0064003A00{0-1024}2E00720066006100
+signature	c43030.1.43030	BOF	{0-1024}5200650076006900740020004200750069006C0064003A00
+signature	c43030.2.43031	BOF	{0-1024}226170706C69636174696F6E2F72666122
+signature	c43040.1.43040	EOF	41007500740068006F0072003A0020004100750074006F006400650073006B002000520065007600690074000D{0-1024}
+signature	c43050.1.43050	EOF	41007500740068006F0072003A0020004100750074006F006400650073006B002000520065007600690074000D{0-1024}
+signature	c43050.2.43051	BOF	{0-1024}226170706C69636174696F6E2F72666122
+signature	c44000.1.44000	BOF	00000000[01:04]{0-256}460069006C006500200046006F0072006D00610074002000280043002900200043006F007000790072006900670068007400200031003900390033002000420061006E006E0065007200200042006C0075006500200053006F00660074007700610072006500200049006E0063002E
+signature	c44010.1.44010	BOF	00000000[05:0F]{0-256}460069006C006500200046006F0072006D00610074002000280043002900200043006F007000790072006900670068007400200031003900390033002000420061006E006E0065007200200042006C0075006500200053006F00660074007700610072006500200049006E0063002E
+signature	c45000.0.45000	BOF	505055424949
+signature	c46000.1.46000	BOF	580200004D41534D
+signature	c47000.0.47000	BOF	{0-55}4D00610070002000500072006F0064007500630065006400200077006900740068002000410072006300470049005300200062007900200045005300520049
+signature	c48000.1.48000	BOF	04010000650000004361657265204F6D6E6970616765204F50442031302E30
+signature	c48010.1.48010	BOF	04010000
+signature	c48020.1.48020	BOF	524F5300
+signature	c50000.0.50000	BOF	{5}69517363656E653A205363616E2044617461
+signature	c50010.0.50010	BOF	{5}69517363656E653A2046726F6E7420456E64
+signature	c51000.1.51000	BOF	53736D67562E3031
+signature	c52000.0.52000	BOF	44545049
+signature	c52000.0.52000	EOF	454F4446{0-16}
+signature	c52100.0.52000	BOF	{16}4753543A41525400
+signature	c52150.0.52000	BOF	{16}4753543A41525400
+signature	c53000.0.53000	BOF	0101000006
+signature	c53001.0.53001	BOF	0101010006
+signature	c53010.1.53010	BOF	0102000006
+signature	c53011.1.53011	BOF	0102010006
+signature	c53020.1.53020	BOF	0103000007
+signature	c53021.1.53021	BOF	0103010007
+signature	c53030.1.53030	BOF	0104000008
+signature	c53031.1.53031	BOF	0104010008
+signature	c53040.1.53040	BOF	0105000008
+signature	c53041.1.53041	BOF	0105010008
+signature	c53050.1.53050	BOF	09030000080A
+signature	c54000.0.54000	BOF	{16}4D54423132
+signature	c54010.0.54010	BOF	{16}4D54423133
+signature	c54020.0.54020	EOF	4D494E49544142{0-512}
+signature	c54030.0.54030	BOF	3B000000000000000100000001000000
+signature	c54040.0.54040	BOF	3B000000000000000100000001000000
+signature	c54050.0.54050	BOF	5F000000000000000200000001000000
+signature	c54060.0.54060	BOF	5F000000000000000200000001000000
+signature	c55000.0.55000	BOF	DCFE
+signature	c56000.0.56000	BOF	{0-2}4E54494A434D4B52
+signature	c57000.0.57000	BOF	{0-1024}646F63756D656E742076657273696F6E3D{0-1024}6368756E6B
+signature	c58000.0.58000	BOF	{50-100}6973646F632E637A2F6E616D6573706163652F323031332F6D616E6966657374
+signature	c59000.0.59000	BOF	414A434420
+signature	c59010.0.59010	BOF	524F584920
+signature	c60000.1.60000	BOF	{0-2048}4372797374616C205265706F727473
+signature	c60001.1.60001	BOF	{0-2048}4300720079007300740061006C0020005200650070006F00720074007300
+signature	c70000.1.70000	BOF	FE010909
+signature	c70001.1.70001	BOF	FE010909
+signature	c70010.1.70010	BOF	FE010909
+signature	c80000.0.80000	VAR	7761637A5F76657273696F6E
+signature	c90000.1.90000	BOF	{0-512}5200650063006F007200640069006E00670049007300430061006D00720065006300
+signature	c100000.0.100000	BOF	{0-45}3C526177506174683E302E
+signature	c101000.0.101000	BOF	{0-45}52494646
+signature	c101000.0.101000	BOF	{8-53}43445245
+signature	c101010.0.101010	BOF	{0-45}52494646
+signature	c101010.0.101010	BOF	{8-53}43445246
+signature	c101020.0.101020	BOF	52494646{0-4}43445247
+signature	c101030.1.101030	BOF	52494646{0-4}43445248
+signature	c101040.1.101040	BOF	52494646{0-4}4344524A
+signature	c101050.1.101050	BOF	52494646{0-4}4344524B
+signature	c101060.1.101060	BOF	52494646{0-4}4344524C
+signature	c101070.1.101070	BOF	52494646{0-4}4344524D
+signature	c101080.1.101080	BOF	52494646{0-4}4344524E
+signature	c101090.1.101090	BOF	52494646{0-4}4344524F
+signature	c101100.1.101100	BOF	52494646{0-4}43445250
+signature	c101110.1.101110	BOF	52494646{0-4}43445251
+signature	c101120.1.101120	BOF	03000800
+signature	c101130.0.101120	BOF	{7}616E64726F6964
+signature	c101140.0.101130	BOF	{0-4096}6D616E696665737420786D6C6E733A616E64726F69643D
+signature	c101150.0.101150	BOF	{0-128}3C534D5F50726F6A656374
+signature	c101160.1.101160	BOF	{0-128}3C534D5F50726F6A656374
+signature	c110000.1.300	BOF	6170706C69636174696F6E2F766E642E6D616B656D757369632E6E6F746174696F6E
+signature	c111000.0.300	BOF	6170706C69636174696F6E2F766E642E7265636F72646172652E6D75736963786D6C
+signature	c112000.0.300	BOF	{16-48}4350726A44656661756C7473
+trigger	OLE2	fmt/111
+trigger	ZIP	fmt/189
+trigger	ZIP	x-fmt/263

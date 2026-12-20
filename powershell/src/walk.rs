@@ -5,8 +5,8 @@
 use pwrs::prelude::*;
 
 use crate::atoms::like;
-use crate::common::{arg_err, read_err};
-use crate::matching::{SortKey, files_of};
+use crate::common::{Pager, arg_err, read_err};
+use crate::matching::{SortKey, files_of, next_file};
 use crate::structure::{RegionKind, region_kind};
 
 /// One file a walk found.
@@ -42,19 +42,20 @@ pub struct TrexFileType {
 /// named or found, as Select-TrexMatch leaves it unread, unless -Binary asks
 /// for it. -Texture and -ExcludeTexture read every file listed,
 /// named or found, as the `trex` command's `--files` does, and -Classify
-/// reads each file's texture into its Texture without filtering.
+/// reads each file's texture into its Texture without filtering. -First and
+/// -Skip write a page of the files, and -IncludeTotalCount counts them all.
 ///
 /// # Examples
 /// Get-TrexFile ./src
-/// Get-TrexFile ./src -FileType rust -Sort Modified -Descending
+/// Get-TrexFile ./src -FileType rust -Sort Modified -Descending -First 10
 /// Get-TrexFile ./data -Classify | Group-Object Texture
 /// Get-TrexFile ./exports -Texture Table | Get-Content -TotalCount 3
-#[cmdlet(verb = "Get", noun = "TrexFile", alias = "Get-TxFile", default_parameter_set = "Path", output = ["Trex.File"])]
+#[cmdlet(verb = "Get", noun = "TrexFile", supports_paging, alias = "Get-TxFile", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/matching/#get-trexfile", default_parameter_set = "Path", output = ["Trex.File"])]
 #[derive(Default)]
 pub struct GetTrexFile {
     /// Files or directories to walk; wildcards expand. The current
     /// directory where none is named.
-    #[param(position = 0, set = "Path", value_from_pipeline)]
+    #[param(position = 0, set = "Path", value_from_pipeline, supports_wildcards)]
     pub path: Vec<String>,
     /// Files or directories to walk, read as written, as Get-ChildItem pipes
     /// them.
@@ -66,6 +67,11 @@ pub struct GetTrexFile {
     /// Lists files an ignore rule excludes.
     #[param]
     pub no_ignore: bool,
+    /// Lists an archive or an executable as one file rather than each of
+    /// its members as a file of its own, named a.zip/dir/file or
+    /// app.exe/.text.
+    #[param]
+    pub no_open: bool,
     /// Lists files that hold a NUL byte, which a scan treats as binary and
     /// leaves unread.
     #[param]
@@ -98,14 +104,20 @@ pub struct GetTrexFile {
     /// table's period into its Period.
     #[param]
     pub classify: bool,
+    pager: Pager,
 }
 
 impl Cmdlet for GetTrexFile {
-    fn begin(&mut self, _ps: &Pipeline<'_>) -> PsResult<()> {
+    fn begin(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         if self.descending && self.sort.is_none() {
             return Err(arg_err("TrexSort", "-Descending reverses the order -Sort names; give -Sort"));
         }
+        self.pager = Pager::of(ps)?;
         Ok(())
+    }
+
+    fn end(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.pager.finish(ps)
     }
 
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
@@ -117,6 +129,10 @@ impl Cmdlet for GetTrexFile {
         let opts = trex::files::WalkOptions {
             hidden: self.hidden,
             no_ignore: self.no_ignore,
+            no_open: self.no_open,
+            follow: false,
+            archives_only: false,
+            whole_first: false,
             globs: self.include.clone(),
             types: self.file_type.clone(),
             types_not: self.exclude_file_type.clone(),
@@ -124,16 +140,22 @@ impl Cmdlet for GetTrexFile {
         };
         opts.check().map_err(|e| arg_err("TrexWalk", e))?;
         let filters = !self.texture.is_empty() || !self.exclude_texture.is_empty();
-        for source in files_of(ps, &given, literal, &opts)? {
-            if ps.stopping() {
+        let mut inputs = files_of(ps, &given, literal, &opts)?;
+        while let Some(source) = next_file(ps, &mut inputs)? {
+            if ps.stopping() || self.pager.is_full() {
                 break;
             }
-            let trex::files::Source::File(path) = source else {
+            if source == trex::files::Source::Stdin {
                 continue;
-            };
-            let mut file = TrexFile { path: path.display().to_string(), ..TrexFile::default() };
+            }
+            let mut file = TrexFile { path: source.name(), ..TrexFile::default() };
             if !self.binary {
-                match trex::files::is_binary_file(&path) {
+                let holds_nul = match &source {
+                    trex::files::Source::File(path) => trex::files::is_binary_file(path),
+                    trex::files::Source::Member { bytes, .. } => Ok(trex::files::is_binary(bytes)),
+                    trex::files::Source::Stdin => Ok(false),
+                };
+                match holds_nul {
                     Ok(false) => {}
                     Ok(true) => continue,
                     Err(e) => {
@@ -143,7 +165,7 @@ impl Cmdlet for GetTrexFile {
                 }
             }
             if self.classify || filters {
-                let bytes = match std::fs::read(&path) {
+                let bytes = match trex::files::read_source(&source) {
                     Ok(bytes) => bytes,
                     Err(e) => {
                         ps.write_error(&read_err(&file.path, e))?;
@@ -163,7 +185,9 @@ impl Cmdlet for GetTrexFile {
                     file.period = period;
                 }
             }
-            ps.write(file)?;
+            if self.pager.admits() {
+                ps.write(file)?;
+            }
         }
         Ok(())
     }
@@ -176,7 +200,7 @@ impl Cmdlet for GetTrexFile {
 /// Get-TrexFileType
 /// Get-TrexFileType py*
 /// Get-TrexFileType | Where-Object Globs -Contains '*.rs'
-#[cmdlet(verb = "Get", noun = "TrexFileType", alias = "Get-TxFileType", output = ["Trex.FileType"])]
+#[cmdlet(verb = "Get", noun = "TrexFileType", alias = "Get-TxFileType", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/matching/#get-trexfiletype", output = ["Trex.FileType"])]
 #[derive(Default)]
 pub struct GetTrexFileType {
     /// Only the types whose name matches; wildcards apply.

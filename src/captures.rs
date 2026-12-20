@@ -16,7 +16,7 @@
 //! byte matcher has no such pair to report.
 
 use crate::ast::Pattern;
-use crate::engine::Span;
+use crate::engine::{Span, WideSpan};
 
 /// Where each register landed in one match, in a buffer sized by the pattern
 /// and refilled in place.
@@ -31,9 +31,9 @@ use crate::engine::Span;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureSlots {
     names: Vec<String>,
-    spans: Vec<Option<Span>>,
+    spans: Vec<Option<WideSpan>>,
     extents: Vec<Option<(usize, usize)>>,
-    matched: Option<Span>,
+    matched: Option<WideSpan>,
     matched_extent: Option<(usize, usize)>,
 }
 
@@ -82,15 +82,18 @@ impl CaptureSlots {
         self.names.iter().position(|n| n == name)
     }
 
-    /// The byte span slot `i` bound, or `None` where it bound nothing.
+    /// The byte span slot `i` bound, or `None` where its register took no part
+    /// in the match. One that took part and matched nothing gives an empty
+    /// span.
     #[must_use]
-    pub fn get(&self, i: usize) -> Option<Span> {
+    pub fn get(&self, i: usize) -> Option<WideSpan> {
         *self.spans.get(i)?
     }
 
-    /// The byte span the register called `name` bound.
+    /// The byte span the register called `name` bound, as [`Self::get`]
+    /// reads it.
     #[must_use]
-    pub fn by_name(&self, name: &str) -> Option<Span> {
+    pub fn by_name(&self, name: &str) -> Option<WideSpan> {
         self.get(self.index_of(name)?)
     }
 
@@ -113,7 +116,7 @@ impl CaptureSlots {
 
     /// The span of the whole match the buffer was last filled from.
     #[must_use]
-    pub fn matched(&self) -> Option<Span> {
+    pub fn matched(&self) -> Option<WideSpan> {
         self.matched
     }
 
@@ -142,9 +145,21 @@ impl CaptureSlots {
         self.clear();
         self.matched = Some(m.span());
         self.matched_extent = extent;
-        for (name, span) in m.names().iter().zip(m.captures()) {
+        for (k, name) in m.names().iter().enumerate() {
             if let Some(i) = self.index_of(name) {
-                self.spans[i] = Some(*span);
+                self.spans[i] = m.capture(k);
+            }
+        }
+    }
+
+    /// Fill from a raw search's match, `names` naming its groups by number
+    /// from 1, a group the match did not take left `None`.
+    fn take_raw(&mut self, m: &crate::byte_search::RawMatch, names: &[String]) {
+        self.clear();
+        self.matched = Some(WideSpan { start: m.start, end: m.end });
+        for (name, group) in names.iter().zip(&m.groups) {
+            if let (Some(k), Some((s, e))) = (self.index_of(name), group) {
+                self.spans[k] = Some(WideSpan { start: *s, end: *e });
             }
         }
     }
@@ -157,10 +172,10 @@ impl CaptureSlots {
     /// allocation a match for a value discarded on the next call.
     fn take_flat(&mut self, m: &crate::nfa::FlatMatch, names: &[String]) {
         self.clear();
-        self.matched = Some(m.span);
+        self.matched = Some(m.span.into());
         for (i, name) in names.iter().enumerate() {
             if let Some(k) = self.index_of(name) {
-                self.spans[k] = Some(m.regs[i]);
+                self.spans[k] = Some(m.regs[i].into());
             }
         }
     }
@@ -174,10 +189,11 @@ impl CaptureSlots {
         &mut self,
         w: &mut crate::nfa::SerialWalk<crate::nfa::OwnedStream>,
         input: &[u8],
-    ) -> Option<Span> {
+    ) -> Option<WideSpan> {
         let Self { names, spans, extents, matched, matched_extent } = self;
         let (span, ks, ke) =
             w.next_into(input, names.as_slice(), spans.as_mut_slice(), extents.as_mut_slice())?;
+        let span = WideSpan::from(span);
         *matched = Some(span);
         *matched_extent = Some((ks, ke));
         Some(span)
@@ -192,7 +208,7 @@ impl CaptureSlots {
 /// this exists for: the walk already carries the save slots and writes them
 /// straight through. A pattern the walk declines is answered by the set engine,
 /// which builds a match before the slots are filled from it.
-pub fn captures_read(pattern: &Pattern, input: &[u8], slots: &mut CaptureSlots) -> Option<Span> {
+pub fn captures_read(pattern: &Pattern, input: &[u8], slots: &mut CaptureSlots) -> Option<WideSpan> {
     captures_read_at(pattern, input, 0, slots)
 }
 
@@ -216,10 +232,15 @@ pub fn captures_read_at(
     input: &[u8],
     at: usize,
     slots: &mut CaptureSlots,
-) -> Option<Span> {
+) -> Option<WideSpan> {
     slots.clear();
+    if let Pattern::Raw(r) = pattern {
+        let m = r.regex().find_at(input, at)?;
+        slots.take_raw(&m, &r.regex().capture_names());
+        return Some(WideSpan { start: m.start, end: m.end });
+    }
     if !pattern.binds() {
-        let span = crate::cursor::find_at(pattern, input, at)?;
+        let span = WideSpan::from(crate::cursor::find_at(pattern, input, at)?);
         slots.matched = Some(span);
         return Some(span);
     }
@@ -273,6 +294,9 @@ enum SlotSource {
     /// tokens, the program and two thread lists, and an enum is as large as its
     /// largest variant.
     Walk(Box<crate::nfa::SerialWalk<crate::nfa::OwnedStream>>),
+    /// A raw search, each match's groups written into the buffer as it is
+    /// found, a group it did not take left `None`.
+    Raw { regex: std::sync::Arc<crate::byte_search::RawRegex>, names: Vec<String>, at: usize, last_end: Option<usize> },
 }
 
 impl SlotCursor<'_> {
@@ -283,10 +307,10 @@ impl SlotCursor<'_> {
     /// it must be shaped for the same pattern: a register the pattern binds and
     /// the buffer does not name is skipped rather than written to some other
     /// slot.
-    pub fn next_into(&mut self, slots: &mut CaptureSlots) -> Option<Span> {
+    pub fn next_into(&mut self, slots: &mut CaptureSlots) -> Option<WideSpan> {
         match &mut self.source {
             SlotSource::Spans { spans, at } => {
-                let s = *spans.get(*at)?;
+                let s = WideSpan::from(*spans.get(*at)?);
                 *at += 1;
                 slots.clear();
                 slots.matched = Some(s);
@@ -302,11 +326,16 @@ impl SlotCursor<'_> {
                 let m = ms.get(*at)?;
                 *at += 1;
                 slots.take_flat(m, names);
-                Some(m.span)
+                Some(m.span.into())
             }
             SlotSource::Walk(w) => {
                 slots.clear();
                 slots.fill_from_walk(w, self.input)
+            }
+            SlotSource::Raw { regex, names, at, last_end } => {
+                let m = regex.next_match(self.input, at, last_end)?;
+                slots.take_raw(&m, names);
+                Some(WideSpan { start: m.start, end: m.end })
             }
         }
     }
@@ -325,6 +354,10 @@ impl SlotCursor<'_> {
 /// capture list per match and accepts everything.
 #[must_use]
 pub fn captures_read_iter<'h>(pattern: &Pattern, input: &'h [u8]) -> Option<SlotCursor<'h>> {
+    if let Pattern::Raw(r) = pattern {
+        let source = SlotSource::Raw { regex: r.shared(), names: r.regex().capture_names(), at: 0, last_end: None };
+        return Some(SlotCursor { input, source });
+    }
     // A pattern that binds nothing has no registers to resolve, so the spans
     // are the whole answer and the windows below have nothing to keep. Without
     // this they run anyway and build a match a window to carry an empty capture
@@ -425,6 +458,27 @@ fn certain_names(pattern: &Pattern, out: &mut Vec<String>) {
         // An edit-distance group binds where its alignment matched, and an
         // alignment within `k` may leave any of its atoms out, so none of its
         // names is bound by every match.
+        Pattern::Raw(r) => {
+            for n in r.certain_names() {
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+        Pattern::ByteSpan(s) => {
+            for n in s.certain_names() {
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+        Pattern::Atom(crate::ast::Atom::BoundBytes(b)) => {
+            for n in b.certain_names() {
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
         Pattern::Within(..)
         | Pattern::Star(..)
         | Pattern::Opt(..)
@@ -454,6 +508,9 @@ pub fn static_token_extent(pattern: &Pattern) -> Option<usize> {
     match pattern {
         Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Assert(..) => Some(0),
         Pattern::Atom(_) => Some(1),
+        // A raw match is counted in bytes and can start or end inside a token,
+        // and a span atom offers any number of tokens.
+        Pattern::Raw(_) | Pattern::ByteSpan(_) => None,
         // Every run from `k` short of the atoms to `k` past them is offered,
         // so the width varies with the alignment unless the count is zero.
         Pattern::Within(v, 0) => Some(v.len()),
@@ -598,7 +655,8 @@ mod tests {
         while let Some(s) = rc.next_into(&mut rs) {
             got.push(s);
         }
-        assert_eq!(got, crate::scan(&routed, hay), "the routed cursor selects what the scan does");
+        let scanned: Vec<WideSpan> = crate::scan(&routed, hay).into_iter().map(WideSpan::from).collect();
+        assert_eq!(got, scanned, "the routed cursor selects what the scan does");
         assert!(rs.is_empty(), "the pattern binds nothing, so there are no slots");
 
         // A refusal is not a verdict of no match: the set engine takes this one
@@ -699,6 +757,46 @@ mod tests {
         let asserted = parse("\\W ~(\\N:v)").expect("parses");
         assert_eq!(crate::capture_names(&asserted), Vec::<String>::new(), "v cannot bind");
         assert_eq!(static_captures_len(&asserted), Some(0), "every match binds none");
+    }
+
+    #[test]
+    fn a_register_that_took_no_part_is_none_and_one_that_matched_nothing_is_empty() {
+        let at = |s: Option<WideSpan>| s.map(|s| (s.start(), s.end()));
+        // The first group of (a)|(b) takes no part in a match of b; the group
+        // of (a*)b takes part and matches nothing.
+        let either = crate::parse_bytes("(a)|(b)").expect("parses");
+        let m = crate::captures_iter(&either, b"b").next().expect("a match");
+        assert_eq!(m.names().to_vec(), vec!["1".to_string(), "2".to_string()]);
+        assert_eq!((at(m.capture(0)), at(m.capture(1))), (None, Some((0, 1))));
+        assert_eq!((at(m.capture_named("1")), at(m.capture_named("2"))), (None, Some((0, 1))));
+        assert_eq!((m.capture(2), m.capture_named("3")), (None, None), "no such register");
+        assert_eq!(m.group("1", b"b"), Some(&b""[..]), "the calls that were there read it empty, as before");
+        let empty = crate::parse_bytes("(a*)b").expect("parses");
+        let m = crate::captures_iter(&empty, b"b").next().expect("a match");
+        assert_eq!(at(m.capture(0)), Some((0, 0)));
+        assert_eq!(at(m.capture_named("1")), Some((0, 0)));
+        // A token pattern's branch the match does not take, by the single-pass
+        // engine, and by the set engine, which resolves the registers where the
+        // bindings under a repetition are kept.
+        let branch = parse("\\W:k | \\N:v").expect("parses");
+        let all: Vec<_> = crate::captures_iter(&branch, b"abc 42").collect();
+        assert_eq!(all.len(), 2);
+        assert!(all[0].capture_named("k").is_some() && all[0].capture_named("v").is_none(), "{:?}", all[0]);
+        assert!(all[1].capture_named("k").is_none() && all[1].capture_named("v").is_some(), "{:?}", all[1]);
+        let listed = parse("(\\W:k)+ | \\N:v").expect("parses");
+        let all = crate::captures_with_lists(&listed, b"abc 42", &crate::scan(&listed, b"abc 42"));
+        assert_eq!(all.len(), 2);
+        assert!(all[0].capture_named("k").is_some() && all[0].capture_named("v").is_none(), "{:?}", all[0]);
+        assert!(all[1].capture_named("k").is_none() && all[1].capture_named("v").is_some(), "{:?}", all[1]);
+        assert_eq!(all[1].list("k"), Some(&[][..]), "a repetition that took no turn binds nothing");
+        // An optional register the match does not take, and a buffer read back
+        // by a cursor, which says the same.
+        let optional = parse("\\W:k (\\N:v)?").expect("parses");
+        let m = crate::captures_iter(&optional, b"abc").next().expect("a match");
+        assert_eq!((at(m.capture_named("k")), at(m.capture_named("v"))), (Some((0, 3)), None));
+        let mut slots = CaptureSlots::of(&optional);
+        assert!(captures_read_at(&optional, b"abc", 0, &mut slots).is_some(), "a match");
+        assert_eq!((at(slots.by_name("k")), at(slots.by_name("v"))), (Some((0, 3)), None));
     }
 
     #[test]

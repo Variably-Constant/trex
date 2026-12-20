@@ -135,4 +135,7 @@ d.txt
 
 In Rust the walk takes globs as `WalkOptions { globs, .. }`, and Python's `grep` takes
 `globs=`. `--hidden`, `--no-ignore` and `--binary` widen the walk, as `hidden=`, `no_ignore=` and
-`binary=` do, and a file named outright is read whatever the rules say.
+`binary=` do, and a file named outright is read whatever the rules say. An archive or an
+executable in the tree is read as its members, each named under the file, `bundle.zip/docs/a.txt`
+or `app.exe/.text`; `--no-open`, `no_open=True` and `-NoOpen` keep it whole
+([archives](../../reference/matching/#archives)).

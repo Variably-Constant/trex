@@ -82,6 +82,15 @@ Offsets are bytes on the command line and in Rust. Python reports a `str` input 
 characters, so `s[m.start:m.end] == m.text`, with `byte_start` and `byte_end` beside them;
 PowerShell counts UTF-16 code units, so `$text.Substring($m.Start, $m.Length)` is the match.
 
+A register on a branch the match did not take, such as the first group of `(a)|(b)` over `b`,
+took no part in the match. The command line leaves it out of `captures:` and writes it as
+`null` under `--json`, every register keeping its key there; Rust's `Match::capture` and
+`capture_named` give `None` for it; Python gives `None`; and PowerShell gives `$null` in
+`Captures`, with no entry in `Groups`. A register that took part and matched nothing, such
+as the group of `(a*)b` over `b`, reads as an empty text everywhere. A template writes both
+as an empty text: `${1}` in a report's or a rewrite's template and in the key an aggregate
+such as `count-by` renders, so there the two read the same.
+
 ## Typed values
 
 A register binding one typed kind has a value: a number, a byte size, a duration, a
@@ -145,6 +154,41 @@ and skipped. `--hidden`, `--no-ignore` and `--binary` widen the walk; a file nam
 read whatever the ignore rules and filters say. A binary file named alone is refused, by name,
 unless `--binary` asks for it. Over several inputs each match is prefixed with its path, line
 and column, counted from one.
+
+### Archives
+
+An archive is walked as a directory is. A ZIP, tar or 7z file, or a gzip, xz, bzip2, Zstandard,
+lzip or compress file holding one, is read
+as its members, each an input of its own named under the file, `bundle.zip/docs/a.txt`, with the
+line and column counted inside the member; a member that is itself an archive is opened in
+turn, as deep as they nest, `bundle.tar.gz/inner.zip/deep/x.txt`. A gzip, lzip, xz or compress
+file is decoded as far as its first 512 bytes to tell whether it holds an archive or a
+database, and decoded on from there only where it does; any other such file is decoded once, where
+a scan reads it, which says what is wrong with it past those bytes. The one member not opened is
+one whose bytes equal an archive above it, which is an archive holding itself. A member the
+archive cannot give, an encrypted ZIP member, a 7z member under a coder TREX does not read or one
+whose checksum its bytes do not match, is reported by name, and the rest are read. A Compound File, Microsoft's OLE2 structured storage
+behind Word 97 and Excel 97 documents and Windows installers, is walked the same way, each of its
+streams a member named by its storage path, `report.doc/WordDocument`, an animated PNG as its
+frames, `anim.png/1`, each a PNG of its own, a GIF of several images as its frames, `anim.gif/1`,
+each a GIF of its own, and a TIFF of several directories as its directories, `scan.tif/1`, each
+a TIFF of its own. A media container, a Matroska, WebM, AVI, FLV, MPEG transport stream, MP4,
+QuickTime or Ogg file, is walked as its streams, `clip.mkv/video`, `clip.mkv/audio`, each in its
+codec's standalone form and typed by the container's header
+([archives](../detection/#archives)). `--no-open` keeps every archive whole, as one input,
+which a scan then reads as the bytes it is. A member is read, never written: an in-place
+rewrite or a fix of one is refused by name, a dry run shows its diff, and a follow scans it once
+and does not follow it, since the file that can change is the archive. The same holds for
+`no_open=` in Python and `-NoOpen` in PowerShell, and the index of a tree covers its files, so an
+archive stays one file to it.
+
+An executable opens the same way, into its sections: a Windows executable by its section table,
+an ELF by its section headers, or by its loaded segments where the sections are stripped, and a
+Mach-O by the segments and sections of its load commands, each member named under the file,
+`app.exe/.text`, `lib.so/.rodata`, `tool/__TEXT/__text`, and each architecture of a universal
+binary under its CPU's name. A section holding a NUL byte is binary, as the file was, so a scan
+skips it unless `--binary` asks for it, and `detect` reads each section as an input of its own.
+`--no-open`, `no_open=` and `-NoOpen` keep an executable whole as they keep an archive.
 
 ```console
 $ cat tree/counts.txt
@@ -224,9 +268,14 @@ d.txt          2     11 queue
 {{< /tab >}}
 {{< /tabs >}}
 
-`trex::files::collect` returns the files in path order, with each error the walk met. Python's
-`trex.files` lists the same files and raises `OSError` naming every error, and `trex.read`
-gives a file's text decoded as a scan decodes it.
+`trex::files::collect` returns the files in path order, with each error the walk met.
+`trex::files::Walk` hands the same files over one at a time. It opens a container when it
+reaches it, and drops the container's members before it opens the next one, so over a tree of
+archives it keeps the members of one archive at a time. `Walk::errors_found` returns the errors met
+while finding the files. A container's own errors come among the files, when the walk opens it.
+Every command and cmdlet walks this way. Python's `trex.files` lists the same files and raises
+`OSError` naming every error, and `trex.read` returns a file's text, decoded the way a scan
+decodes it.
 
 Globs and ripgrep's file types narrow a walk: `-g GLOB` keeps a file by a glob read against
 its path under the directory walked and `!GLOB` drops one, `-t TYPE` keeps a type and
@@ -287,7 +336,7 @@ b.log
 {{< /tab >}}
 {{< /tabs >}}
 
-`-l` names each input holding a match and `-L` each holding none; `--sort` orders the inputs
+`-l` names each input holding a match and `-L` each with none; `--sort` orders the inputs
 by `path`, `modified`, `accessed` or `created`, `--sortr` largest first.
 
 {{< tabs >}}
@@ -377,8 +426,9 @@ let log = b"10.0.0.5 GET /index.html 200 5120
 let pat = trex::parse(r"\N{>=1000}").expect("valid pattern");
 let found = trex::captures(&pat, log, &trex::scan(&pat, log));
 let index = LineIndex::new(log);
-let context = Context { before: 1, after: 1, record: None };
+let context = Context { before: 1, after: 1, record: None, entries: None };
 let lines: Vec<(usize, bool, usize)> = grep_lines(log, &found, &index, &context, false, None)
+    .expect("the lines read")
     .iter()
     .map(|l| (l.line + 1, l.selected, l.matches.len()))
     .collect();
@@ -454,13 +504,13 @@ let block = RecordUnit::Block;
 let around = |pattern: &str, context: Context<'_>| -> Vec<(usize, bool)> {
     let pat = trex::parse(pattern).expect("valid pattern");
     let found = trex::captures(&pat, body, &trex::scan(&pat, body));
-    grep_lines(body, &found, &index, &context, false, None).iter().map(|l| (l.line + 1, l.selected)).collect()
+    grep_lines(body, &found, &index, &context, false, None).expect("the lines read").iter().map(|l| (l.line + 1, l.selected)).collect()
 };
-let whole_block = Context { before: 0, after: 0, record: Some((&block, true, true)) };
+let whole_block = Context { before: 0, after: 0, record: Some((&block, true, true)), entries: None };
 assert_eq!(around(r"\N{99..99}", whole_block), [(2, false), (3, false), (4, true), (5, false)]);
-let one_then_block = Context { before: 1, after: 0, record: Some((&block, false, true)) };
+let one_then_block = Context { before: 1, after: 0, record: Some((&block, false, true)), entries: None };
 assert_eq!(around(r"\N{99..99}", one_then_block), [(3, false), (4, true), (5, false)]);
-let whole_block = Context { before: 0, after: 0, record: Some((&block, true, true)) };
+let whole_block = Context { before: 0, after: 0, record: Some((&block, true, true)), entries: None };
 assert_eq!(around(r"\N{42..42}", whole_block), [(3, true)]);
 ```
 {{< /tab >}}
@@ -494,7 +544,7 @@ refused:
 {{< tab name="CLI" >}}
 ```console
 $ trex scan '\N' body.txt -C nonsense
-trex: the context flags take a number or a record unit: "nonsense" is not a record unit; write line, paragraph, file, period, seam, bind, bind:Q, auto, texture, shape, block, unit or unit:ROLE
+trex: the context flags take a number or a record unit: "nonsense" is not a record unit; write line, paragraph, file, period, seam, bind, bind:Q, auto, texture, shape, block, unit, unit:ROLE or entry
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -502,7 +552,7 @@ trex: the context flags take a number or a record unit: "nonsense" is not a reco
 let refused = trex::records::RecordUnit::parse("nonsense").expect_err("no unit of that name");
 assert_eq!(
     refused,
-    r#""nonsense" is not a record unit; write line, paragraph, file, period, seam, bind, bind:Q, auto, texture, shape, block, unit or unit:ROLE"#
+    r#""nonsense" is not a record unit; write line, paragraph, file, period, seam, bind, bind:Q, auto, texture, shape, block, unit, unit:ROLE or entry"#
 );
 ```
 {{< /tab >}}
@@ -511,13 +561,13 @@ assert_eq!(
 >>> list(trex.Pattern(r"\N").grep(body, context="nonsense"))
 Traceback (most recent call last):
     ...
-ValueError: before=, after= and context= take a count or a record unit: "nonsense" is not a record unit; write line, paragraph, file, period, seam, bind, bind:Q, auto, texture, shape, block, unit or unit:ROLE
+ValueError: before=, after= and context= take a count or a record unit: "nonsense" is not a record unit; write line, paragraph, file, period, seam, bind, bind:Q, auto, texture, shape, block, unit, unit:ROLE or entry
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
 PS> try { Select-TrexMatch '\N' -Path ./body.txt -Context nonsense -ErrorAction Stop } catch { $_.Exception.Message }
--Context: "nonsense" is not a record unit; write line, paragraph, file, period, seam, bind, bind:Q, auto, texture, shape, block, unit or unit:ROLE
+-Context: "nonsense" is not a record unit; write line, paragraph, file, period, seam, bind, bind:Q, auto, texture, shape, block, unit, unit:ROLE or entry
 ```
 {{< /tab >}}
 {{< /tabs >}}
@@ -571,9 +621,9 @@ let selected = |text: &[u8], pattern: &str, context: Context<'_>, invert: bool, 
     let pat = trex::parse(pattern).expect("valid pattern");
     let found = trex::captures(&pat, text, &trex::scan(&pat, text));
     let index = LineIndex::new(text);
-    grep_lines(text, &found, &index, &context, invert, max).iter().map(|l| (l.line + 1, l.selected)).collect()
+    grep_lines(text, &found, &index, &context, invert, max).expect("the lines read").iter().map(|l| (l.line + 1, l.selected)).collect()
 };
-let none = || Context { before: 0, after: 0, record: None };
+let none = || Context { before: 0, after: 0, record: None, entries: None };
 
 let app = b"2026-09-27T09:00:01Z INFO GET /v2/users from 10.0.0.5 took 120ms
 2026-09-27T09:00:02Z WARN retrying the primary after 3 failures
@@ -582,7 +632,7 @@ let app = b"2026-09-27T09:00:01Z INFO GET /v2/users from 10.0.0.5 took 120ms
 2026-09-27T09:00:05Z INFO GET /v2/users from 10.0.0.5 took 95ms
 ";
 assert_eq!(selected(app, r#""INFO""#, none(), true, None), [(2, true), (4, true)]);
-let one_before = Context { before: 1, after: 0, record: None };
+let one_before = Context { before: 1, after: 0, record: None, entries: None };
 assert_eq!(selected(b"a 1\nb\nc 2\nd 3\ne", r"\N", one_before, true, None), [(1, false), (2, true), (4, false), (5, true)]);
 
 let text = b"alpha\nbeta gamma";
@@ -682,7 +732,7 @@ bob@x.com
 ## Counts
 
 `--count` prints how many lines of each input hold a match, `--count-matches` how many
-matches it holds.
+matches it has.
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -732,19 +782,21 @@ PS> (Select-TrexMatch '\N' -Path ./access.log -CountMatches).Count
 {{< /tabs >}}
 
 Under `--record`, `--record-start` or `--record-span` the count is of records rather than
-lines, and under `-v` of the lines that hold none; `-m N` stops a count at N.
+lines, and under `-v` of the lines with none; `-m N` stops a count at N.
 
 ## Report templates
 
 `--format TEMPLATE` prints one line a match, rendered in the rewrite language: `${0}`,
 `${name}` and `${name:accessor}` as a [rewrite](../rewriting/) writes them, and the match's
 position as `${path}`, `${line}`, `${col}`, `${start}` and `${end}`, each taking accessors
-(`${path:name}`). `\t` and `\n` are a tab and a newline.
+(`${path:name}`). `\t` and `\n` are a tab and a newline. A template naming one of these, or a
+rule's `${pattern}`, `${rule}`, `${severity}`, `${message}` or `${fix}`, is refused when the
+pattern also binds a register of that name; rename the register to write its value.
 
 `${col}` counts characters. `${start}` and `${end}` count what the surface's own strings are
 indexed by, as its matches do: bytes on the command line and in Rust, characters of a Python
-`str` and bytes of `bytes`, UTF-16 code units in PowerShell, so the offsets cut the text the
-caller holds.
+`str` and bytes of `bytes`, UTF-16 code units in PowerShell, so the offsets cut the caller's own
+text.
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -802,7 +854,7 @@ that answered as `${@route}`, and every axis the pattern reads - `${@magnitude}`
 `${@join}`. A bare axis renders the sentence `--explain` prints for it; a dot names one value
 of it (`${@spectral.entropy}`, `${@echo.count}`, `${@super.role}`), and an index picks the
 reading at one token of the match. An axis the pattern never read renders empty, and a name
-that reads no axis is refused.
+that is not an axis is refused.
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -878,7 +930,7 @@ tokens, and the rung of the scan ladder that answered.
 $ trex scan '\{card}' --explain --text 'pay 4111 1111 1111 1111 now'
 [4..23] "4111 1111 1111 1111"
   tokens: creditcard "4111 1111 1111 1111"
-  guard: creditcard: 13 to 19 digits in an issuer's grouping, passing the Luhn check
+  guard: creditcard: 13 to 19 digits with a card network's prefix and length, passing the Luhn check
   route: a route, not the engine
 
 $ trex scan '\N{>+1}' --explain --text 'sizes 12 15 9 4000'
@@ -902,7 +954,7 @@ let route = {
 let m = &trex::captures(&pat, text, &trex::scan(&pat, text))[0];
 let e = trex::explain::Explainer::new(&pat, text, &trex::ShapeSet::new()).explain(m, &route);
 assert_eq!(e.tokens, [("creditcard".to_string(), "4111 1111 1111 1111".to_string())]);
-assert_eq!(e.guards, ["creditcard: 13 to 19 digits in an issuer's grouping, passing the Luhn check"]);
+assert_eq!(e.guards, ["creditcard: 13 to 19 digits with a card network's prefix and length, passing the Luhn check"]);
 assert_eq!(e.route, "a route, not the engine");
 ```
 {{< /tab >}}
@@ -911,7 +963,7 @@ assert_eq!(e.route, "a route, not the engine");
 >>> text = "pay 4111 1111 1111 1111 now"
 >>> e = trex.Pattern(r"\{card}").find(text).explain(text)
 >>> e["tokens"], e["guards"], e["route"]
-([('creditcard', '4111 1111 1111 1111')], ["creditcard: 13 to 19 digits in an issuer's grouping, passing the Luhn check"], 'a route, not the engine')
+([('creditcard', '4111 1111 1111 1111')], ["creditcard: 13 to 19 digits with a card network's prefix and length, passing the Luhn check"], 'a route, not the engine')
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
@@ -924,7 +976,7 @@ Kind       Text
 creditcard 4111 1111 1111 1111
 
 PS> $e.Guards
-creditcard: 13 to 19 digits in an issuer's grouping, passing the Luhn check
+creditcard: 13 to 19 digits with a card network's prefix and length, passing the Luhn check
 PS> $e.Route
 a route, not the engine
 ```
@@ -1067,12 +1119,12 @@ takes its family's color:
 
 | Family | Kinds | At sixteen colors |
 | --- | --- | --- |
-| where | `ip` `cidr` `mac` `url` `email` `phone` | blue |
-| | `path` `geo` | cyan |
-| how much | `number` `percent` `bytesize` `money` `duration` `quantity` | yellow |
-| when | `timestamp` | green |
-| which | `uuid` `version` `hexcolor` `quoted` | magenta |
-| alarm | `creditcard` `jwt` `base64` `hash` `hex` | red, underlined |
+| Where | `ip` `cidr` `mac` `url` `email` `phone` | Blue |
+| | `path` `geo` | Cyan |
+| How much | `number` `percent` `bytesize` `money` `duration` `quantity` | Yellow |
+| When | `timestamp` | Green |
+| Which | `uuid` `version` `hexcolor` `quoted` | Magenta |
+| Alarm | `creditcard` `jwt` `base64` `hash` `hex` | Red, underlined |
 
 Words, punctuation, brackets and whitespace are left plain. `--colors SPEC`, repeatable,
 paints a role as ripgrep spells it - `match:fg:red`, `path:bg:#202020`, `line:style:bold`,
@@ -1155,7 +1207,9 @@ most of its bytes, as the [shape](../axes/shape/#region-fusion) and [spectral](.
 axes read it: a region more than half of whose bytes the lexer reads as base64, hash or hex is
 a blob, one more than half of whose bytes repeat a strong shape period in rows is a table, and
 the rest take their spectral texture. A bare `--texture` with `--files` names each file's
-kind. A file named outright is read whatever it reads as.
+kind. A file named outright is read whatever it reads as. A walked file that cannot be read
+has no kind to keep or drop it by: the listing and the scan report it as they report any file
+they cannot read, `trex: cannot read FILE: ` and the system's reason, and exit 1.
 
 {{< tabs >}}
 {{< tab name="CLI" >}}

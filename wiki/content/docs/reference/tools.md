@@ -148,19 +148,19 @@ PS> $scan.Push("mail bob@x.com`nand ann@y.")
 
 Start Length Text      Pattern
 ----- ------ ----      -------
-5     9      bob@x.com
+    5      9 bob@x.com
 
 PS> $scan.Push("org now`nthen ted@z.net")
 
 Start Length Text      Pattern
 ----- ------ ----      -------
-19    9      ann@y.org
+   19      9 ann@y.org
 
 PS> $scan.Finish()
 
 Start Length Text      Pattern
 ----- ------ ----      -------
-38    9      ted@z.net
+   38      9 ted@z.net
 ```
 {{< /tab >}}
 {{< /tabs >}}
@@ -171,12 +171,16 @@ guard, a lookahead, a lookbehind reaching before its match, a field anchor or a 
 axis, and one with no bounded length that the set engine walks, such as a balanced group. An
 unbounded pattern the single-pass engine walks commits early, keeping only the bytes some attempt
 still running can reach back over. The stream cuts only just after a newline, so `^` and `$`
-commit as their line ends. `--chunk-size N` feeds a file in N-byte chunks through the same
-scanner.
+commit as their line ends. A pattern holding a `\{bytes:...}` atom commits a match once no later
+byte can change it, and since a span reads whitespace that is a line after the match at the
+soonest; a token assertion in it holds it to the end of the stream. `--chunk-size N` feeds a file
+in N-byte chunks through the same scanner.
 
 Several patterns stream as one set through one window, the most conservative member deciding
-what commits, each match naming its member. On the command line the set is a pattern file read
-by `--patterns`, its members numbered by line:
+what commits, each match naming its member. A set holding a raw search or a `\{bytes:...}` atom
+has no one window, so each member keeps its own selection and says how far it is final, and a
+match commits once every member has passed its start. On the command line the set is a pattern
+file read by `--patterns`, its members numbered by line:
 
 ```console
 $ cat pair.trex
@@ -407,10 +411,10 @@ PS> Invoke-TrexGrammar 's := <s> ident @0.5 | ident @0.5' -Segment 'abab' -Dicti
 
 Words        Probability Parses
 -----        ----------- ------
-{ab, ab}     0.25        1
-{a, b, ab}   0.125       1
-{ab, a, b}   0.125       1
-{a, b, a, b} 0.0625      1
+{ab, ab}            0.25      1
+{a, b, ab}         0.125      1
+{ab, a, b}         0.125      1
+{a, b, a, b}      0.0625      1
 ```
 {{< /tab >}}
 {{< /tabs >}}

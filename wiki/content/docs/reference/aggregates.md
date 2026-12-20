@@ -60,13 +60,13 @@ let log = b"10.0.0.5 GET /index.html 200 5120
 ";
 let pat = trex::parse(r"\I:ip \W:verb").expect("valid pattern");
 let key = trex::Template::parse_report("${ip:octet1-3}", &pat.capture_names()).expect("valid key");
-let at = trex::ReportAt { path: "access.log", line: 0, col: 0, offsets: None, pattern: None, rule: None };
+let at = trex::ReportAt { path: "access.log", line: 0, col: 0, offsets: None, pattern: None, rule: None, longest_end: None };
 let mut table = Table::new(Vec::new());
 for m in trex::captures(&pat, log, &trex::scan(&pat, log)) {
     table.add(key.render_report(&m, log, &at), &m, log);
 }
-let rows: Vec<(&str, u64)> = table.rows(Order::Key).iter().map(|r| (r.key, r.count)).collect();
-assert_eq!(rows, [("10.0.0", 3), ("10.0.1", 1)]);
+let rows: Vec<(&[u8], u64)> = table.rows(Order::Key).iter().map(|r| (r.key, r.count)).collect();
+assert_eq!(rows, [("10.0.0".as_bytes(), 3), ("10.0.1".as_bytes(), 1)]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -145,7 +145,7 @@ let asked = [(Agg::Sum, "s".to_string()), (Agg::Max, "s".to_string())];
 let columns =
     trex::aggregate::columns(&asked, &pat.capture_kinds(), Percentile::Nearest).expect("a size sums and orders");
 let key = trex::Template::parse_report("${h}", &pat.capture_names()).expect("valid key");
-let at = trex::ReportAt { path: "sizes.txt", line: 0, col: 0, offsets: None, pattern: None, rule: None };
+let at = trex::ReportAt { path: "sizes.txt", line: 0, col: 0, offsets: None, pattern: None, rule: None, longest_end: None };
 let mut table = Table::new(columns);
 for m in trex::captures(&pat, sizes, &trex::scan(&pat, sizes)) {
     table.add(key.render_report(&m, sizes, &at), &m, sizes);
@@ -156,7 +156,7 @@ let cell = |r: usize, c: usize| {
     let held = rows[r].values[c]?;
     held.report(col.agg, col.kind, ValueStyle::new(), QuotientForm::Repetend, Percentile::Nearest, trex::Clock::current())
 };
-assert_eq!((rows[0].key, rows[0].count), ("alpha", 3));
+assert_eq!((rows[0].key, rows[0].count), ("alpha".as_bytes(), 3));
 assert_eq!(cell(0, 0).as_deref(), Some("7000"));
 assert_eq!(cell(0, 1).as_deref(), Some("4000"));
 ```
@@ -333,12 +333,12 @@ let mut table = Table::new(Vec::new());
 for input in inputs {
     for (member, m) in set.scan_matches(input, false) {
         let name = set.name(member);
-        let at = trex::ReportAt { path: "", line: 0, col: 0, offsets: None, pattern: Some(&name), rule: None };
+        let at = trex::ReportAt { path: "", line: 0, col: 0, offsets: None, pattern: Some(&name), rule: None, longest_end: None };
         table.add(key.render_report(&m, input, &at), &m, input);
     }
 }
-let rows: Vec<(&str, u64)> = table.rows(Order::Key).iter().map(|r| (r.key, r.count)).collect();
-assert_eq!(rows, [("4", 1), ("host", 2), ("mail", 2)]);
+let rows: Vec<(&[u8], u64)> = table.rows(Order::Key).iter().map(|r| (r.key, r.count)).collect();
+assert_eq!(rows, [("4".as_bytes(), 1), ("host".as_bytes(), 2), ("mail".as_bytes(), 2)]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -398,16 +398,16 @@ let log = b"10.0.0.5 GET /index.html 200 5120
 10.0.1.9 GET /missing 404 312
 10.0.0.5 POST /login 200 88
 ";
-let tail = window_of(log, Select::Tail(2), &RecordUnit::Line).bytes;
+let tail = window_of(log, Select::Tail(2), &RecordUnit::Line).expect("lines read").bytes;
 let pat = trex::parse(r"\I:ip").expect("valid pattern");
 let key = trex::Template::parse_report("${ip}", &pat.capture_names()).expect("valid key");
-let at = trex::ReportAt { path: "access.log", line: 0, col: 0, offsets: None, pattern: None, rule: None };
+let at = trex::ReportAt { path: "access.log", line: 0, col: 0, offsets: None, pattern: None, rule: None, longest_end: None };
 let mut table = Table::new(Vec::new());
 for m in trex::captures(&pat, &tail, &trex::scan(&pat, &tail)) {
     table.add(key.render_report(&m, &tail, &at), &m, &tail);
 }
-let rows: Vec<(&str, u64)> = table.rows(Order::Count).iter().map(|r| (r.key, r.count)).collect();
-assert_eq!(rows, [("10.0.0.5", 1), ("10.0.1.9", 1)]);
+let rows: Vec<(&[u8], u64)> = table.rows(Order::Count).iter().map(|r| (r.key, r.count)).collect();
+assert_eq!(rows, [("10.0.0.5".as_bytes(), 1), ("10.0.1.9".as_bytes(), 1)]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}

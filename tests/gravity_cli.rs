@@ -1,7 +1,8 @@
 //! `trex gravity`: the pair field's readings at each grain, the first unit
 //! reading neither strain nor bound, the ranked listings in order, a byte or
-//! a type quoted where a sentence or a class list names it, and the
-//! declarations refused at the byte grain.
+//! a type quoted where a sentence or a class list names it, the declarations
+//! refused at the byte grain, and a group typing the tokens by their text,
+//! refused at the other grains.
 
 use std::process::{Command, Output};
 
@@ -66,4 +67,27 @@ fn every_grain_reads_and_the_byte_grain_takes_no_declarations() {
     let out = trex(&["gravity", "--grain", "byte", "--shape", "pair = `[a-z] = [a-z]`", "--text", LINE]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("the byte grain reads bytes"));
+}
+
+/// Under `--group` a token's type is its text up to the group's symmetry: the
+/// line's twelve texts are twelve types, two spellings that differ in case one
+/// type under `case`. The group reads token texts, so the byte and the
+/// supertoken grain refuse it.
+#[test]
+fn a_group_types_the_tokens_by_their_text() {
+    let out = stdout(&["gravity", "--group", "identity", "--text", LINE]);
+    assert!(
+        out.starts_with("trex gravity (token grain, typed by identity): 37 bytes, 18 tokens, 12 types, 0 gravity class(es)\n"),
+        "{out}"
+    );
+    assert!(out.contains("  most strain: -0.70 bits at 'x' (byte 4, percentile 94)\n"), "{out}");
+    assert!(out.contains("  weakest cut: 0.83 bits per pair before 'print' (byte 30, percentile 0)\n"), "{out}");
+    let case = stdout(&["gravity", "--group", "case", "--text", "Alpha alpha BETA beta"]);
+    assert!(case.starts_with("trex gravity (token grain, typed by case): 21 bytes, 4 tokens, 2 types,"), "{case}");
+    for grain in ["byte", "super"] {
+        let refused = trex(&["gravity", "--grain", grain, "--group", "identity", "--text", LINE]);
+        assert!(!refused.status.success(), "the {grain} grain took a group");
+        let why = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(why.contains("--group types tokens by their text, which the token grain reads"), "{why}");
+    }
 }

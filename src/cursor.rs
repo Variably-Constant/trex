@@ -23,10 +23,10 @@
 //!
 //! The routes are the exception already: a pattern a byte route answers never
 //! reaches the lexer, here or in [`crate::scan`], because both take the same
-//! ladder in [`crate::engine::routed_spans`].
+//! ladder in `crate::engine::routed_spans`.
 
 use crate::ast::Pattern;
-use crate::engine::Span;
+use crate::engine::{Span, WideSpan};
 
 /// Where a cursor's matches come from.
 enum Source {
@@ -44,6 +44,10 @@ enum Source {
     /// inline, every routed cursor would carry the walk's size without ever
     /// holding one.
     Walk(Box<crate::nfa::SerialWalk<crate::nfa::OwnedStream>>),
+    /// A raw search, its matches found one at a time from the input's bytes:
+    /// the program, how far the search has reached, and where the match
+    /// before ended.
+    Raw { regex: std::sync::Arc<crate::byte_search::RawRegex>, at: usize, last_end: Option<usize> },
 }
 
 /// The matches of one pattern over one input, taken in order and on demand.
@@ -67,6 +71,9 @@ impl<'h> Cursor<'h> {
     /// A cursor over every match of `pattern` in `input`.
     #[must_use]
     pub fn new(pattern: &Pattern, input: &'h [u8]) -> Self {
+        if let Pattern::Raw(r) = pattern {
+            return Cursor { input, source: Source::Raw { regex: r.shared(), at: 0, last_end: None }, starts: None };
+        }
         if let Some(shapes) = crate::library::shapes_for(pattern) {
             return Cursor::over_library_kinds(pattern, input, &shapes);
         }
@@ -170,6 +177,9 @@ impl Iterator for Cursor<'_> {
                 s
             }
             Source::Walk(w) => w.next_span(self.input),
+            Source::Raw { regex, at, last_end } => {
+                regex.next_match(self.input, at, last_end).map(|m| crate::byte_search::span(m.start, m.end))
+            }
         }
     }
 }
@@ -185,8 +195,14 @@ impl Iterator for Cursor<'_> {
 /// first match is not near its end. Failing that - an anchor that reads the
 /// whole stream, or a pattern the single-pass engine does not take - the whole
 /// input is lexed and the cursor takes its first match.
+///
+/// # Panics
+///
+/// On an input longer than 4 GiB, past what a [`Span`] can address;
+/// [`crate::captures_first`] gives usize offsets at any length.
 #[must_use]
 pub fn find(pattern: &Pattern, input: &[u8]) -> Option<Span> {
+    crate::engine::within_span_reach(input.len(), "find");
     if crate::library::shapes_for(pattern).is_some() {
         crate::trace::rung("find", "a lex under the library's shapes", input.len());
         return Cursor::new(pattern, input).next();
@@ -219,6 +235,7 @@ pub fn find(pattern: &Pattern, input: &[u8]) -> Option<Span> {
 #[doc(hidden)]
 #[must_use]
 pub fn find_by_full_lex(pattern: &Pattern, input: &[u8]) -> Option<Span> {
+    crate::engine::within_span_reach(input.len(), "find_by_full_lex");
     Cursor::new(pattern, input).next()
 }
 
@@ -226,7 +243,13 @@ pub fn find_by_full_lex(pattern: &Pattern, input: &[u8]) -> Option<Span> {
 ///
 /// The lazy form of [`crate::scan`]: the same spans in the same order, without
 /// a vector holding all of them.
+///
+/// # Panics
+///
+/// On an input longer than 4 GiB, past what a [`Span`] can address;
+/// [`crate::captures_iter`] gives usize offsets at any length.
 pub fn find_iter<'h>(pattern: &Pattern, input: &'h [u8]) -> Cursor<'h> {
+    crate::engine::within_span_reach(input.len(), "find_iter");
     Cursor::new(pattern, input)
 }
 
@@ -242,8 +265,14 @@ pub fn find_iter<'h>(pattern: &Pattern, input: &'h [u8]) -> Cursor<'h> {
 /// through every match reads those bytes again for each one. A few calls cost
 /// little and a walk is quadratic. [`find_iter`] and [`crate::captures_iter`]
 /// hold their state between matches and are what a walk wants.
+///
+/// # Panics
+///
+/// On an input longer than 4 GiB, past what a [`Span`] can address;
+/// [`crate::captures_at`] gives usize offsets at any length.
 #[must_use]
 pub fn find_at(pattern: &Pattern, input: &[u8], at: usize) -> Option<Span> {
+    crate::engine::within_span_reach(input.len(), "find_at");
     if let Some(shapes) = crate::library::shapes_for(pattern) {
         return crate::engine::scan_with_shapes_from(pattern, input, &shapes, at).into_iter().next();
     }
@@ -278,8 +307,16 @@ pub fn find_at(pattern: &Pattern, input: &[u8], at: usize) -> Option<Span> {
 }
 
 /// Whether `pattern` matches anywhere at or after byte `at`.
+///
+/// # Panics
+///
+/// On a token pattern over an input longer than 4 GiB, as [`captures_at`]
+/// says.
 #[must_use]
 pub fn is_match_at(pattern: &Pattern, input: &[u8], at: usize) -> bool {
+    if input.len() > u32::MAX as usize {
+        return captures_at(pattern, input, at).is_some();
+    }
     find_at(pattern, input, at).is_some()
 }
 
@@ -315,6 +352,55 @@ enum MatchSource<'h> {
     /// The single-pass engine, held between matches. Its save slots are
     /// resolved as each match is taken. Boxed for the reason [`Source`] gives.
     Walk(Box<crate::nfa::SerialWalk<crate::nfa::OwnedStream>>),
+    /// A raw search, each match built from its groups as it is taken.
+    Raw { search: crate::byte_search::RawSearch, at: usize, last_end: Option<usize> },
+    /// A token pattern over an input past the 4 GiB a span can address, read
+    /// as a stream. Boxed for the reason [`Source`] gives.
+    Stream(Box<WideStream>),
+}
+
+/// The bytes a [`WideStream`] pushes at a time.
+const WIDE_PIECE: usize = 1 << 24;
+
+/// A token pattern's matches over an input past the 4 GiB a span can address,
+/// taken one at a time from a [`crate::streaming::WholeStream`]: the input
+/// pushed a piece at a time, each batch the stream commits resolved over the
+/// bytes it keeps and moved to the input's offsets. The lex never covers more
+/// than a piece and the bytes the stream keeps, so its memory does not grow
+/// with the input.
+struct WideStream {
+    stream: crate::streaming::WholeStream,
+    /// The bytes pushed at a time.
+    piece: usize,
+    /// Matches resolved and not yet taken, in order.
+    ready: std::collections::VecDeque<crate::engine::Match>,
+}
+
+impl WideStream {
+    /// A stream of `pattern`'s matches, pushing `piece` bytes at a time.
+    ///
+    /// # Panics
+    ///
+    /// Where no match of `pattern` can settle before its input ends, since the
+    /// stream then keeps the whole input, past what a [`Span`] can address.
+    fn new(pattern: &Pattern, piece: usize) -> Self {
+        let stream = crate::streaming::WholeStream::new(pattern, &crate::custom::ShapeSet::new(), false);
+        assert!(
+            stream.commits_early(),
+            "trex::captures_iter: the input is past 4 GiB and this pattern's matches settle only at its end, so all of it would be read at once, past what a Span can address"
+        );
+        WideStream { stream, piece, ready: std::collections::VecDeque::new() }
+    }
+
+    /// The next match of `input`, the input this stream reads.
+    fn next(&mut self, input: &[u8]) -> Option<crate::engine::Match> {
+        loop {
+            if let Some(m) = self.ready.pop_front() {
+                return Some(m);
+            }
+            self.ready.extend(self.stream.next_batch(input, self.piece)?.into_iter().map(|(_, m)| m));
+        }
+    }
 }
 
 /// The matches of one pattern over one input with the registers each bound,
@@ -358,21 +444,40 @@ pub struct MatchRef<'c> {
     /// Exclusive end byte offset of the match in the input.
     pub end: usize,
     regs: &'c [Span],
+    /// Every register's span where one of them ends past [`u32::MAX`] bytes,
+    /// and nothing otherwise.
+    wide: &'c [WideSpan],
     names: &'c [String],
+    /// The registers that took no part in the match, by index, ascending.
+    no_part: &'c [usize],
 }
 
 impl<'c> MatchRef<'c> {
     /// The match's own span.
     #[must_use]
-    pub fn span(&self) -> Span {
-        Span { start: self.start as u32, end: self.end as u32 }
+    pub fn span(&self) -> WideSpan {
+        WideSpan { start: self.start, end: self.end }
     }
 
-    /// The spans this match's registers bound, in the order [`Self::names`]
-    /// holds their names.
+    /// The spans this match's registers bound, in the order of
+    /// [`Self::names`]. A register that took no part gives an empty span,
+    /// which [`crate::Match::capture`] on [`Self::to_match`] tells apart.
     #[must_use]
-    pub fn captures(&self) -> &[Span] {
-        self.regs
+    pub fn captures(&self) -> Vec<WideSpan> {
+        if self.wide.is_empty() {
+            self.regs.iter().copied().map(WideSpan::from).collect()
+        } else {
+            self.wide.to_vec()
+        }
+    }
+
+    /// The span of register `i`, from the wide spans where the match has them.
+    fn register(&self, i: usize) -> Option<WideSpan> {
+        if self.wide.is_empty() {
+            self.regs.get(i).copied().map(WideSpan::from)
+        } else {
+            self.wide.get(i).copied()
+        }
     }
 
     /// The register names, in the order [`Self::captures`] holds their spans.
@@ -386,7 +491,7 @@ impl<'c> MatchRef<'c> {
     #[must_use]
     pub fn group<'h>(&self, name: &str, input: &'h [u8]) -> Option<&'h [u8]> {
         let k = self.names.iter().position(|n| n == name)?;
-        self.regs.get(k).map(|s| &input[s.range()])
+        self.register(k).map(|s| &input[s.range()])
     }
 
     /// This match as an owned one, which is where the share of the names and
@@ -402,6 +507,8 @@ impl<'c> MatchRef<'c> {
             crate::engine::Regs::from_slice(self.regs),
             std::sync::Arc::from(self.names.to_vec()),
         )
+        .with_no_part(self.no_part.to_vec())
+        .with_wide(self.wide.to_vec())
     }
 }
 
@@ -425,24 +532,42 @@ impl MatchCursor<'_> {
             MatchSource::Resolved(ms) => ms.next().map(Held::Owned),
             MatchSource::Plain(c) => c.next().map(Held::Span),
             MatchSource::Walk(w) => w.next_match(input).map(Held::Owned),
+            MatchSource::Raw { search, at, last_end } => {
+                search.regex().next_match(input, at, last_end).map(|m| Held::Owned(search.to_match(&m)))
+            }
+            MatchSource::Stream(s) => s.next(input).map(Held::Owned),
         };
         let flat_names: &[String] = match &self.source {
             MatchSource::Flat { names, .. } => names,
             _ => &[],
         };
         match self.held.as_ref()? {
+            // A flat shape's every atom is a token of the match, so each of its
+            // registers took part.
             Held::Flat(m) => Some(MatchRef {
                 start: m.span.start(),
                 end: m.span.end(),
                 regs: &m.regs[..flat_names.len()],
+                wide: &[],
                 names: flat_names,
+                no_part: &[],
             }),
-            Held::Owned(m) => {
-                Some(MatchRef { start: m.start, end: m.end, regs: m.captures(), names: m.names() })
-            }
-            Held::Span(s) => {
-                Some(MatchRef { start: s.start(), end: s.end(), regs: &[], names: &[] })
-            }
+            Held::Owned(m) => Some(MatchRef {
+                start: m.start,
+                end: m.end,
+                regs: m.captures.as_slice(),
+                wide: m.wide_spans(),
+                names: m.names(),
+                no_part: m.no_part(),
+            }),
+            Held::Span(s) => Some(MatchRef {
+                start: s.start(),
+                end: s.end(),
+                regs: &[],
+                wide: &[],
+                names: &[],
+                no_part: &[],
+            }),
         }
     }
 }
@@ -463,6 +588,10 @@ impl Iterator for MatchCursor<'_> {
             }),
             MatchSource::Plain(c) => c.next().map(crate::engine::Match::from),
             MatchSource::Walk(w) => w.next_match(self.input),
+            MatchSource::Raw { search, at, last_end } => {
+                search.regex().next_match(self.input, at, last_end).map(|m| search.to_match(&m))
+            }
+            MatchSource::Stream(s) => s.next(self.input),
         }
     }
 }
@@ -470,11 +599,35 @@ impl Iterator for MatchCursor<'_> {
 /// Every match of `pattern` in `input` with its captures, taken as they are
 /// asked for.
 ///
-/// The lazy form of [`crate::captures`], and the counterpart of the regex
+/// The lazy form of [`crate::captures()`], and the counterpart of the regex
 /// crate's `captures_iter`. Where the engine runs, a match's registers are
 /// resolved from the save slots the walk already carried, so taking the first
 /// match resolves one match's worth rather than every match's.
+///
+/// Its offsets are usize at any length. Past the 4 GiB a [`Span`] can
+/// address, a token pattern is read as a stream, a piece at a time.
+///
+/// # Panics
+///
+/// On an input past 4 GiB and a pattern whose matches settle only at the
+/// input's end, which a stream would have to read all at once.
 pub fn captures_iter<'h>(pattern: &Pattern, input: &'h [u8]) -> MatchCursor<'h> {
+    // A raw search reports the regex's own offsets, which reach past the 4 GiB
+    // a span can address; under that, one that binds nothing takes the span
+    // cursor below with every other such pattern.
+    if let Pattern::Raw(r) = pattern
+        && (pattern.binds() || input.len() > u32::MAX as usize)
+    {
+        crate::trace::rung("captures_iter", "a raw search", input.len());
+        return MatchCursor { input, source: MatchSource::Raw { search: r.clone(), at: 0, last_end: None }, held: None };
+    }
+    // A token pattern past that is read as a stream, a piece at a time, so the
+    // lex never holds more than a piece and what the stream keeps, and each
+    // match moves to the input's usize offsets.
+    if input.len() > u32::MAX as usize {
+        crate::trace::rung("captures_iter", "a stream past 4 GiB", input.len());
+        return MatchCursor { input, source: MatchSource::Stream(Box::new(WideStream::new(pattern, WIDE_PIECE))), held: None };
+    }
     // A pattern that binds nothing has no registers to resolve, so the engine
     // has nothing to be run for. Spans come from an ordinary cursor and each
     // widens to a match with an empty capture list.
@@ -548,6 +701,9 @@ pub fn captures_iter<'h>(pattern: &Pattern, input: &'h [u8]) -> MatchCursor<'h> 
 /// answer about a match a sixty-fourth of a megabyte already settled.
 #[must_use]
 pub fn captures_first(pattern: &Pattern, input: &[u8]) -> Option<crate::engine::Match> {
+    if input.len() > u32::MAX as usize {
+        return captures_iter(pattern, input).next();
+    }
     if crate::library::shapes_for(pattern).is_some() {
         let first = find(pattern, input)?;
         return crate::engine::captures(pattern, input, &[first]).into_iter().next();
@@ -582,8 +738,25 @@ pub fn captures_first(pattern: &Pattern, input: &[u8]) -> Option<crate::engine::
 ///
 /// It takes the same ladder as [`find_at`] and resolves one match's registers
 /// at the end of it, so no route is walked twice and nothing is lexed twice.
+///
+/// # Panics
+///
+/// On a token pattern over an input longer than 4 GiB, which is read as a
+/// stream from its start; [`captures_iter`] gives every match of it with usize
+/// offsets. A raw search answers at any length.
 #[must_use]
 pub fn captures_at(pattern: &Pattern, input: &[u8], at: usize) -> Option<crate::engine::Match> {
+    // A raw search reports the regex's own offsets, which reach past the 4 GiB
+    // a span can address.
+    if let Pattern::Raw(r) = pattern
+        && input.len() > u32::MAX as usize
+    {
+        return r.regex().find_at(input, at).map(|m| r.to_match(&m));
+    }
+    assert!(
+        input.len() <= u32::MAX as usize,
+        "trex::captures_at: past 4 GiB a token pattern is read as a stream from the input's start, which an anchored call cannot take; captures_iter gives every match with usize offsets"
+    );
     // Nothing bound means nothing to resolve, so the span answer is the whole
     // answer and the engine has no reason to run.
     if !pattern.binds() {
@@ -632,8 +805,22 @@ pub fn captures_at(pattern: &Pattern, input: &[u8], at: usize) -> Option<crate::
 /// A pattern the single-pass engine does not take - a balanced group, a field
 /// node - has no earliest-accept to report, so this answers from the ordinary
 /// scan and the two ends are the same.
+///
+/// # Panics
+///
+/// On a token pattern over an input longer than 4 GiB, which is read as a
+/// stream that gives its matches in order and not the soonest-ending one;
+/// [`captures_iter`] gives every match of it with usize offsets. A raw search
+/// answers at any length.
 #[must_use]
 pub fn shortest_match(pattern: &Pattern, input: &[u8]) -> Option<usize> {
+    if let Pattern::Raw(r) = pattern {
+        return r.regex().shortest_end(input, 0);
+    }
+    assert!(
+        input.len() <= u32::MAX as usize,
+        "trex::shortest_match: past 4 GiB a token pattern is read as a stream, which gives its matches in order and not the soonest-ending one; captures_iter gives every match with usize offsets"
+    );
     // A library kind is one token with one way to match, so the first match
     // under the library's lex ends where the soonest one does.
     if crate::library::shapes_for(pattern).is_some() {
@@ -694,8 +881,20 @@ pub fn shortest_match(pattern: &Pattern, input: &[u8]) -> Option<usize> {
 /// The counterpart of the regex crate's `shortest_match_at`. The bytes before
 /// `at` are read as [`captures_at`] reads them, so the position selects where a
 /// match may begin and never what the input is.
+///
+/// # Panics
+///
+/// On a token pattern over an input longer than 4 GiB, as [`shortest_match`]
+/// says.
 #[must_use]
 pub fn shortest_match_at(pattern: &Pattern, input: &[u8], at: usize) -> Option<usize> {
+    if let Pattern::Raw(r) = pattern {
+        return r.regex().shortest_end(input, at);
+    }
+    assert!(
+        input.len() <= u32::MAX as usize,
+        "trex::shortest_match_at: past 4 GiB a token pattern is read as a stream, which gives its matches in order and not the soonest-ending one; captures_iter gives every match with usize offsets"
+    );
     if crate::library::shapes_for(pattern).is_some() {
         return find_at(pattern, input, at).map(|s| s.end());
     }
@@ -854,6 +1053,11 @@ impl<'h> Separators<'h> {
     }
 }
 
+/// The pieces of an input between the matches of a pattern, as [`split`],
+/// [`splitn`] and [`split_at_depth`] give them: each piece runs from the end of
+/// one separating match to the start of the next, the first from the input's
+/// start and the last to its end, so the pieces and the separators between
+/// them rejoin to the input.
 pub struct Split<'h> {
     separators: Separators<'h>,
     input: &'h [u8],
@@ -861,9 +1065,10 @@ pub struct Split<'h> {
     /// Pieces this split may still yield. [`usize::MAX`] is no limit.
     left: usize,
     done: bool,
-    /// The bracket depth a match must be at to separate, and the field that
-    /// answers what depth a byte is at. `None` splits on every match.
-    depth: Option<(crate::stress::StressField, u16)>,
+    /// The bracket depth a match must be at to separate, the field that
+    /// answers what depth a byte is at, and the tokens it was read from.
+    /// `None` splits on every match.
+    depth: Option<(crate::stress::StressField, Vec<crate::token::Token>, u16)>,
 }
 
 impl<'h> Iterator for Split<'h> {
@@ -886,8 +1091,8 @@ impl<'h> Iterator for Split<'h> {
                     // A match at the wrong bracket depth is not a separator,
                     // so it stays inside the piece being built rather than
                     // ending it.
-                    if let Some((field, want)) = &self.depth
-                        && field.depth_at(s.start()) != *want
+                    if let Some((field, toks, want)) = &self.depth
+                        && field.depth_at(toks, s.start()) != *want
                     {
                         continue;
                     }
@@ -908,10 +1113,16 @@ impl<'h> Iterator for Split<'h> {
 /// `input` split on every match of `pattern`.
 ///
 /// Every match is a separator, so the cursor is exhausted by definition and
-/// takes [`Cursor::over_every_match`]: the resume a walk offers is worth nothing
+/// takes `Cursor::over_every_match`: the resume a walk offers is worth nothing
 /// to a caller that will ask for all of them, and it costs cores.
 /// [`splitn`] keeps the walk, since a caller naming a limit may stop early.
+///
+/// # Panics
+///
+/// On an input longer than 4 GiB, past what a [`Span`] can address;
+/// [`crate::captures_iter`] gives usize offsets at any length.
 pub fn split<'h>(pattern: &Pattern, input: &'h [u8]) -> Split<'h> {
+    crate::engine::within_span_reach(input.len(), "split");
     Split {
         separators: Separators::Cursor(Box::new(Cursor::over_every_match(pattern, input))),
         input,
@@ -922,23 +1133,29 @@ pub fn split<'h>(pattern: &Pattern, input: &'h [u8]) -> Split<'h> {
     }
 }
 
+/// The first prefix a split lexes when it has neither a route nor a window.
+///
+/// 64 KiB, which is what the widening prefix elsewhere in the crate starts at,
+/// so a pattern matching early is settled by one lex of it and a pattern
+/// matching late costs a doubling series rather than a fresh lex an ask.
+const PREFIX_FIRST_BYTES: usize = 64 * 1024;
+
 /// [`split`] yielding at most `limit` pieces, the last being the unsplit
 /// remainder. A `limit` of zero yields nothing.
+///
 /// The laziness is at construction and not only in the loop. A cursor finds
 /// every match in the input before the first piece is handed over, which for a
 /// limit of four is fifty thousand matches to report three. Where an anchored
 /// byte route takes the pattern the separators are asked for one at a time
 /// instead, over a reader held across them, so the quote scan runs once for the
 /// whole split rather than from byte zero per piece.
-/// The first prefix a split lexes when it has neither a route nor a window.
 ///
-/// A sixty-fourth of a megabyte, which is what the widening prefix elsewhere in
-/// the crate starts at, so a pattern matching early is settled by one lex of it
-/// and a pattern matching late costs a doubling series rather than a fresh lex
-/// an ask.
-const PREFIX_FIRST_BYTES: usize = 64 * 1024;
-
+/// # Panics
+///
+/// On an input longer than 4 GiB, past what a [`Span`] can address;
+/// [`crate::captures_iter`] gives usize offsets at any length.
 pub fn splitn<'h>(pattern: &Pattern, input: &'h [u8], limit: usize) -> Split<'h> {
+    crate::engine::within_span_reach(input.len(), "splitn");
     // The ladder decides, not a second copy of its refusals: a route that
     // answers the first ask is asked again for each piece, and one that
     // declines at the outset declines for every offset. The answer here is
@@ -955,7 +1172,12 @@ pub fn splitn<'h>(pattern: &Pattern, input: &'h [u8], limit: usize) -> Split<'h>
     // would copy itself tens of thousands of times.
     let bare = pattern.without_bindings();
     let sought = bare.as_ref().unwrap_or(pattern);
-    let separators = if crate::library::shapes_for(pattern).is_some() {
+    let separators = if matches!(pattern, Pattern::Raw(_)) {
+        // A raw search's cursor finds its matches one at a time, which is what
+        // a limited split wants.
+        crate::trace::rung("splitn", "a raw search, one separator at a time", input.len());
+        Separators::Cursor(Box::new(Cursor::new(pattern, input)))
+    } else if crate::library::shapes_for(pattern).is_some() {
         crate::trace::rung("splitn", "a cursor over a lex under the library's shapes", input.len());
         Separators::Cursor(Box::new(Cursor::new(pattern, input)))
     } else if crate::prefilter::requires_absent(pattern, input) {
@@ -1000,14 +1222,22 @@ pub fn splitn<'h>(pattern: &Pattern, input: &'h [u8], limit: usize) -> Split<'h>
 ///
 /// A match at any other depth is not a separator and stays inside the piece
 /// being built, so the pieces still rejoin to the input.
+///
+/// # Panics
+///
+/// On an input longer than 4 GiB, past what a [`Span`] can address;
+/// [`crate::captures_iter`] gives usize offsets at any length.
 pub fn split_at_depth<'h>(pattern: &Pattern, input: &'h [u8], depth: u16) -> Split<'h> {
+    crate::engine::within_span_reach(input.len(), "split_at_depth");
+    let toks = crate::tokutil::lex_sig(input);
+    let field = crate::stress::analyze(&toks, input);
     Split {
         separators: Separators::Cursor(Box::new(Cursor::over_every_match(pattern, input))),
         input,
         last: 0,
         left: usize::MAX,
         done: false,
-        depth: Some((crate::stress::analyze_bytes(input), depth)),
+        depth: Some((field, toks, depth)),
     }
 }
 
@@ -1111,6 +1341,32 @@ mod tests {
                 seen += 1;
             }
             assert_eq!(seen, owned.len(), "{src} reported a different number of matches");
+        }
+    }
+
+    /// The stream a token pattern takes past 4 GiB gives the matches the
+    /// whole input gives, registers and all, however small its pieces are:
+    /// each batch it commits is resolved over the bytes it keeps and moved to
+    /// the input's offsets.
+    #[test]
+    fn the_stream_past_four_gib_gives_what_the_whole_input_gives() {
+        let mut text = String::new();
+        for i in 0..100 {
+            text.push_str(&format!("let v{i} = {i};\nthe quick brown fox {i} jumps\n"));
+        }
+        let input = text.as_bytes();
+        for src in ["\"let\" \\W:v \"=\"", "\\W:w", "\"fox\"", "\\N:n \";\"", "\"quick\" \\W"] {
+            let p = crate::parse(src).expect("the test's own patterns parse");
+            let whole: Vec<crate::engine::Match> = captures_iter(&p, input).collect();
+            assert!(!whole.is_empty(), "{src} matches the test's input");
+            for piece in [1, 7, 64, 4096] {
+                let mut stream = WideStream::new(&p, piece);
+                let mut got = Vec::new();
+                while let Some(m) = stream.next(input) {
+                    got.push(m);
+                }
+                assert_eq!(got, whole, "{src} in pieces of {piece}");
+            }
         }
     }
 

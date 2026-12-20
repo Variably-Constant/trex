@@ -32,9 +32,9 @@ Describe 'Find-TrexRecord' {
         @(Find-TrexRecord '"disk"' -InputObject $text -Not '"slow"').Text | Should -Be @('error disk full')
     }
 
-    It 'reads records as the unit -Unit names' {
+    It 'reads records as the unit -Record names' {
         $paragraphs = "error a`nwarn b`n`ninfo c`nerror d`n"
-        @(Find-TrexRecord '"error"', '"warn"' -InputObject $paragraphs -All -Unit paragraph).Count | Should -Be 1
+        @(Find-TrexRecord '"error"', '"warn"' -InputObject $paragraphs -All -Record paragraph).Count | Should -Be 1
     }
 
     It 'makes a record of each run between matches with -RecordStart' {
@@ -49,6 +49,6 @@ Describe 'Find-TrexRecord' {
     }
 
     It 'refuses two definitions of a record' {
-        { Find-TrexRecord '"a"' -InputObject 'a' -Unit line -RecordSpan '\N' -ErrorAction Stop } | Should -Throw '*give one*'
+        { Find-TrexRecord '"a"' -InputObject 'a' -Record line -RecordSpan '\N' -ErrorAction Stop } | Should -Throw '*give one*'
     }
 }

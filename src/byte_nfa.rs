@@ -1,6 +1,6 @@
 //! A byte-grain non-deterministic automaton, and the simulation that reads it.
 //!
-//! The single-pass engine's [`crate::nfa::Program`] consumes one significant
+//! The single-pass engine's program, [`crate::nfa::Compiled`], consumes one significant
 //! token an instruction, so determinizing it yields an automaton over token
 //! kinds - and one over token kinds cannot reach the regex crate's throughput,
 //! because TREX's lex alone already costs more than regex's whole run. An

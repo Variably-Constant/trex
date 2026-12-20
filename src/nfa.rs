@@ -562,6 +562,10 @@ struct Program {
     /// would hash its whole save array per thread per step for a distinction
     /// nothing consumes.
     reads_registers: bool,
+    /// The kind of the open run the pattern opens with, where the attempt from
+    /// a run's first token answers for the attempts from inside the run: see
+    /// [`opening_run`].
+    opening_run: Option<TokenKind>,
     /// The clock the typed predicates read, captured when the program is
     /// built and refreshed where a held program begins another scan.
     clock: crate::typed::ClockCell,
@@ -584,7 +588,9 @@ fn needs_set_engine_unless(pat: &Pattern, spectral_ok: bool) -> bool {
         // advance, or a comma-field count. An edit-distance group is the same
         // shape - it offers a run of several lengths at once, each with its
         // own preference, and this engine has no way to rank them.
-        Pattern::Balanced(..) | Pattern::Field(..) | Pattern::Within(..) => true,
+        // A raw search is answered by `byte_search` before any token engine,
+        // and this engine has no instruction for one.
+        Pattern::Balanced(..) | Pattern::Field(..) | Pattern::Within(..) | Pattern::Raw(_) | Pattern::ByteSpan(_) => true,
         // A positional anchor is a function of the tokens, the bytes and the
         // position, so it compiles to an epsilon here. The property anchors
         // each read a field built once per scan, which only the set engine
@@ -637,6 +643,20 @@ fn atom_needs_set_engine(a: &Atom, spectral_ok: bool) -> bool {
         // A relative magnitude predicate reads a context fold this engine
         // does not carry; an absolute one is a function of the token alone.
         Atom::Magnitude(p) | Atom::KindMag(_, p) => p.scope().is_some(),
+        // A sample's channel or time, a pixel's place or superpixel, and an
+        // atom's place, are read off the reading's layout, which only the set
+        // engine carries; a value is a function of the token's bytes.
+        Atom::KindPred(TokenKind::Sample(_) | TokenKind::Pixel(_) | TokenKind::Atom(_), p) => p.reads_place(),
+        // An instruction decodes under the section's layout, which only the
+        // set engine carries, whatever the clause reads; a cell's text and a
+        // text event's text follow their head in the stream, which the
+        // layout places; a unit atom advances over a supertoken, which only
+        // the set engine holds.
+        Atom::KindPred(TokenKind::Instruction(_) | TokenKind::Cell(_) | TokenKind::Rowid | TokenKind::Event(_), _) => true,
+        Atom::Unit(..) => true,
+        // A group inside a byte-pattern binds part of a token, and this engine
+        // saves the edges of whole tokens.
+        Atom::BoundBytes(_) => true,
         // A timestamp read against the one a register holds needs both spans
         // resolved as instants, which the set engine's environment carries.
         Atom::Since(..) => true,
@@ -681,7 +701,9 @@ pub(crate) fn empty_loop_needs_set_engine(pat: &Pattern) -> bool {
         | Pattern::Atom(_)
         | Pattern::Within(..)
         | Pattern::Guard(..)
-        | Pattern::Anchor(_) => false,
+        | Pattern::Anchor(_)
+        | Pattern::Raw(_)
+        | Pattern::ByteSpan(_) => false,
     }
 }
 
@@ -703,7 +725,9 @@ fn lean(g: Greed, body: usize, exit: usize) -> Inst {
 /// a star's layout; see [`Compiler::emit_star`].
 fn nullable(pat: &Pattern) -> bool {
     match pat {
-        Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Assert(..) => true,
+        // A raw match can be empty.
+        Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Assert(..) | Pattern::Raw(_) => true,
+        Pattern::ByteSpan(span) => span.can_be_empty(),
         // An edit-distance group always consumes a token: the empty run is
         // not offered even where every atom could be deleted.
         Pattern::Atom(_) | Pattern::Balanced(..) | Pattern::Within(..) => false,
@@ -752,6 +776,8 @@ impl Compiler {
             // compilation, so reaching it here would be a routing fault
             // rather than a pattern this engine could run.
             Pattern::Within(..) => unreachable!("an edit-distance group routes to the set engine"),
+            Pattern::Raw(_) => unreachable!("a raw search is answered by byte_search before the token engines run"),
+            Pattern::ByteSpan(_) => unreachable!("a span atom routes to the set engine"),
             Pattern::Guard(lit, neg) => {
                 self.push(Inst::Guard(lit.as_bytes().to_vec(), *neg));
             }
@@ -930,8 +956,67 @@ fn compile_unless(pat: &Pattern, spectral_ok: bool) -> Option<Program> {
         slots: c.slots,
         names,
         reads_registers,
+        opening_run: if reads_registers { None } else { opening_run(pat) },
         clock: crate::typed::ClockCell::now(),
     })
+}
+
+/// The kind of the open run `pat` opens with, where the attempt from a run's
+/// first token answers for the attempts from inside the run: a repeat of one
+/// token kind with no upper bound, `\W+`, `\W*` or `\W{2,}`, greedy or lazy, as
+/// the pattern's first node with nothing before it, and a rest of the pattern
+/// that cannot open on a token of that kind.
+///
+/// Take the attempt from a run's first token and one from a later token of the
+/// run. A thread that begins the rest of the pattern at a token of the run dies
+/// on that token, since the rest cannot take it. So after the later start's
+/// first token both attempts carry the same threads in the same order, the
+/// repeat's, and from there they end at the same token. Where the attempt from
+/// the run's first token ends past the run, every attempt from inside it ends
+/// there too. Where it finds nothing, none of them finds anything, since each
+/// can reach only what that one can. So the per-anchor table attempts a run's
+/// first token once and writes the end it found for the whole run. Where that
+/// match ends inside the run, as one of a lazy run with nothing after it can,
+/// each anchor of the run is attempted.
+///
+/// This needs an attempt's future to depend only on the token it is at and the
+/// instructions it holds. So a pattern that reads a register back is refused.
+/// So is a pattern with a node before the run or a binding around it, such as
+/// an anchor, a guard or an assertion, since that node tests where the attempt
+/// starts. A `\K` or `\G` pattern never reaches the table.
+///
+/// It also needs a 0 in the table to mean that no match begins there. A
+/// pattern that can match no token is refused, since the table stores an
+/// empty match as 0 too, and an attempt from a run's first token can prefer an
+/// empty match where one from inside the run prefers a real one: `\W*? ^`
+/// matches nothing at a line's first word and a real stretch from its second.
+fn opening_run(pat: &Pattern) -> Option<TokenKind> {
+    if pat.mentions_reset_start() || pat.starts_with_resume() || pat.takes_no_tokens() {
+        return None;
+    }
+    let (head, rest): (&Pattern, &[Pattern]) = match pat {
+        Pattern::Concat(v) => (v.first()?, &v[1..]),
+        one => (one, &[]),
+    };
+    let inner = match head {
+        Pattern::Plus(inner, _) | Pattern::Star(inner, _) | Pattern::Repeat(inner, _, None, _) => inner,
+        _ => return None,
+    };
+    let Pattern::Atom(Atom::Kind(kind)) = inner.as_ref() else {
+        return None;
+    };
+    if matches!(kind, TokenKind::Whitespace | TokenKind::Custom(_)) {
+        return None;
+    }
+    // The kinds the rest can take first, read as the opening-kind route reads
+    // them: where that reading declines, the rest may open on anything.
+    if !rest.is_empty() {
+        let opens = crate::kind_route::kinds_when_consuming(&Pattern::Concat(rest.to_vec()))?;
+        if opens.admits(*kind) {
+            return None;
+        }
+    }
+    Some(*kind)
 }
 
 /// Largest save-slot count handled inline. Slots are `2 + 2 * registers`,
@@ -1005,6 +1090,16 @@ impl Saves {
     fn register_key(&self) -> Saves {
         let mut k = *self;
         k.slots[0] = 0;
+        k.slots[1] = 0;
+        k
+    }
+
+    /// The register slots and the start a thread reports, with the end
+    /// cleared: the key of a list that keeps apart readings of one attempt
+    /// reporting different starts.
+    #[inline]
+    fn start_key(&self) -> Saves {
+        let mut k = *self;
         k.slots[1] = 0;
         k
     }
@@ -1181,6 +1276,10 @@ struct ThreadList {
     stamp: u32,
     seen_regs: RegisterSeen,
     keyed_by_registers: bool,
+    /// Whether a keyed list's key holds the start a thread reports as well,
+    /// so a search keeps apart two readings of one attempt that report
+    /// different starts.
+    keep_start: bool,
     /// What the closure walk did over this list's life: calls into `add`,
     /// calls that stopped at `mark` because the counter was already reached
     /// this step, and threads pushed. Plain fields rather than trace calls,
@@ -1200,6 +1299,7 @@ impl ThreadList {
             stamp: 1,
             seen_regs: RegisterSeen::new(),
             keyed_by_registers,
+            keep_start: false,
             closure_steps: 0,
             steps_already_seen: 0,
             threads_queued: 0,
@@ -1222,10 +1322,19 @@ impl ThreadList {
         }
     }
 
+    /// This list keyed by the start a thread reports as well as by its step
+    /// and its registers.
+    fn keeping_starts(mut self) -> Self {
+        self.keyed_by_registers = true;
+        self.keep_start = true;
+        self
+    }
+
     /// Record this thread as visited, reporting whether it already was.
     fn mark(&mut self, pc: usize, saves: &Saves) -> bool {
         if self.keyed_by_registers {
-            !self.seen_regs.insert(pc, saves.register_key())
+            let key = if self.keep_start { saves.start_key() } else { saves.register_key() };
+            !self.seen_regs.insert(pc, key)
         } else {
             let was = self.seen[pc] == self.stamp;
             self.seen[pc] = self.stamp;
@@ -1280,7 +1389,7 @@ impl ThreadList {
                 let m = stream.len();
                 let holds = pos < m && {
                     let (a, b) = stream.span(pos);
-                    crate::engine::anchor_holds_at(kind, input, a, b, pos == 0, pos + 1 == m)
+                    crate::engine::anchor_matches_at(kind, input, a, b, pos == 0, pos + 1 == m)
                 };
                 if holds {
                     self.add(prog, pc + 1, saves, pos, input, stream, absent);
@@ -1345,11 +1454,15 @@ fn atom_matches<S: SigStream + ?Sized>(
     match a {
         Atom::Kind(want) => kind == *want,
         Atom::Any => true,
+        // A unit atom is routed to the set engine before compiling; here it
+        // matches nothing.
+        Atom::Unit(..) => false,
         Atom::Literal(lit, group) => {
             crate::engine::register_eq_matches(lit.as_bytes(), txt(), *group)
         }
         Atom::Byte(bc) => byte_class_matches(*bc, txt()),
         Atom::BytePattern(bp) => bp.matches_whole(txt()),
+        Atom::BoundBytes(bound) => bound.matches_whole(txt()),
         // A spectral atom reaches this engine only in a program compiled for
         // the device, which evaluates it itself; here it matches nothing. An
         // instant read against a register's, and a kinship read off the pair
@@ -1367,7 +1480,7 @@ fn atom_matches<S: SigStream + ?Sized>(
         // A typed predicate reads the token's bytes in its kind's own units;
         // the clock a timestamp clause needs is the program's, one reading per
         // scan.
-        Atom::KindPred(want, pred) => kind == *want && pred.matches_as(kind, txt(), || prog.clock.get()),
+        Atom::KindPred(want, pred) => kind == *want && pred.matches_at(kind, txt(), || prog.clock.get(), None),
         Atom::Class(c) => {
             let hit = c.any.iter().any(|m| atom_matches(m, prog, input, stream, k, saves))
                 && (c.all.is_empty() || c.all.iter().any(|m| atom_matches(m, prog, input, stream, k, saves)))
@@ -1696,6 +1809,7 @@ impl Union {
                 slots: BTreeMap::new(),
                 names: std::sync::Arc::from(Vec::<String>::new()),
                 reads_registers: false,
+                opening_run: None,
                 clock: crate::typed::ClockCell::now(),
             },
             members: patterns.len(),
@@ -2022,7 +2136,8 @@ fn find_leftmost_ending<'l, S: SigStream + ?Sized>(
 ///
 /// The save slots hold significant-token indices, so a span is two lookups in
 /// the stream. A register that bound nothing gets an empty span at zero, which
-/// is what a reader distinguishes by its emptiness rather than by a sentinel.
+/// is what a reader distinguishes by its emptiness rather than by a sentinel;
+/// [`bound_match`] names the registers among those that took no part.
 ///
 /// Built as the match will hold them rather than as a vector the match then
 /// copies: a program naming no more registers than ride inline allocates
@@ -2059,13 +2174,29 @@ fn register_names(prog: &Program) -> std::sync::Arc<[String]> {
     prog.names.clone()
 }
 
+/// The match from byte `start` to byte `end` with the registers `saves`
+/// holds, as [`resolve_captures`] reads them. A register whose slots the
+/// attempt never wrote took no part in the match, and is named so; one whose
+/// slots hold the same token bound no token and took part, and both hold an
+/// empty span.
+fn bound_match<S: SigStream + ?Sized>(prog: &Program, start: usize, end: usize, saves: &[usize], stream: &S) -> Match {
+    let no_part: Vec<usize> = prog
+        .slots
+        .values()
+        .enumerate()
+        .filter(|&(_, &base)| saves[base] == usize::MAX || saves[base + 1] == usize::MAX)
+        .map(|(i, _)| i)
+        .collect();
+    Match::bound(start, end, resolve_captures(prog, saves, stream), register_names(prog)).with_no_part(no_part)
+}
+
 /// Each register the program names, written into `spans` and `extents` at the
 /// index `order` gives its name.
 ///
 /// The save slots hold significant-token indices, so the extent is that pair
-/// and the byte span is two lookups in the stream. A register that bound
-/// nothing leaves both of its slots `None`, which is what distinguishes it from
-/// one that bound an empty span.
+/// and the byte span is two lookups in the stream. A register that took no
+/// part in the match leaves both of its slots `None`, which is what
+/// distinguishes it from one that bound no token and holds an empty span.
 ///
 /// A name the program binds and `order` does not hold is skipped rather than
 /// written to an arbitrary slot.
@@ -2074,7 +2205,7 @@ fn resolve_captures_into<S: SigStream + ?Sized>(
     saves: &[usize],
     stream: &S,
     order: &[String],
-    spans: &mut [Option<Span>],
+    spans: &mut [Option<crate::engine::WideSpan>],
     extents: &mut [Option<(usize, usize)>],
 ) {
     for s in spans.iter_mut() {
@@ -2086,8 +2217,10 @@ fn resolve_captures_into<S: SigStream + ?Sized>(
     for (name, &base) in &prog.slots {
         let Some(i) = order.iter().position(|n| n == name) else { continue };
         let (start, end) = (saves[base], saves[base + 1]);
-        if start != usize::MAX && end != usize::MAX && end > start {
-            spans[i] = Some(span_between(stream, start, end));
+        if start != usize::MAX && end != usize::MAX {
+            // A register that bound no token took part and holds an empty
+            // span, as [`resolve_captures`] gives it.
+            spans[i] = Some(if end > start { span_between(stream, start, end) } else { Span { start: 0, end: 0 } }.into());
             extents[i] = Some((start, end));
         }
     }
@@ -2124,13 +2257,22 @@ pub(crate) fn bounded_max_len(pat: &Pattern) -> Option<usize> {
         }
         Pattern::Repeat(p, _, Some(hi), _) => bounded_max_len(p)?.checked_mul(*hi),
         Pattern::Star(..) | Pattern::Plus(..) | Pattern::Repeat(_, _, None, _) => None,
-        Pattern::Balanced(..) | Pattern::Field(..) => None,
+        // A raw match can run over any number of tokens.
+        Pattern::Balanced(..) | Pattern::Field(..) | Pattern::Raw(_) | Pattern::ByteSpan(_) => None,
         // The longest run within `k` of `m` atoms is `m + k` tokens.
         Pattern::Within(v, k) => v.len().checked_add(usize::from(*k)),
         // An anchor is zero-width; it consumes no token.
         Pattern::Anchor(_) => Some(0),
     }
 }
+
+/// How many runs of the opening run's kind ([`opening_run`]) a leaf of the
+/// per-anchor table reads whole before it decides whether reading by runs saves
+/// it anything. Where those runs hold under 1.1 tokens on average, nearly every
+/// run is one anchor and saves no attempt, while finding where each ends costs
+/// a read of the token after it, so the leaf attempts an anchor at a time from
+/// there on.
+const RUNS_SAMPLED: usize = 64;
 
 /// At or above this many significant tokens a bounded pattern's per-anchor
 /// attempts are dispatched across cores; below it the serial scan beats
@@ -2157,6 +2299,12 @@ const PARALLEL_SCAN_MAX_MATCH_LEN: usize = 64;
 /// runs the serial scan, where a dispatch would not be worth its cost.
 #[must_use]
 pub fn scan_nfa(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>> {
+    scan_nfa_reading(pattern, input, None)
+}
+
+/// [`scan_nfa`], handing `read`, where given, the parts it lexed with the
+/// matches it found there.
+pub(crate) fn scan_nfa_reading(pattern: &Pattern, input: &[u8], read: crate::engine::LexReader<'_, '_>) -> Option<Vec<Span>> {
     let prog = compile(pattern)?;
     // The single-pass engine carries capture slots inline; a pattern with
     // more slots than fit (more than three named captures) routes to the
@@ -2167,14 +2315,22 @@ pub fn scan_nfa(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>> {
     // Lex into this thread's held significant-stream parts: the lexer fans
     // the tokenization across cores for large inputs, falls back to one part
     // under its own threshold, writes into pages already mapped on every
-    // scan after the thread's first, and stitches nothing. The lex is the
-    // whole of what happens before the walk, so its phase ends as the walk
-    // begins.
+    // scan after the thread's first, and stitches nothing. With a reader the
+    // parts are moved out of the thread and handed to it with the matches, for
+    // it to take or to leave to go back. The lex is the whole of what happens
+    // before the walk, so its phase ends as the walk begins.
     let lexing = crate::trace::phase("the single pass: its lex, in parts");
-    crate::parallel_lex::lex_significant_parts_held(input, |parts| {
-        drop(lexing);
-        scan_nfa_parts(pattern, input, parts)
-    })
+    let Some(read) = read else {
+        return crate::parallel_lex::lex_significant_parts_held(input, |parts| {
+            drop(lexing);
+            scan_nfa_parts(pattern, input, parts)
+        });
+    };
+    let mut owned = crate::parallel_lex::lex_significant_parts_owned(input);
+    drop(lexing);
+    let spans = scan_nfa_parts(pattern, input, owned.parts())?;
+    read(&spans, crate::engine::Lexed::Parts(&mut owned));
+    Some(spans)
 }
 
 /// Scan a pre-lexed token stream with the single-pass engine, or `None` when
@@ -2269,6 +2425,22 @@ pub fn scan_nfa_parts(pattern: &Pattern, input: &[u8], parts: &[Significant]) ->
     Some(scan_stream(&prog, pattern, input, &stream, &stream.cursor()))
 }
 
+/// [`scan_nfa_parts`] with an attempt at every anchor of the per-anchor table,
+/// a pattern opening with an open run included, for a measurement that times
+/// that table against the one attempting only each run's first token.
+#[doc(hidden)]
+#[must_use]
+pub fn scan_nfa_parts_every_anchor(pattern: &Pattern, input: &[u8], parts: &[Significant]) -> Option<Vec<Span>> {
+    let mut prog = compile(pattern)?;
+    if prog.nslots > MAX_SAVE_SLOTS {
+        return None;
+    }
+    prog.opening_run = None;
+    let bases = Parts::bases_of(parts);
+    let stream = Parts::new(parts, &bases);
+    Some(scan_stream(&prog, pattern, input, &stream, &stream.cursor()))
+}
+
 /// Whether `pattern` matches anywhere in `input`, or `None` when the pattern
 /// needs the set-reachability engine.
 ///
@@ -2311,6 +2483,14 @@ pub fn compile_pattern(pattern: &Pattern) -> Option<Compiled> {
     (prog.nslots <= MAX_SAVE_SLOTS).then_some(Compiled(prog))
 }
 
+impl Compiled {
+    /// Read the clock again, for the typed predicates that read the time, ahead
+    /// of a scan that runs the program over many slices.
+    pub(crate) fn read_the_clock(&self) {
+        self.0.clock.refresh();
+    }
+}
+
 /// [`scan_nfa_over`] with the program already compiled, for a caller running
 /// one pattern over many token slices.
 #[must_use]
@@ -2325,6 +2505,56 @@ pub fn scan_nfa_over_compiled(
         (0..toks.len()).filter(|&i| toks[i].kind != TokenKind::Whitespace).collect();
     let stream = Stitched { toks, sig: &sig };
     scan_stream(&compiled.0, pattern, input, &stream, &stream)
+}
+
+/// The tokens `from..to` of a significant stream, read as a stream of their own
+/// from index 0. Their spans stay the stream's, so they are read against the
+/// whole input.
+pub(crate) struct Window<'s, S: SigStream + ?Sized> {
+    stream: &'s S,
+    from: usize,
+    to: usize,
+}
+
+impl<S: SigStream + ?Sized> SigStream for Window<'_, S> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.to - self.from
+    }
+    #[inline]
+    fn kind(&self, k: usize) -> TokenKind {
+        self.stream.kind(self.from + k)
+    }
+    #[inline]
+    fn span(&self, k: usize) -> (usize, usize) {
+        self.stream.span(self.from + k)
+    }
+}
+
+/// The leftmost, non-overlapping matches of `compiled` over the significant
+/// tokens `from..to` of `parts`, on this thread, as a scan of a stream that
+/// held only those tokens finds them. `bases` are the parts' first indices, as
+/// `Parts::bases_of` gives them.
+pub(crate) fn scan_parts_window(
+    compiled: &Compiled,
+    pattern: &Pattern,
+    input: &[u8],
+    parts: &[Significant],
+    bases: &[usize],
+    from: usize,
+    to: usize,
+) -> Vec<Span> {
+    let stream = Parts::new(parts, bases);
+    let cursor = stream.cursor();
+    let window = Window { stream: &cursor, from, to };
+    let absent = crate::prefilter::absent_guard_literals(pattern, input);
+    scan_nfa_serial(&compiled.0, input, &window, &absent, pattern.starts_with_resume())
+}
+
+/// The significant index each of `parts` begins at, then the total, for
+/// [`scan_parts_window`].
+pub(crate) fn bases_of(parts: &[Significant]) -> Vec<usize> {
+    Parts::bases_of(parts)
 }
 
 /// The significant stream a device split carries: kind codes and absolute
@@ -2683,7 +2913,7 @@ pub fn names_of(compiled: &Compiled) -> std::sync::Arc<[String]> {
 }
 
 /// The most registers a flat program's match carries. The save slots hold the
-/// whole match and a pair a register, and there are [`MAX_SAVE_SLOTS`].
+/// whole match and a pair a register, and there are `MAX_SAVE_SLOTS`.
 pub const MAX_FLAT_REGISTERS: usize = (MAX_SAVE_SLOTS - 2) / 2;
 
 /// A match and the registers it bound, held inline in the order the program's
@@ -2821,12 +3051,7 @@ pub fn flat_captures_at_first_token(
     }
     let stream = Stitched { toks, sig };
     let span = span_between(&stream, 0, n);
-    Some(Match::bound(
-        span.start(),
-        span.end(),
-        resolve_captures(&compiled.0, &saves[..shape.nslots], &stream),
-        register_names(&compiled.0),
-    ))
+    Some(bound_match(&compiled.0, span.start(), span.end(), &saves[..shape.nslots], &stream))
 }
 
 #[cfg(test)]
@@ -2984,12 +3209,7 @@ pub fn captures_at_first_token(
     let saves = attempt_at_first_token(compiled, input, toks, clist, nlist, sig, absent)?;
     let stream = Stitched { toks, sig };
     let span = span_between(&stream, saves.get(0), saves.get(1));
-    Some(Match::bound(
-        span.start(),
-        span.end(),
-        resolve_captures(&compiled.0, saves.as_slice(), &stream),
-        register_names(&compiled.0),
-    ))
+    Some(bound_match(&compiled.0, span.start(), span.end(), saves.as_slice(), &stream))
 }
 
 /// The slots bound by the attempt anchored at the first significant token of
@@ -3161,6 +3381,166 @@ fn shortest_end_over<S: SigStream + ?Sized>(
     // A thread that accepted having consumed nothing ends where it began, and
     // where there is no token at all it began at the input's start.
     Some(if ks < m { stream.span(ks).0 } else { input.len() })
+}
+
+/// Where each of `matches` ends at its longest, over the lex `toks` of
+/// `input`, for a pattern this engine takes, or `None` where it does not take
+/// it.
+///
+/// A match's longest end is the furthest end among the readings of the
+/// attempt that found it which report the same start. A pattern with `\K`
+/// reports a start after its attempt's, so its matches' attempts come from
+/// one walk of the input and the matches must be ones that walk reports, in
+/// order, as [`captures_over`] takes them; any other match's attempt opens at
+/// its start.
+///
+/// # Panics
+///
+/// When a match is not one of the pattern's over `toks`.
+pub(crate) fn longest_ends_over(
+    pattern: &Pattern,
+    input: &[u8],
+    toks: &[Token],
+    matches: &[Match],
+) -> Option<Vec<usize>> {
+    let prog = compile(pattern)?;
+    if prog.nslots > MAX_SAVE_SLOTS {
+        return None;
+    }
+    let sig = Stitched::significant_of(toks);
+    let stream = Stitched { toks, sig: &sig };
+    let absent = crate::prefilter::absent_guard_literals(pattern, input);
+    let resets = pattern.mentions_reset_start();
+    let attempts: Vec<(usize, usize)> = if resets {
+        reset_attempts(&prog, input, &stream, &absent, pattern.starts_with_resume(), matches)
+    } else {
+        matches
+            .iter()
+            .map(|m| {
+                let k = stream.first_at_or_after(m.start);
+                assert!(
+                    k < stream.len() && stream.span(k).0 == m.start,
+                    "a match of this pattern starts at a significant token of its lex"
+                );
+                (k, k)
+            })
+            .collect()
+    };
+    // Under `\K` two readings of one attempt can report different starts, so
+    // the threads are kept apart by the start each reports.
+    let np = prog.insts.len();
+    let list = || {
+        let l = ThreadList::new(np, prog.reads_registers);
+        if resets { l.keeping_starts() } else { l }
+    };
+    let (mut clist, mut nlist) = (list(), list());
+    let ends = attempts
+        .iter()
+        .zip(matches)
+        .map(|(&(attempt, start), m)| {
+            let past = longest_ending(&prog, input, &stream, attempt, start, &absent, &mut clist, &mut nlist)
+                .expect("a match of this pattern is one reading of the attempt that found it");
+            let end = if past > start { stream.span(past - 1).1 } else { m.start };
+            assert!(end >= m.end, "a match's longest end is at its end or after it");
+            end
+        })
+        .collect();
+    Some(ends)
+}
+
+/// The significant index just past the furthest reading of `prog`'s attempt
+/// at `from` that reports the start `start`, or `None` where no such reading
+/// matches: every thread is kept rather than cut by a match it would lose to,
+/// and the last step a thread reporting `start` reaches `Match` on is the
+/// furthest.
+#[allow(clippy::too_many_arguments)]
+fn longest_ending<'l, S: SigStream + ?Sized>(
+    prog: &Program,
+    input: &[u8],
+    stream: &S,
+    from: usize,
+    start: usize,
+    absent: &HashSet<Vec<u8>>,
+    mut clist: &'l mut ThreadList,
+    mut nlist: &'l mut ThreadList,
+) -> Option<usize> {
+    let m = stream.len();
+    clist.clear();
+    nlist.clear();
+    clist.add(prog, 0, &Saves::unset(prog.nslots), from, input, stream, absent);
+    let mut furthest = None;
+    let mut k = from;
+    while !clist.dense.is_empty() {
+        nlist.clear();
+        for &t in &clist.dense {
+            match &prog.insts[t.pc] {
+                Inst::Match if t.saves.get(0) == start => furthest = Some(k),
+                Inst::Atom(a) if k < m && atom_matches(a, prog, input, stream, k, t.saves.as_slice()) => {
+                    nlist.add(prog, t.pc + 1, &t.saves, k + 1, input, stream, absent);
+                }
+                _ => {}
+            }
+        }
+        std::mem::swap(&mut clist, &mut nlist);
+        if k >= m {
+            break;
+        }
+        k += 1;
+    }
+    furthest
+}
+
+/// The attempt each of `matches` was found by, with the start it reports, for
+/// a pattern with `\K`, from one walk of the stream as [`step_serial`] walks
+/// it: a match's attempt is the first start at or after where the walk
+/// resumed whose own attempt reports that match.
+///
+/// # Panics
+///
+/// When a match is not one the walk reports, in order.
+fn reset_attempts<S: SigStream + ?Sized>(
+    prog: &Program,
+    input: &[u8],
+    stream: &S,
+    absent: &HashSet<Vec<u8>>,
+    contiguous: bool,
+    matches: &[Match],
+) -> Vec<(usize, usize)> {
+    let np = prog.insts.len();
+    let mut clist = ThreadList::new(np, prog.reads_registers);
+    let mut nlist = ThreadList::new(np, prog.reads_registers);
+    let m = stream.len();
+    let mut out = Vec::with_capacity(matches.len());
+    let mut from = 0;
+    while out.len() < matches.len() && from <= m {
+        let at = from;
+        let Some(saves) = find_leftmost(prog, input, stream, at, absent, m + 1, &mut clist, &mut nlist) else {
+            break;
+        };
+        let (ks, ke) = (saves.get(0), saves.get(1));
+        if contiguous && ks != at {
+            break;
+        }
+        if ke <= ks {
+            from = ks + 1;
+            continue;
+        }
+        from = ke;
+        let found = span_between(stream, ks, ke);
+        let want = &matches[out.len()];
+        if (found.start(), found.end()) != (want.start, want.end) {
+            continue;
+        }
+        let attempt = (at..=ks)
+            .find(|&p| {
+                find_leftmost(prog, input, stream, p, absent, p + 1, &mut clist, &mut nlist)
+                    .is_some_and(|s| (s.get(0), s.get(1)) == (ks, ke))
+            })
+            .expect("a match the walk finds is found by an attempt at or after where the walk resumed");
+        out.push((attempt, ks));
+    }
+    assert_eq!(out.len(), matches.len(), "every match is one this pattern's scan reports over this input, in order");
+    out
 }
 
 /// The first significant token of `stream` starting at or after byte `at`, or
@@ -3576,12 +3956,7 @@ impl<S: Shardable> SerialWalk<S> {
     pub(crate) fn next_match(&mut self, input: &[u8]) -> Option<Match> {
         let (ks, ke, saves) = self.next_saves(input)?;
         let span = span_between(&self.stream, ks, ke);
-        Some(Match::bound(
-            span.start(),
-            span.end(),
-            resolve_captures(&self.prog, saves.as_slice(), &self.stream),
-            register_names(&self.prog),
-        ))
+        Some(bound_match(&self.prog, span.start(), span.end(), saves.as_slice(), &self.stream))
     }
 
     /// The next match written into buffers the caller owns, or `None` where
@@ -3598,7 +3973,7 @@ impl<S: Shardable> SerialWalk<S> {
         &mut self,
         input: &[u8],
         order: &[String],
-        spans: &mut [Option<Span>],
+        spans: &mut [Option<crate::engine::WideSpan>],
         extents: &mut [Option<(usize, usize)>],
     ) -> Option<(Span, usize, usize)> {
         let (ks, ke, saves) = self.next_saves(input)?;
@@ -3683,21 +4058,21 @@ fn scan_nfa_parallel<S: LeafRead + ?Sized>(
     // fresh one faults every page on its first touch, which the walk over
     // every anchor incurs across the leaves and the literal-hit path incurs on one
     // thread as it writes the ends in.
-    let mut ends = HELD_ENDS.take();
+    let mut lent = crate::pool::Lent::take(&HELD_ENDS);
+    let ends = &mut lent.held;
     ends.clear();
     ends.resize(stream.len(), 0);
     // Each phase is entered once a scan and the attempts run inside the first:
     // a clock an anchor would cost more than most anchors do, so what the
     // attempts did is counted in the thread lists and handed over as they go.
     let attempting = crate::trace::phase("the single pass: an attempt an anchor");
-    anchor_ends_across(prog, input, stream, absent, 0, &mut ends);
+    anchor_ends_across(prog, input, stream, absent, 0, ends);
     drop(attempting);
     // The selection steps forward over the whole table, so it reads through a
     // reader of its own for the same reason a leaf does.
     let selecting = crate::trace::phase("the single pass: the leftmost selection");
-    let matches = select_ends(&stream.leaf(), &ends);
+    let matches = select_ends(&stream.leaf(), ends);
     drop(selecting);
-    HELD_ENDS.set(ends);
     matches
 }
 
@@ -3710,6 +4085,11 @@ thread_local! {
 /// The longest match end of every anchor in `base..base + ends.len()`, filled
 /// across cores: `ends[i]` is the end significant-token index of the longest
 /// non-empty match anchored at `base + i`, and 0 where none begins there.
+///
+/// Where the program opens with an open run ([`opening_run`]), a run of that
+/// kind is attempted once, from its first token, and the end found there is
+/// written for every anchor of the run, which is where each of their attempts
+/// ends.
 ///
 /// [`anchor_ends_into`] is the same table on one thread with no guard set, for
 /// a device split to fill part of. A slot is written wherever an anchor is
@@ -3745,13 +4125,14 @@ fn anchor_ends_across<S: LeafRead + ?Sized>(
     // leaf is a contiguous run of anchors, sized so the pool gets a few
     // balanced chunks per core: enough to steal against a skewed match
     // distribution, few enough that the split stays shallow.
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = crate::cores::count();
     let min_leaf = ends.len().div_ceil(cores * 4).max(64);
     // PortCompute marks this as compute work and the per-item estimate
     // makes the pool's serial-vs-parallel choice depend on total work, not
     // on K_outer (which a token scan does not have).
     let plan = JobPlan::new(0, ends.len() as u32)
         .with_leaf_shape(flynnel::LeafShape::PortCompute);
+    let run = prog.opening_run;
     for_each_chunk_indexed_min_leaf(&plan, ends, min_leaf, |start, slots| {
         // One pair of thread lists per leaf, reused across the leaf's
         // anchors, so the allocation cost is per leaf, not per anchor.
@@ -3764,18 +4145,70 @@ fn anchor_ends_across<S: LeafRead + ?Sized>(
         // reader crosses into the next part about as often as the leaf spans
         // one - against a read that locates a token from scratch every time.
         let read = stream.leaf();
-        for (i, slot) in slots.iter_mut().enumerate() {
-            let a = base + start + i;
-            if opens.is_some_and(|o| !opening_admits(prog, o, input, &read, a)) {
-                *slot = 0;
-                continue;
-            }
-            *slot = match find_leftmost(prog, input, &read, a, absent, a + 1, &mut clist, &mut nlist) {
+        let m = read.len();
+        let mut attempt = |a: usize| -> u32 {
+            match find_leftmost(prog, input, &read, a, absent, a + 1, &mut clist, &mut nlist) {
                 // A real match ends past its start; an empty match
                 // (end == start) is not emitted, so it stores 0.
                 Some(s) if s.get(1) > s.get(0) => s.get(1) as u32,
                 _ => 0,
-            };
+            }
+        };
+        // Below this anchor, the run being read is attempted an anchor at a time.
+        let mut each_until = 0usize;
+        // The kind read by runs, until the runs this leaf has read show that
+        // reading by runs saves it nothing: how many it has read, and the
+        // tokens they held.
+        let mut by_runs = run;
+        let (mut runs_read, mut tokens_read) = (0usize, 0usize);
+        let mut i = 0usize;
+        while i < slots.len() {
+            let a = base + start + i;
+            if opens.is_some_and(|o| !opening_admits(prog, o, input, &read, a)) {
+                slots[i] = 0;
+                i += 1;
+                continue;
+            }
+            if let Some(kind) = by_runs
+                && a >= each_until
+                && read.kind(a) == kind
+            {
+                // The run of `kind` holding `a`. Every run is read whole from
+                // its first token, so only the leaf's first anchor can be inside
+                // one, which began before the leaf.
+                let mut first = a;
+                if i == 0 {
+                    while first > 0 && read.kind(first - 1) == kind {
+                        first -= 1;
+                    }
+                }
+                let mut past = a + 1;
+                while past < m && read.kind(past) == kind {
+                    past += 1;
+                }
+                runs_read += 1;
+                tokens_read += past - first;
+                if runs_read == RUNS_SAMPLED && tokens_read * 10 < runs_read * 11 {
+                    by_runs = None;
+                }
+                let end = attempt(first);
+                if end == 0 || end as usize >= past {
+                    let upto = (past - base - start).min(slots.len());
+                    slots[i..upto].fill(end);
+                    i = upto;
+                    continue;
+                }
+                // A match from the run's first token that ends inside the run
+                // says nothing of the attempts after it, so each is made.
+                each_until = past;
+                if first == a {
+                    slots[i] = end;
+                    i += 1;
+                    continue;
+                }
+            }
+            slots[i] = attempt(a);
+            i += 1;
         }
     });
 }
@@ -3830,7 +4263,7 @@ fn anchor_ends_at_literal_hits<S: LeafRead + ?Sized>(
     // `None` where the hit begins no attempt, else the anchor and what the
     // attempt there found, 0 where it found nothing.
     let mut found: Vec<Option<(u32, u32)>> = vec![None; hits.len()];
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = crate::cores::count();
     let min_leaf = found.len().div_ceil(cores * 4).max(64);
     let plan = JobPlan::new(0, found.len() as u32)
         .with_leaf_shape(flynnel::LeafShape::PortCompute);
@@ -3890,7 +4323,7 @@ fn anchor_saves_across<S: LeafRead + ?Sized>(
     use flynnel::JobPlan;
     use flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf;
 
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = crate::cores::count();
     let min_leaf = saves.len().div_ceil(cores * 4).max(64);
     // An attempt anchored where a match begins runs to that match's end, where
     // most anchors in the table fail at once, so the per-anchor estimate is a
@@ -4023,12 +4456,7 @@ fn captures_over_stream<P: LeafRead + ?Sized, W: SigStream + ?Sized>(
         walk_serial(prog, input, walked, &absent, pattern.starts_with_resume(), |ks, ke, saves| {
             let span = span_between(walked, ks, ke);
             if spans.get(out.len()) == Some(&span) {
-                out.push(Match::bound(
-                    span.start(),
-                    span.end(),
-                    resolve_captures(prog, saves.as_slice(), walked),
-                    register_names(prog),
-                ));
+                out.push(bound_match(prog, span.start(), span.end(), saves.as_slice(), walked));
             }
             true
         });
@@ -4047,7 +4475,7 @@ fn captures_over_stream<P: LeafRead + ?Sized, W: SigStream + ?Sized>(
         .iter()
         .map(|s| Match::plain(s.start(), s.end()))
         .collect();
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = crate::cores::count();
     let min_leaf = out.len().div_ceil(cores * 4).max(16);
     let plan = JobPlan::new(0, out.len() as u32)
         .with_leaf_shape(flynnel::LeafShape::PortCompute);
@@ -4064,17 +4492,20 @@ fn captures_over_stream<P: LeafRead + ?Sized, W: SigStream + ?Sized>(
         for (i, slot) in slots.iter_mut().enumerate() {
             let span = spans[start + i];
             let a = first_at_or_after(&read, span.start());
+            // Every token that starts where the span starts is a start the
+            // attempt may take: a value's head over a structured reading starts
+            // at the byte its first word starts at, and the scan took the first
+            // of them whose attempt matches, which is the leftmost match.
+            let mut until = a + 1;
+            while until < read.len() && read.span(until).0 == span.start() {
+                until += 1;
+            }
             let saves = (a < read.len())
-                .then(|| find_leftmost(prog, input, &read, a, &absent, a + 1, &mut clist, &mut nlist))
+                .then(|| find_leftmost(prog, input, &read, a, &absent, until, &mut clist, &mut nlist))
                 .flatten()
                 .filter(|s| s.get(1) > a && read.span(s.get(1) - 1).1 == span.end())
                 .expect("a span a scan of this pattern returned is reproduced by the attempt at its start");
-            *slot = Match::bound(
-                slot.start,
-                slot.end,
-                resolve_captures(prog, saves.as_slice(), &read),
-                register_names(prog),
-            );
+            *slot = bound_match(prog, slot.start, slot.end, saves.as_slice(), &read);
         }
     });
     out
@@ -4449,7 +4880,7 @@ mod tests {
         assert_eq!(reference_offsets("\\W:t \\N"), Some(vec![]));
         assert_eq!(
             bind_offsets("\\W:x =case x").and_then(|(_, g)| g),
-            Some(crate::orbit::OrbitGroup::Case)
+            Some(crate::orbit::OrbitGroup::Case(crate::orbit::CaseFold::Simple))
         );
     }
 
@@ -5040,6 +5471,155 @@ mod tests {
             }
             let from_at: Vec<Span> = want.iter().copied().filter(|s| s.start() >= at).collect();
             assert_eq!(sought, from_at, "{src} after a seek to {at}");
+        }
+    }
+
+    /// Runs of one to seven words, each ended by a different kind in turn: a
+    /// number, two numbers and a word, punctuation, a quoted string, the line's
+    /// end with the next line's words running on, and a number, punctuation and
+    /// a number. Over a few thousand lines the stream is past the dispatch floor
+    /// and its longest run is under the bound a dispatched pattern must keep.
+    fn runs_of_words(lines: u32) -> String {
+        let mut out = String::new();
+        for i in 0..lines {
+            for w in 0..=(i % 7) {
+                out.push_str(&format!("w{i}x{w} "));
+            }
+            match i % 6 {
+                0 => out.push_str(&format!("{i}\n")),
+                1 => out.push_str(&format!("{i} {} t{i}\n", i + 1)),
+                2 => out.push_str(", next\n"),
+                3 => out.push_str("\"q\" 5\n"),
+                4 => out.push('\n'),
+                _ => out.push_str(&format!("{i} . {i}\n")),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn only_a_pattern_opening_with_an_open_run_of_one_kind_names_its_kind() {
+        for (src, kind) in [
+            ("\\W+ \\N", TokenKind::Word),
+            ("\\W* \\N", TokenKind::Word),
+            ("\\W+? \\N", TokenKind::Word),
+            ("\\W{2,} \\N", TokenKind::Word),
+            ("\\W+", TokenKind::Word),
+            ("\\W+?", TokenKind::Word),
+            ("\\N*? \\W", TokenKind::Number),
+            ("\\W+ \\P \\W", TokenKind::Word),
+            ("\\W+ (\\N | \\P)", TokenKind::Word),
+            ("\\W+ \\N? \\P", TokenKind::Word),
+        ] {
+            let prog = compile(&parse(src).expect("parses")).expect("compiles");
+            assert_eq!(prog.opening_run, Some(kind), "{src}");
+        }
+        // A bounded run, a node before the run, a binding around it, a register
+        // read back, a run of anything but one kind, a run that is not the
+        // opening, `\K`, a rest that can open on the run's kind or may take
+        // nothing, and a pattern that can match no token each attempt every
+        // anchor.
+        for src in [
+            "\\W{2,4} \\N",
+            "^ \\W+ \\N",
+            "~\"x\" \\W+ \\N",
+            "\\W+:a \\N",
+            "\\W+ \\W:x =x",
+            "(\\W | \\N)+ \\P",
+            "\\N \\W+ \\P",
+            "\\W+ \\K \\N",
+            "\\W+ \\W \\N",
+            "\\W+ \"the\"",
+            "\\W+ (\\N | \\W)",
+            "\\W+ \\N?",
+            "\\W+ $",
+            "\\W*? ^",
+            "\\W* \\N?",
+        ] {
+            let prog = compile(&parse(src).expect("parses")).expect("compiles");
+            assert_eq!(prog.opening_run, None, "{src}");
+        }
+    }
+
+    /// A pattern opening with an open run of one kind, whose rest cannot open on
+    /// that kind, is attempted once a run, from the run's first token, and finds
+    /// what the serial sweep finds: across the cores over the whole stream, and
+    /// window by window as a held walk takes it.
+    ///
+    /// Among the shapes are the ones no route takes before the engine: a lazy
+    /// run, a run that may take nothing, a rest of alternatives, a match ending
+    /// inside the next run, and a lazy run alone, whose match from a run's first
+    /// token ends inside the run so each anchor of the run is attempted. Beside
+    /// them are shapes the engine attempts at every anchor, whose rest can open
+    /// on the run's kind or may take nothing, and shapes that can match no
+    /// token, held to the sweep the same way.
+    #[test]
+    fn an_opening_run_is_attempted_from_its_first_token_and_finds_what_the_sweep_finds() {
+        let text = runs_of_words(3000);
+        let input = text.as_bytes();
+        let toks = crate::lexer::lex(input);
+        let m = toks.iter().filter(|t| t.kind != TokenKind::Whitespace).count();
+        assert!(m >= PARALLEL_SCAN_MIN_ANCHORS, "the dispatch must be taken ({m} tokens)");
+        let once_a_run = [
+            "\\W+ \\N",
+            "\\W+? \\N",
+            "\\W* \\N",
+            "\\W*? \\N",
+            "\\W{2,} \\P",
+            "\\W+ (\\N | \\P)",
+            "\\W+ \\P \\W",
+            "\\N+ \\W \\W",
+            "\\W+",
+            "\\W+?",
+            "\\W{3,}",
+        ];
+        // The rest can open on the run's kind, or may take nothing, or the whole
+        // pattern can match no token: a lazy run before a line's start or end
+        // matches nothing at a run's first token and a real stretch from inside
+        // the run, where the run crosses a line.
+        let every_anchor = [
+            "\\W+ \\W \\N",
+            "\\W+ \\W",
+            "\\W+? \\W",
+            "\\W*? \\W",
+            "\\W+ \"w5x1\"",
+            "\\W+ $",
+            "\\W+ \\N?",
+            "\\W+? \\N?",
+            "\\W*? ^",
+            "\\W*? $",
+            "\\W* \\N?",
+        ];
+        for (src, named) in once_a_run.iter().map(|s| (*s, true)).chain(every_anchor.iter().map(|s| (*s, false))) {
+            let p = parse(src).expect("parses");
+            assert_eq!(compile(&p).expect("compiles").opening_run.is_some(), named, "{src} names an opening run");
+            let want = scan_nfa_over_serial(&p, input, &toks).expect("the engine takes the pattern");
+            assert!(!want.is_empty(), "{src} matches");
+            assert_eq!(scan_nfa(&p, input).expect("the engine takes the pattern"), want, "{src} across the cores");
+            let mut w = SerialWalk::over(&p, input).expect("the engine takes the pattern");
+            let mut spans = Vec::new();
+            while let Some(s) = w.next_span(input) {
+                spans.push(s);
+            }
+            assert_eq!(spans, want, "{src} window by window");
+        }
+        // Words and numbers by turns, with a run of two words now and then: the
+        // runs a leaf reads first hold about one token each, so it reads on an
+        // anchor at a time, and finds the same matches.
+        let mut turns = String::new();
+        for i in 0..20_000u32 {
+            turns.push_str(&format!("a{i} {i} "));
+            if i % 97 == 0 {
+                turns.push_str(&format!("b{i} c{i} {i}\n"));
+            }
+        }
+        let input = turns.as_bytes();
+        let toks = crate::lexer::lex(input);
+        for src in ["\\W+ \\N", "\\N+ \\W", "\\W+", "\\W* \\N"] {
+            let p = parse(src).expect("parses");
+            let want = scan_nfa_over_serial(&p, input, &toks).expect("the engine takes the pattern");
+            assert!(!want.is_empty(), "{src} matches");
+            assert_eq!(scan_nfa(&p, input).expect("the engine takes the pattern"), want, "{src} over runs of one");
         }
     }
 

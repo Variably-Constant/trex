@@ -62,6 +62,26 @@ Describe 'Get-TrexFile' {
     It 'pipes into the file cmdlets by its Path' {
         Get-TrexFile $tree -FileType rust | Get-Content | Should -Be 'fn main() { let x = 42; }'
     }
+
+    It 'lists the members of an archive as files of their own, and the archive as one file with -NoOpen' {
+        $inner = Join-Path $TestDrive 'inner'
+        New-Item -ItemType Directory -Path (Join-Path $inner 'docs') -Force | Out-Null
+        Write-TrexTestFile -Path (Join-Path (Join-Path $inner 'docs') 'a.txt') -Text "alpha 10`nbeta 20`n"
+        Write-TrexTestFile -Path (Join-Path $inner 'b.txt') -Text "gamma 300`n"
+        $packed = Join-Path $TestDrive 'packed'
+        New-Item -ItemType Directory -Path $packed | Out-Null
+        Compress-Archive -Path (Join-Path $inner '*') -DestinationPath (Join-Path $packed 'bundle.zip')
+        Write-TrexTestFile -Path (Join-Path $packed 'plain.log') -Text "delta 4000`n"
+        $root = $packed.Replace('\', '/')
+        $listed = Get-TrexFile $packed | ForEach-Object { $_.Path.Replace('\', '/') } | Sort-Object
+        $listed | Should -Be @("$root/bundle.zip/b.txt", "$root/bundle.zip/docs/a.txt", "$root/plain.log")
+        Get-TrexFile $packed -NoOpen | Get-Leaf | Should -Be 'plain.log'
+        Get-TrexFile $packed -NoOpen -Binary | Get-Leaf | Should -Be @('bundle.zip', 'plain.log')
+        $found = Select-TrexMatch '\N{>=20}' -Path $packed | ForEach-Object { $_.Path.Replace('\', '/') } | Sort-Object
+        $found | Should -Be @("$root/bundle.zip/b.txt", "$root/bundle.zip/docs/a.txt", "$root/plain.log")
+        { Edit-TrexText '\N{>=20}' 'X' -Path (Join-Path $packed 'bundle.zip') -InPlace -ErrorAction Stop } |
+            Should -Throw '*a member of an archive is read, not written*'
+    }
 }
 
 Describe 'Get-TrexFileType' {

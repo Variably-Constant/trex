@@ -1,8 +1,12 @@
 //! Input transcoding: accept text in any UTF encoding, hand the lexer UTF-8.
 //!
 //! A BOM is an explicit declaration and selects UTF-32 LE/BE, UTF-16 LE/BE,
-//! or UTF-8 (the BOM is stripped). Without a BOM the decoder is conservative
-//! by construction, so a wrong guess cannot silently corrupt a scan:
+//! or UTF-8 (the BOM is stripped); the UTF-16 text behind a mark, as far as
+//! it decodes, must also read as text by `measured::decoded_reads_as_text`
+//! where it has `measured::MARKED_TEXT_WEIGHED_FROM` code units or more,
+//! or the input is the bytes it is. Without a BOM the decoder is
+//! conservative by construction, so a wrong guess cannot silently corrupt a
+//! scan:
 //!
 //! - bytes that are valid UTF-8 (which includes all ASCII and much binary)
 //!   pass through unchanged - the decoder never guesses against valid UTF-8;
@@ -15,10 +19,18 @@
 //!   in UTF-16 LE puts its zero byte at odd offsets, BE at even), and a text
 //!   with no ASCII signal at all falls to little-endian, the convention of
 //!   every mainstream BOM-less UTF-16 producer;
+//! - the text that endianness decodes to must read as text by
+//!   `measured::decoded_reads_as_text`: the fused reading of every axis of
+//!   its profile, or its spectral entropy;
 //! - anything else - odd length, invalid units, control-laden decodes, plain
 //!   binary - is returned unchanged and scanned as the bytes it is.
 
 use std::borrow::Cow;
+
+pub mod declared;
+mod labels;
+pub mod legacy;
+pub(crate) mod utf16;
 
 /// Decode `raw` to UTF-8 text per the module rules. Total: never fails,
 /// never panics; input that is not confidently text comes back unchanged.
@@ -26,7 +38,10 @@ use std::borrow::Cow;
 pub fn decode(raw: Vec<u8>) -> Vec<u8> {
     match recognized(&raw) {
         Recognized::Marked(encoding, mark) => decode_units(&raw[mark..], encoding),
-        Recognized::Unmarked(_, text) => text.into_bytes(),
+        Recognized::Utf16(_, _, decoded) => {
+            let utf16::Decoded { text, .. } = *decoded;
+            text
+        }
         Recognized::Bytes => raw,
     }
 }
@@ -38,44 +53,109 @@ pub fn text_of(raw: &[u8]) -> Cow<'_, [u8]> {
     match recognized(raw) {
         Recognized::Marked(Encoding::Utf8, mark) => Cow::Borrowed(&raw[mark..]),
         Recognized::Marked(encoding, mark) => Cow::Owned(decode_units(&raw[mark..], encoding)),
-        Recognized::Unmarked(_, text) => Cow::Owned(text.into_bytes()),
+        Recognized::Utf16(_, _, decoded) => {
+            let utf16::Decoded { text, .. } = *decoded;
+            Cow::Owned(text)
+        }
         Recognized::Bytes => Cow::Borrowed(raw),
     }
 }
 
-/// The encoding [`decode`] reads `raw` in, and how many bytes of byte order
+/// How many bytes from the start of `raw` decode as the encoding its byte
+/// order mark declares: the mark, and every unit after it up to the first
+/// that is not a character, or is a control character other than tab, line
+/// feed and carriage return, or is cut short by the end. `None` where no
+/// mark opens `raw`.
+///
+/// # Panics
+///
+/// Never: the prefix `Utf8Error::valid_up_to` names is UTF-8 by its
+/// definition, and the expect below states that.
+#[must_use]
+pub fn marked_extent(raw: &[u8]) -> Option<usize> {
+    let (encoding, mark) = Encoding::declared(raw);
+    if mark == 0 {
+        return None;
+    }
+    let body = &raw[mark..];
+    let allowed = |c: char| !c.is_control() || matches!(c, '\t' | '\n' | '\r');
+    let decoded = match encoding {
+        Encoding::Utf8 => {
+            let valid = match crate::utf8_simd::from_utf8(body) {
+                Ok(s) => s,
+                Err(e) => crate::utf8_simd::from_utf8(&body[..e.valid_up_to()]).expect("the prefix valid_up_to names is UTF-8"),
+            };
+            valid.char_indices().find(|&(_, c)| !allowed(c)).map_or(valid.len(), |(i, _)| i)
+        }
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            // Plain units, each a character allowed, go by on registers; at
+            // each other unit one character is decoded and weighed.
+            let big_endian = encoding == Encoding::Utf16Be;
+            let unit = if big_endian { u16::from_be_bytes } else { u16::from_le_bytes };
+            let mut taken = 0;
+            loop {
+                taken += crate::utf16_simd::plain_units(&body[taken..], big_endian) * 2;
+                let units = body[taken..].as_chunks::<2>().0.iter().map(|c| unit(*c));
+                match char::decode_utf16(units).next() {
+                    Some(Ok(c)) if allowed(c) => taken += c.len_utf16() * 2,
+                    _ => break,
+                }
+            }
+            taken
+        }
+        Encoding::Utf32Le | Encoding::Utf32Be => {
+            let unit = if encoding == Encoding::Utf32Le { u32::from_le_bytes } else { u32::from_be_bytes };
+            body.as_chunks::<4>().0.iter().map(|c| unit(*c)).take_while(|&u| char::from_u32(u).is_some_and(allowed)).count() * 4
+        }
+    };
+    Some(mark + decoded)
+}
+
+/// The encoding in which [`decode`] reads `raw`, and how many bytes of byte order
 /// mark it reads past: UTF-8 and none for bytes it takes as they are.
 #[must_use]
 pub fn read_as(raw: &[u8]) -> (Encoding, usize) {
     match recognized(raw) {
-        Recognized::Marked(encoding, mark) => (encoding, mark),
-        Recognized::Unmarked(encoding, _) => (encoding, 0),
+        Recognized::Marked(encoding, mark) | Recognized::Utf16(encoding, mark, _) => (encoding, mark),
         Recognized::Bytes => (Encoding::Utf8, 0),
     }
 }
 
 /// How [`decode`] reads an input.
-enum Recognized {
-    /// A byte order mark declares the encoding and takes this many bytes.
+pub(crate) enum Recognized {
+    /// A byte order mark declares UTF-8 or UTF-32 and takes this many bytes.
     Marked(Encoding, usize),
-    /// No mark, and a strict decode read UTF-16 text: its byte order, and
-    /// the text.
-    Unmarked(Encoding, String),
+    /// UTF-16 in this byte order, behind a mark of this many bytes or, where
+    /// a strict decode read it, none; its text decoded across the cores.
+    Utf16(Encoding, usize, Box<utf16::Decoded>),
     /// The bytes are the text.
     Bytes,
 }
 
 /// How [`decode`] reads `raw`, per the module rules.
-fn recognized(raw: &[u8]) -> Recognized {
+pub(crate) fn recognized(raw: &[u8]) -> Recognized {
     // Explicit BOMs first; UTF-32 LE before UTF-16 LE, whose BOM it extends.
     let (encoding, mark) = Encoding::declared(raw);
     if mark > 0 {
-        return Recognized::Marked(encoding, mark);
+        if !matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be) {
+            return Recognized::Marked(encoding, mark);
+        }
+        let decoded = utf16::decode(&raw[mark..], encoding, mark);
+        // Pixels that open FF FE decode too: the text behind a UTF-16 mark,
+        // as far as it decodes, must read as text where it is long enough to
+        // be read. It decodes as far as the first control character beyond
+        // tab, line feed and carriage return, or surrogate with no partner,
+        // as [`marked_extent`] reads.
+        let (extent, text) = decoded.cut.first_disallowed.unwrap_or(((raw.len() - mark) & !1, decoded.text.len()));
+        if extent / 2 >= crate::measured::MARKED_TEXT_WEIGHED_FROM && !crate::measured::decoded_reads_as_text(&decoded.text[..text]) {
+            return Recognized::Bytes;
+        }
+        return Recognized::Utf16(encoding, mark, Box::new(decoded));
     }
     // No BOM: never guess against NUL-free valid UTF-8. (UTF-16 ASCII is
     // itself valid UTF-8 - every other byte is a NUL - so the pass-through
     // rule requires the absence of NUL, which no real text file contains.)
-    if !raw.contains(&0) && std::str::from_utf8(raw).is_ok() {
+    if !raw.contains(&0) && crate::utf8_simd::is_utf8(raw) {
         return Recognized::Bytes;
     }
     // Detection needs evidence: below four chars any byte pair is as likely
@@ -83,26 +163,31 @@ fn recognized(raw: &[u8]) -> Recognized {
     if raw.len() < 8 {
         return Recognized::Bytes;
     }
-    let le = strict_utf16(raw, |c| u16::from_le_bytes(*c));
-    let be = strict_utf16(raw, |c| u16::from_be_bytes(*c));
-    match (le, be) {
-        (Some(s), None) => Recognized::Unmarked(Encoding::Utf16Le, s),
-        (None, Some(s)) => Recognized::Unmarked(Encoding::Utf16Be, s),
-        (Some(l), Some(b)) => {
-            // ASCII null-parity: an ASCII char's zero byte is at odd
-            // offsets in LE, even in BE. Require a decisive margin.
-            let (even_nulls, odd_nulls) = null_parity(raw);
-            if odd_nulls > even_nulls.saturating_mul(4) {
-                Recognized::Unmarked(Encoding::Utf16Le, l)
-            } else if even_nulls > odd_nulls.saturating_mul(4) {
-                Recognized::Unmarked(Encoding::Utf16Be, b)
-            } else {
-                // No ASCII signal (a spaceless non-Latin line): little-endian
-                // by convention.
-                Recognized::Unmarked(Encoding::Utf16Le, l)
-            }
-        }
-        (None, None) => Recognized::Bytes,
+    // Bytes that are four in five printable ASCII or whitespace are 8-bit
+    // text with a stray byte, not 16-bit text: a pair of ASCII letters is a
+    // CJK letter in UTF-16, and UTF-16 text in a Latin script is half NUL
+    // bytes.
+    let printable = raw.iter().filter(|&&b| (0x20..0x7F).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r')).count();
+    if printable * 5 >= raw.len() * 4 {
+        return Recognized::Bytes;
+    }
+    // ASCII null-parity names the byte order to try first: an ASCII char's
+    // zero byte is at odd offsets in LE, even in BE. With a decisive margin
+    // the order it names is the reading wherever the strict decode reads it,
+    // whether or not the other order would read too; without one, or with no
+    // ASCII signal (a spaceless non-Latin line), little-endian is tried
+    // first, by convention. The other order is tried only where the first
+    // refuses.
+    let parity: utf16::NulParity = utf16::whole(raw);
+    let favored = if parity.even > parity.odd.saturating_mul(4) { Encoding::Utf16Be } else { Encoding::Utf16Le };
+    let other = if favored == Encoding::Utf16Le { Encoding::Utf16Be } else { Encoding::Utf16Le };
+    let picked = utf16::strict(raw, favored).map(|decoded| (favored, decoded)).or_else(|| utf16::strict(raw, other).map(|decoded| (other, decoded)));
+    // A binary of one repeated unit decodes strictly too, and so does a
+    // text read in the byte order it was not written in: the text the
+    // strict decode gives must read as text.
+    match picked {
+        Some((encoding, decoded)) if crate::measured::decoded_reads_as_text(&decoded.text) => Recognized::Utf16(encoding, 0, Box::new(decoded)),
+        _ => Recognized::Bytes,
     }
 }
 
@@ -197,6 +282,17 @@ impl Iterator for Runs<'_> {
     }
 }
 
+/// The stretches of `units`, an input's bytes past its mark, as
+/// [`decode_units`] reads them in `encoding`: each stretch's length among the
+/// bytes, the length of the text it decodes to, and whether the bytes are
+/// their own text, offset for offset.
+pub(crate) fn stretches(units: &[u8], encoding: Encoding) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
+    Runs { units, encoding, lossy: false, at: 0 }.map(|run| match run {
+        Run::Same(n) => (n, n, true),
+        Run::Unit { bytes, text } => (bytes, text, false),
+    })
+}
+
 /// Maps offsets in an input's decoded text to offsets among its bytes past
 /// the mark, in one walk over the bytes; the offsets are asked for in
 /// ascending order.
@@ -210,7 +306,7 @@ pub(crate) struct Places<'a> {
 }
 
 impl<'a> Places<'a> {
-    /// The places of the text `units`, an input's bytes past its mark, make
+    /// The offsets of the text that `units`, an input's bytes past its mark, make
     /// in `encoding`; with `lossy`, of that text read as a string reads
     /// UTF-8, each ill-formed part one U+FFFD.
     #[must_use]
@@ -255,29 +351,21 @@ impl<'a> Places<'a> {
 
 /// The UTF-8 text of `raw`, code units in `encoding` read from past any
 /// mark, as [`decode`] reads a marked input: UTF-16 with an unpaired
-/// surrogate read as U+FFFD, UTF-32 with a value that is no character
+/// surrogate read as U+FFFD, UTF-32 with a value that is not a character
 /// dropped, and a trailing part of a unit dropped.
 #[must_use]
 pub fn decode_units(raw: &[u8], encoding: Encoding) -> Vec<u8> {
     match encoding {
         Encoding::Utf8 => raw.to_vec(),
-        Encoding::Utf16Le => utf16_text(raw, u16::from_le_bytes),
-        Encoding::Utf16Be => utf16_text(raw, u16::from_be_bytes),
+        Encoding::Utf16Le => crate::utf16_simd::text(raw, false).into_bytes(),
+        Encoding::Utf16Be => crate::utf16_simd::text(raw, true).into_bytes(),
         Encoding::Utf32Le => utf32_text(raw, u32::from_le_bytes),
         Encoding::Utf32Be => utf32_text(raw, u32::from_be_bytes),
     }
 }
 
-/// The UTF-8 text of `raw`, UTF-16 code units in the byte order `unit`
-/// reads, a surrogate with no partner read as U+FFFD and a trailing byte
-/// dropped. Each byte order is its own loop, so `unit` is inlined.
-fn utf16_text(raw: &[u8], unit: impl Fn([u8; 2]) -> u16) -> Vec<u8> {
-    let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| unit(*c)).collect();
-    String::from_utf16_lossy(&units).into_bytes()
-}
-
 /// The UTF-8 text of `raw`, UTF-32 code units in the byte order `unit`
-/// reads, a value that is no character dropped and a trailing part of a unit
+/// reads, a value that is not a character dropped and a trailing part of a unit
 /// dropped. Each byte order is its own loop, so `unit` is inlined.
 fn utf32_text(raw: &[u8], unit: impl Fn([u8; 4]) -> u32) -> Vec<u8> {
     raw.as_chunks::<4>().0.iter().filter_map(|c| char::from_u32(unit(*c))).collect::<String>().into_bytes()
@@ -345,9 +433,16 @@ impl Encoding {
 /// character, and a second for one beyond the Basic Multilingual Plane,
 /// whose four-byte form is the only one opening with a byte at or above
 /// 0xF0. What a surface that indexes text in UTF-16, as PowerShell's strings
-/// are indexed, places a window of a longer text by.
+/// are indexed, uses to place a window of a longer text.
 #[must_use]
 pub fn utf16_units(text: &[u8]) -> usize {
+    crate::cut_simd::utf16_units(text)
+}
+
+/// The UTF-16 code units of `text` a byte at a step, the reference against
+/// which [`crate::cut_simd::utf16_units`] is checked.
+#[cfg(test)]
+pub(crate) fn utf16_units_a_byte_a_step(text: &[u8]) -> usize {
     text.iter().map(|&b| usize::from((b & 0xC0) != 0x80) + usize::from(b >= 0xF0)).sum()
 }
 
@@ -382,7 +477,7 @@ pub fn char_start(text: &[u8], mut b: usize) -> usize {
 }
 
 /// What a surface counts the offsets it hands back in: the unit its own
-/// strings are indexed by, so an offset cuts the text the caller holds.
+/// strings are indexed by, so an offset cuts the caller's own text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum OffsetUnit {
     /// UTF-8 bytes, as the command line and Rust count them.
@@ -395,7 +490,7 @@ pub enum OffsetUnit {
 }
 
 impl OffsetUnit {
-    /// How many of this unit the UTF-8 text `text` holds. A character cut by
+    /// How many of this unit the UTF-8 text `text` has. A character cut by
     /// the end of `text` counts in full, in the piece it opens in.
     #[must_use]
     pub fn count(self, text: &[u8]) -> usize {
@@ -429,7 +524,7 @@ impl<'a> Offsets<'a> {
         Offsets { text, unit, plain: unit == OffsetUnit::Bytes || text.is_ascii(), byte: 0, at: 0 }
     }
 
-    /// The unit these offsets are counted in.
+    /// The unit in which these offsets are counted.
     #[must_use]
     pub fn unit(&self) -> OffsetUnit {
         self.unit
@@ -454,7 +549,7 @@ impl<'a> Offsets<'a> {
 }
 
 /// Whether `bytes` could still grow into a longer byte order mark than the
-/// one they hold, so the encoding they declare is not decided yet.
+/// one in them, so the encoding they declare is not decided yet.
 fn opens_a_longer_mark(bytes: &[u8]) -> bool {
     const MARKS: [&[u8]; 5] =
         [&[0xFF, 0xFE, 0x00, 0x00], &[0x00, 0x00, 0xFE, 0xFF], &[0xFF, 0xFE], &[0xFE, 0xFF], &[0xEF, 0xBB, 0xBF]];
@@ -508,8 +603,8 @@ impl Incremental {
         };
         match encoding {
             Encoding::Utf8 => std::mem::take(&mut self.held),
-            Encoding::Utf16Le => self.take_utf16(u16::from_le_bytes),
-            Encoding::Utf16Be => self.take_utf16(u16::from_be_bytes),
+            Encoding::Utf16Le => self.take_utf16(false),
+            Encoding::Utf16Be => self.take_utf16(true),
             Encoding::Utf32Le | Encoding::Utf32Be => {
                 let taken = self.held.len() / 4 * 4;
                 let text = decode_units(&self.held[..taken], encoding);
@@ -519,15 +614,16 @@ impl Incremental {
         }
     }
 
-    /// The text of the whole UTF-16 code units held, in the byte order `unit`
-    /// reads, less a high surrogate ending them, which waits for the low one.
-    fn take_utf16(&mut self, unit: impl Fn([u8; 2]) -> u16) -> Vec<u8> {
-        let mut units: Vec<u16> = self.held.as_chunks::<2>().0.iter().map(|c| unit(*c)).collect();
-        if units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
-            units.pop();
-        }
-        self.held.drain(..units.len() * 2);
-        String::from_utf16_lossy(&units).into_bytes()
+    /// The text of the whole UTF-16 code units held, in the byte order
+    /// `big_endian` names, less a high surrogate ending them, which waits for
+    /// the low one.
+    fn take_utf16(&mut self, big_endian: bool) -> Vec<u8> {
+        let (units, _) = self.held.as_chunks::<2>();
+        let last = units.last().map(|c| if big_endian { u16::from_be_bytes(*c) } else { u16::from_le_bytes(*c) });
+        let taken = units.len() - usize::from(last.is_some_and(|u| (0xD800..0xDC00).contains(&u)));
+        let text = crate::utf16_simd::text(&self.held[..taken * 2], big_endian).into_bytes();
+        self.held.drain(..taken * 2);
+        text
     }
 
     /// The text of what is still held once the input has ended, read as
@@ -543,65 +639,15 @@ impl Incremental {
     }
 }
 
-/// Strictly decode `raw` as BOM-less UTF-16 with the given unit reader.
-/// Accepts only what real text satisfies: even length, no unpaired
-/// surrogates, no control chars beyond tab / newline / carriage return, at
-/// least one letter, and script coherence - at least 95% of the letters in
-/// the two dominant scripts. Binary that survives the decode sprays letters
-/// across unrelated scripts (an 8-byte PNG header reads as CJK + Gurmukhi +
-/// Buhid), which no real document does.
-fn strict_utf16(raw: &[u8], unit: fn(&[u8; 2]) -> u16) -> Option<String> {
-    if raw.is_empty() || !raw.len().is_multiple_of(2) {
-        return None;
-    }
-    let s: String =
-        char::decode_utf16(raw.as_chunks::<2>().0.iter().map(unit)).collect::<Result<_, _>>().ok()?;
-    if s.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
-        return None;
-    }
-    if !s.chars().any(char::is_alphabetic) {
-        return None;
-    }
-    // Script coherence over every script-bearing char - letters and
-    // script-specific punctuation or marks - so gibberish like "Syriac
-    // punct + Samaritan letter + CJK letter" cannot pass on its letters
-    // alone. ASCII, whitespace, and pan-script punctuation (general and CJK
-    // punctuation, fullwidth forms, currency) are Common and exempt.
-    let mut counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
-    let mut bucketed = 0usize;
-    for c in s.chars() {
-        let cp = c as u32;
-        let common = c.is_ascii()
-            || c.is_whitespace()
-            || matches!(cp, 0x2000..=0x206F | 0x3000..=0x303F | 0xFF00..=0xFFEF | 0x20A0..=0x20CF);
-        if common {
-            continue;
-        }
-        bucketed += 1;
-        *counts.entry(script_bucket(c)).or_default() += 1;
-    }
-    if bucketed > 0 {
-        let mut by_count: Vec<usize> = counts.into_values().collect();
-        by_count.sort_unstable_by(|a, b| b.cmp(a));
-        // Evidence-scaled coherence: a short input can look two-script by
-        // coincidence (an 8-byte PNG header reads as 2 CJK + 2 Gurmukhi
-        // chars), so below 16 script-bearing chars the text must be
-        // SINGLE-script; with more evidence a second script is allowed
-        // (bilingual documents).
-        let allowed = if bucketed < 16 { 1 } else { 2 };
-        let top: usize = by_count.iter().take(allowed).sum();
-        if top * 100 < bucketed * 95 {
-            return None;
-        }
-    }
-    Some(s)
-}
-
 /// A coarse script bucket for a letter: major scripts get one bucket across
 /// their blocks (CJK spans many blocks, Latin several), and anything rarer
 /// falls to a 2048-codepoint superblock - fine enough that binary-decoded
 /// letter sprays land in many buckets, coarse enough that one language's
-/// text lands in one.
+/// text lands in one. Script coherence is read over every script-bearing
+/// char - letters and script-specific punctuation or marks - so gibberish
+/// like "Syriac punct + Samaritan letter + CJK letter" cannot pass on its
+/// letters alone; ASCII, whitespace, and pan-script punctuation (general and
+/// CJK punctuation, fullwidth forms, currency) are Common and exempt.
 fn script_bucket(c: char) -> u32 {
     let cp = c as u32;
     match cp {
@@ -623,18 +669,6 @@ fn script_bucket(c: char) -> u32 {
         0x2E80..=0x2FDF | 0x3400..=0x9FFF | 0xF900..=0xFAFF => 38, // CJK
         _ => 1000 + (cp >> 11),                               // rare: superblock
     }
-}
-
-/// Zero-byte counts at (even, odd) offsets of `raw`.
-fn null_parity(raw: &[u8]) -> (usize, usize) {
-    let mut even = 0;
-    let mut odd = 0;
-    for (i, &b) in raw.iter().enumerate() {
-        if b == 0 {
-            if i.is_multiple_of(2) { even += 1 } else { odd += 1 }
-        }
-    }
-    (even, odd)
 }
 
 #[cfg(test)]
@@ -679,13 +713,39 @@ mod tests {
     #[test]
     fn bomless_utf16_cjk() {
         // CJK with ordinary whitespace: the newline's null byte still betrays
-        // the endianness.
-        let text = "\u{4E2D}\u{6587}\u{5206}\u{8BCD} ok\n";
+        // the endianness, and eight letters of one script are the evidence a
+        // reading with no ASCII signal needs.
+        let text = "\u{4E2D}\u{6587}\u{5206}\u{8BCD}\u{7CFB}\u{7EDF}\u{6D4B}\u{8BD5} ok\n";
         assert_eq!(decode(utf16le(text)), text.as_bytes());
         assert_eq!(decode(utf16be(text)), text.as_bytes());
         // A spaceless non-Latin line has no ASCII signal: LE by convention.
-        let pure = "\u{4E2D}\u{6587}\u{5206}\u{8BCD}";
+        let pure = "\u{4E2D}\u{6587}\u{5206}\u{8BCD}\u{7CFB}\u{7EDF}\u{6D4B}\u{8BD5}";
         assert_eq!(decode(utf16le(pure)), pure.as_bytes());
+        // Four letters of one script are what a short binary header lands on
+        // by chance, so they are not a reading.
+        let four = "\u{4E2D}\u{6587}\u{5206}\u{8BCD}";
+        assert_eq!(decode(utf16le(four)), utf16le(four));
+        assert_eq!(decode(b"P4 1 1 \0".to_vec()), b"P4 1 1 \0");
+        // Pairs of ASCII letters are CJK letters in UTF-16, so bytes that
+        // are four in five printable ASCII are 8-bit text with a stray byte.
+        assert_eq!(decode(b"\x89HDF_silolibinfo".to_vec()), b"\x89HDF_silolibinfo");
+    }
+
+    #[test]
+    fn a_mark_runs_as_far_as_its_text_decodes() {
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(utf16le("hi"));
+        assert_eq!(marked_extent(&le), Some(6));
+        le.extend([0x00, 0x00, 0x01, 0x02]);
+        assert_eq!(marked_extent(&le), Some(6), "a NUL character ends the text");
+        let mut be = vec![0xFE, 0xFF];
+        be.extend(utf16be("ok\n"));
+        be.push(0x00);
+        assert_eq!(marked_extent(&be), Some(8), "a trailing byte is not a unit");
+        let mut u8bom = vec![0xEF, 0xBB, 0xBF];
+        u8bom.extend(b"abc\xFFdef");
+        assert_eq!(marked_extent(&u8bom), Some(6));
+        assert_eq!(marked_extent(b"plain"), None);
     }
 
     #[test]
@@ -738,10 +798,37 @@ mod tests {
     }
 
     #[test]
-    fn utf16_units_count_what_a_utf16_string_holds() {
+    fn utf16_units_count_the_units_of_a_utf16_string() {
         for text in ["", "plain", "caf\u{E9}", "\u{4E2D}\u{6587}", "a\u{1F600}b\n", "\u{10FFFF}"] {
             assert_eq!(utf16_units(text.as_bytes()), text.encode_utf16().count(), "{text:?}");
         }
+        let long = "ab \u{E9}\u{A0}\u{4E2D}\u{6587}\t\u{1F600}\u{10FFFF}\n".repeat(400);
+        assert_eq!(utf16_units(long.as_bytes()), long.encode_utf16().count());
+    }
+
+    /// The code units the registers count are the ones a byte at a step
+    /// counts: at every length to 700 from every offset to 3 over text of
+    /// every UTF-8 width, over every byte value, and over bytes that count
+    /// twice, more of them than a register's byte counters take before they
+    /// are added out.
+    #[test]
+    fn utf16_units_count_as_a_byte_at_a_step_counts_them() {
+        let mut bytes = "ab \u{E9}\u{A0}\u{4E2D}\u{6587}\t\u{1F600}\u{10FFFF}\n".repeat(60).into_bytes();
+        bytes.extend((0..=255u8).cycle().take(1_000));
+        for offset in 0..4 {
+            for len in 0..=700 {
+                let span = &bytes[offset..offset + len];
+                assert_eq!(utf16_units(span), utf16_units_a_byte_a_step(span), "{len} bytes at {offset}");
+            }
+        }
+        assert_eq!(utf16_units(&bytes), utf16_units_a_byte_a_step(&bytes));
+        for len in [1_000, 1_001, 1_700, 2_048] {
+            let span = &bytes[bytes.len() - len..];
+            assert_eq!(utf16_units(span), utf16_units_a_byte_a_step(span), "the last {len} bytes");
+        }
+        let twice = vec![0xF4u8; 5_000];
+        assert_eq!(utf16_units(&twice), utf16_units_a_byte_a_step(&twice));
+        assert_eq!(utf16_units(&twice), 10_000);
     }
 
     #[test]
@@ -755,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn offsets_read_alike_in_either_direction() {
+    fn offsets_read_the_same_in_either_direction() {
         let text = "\u{E9}\u{1F600} abc\n\u{4E2D}x";
         let b = text.as_bytes();
         let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([b.len()]).collect();
@@ -778,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn a_character_cut_between_pieces_is_held_whole() {
+    fn a_character_cut_between_pieces_is_kept_whole() {
         let text = "a\u{E9}\u{4E2D}\u{1F600}".as_bytes();
         for cut in 0..=text.len() {
             let head = &text[..cut];
@@ -826,5 +913,66 @@ mod tests {
             })
             .collect();
         assert_eq!(decode(blob.clone()), blob);
+    }
+
+    #[test]
+    fn a_strict_decode_that_reads_as_data_stays_bytes() {
+        // brotli's empty.compressed.18: 01 0B, then 00 58 16 over and over,
+        // which a strict decode reads as UTF-16BE, three characters of three
+        // scripts repeated; its text reads as data.
+        let mut brotli = vec![0x01, 0x0B];
+        for _ in 0..65_536 {
+            brotli.extend_from_slice(&[0x00, 0x58, 0x16]);
+        }
+        assert!(utf16::strict(&brotli, Encoding::Utf16Be).is_some());
+        assert_eq!(read_as(&brotli), (Encoding::Utf8, 0));
+        assert_eq!(decode(brotli.clone()), brotli);
+        // `<foo>`, U+0080, `</foo>` in UTF-16LE: its own byte order has a
+        // control character, and its units read the other way are CJK, a
+        // text the strict decode reads in the order it was not written in.
+        let swapped = utf16le("<foo>\u{80}</foo>");
+        assert!(utf16::strict(&swapped, Encoding::Utf16Le).is_none());
+        assert!(utf16::strict(&swapped, Encoding::Utf16Be).is_some());
+        assert_eq!(read_as(&swapped), (Encoding::Utf8, 0));
+    }
+
+    #[test]
+    fn pixels_behind_a_mark_read_as_bytes() {
+        // Near-white pixels open FF FE where the first one's blue is FE: a
+        // mark, and behind it units of U+FFFF with no control character.
+        let mut pixels = vec![0xFF, 0xFE];
+        pixels.extend(std::iter::repeat_n(0xFF, 4096));
+        assert_eq!(marked_extent(&pixels), Some(pixels.len()));
+        assert_eq!(read_as(&pixels), (Encoding::Utf8, 0));
+        assert_eq!(decode(pixels.clone()), pixels);
+    }
+
+    #[test]
+    fn a_text_too_short_to_weigh_keeps_the_marks_reading() {
+        // The mark alone, the mark and `{}`, and the mark and U+FFFF
+        // repeated to one unit short of `MARKED_TEXT_WEIGHED_FROM`: each is
+        // UTF-16 as its mark says.
+        let mut short = vec![0xFF, 0xFE];
+        short.extend(std::iter::repeat_n(0xFF, 2 * (crate::measured::MARKED_TEXT_WEIGHED_FROM - 1)));
+        for marked in [vec![0xFF, 0xFE], [vec![0xFF, 0xFE], utf16le("{}")].concat(), short] {
+            assert_eq!(read_as(&marked), (Encoding::Utf16Le, 2), "{marked:02X?}");
+        }
+    }
+
+    #[test]
+    fn prose_reads_as_utf16_without_a_mark_and_behind_one() {
+        for prose in [
+            "It was the best of times, it was the worst of times, it was the age of wisdom, it was the age of \
+             foolishness, it was the epoch of belief, it was the epoch of incredulity.",
+            "吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。何でも薄暗いじめじめした所でニャーニャー泣いていた事だけは記憶している。",
+            "道可道，非常道。名可名，非常名。無名天地之始；有名萬物之母。故常無欲，以觀其妙；常有欲，以觀其徼。此兩者，同出而異名，同謂之玄。玄之又玄，眾妙之門。",
+        ] {
+            assert_eq!(read_as(&utf16le(prose)), (Encoding::Utf16Le, 0), "{prose}");
+            assert_eq!(read_as(&utf16be(prose)), (Encoding::Utf16Be, 0), "{prose}");
+            let mut marked = vec![0xFF, 0xFE];
+            marked.extend(utf16le(prose));
+            assert_eq!(read_as(&marked), (Encoding::Utf16Le, 2), "{prose}");
+            assert_eq!(decode(marked), prose.as_bytes(), "{prose}");
+        }
     }
 }

@@ -18,40 +18,47 @@ matched by name.
 
 | Atom | Name | Matches |
 |---|---|---|
-| `\N` | `\{number}` | number: digits and a fraction (`12.5`), an exponent (`6.02e23`), `_` before each further group of three (`1_000_000`), or `0x`, `0b` or `0o` and digits of that radix (`0x3e8`, `0xFFFF_FFFF`); with a letter, digit or underscore right after one, only the plain digits are the number (`1e3a` is `1` and `e3a`), and a comma separates (`1,000` is three tokens) |
-| `\W` | `\{word}` | word / identifier |
-| `\Q` | `\{quoted}` | quoted string: closed on its own line, or carried past it by a backslash; a quote its line does not close is punctuation |
-| `\I` | `\{ip}` | IPv4 / IPv6 |
-| `\U` | `\{url}` | URL |
-| `\E` | `\{email}` | email |
-| `\T` | `\{timestamp}` | timestamp / date |
-| `\P` | `\{punct}` | punctuation |
-| `\S` | `\{whitespace}` | whitespace (between atoms; see the note below) |
-| `\V` | `\{version}` | semantic version |
-|  | `\{uuid}` | UUID |
-|  | `\{mac}` | MAC address |
-| `\H` | `\{hexcolor}` | hex color (`#rgb` / `#rrggbb`) |
-| `\C` | `\{cidr}` | CIDR block |
-| `\%` | `\{percent}` | percentage |
-| `\Z` | `\{bytesize}` | byte size (`10MB`, `1.5GiB`) |
-| `\$` | `\{money}` | money (`$1,234.56`) |
-| `\D` | `\{hash}` | hash digest (md5 / sha1 / sha256) |
-| `\R` | `\{duration}` | duration (`1500ms`, `3h20m`) |
-| `\L` | `\{path}` | filesystem path |
-|  | `\{jwt}` | JSON Web Token: three base64url segments, `eyJ`-anchored |
-|  | `\{creditcard}` | payment card: 13-19 digits, contiguous or grouped `4-4-4-4`, `4-6-5`, `4-6-4` or `4-4-4-4-3`, Luhn-valid |
-|  | `\{base64}` | base64 / base64url blob: length a multiple of 4, at least 16, diverse charset |
-|  | `\{hex}` | a hex run longer than 32 digits at a length no digest has (a key, a dump, a digest of another size), holding a hex letter; 32, 40 and 64 digits are `\{hash}` |
-|  | `\{geo}` | `lat,long` in decimal degrees, in range (`-90..90`, `-180..180`), a lone pair at four or more decimal places |
-|  | `\{phone}` | `+` then an ITU-T E.164 country code, 7-15 digits in all; or `NPA-NXX-XXXX` hyphenated for North America |
-|  | `\{quantity}` | a physical quantity: a number, signed where nothing alphanumeric precedes the sign, then a unit symbol attached (`5kg`, `-40°C`) or one space apart (`3.2 GHz`, `40 %`, `5 m/s`); see [quantities](#quantities) |
-|  | `\{qty}` | the class of every kind a quantity predicate reads: `\{quantity}`, `\Z`, `\R`, `\%`, and the unit kinds the library reads from the context (`\{kelvin}`, `\{inch}`, `\{meter}` and the rest) |
-|  | `\{name}` | a name declared in a [pattern file](../pattern-files/), or an entry of the shipped library |
-| `\B` |  | balanced bracket group |
-| `.` |  | any one token |
-| `"lit"` |  | a literal token equal to `lit` |
-| `"lit"~k` |  | a token within `k` edits of `lit`: `k` characters inserted, deleted or substituted, one edit each; `k` is always written |
-| `` `re` `` |  | a byte-pattern matched whole against one token |
+| `\N` | `\{number}` | A number: digits and a fraction (`12.5`), an exponent (`6.02e23`), `_` before each further group of three (`1_000_000`), `0x`, `0b` or `0o` and digits of that radix (`0x3e8`, `0xFFFF_FFFF`), or a hexadecimal floating literal (`0x1.8p-1`). With a letter, digit or underscore right after one, only the plain digits are the number (`1e3a` is `1` and `e3a`), and a comma separates (`1,000` is three tokens). |
+| `\W` | `\{word}` | A word or identifier. |
+| `\Q` | `\{quoted}` | A quoted string: closed on its own line, or carried past it by a backslash. A quote its line does not close is punctuation. |
+| `\I` | `\{ip}` | An IPv4 or IPv6 address. |
+| `\U` | `\{url}` | A URL. |
+| `\E` | `\{email}` | An email address. |
+| `\T` | `\{timestamp}` | A timestamp or date. |
+| `\P` | `\{punct}` | Punctuation. |
+| `\S` | `\{whitespace}` | Whitespace (between atoms; see the note below). |
+| `\V` | `\{version}` | A semantic version. |
+|  | `\{uuid}` | A UUID. |
+|  | `\{mac}` | A MAC address. |
+| `\H` | `\{hexcolor}` | A hex color (`#rgb` or `#rrggbb`). |
+| `\C` | `\{cidr}` | A CIDR block. |
+| `\%` | `\{percent}` | A percentage. |
+| `\Z` | `\{bytesize}` | A byte size (`10MB`, `1.5GiB`). |
+| `\$` | `\{money}` | An amount of money (`$1,234.56`). |
+| `\D` | `\{hash}` | A hash digest (`md5`, `sha1` or `sha256`). |
+| `\R` | `\{duration}` | A duration (`1500ms`, `3h20m`). |
+| `\L` | `\{path}` | A filesystem path. |
+|  | `\{jwt}` | A JSON Web Token: three base64url segments, `eyJ`-anchored. |
+|  | `\{creditcard}` | A payment card: 13-19 digits with a card network's prefix and length, contiguous or grouped `4-4-4-4`, `4-6-5`, `4-6-4` or `4-4-4-4-3`, Luhn-valid. |
+|  | `\{base64}` | A base64 or base64url blob: a length that is a multiple of 4, at least 16, with a diverse charset. |
+|  | `\{hex}` | A hex run longer than 32 digits at a length no digest has (a key, a dump, a digest of another size), with at least one hex letter. Runs of 32, 40 and 64 digits are `\{hash}`. |
+|  | `\{geo}` | `lat,long` in decimal degrees, in range (`-90..90`, `-180..180`), a lone pair at four or more decimal places. |
+|  | `\{phone}` | `+` then an ITU-T E.164 country code, 7-15 digits in all, or `NPA-NXX-XXXX` hyphenated for North America. |
+|  | `\{quantity}` | A physical quantity: a number, signed where nothing alphanumeric precedes the sign, then a unit symbol attached (`5kg`, `-40°C`) or one space apart (`3.2 GHz`, `40 %`, `5 m/s`). See [quantities](#quantities). |
+|  | `\{qty}` | The class of every kind a quantity predicate reads: `\{quantity}`, `\Z`, `\R`, `\%`, and the unit kinds the library reads from the context (`\{kelvin}`, `\{inch}`, `\{meter}` and the rest). |
+|  | `\{sample}` | One PCM sample of a stream read through the `samples` cut, of any form: 8, 16, 24 or 32-bit integers of either sign and byte order, 32 or 64-bit floats. See [samples](#samples). |
+|  | `\{pixel}` | One pixel of an image read through the `pixels` cut, of any form: one to four channels of one to thirty-two bits. See [pixels](#pixels). |
+|  | `\{atom}` | One atom of bit-packed bytes read through the `bits` cut, a value of one to sixty-four bits. See [bits](#bits). |
+|  | `\{instruction}` | One machine instruction of code read through the `instructions` cut, of any class. `\{call}`, `\{ret}`, `\{jump}`, `\{branch}`, `\{mov}`, `\{stack}`, `\{arith}`, `\{logic}`, `\{compare}`, `\{string_op}`, `\{syscall}`, `\{system}`, `\{nop}`, `\{vector}` and `\{invalid}` name one class. See [instructions](#instructions). |
+|  | `\{null}` `\{integer}` `\{real}` `\{text}` `\{blob}` `\{rowid}` | One cell of a database row read through the `rows` cut, by its storage class, a text cell's head carrying the whole text with the text's own tokens after it, and the rowid that opens a row. See [databases](#databases). |
+|  | `\{event}` | One event of a MIDI file read through the `events` cut, of any class. `\{note_on}`, `\{note_off}`, `\{aftertouch}`, `\{controller}`, `\{program}`, `\{pressure}`, `\{bend}`, `\{sysex}`, `\{system_message}`, `\{sequence}`, `\{text_event}`, `\{copyright}`, `\{track_name}`, `\{instrument}`, `\{lyric}`, `\{marker}`, `\{cue}`, `\{program_name}`, `\{device_name}`, `\{channel_prefix}`, `\{port}`, `\{end_of_track}`, `\{tempo}`, `\{smpte_offset}`, `\{time_signature}`, `\{key_signature}`, `\{sequencer}`, `\{meta}` and `\{invalid}` name one class, a text-bearing event's head carrying the whole text with the text's own tokens after it. See [music](#music). |
+|  | `\{cell}` `\{row}` `\{page}` `\{wave}` `\{function}` `\{measure}` `\{note}` | A unit atom: a whole supertoken of that role as one step, every token of it consumed, with a body on its fold and its value, such as `\{cell}{column=email,text:*@corp*}`, `\{row}{rowid>100}`, `\{function}{calls>=2}` and `\{note}{pitch>=60,seconds>1s}`. Every role but `patch` and the text roles takes one, and `\{call}` is the instruction, the text role being `@super:call`. See [unit atoms](#unit-atoms). |
+|  | `\{name}` | A name declared in a [pattern file](../pattern-files/), or an entry of the shipped library. |
+| `\B` |  | A balanced bracket group. |
+| `.` |  | Any one token. |
+| `"lit"` |  | A literal token equal to `lit`. |
+| `"lit"~k` |  | A token within `k` edits of `lit`: `k` characters inserted, deleted or substituted, one edit each. `k` is always written. |
+| `` `re` `` |  | A byte-pattern matched whole against one token. |
 
 The five guarded kinds each carry a check (the Luhn checksum, the coordinate ranges, the `eyJ`
 prefix) so they do not fire on ordinary words or numbers; a custom format composes from atoms,
@@ -59,6 +66,13 @@ byte classes, and quantifiers instead (`"+" \d+ "-" \d+` for a specific phone sh
 declared as a shape. Some names take a shorthand alias: `\{card}`, `\{b64}`, `\{coord}`,
 `\{tel}`, and `\{hashdigest}` for hash. Whitespace atoms cannot start a pattern - matches anchor
 at significant tokens - so `\S` matches the whitespace between atoms (`\W \S \W`).
+
+Punctuation that closes the text around a token stays out of it. The dot ending a sentence is a
+token of its own after an email, an address, a CIDR block, a time, a path or a version, so
+`write to bob@x.com.` holds the email `bob@x.com`. A URL leaves out a run of `.` `,` `;` `:` `!`
+`?` at its end and any closing bracket it did not open: `(https://a.com/x).` holds
+`https://a.com/x`, and `https://a.com/x_(y)` keeps its bracket. The same marks inside a URL stay
+in it, as in `https://a.com/a,b`.
 
 ### A text taken literally
 
@@ -99,33 +113,31 @@ PS> ConvertTo-TrexLiteral 'x.y'
 
 ### Byte classes
 
-The lowercase escapes drop below the token grain. Each matches a whole token whose every byte
-satisfies the class:
+A lowercase escape matches a whole token whose every byte is in its class:
 
-| Class | Every byte is |
+| Class | What every byte of the token is |
 |---|---|
-| `\d` | a digit |
-| `\w` | a word byte (alphanumeric or `_`) |
-| `\s` | whitespace (between atoms, like `\S`) |
-| `\h` | a hex digit |
-| `\a` | a letter |
-| `\u` | an uppercase letter |
-| `\l` | a lowercase letter |
+| `\d` | A digit. |
+| `\w` | A word byte (alphanumeric or `_`). |
+| `\s` | Whitespace (between atoms, like `\S`). |
+| `\h` | A hex digit. |
+| `\a` | A letter. |
+| `\u` | An uppercase letter. |
+| `\l` | A lowercase letter. |
 
-The case is the grain: an uppercase escape is a whole typed token, a lowercase escape is a
-regex-style byte class.
+An uppercase escape matches a token by its kind, and a lowercase escape matches a token by its
+bytes. Inside a byte-pattern the same lowercase escapes match one byte; see
+[Byte-patterns](#byte-patterns).
 
 ### Byte-patterns
 
-A `` `re` `` between backticks is a regex-shaped pattern over the bytes of one token, anchored
-to the whole token: `` `[a-z]+\d+` `` matches `abc12` and not `abc`. Inside it, `.`, `[...]`
-and `\p{L}` match one character (a class range is over codepoints, so `[a-z]` and a range of
-Greek letters are the same construct), while `\d`, `\w` and `\s` stay ASCII bytes. `\p{...}`
-takes any Unicode general category the standard library decides exactly; an unknown name is a
-parse error rather than an empty class. The escapes are `\d`, `\D`, `\w`, `\W`, `\s`, `\S`,
-`\p{...}` and `\P{...}`, and a backslash before punctuation is that punctuation; a backslash
-before any other letter, `(?` at the start of a group and a backslash inside a class are parse
-errors.
+A byte-pattern, written between backticks as `` `re` ``, matches the characters of one whole
+token: `` `[a-z]+\d+` `` matches `abc12` and not `abc`. In it, a character written as itself is
+one atom, so `` `é+` `` repeats `é`; `.`, a class `[...]` and `\p{L}` each match one character,
+and a class range is over code points, so `[a-z]` and a range of Greek letters are the same
+construct. `\d`, `\w`, `\s`, `\a`, `\l`, `\u` and `\h` each match one ASCII byte. `\p{...}` takes
+the Unicode categories `L`, `N`, `Alnum`, `Lu`, `Ll`, `White_Space` and `C`, and their long names
+such as `Letter` and `Uppercase`; an unknown name is a parse error.
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -163,24 +175,388 @@ wörld
 Words are unicode at the token grain too. A multi-byte letter joins its word and a CJK run
 lexes as one token, so `\W` matches `中文分词` whole.
 
+| Escape | Matches | In a class |
+|---|---|---|
+| `\d` | A digit, `0-9`. | Yes |
+| `\w` | A letter, a digit or `_`. | Yes |
+| `\s` | A space, tab, line feed, form feed or carriage return. | Yes |
+| `\a` | A letter, `A-Z` or `a-z`. | Yes |
+| `\l` | A lowercase letter, `a-z`. | Yes |
+| `\u` | An uppercase letter, `A-Z`. | Yes |
+| `\h` | A hex digit, `0-9`, `A-F` or `a-f`. | Yes |
+| `\D` `\W` `\S` | A byte that `\d`, `\w` or `\s` does not match. | No |
+| `\p{...}` `\P{...}` | A character in, or not in, a Unicode category. | No |
+| `\n` `\t` `\r` `\f` `\v` | A line feed, a tab, a carriage return, a form feed, a vertical tab. | Yes |
+| `\xHH` | The one byte `HH`, such as `\xE9`. | Yes, `\x80` to `\xFF` as bytes |
+| `\x{...}` | The character of that code point, such as `\x{E9}`, which is `é`. | Yes |
+| `\b` `\B` | A word boundary, and where there is none. | No |
+
+`\a` is a letter here, not the bell character, as other regex dialects read it. `\xE9` is the
+single byte E9 and `\x{E9}` the character `é`, whose bytes are C3 A9, so `` `[\x80-\xFF]+` ``
+matches a run of bytes past ASCII, the two bytes of `é` among them. A negated class still reads
+a character, so `` `[^\x80-\xFF]` `` matches `é`. `\b` holds between a word character and one
+that is not, a word character being a letter or a digit of any script, or `_`, and it reads the
+token alone: the token's first and last byte are its text's edges, so `` `\bfoo\b` `` matches the
+token `foo`.
+
+`(?i)` makes a letter of any script match its every form under Unicode simple case folding, so
+`` `(?i)café` `` matches `CAFÉ` and `` `(?i)is` `` matches `iſ`, written with a long s. `(?ia)`
+narrows the fold to the ASCII letters, `A` to `Z` with `a` to `z`, so `` `(?ia)is` `` matches
+`IS` and not `iſ`; `(?-a)` widens it again, and `a` is refused where `i` is not in force.
+`(?x)` ignores whitespace outside a class and reads `#` to the line's end as a comment, keeping
+whitespace inside a class. `(?U)` makes a quantifier prefer the shortest match unless a `?`
+follows it. A flag holds for the rest of its group, `(?i:...)` sets it for the group it opens,
+and `(?-i)` turns it off. `(...)` and `(?:...)` both group. A token has no lines, so `(?m)` and
+`(?s)` are refused.
+
+A backslash before punctuation is that punctuation, inside a class or out: `\.` is a dot and
+`[\]]` is a closing bracket. A class also takes the POSIX names `[:alnum:]`, `[:alpha:]`,
+`[:blank:]`, `[:cntrl:]`, `[:digit:]`, `[:graph:]`, `[:lower:]`, `[:print:]`, `[:punct:]`,
+`[:space:]`, `[:upper:]`, `[:word:]` and `[:xdigit:]`, each matching the ASCII characters its
+name describes. So `` `[[:alnum:]_]+` `` matches letters, digits and underscores, and
+`` `npm_[\a\d]{36}` `` matches `npm_` and 36 letters or digits.
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '`[\u\d]{2,}`' --text 'codes AB12, Q7, x9 and IDs'
+[6..10] "AB12"
+[12..14] "Q7"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let found = |pat: &str, text: &str| -> Vec<String> {
+    let p = trex::parse(pat).expect("valid pattern");
+    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
+};
+assert_eq!(found(r"`[\u\d]{2,}`", "codes AB12, Q7, x9 and IDs"), ["AB12", "Q7"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> import trex
+>>> [m.text for m in trex.Pattern(r"`[\u\d]{2,}`").scan("codes AB12, Q7, x9 and IDs")]
+['AB12', 'Q7']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '`[\u\d]{2,}`' -InputObject 'codes AB12, Q7, x9 and IDs' -Raw
+AB12
+Q7
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+`[A-z]` is the range from `A` to `z`, so it also holds the six characters between the
+uppercase and the lowercase letters: `[`, `\`, `]`, `^`, `_` and the backtick. For letters
+alone, write `[A-Za-z]`, `\a` or `[[:alpha:]]`.
+
+Outside a class an escape takes a quantifier like any atom: `\u{2}` is two uppercase letters,
+as `\d{2}` is two digits. Rust's regex and JavaScript with the `u` flag read `\u{2014}` as the
+em dash, U+2014, but here it is 2014 uppercase letters, so write the character itself or
+`\x{2014}`.
+
+A `?` after a quantifier, as in `+?` or `{2,4}?`, prefers the shortest match. A byte-pattern
+matches the whole token, so it matches the same tokens as the quantifier alone; write `\?` for
+a question mark.
+
+These are parse errors, each with a message:
+
+- `^`, `$`, `\A` and `\z` outside a class, since a byte-pattern between backticks matches the
+  whole token. Write `\^` or `\$` for the character, or the token pattern's own `^` and `$` for
+  a line's start and end, or use a [raw search](#a-raw-search), which reads them.
+- A quantifier with nothing before it, such as `*ab` or `a**`, and a `+` after a quantifier,
+  such as `a++`. Write `\*`, `\+` or `\?` for the character. A raw search reads `a++` as a
+  possessive quantifier.
+- A backslash before a digit, such as `\1` or `\0`. Between backticks there are no
+  back-references, and `=name` compares whole tokens. A raw search reads `\1` to `\99`.
+- A backslash before a letter the table does not list, such as `\e` or `\Z`.
+- `\x` with no byte or code point after it, such as `\xg` or `\x{}`.
+- `\u` followed by four hex digits, which is a Unicode escape in a regex. Write the character
+  itself, `\x{0041}`, or `(\u)0041` for an uppercase letter followed by hex digits.
+- `\u{` inside a class, as in `[\u{2018}\u{2019}]`. Write the characters themselves or
+  `\x{2018}`, or `\u\{` for an uppercase letter and a brace.
+- Lookaround and the other group extensions, such as `(?=a)` and `(?#note)`, an unknown flag,
+  and `(?m)` or `(?s)`. A raw search takes lookaround, `(?>...)`, `(?m)` and `(?s)`.
+- An unknown POSIX name, such as `[:alphanum:]`.
+- An escape or a POSIX name at either end of a range, such as `[\w-.]`. Write the hyphen last,
+  `[\w.-]`, or as `\-`. So is a range from a character to a byte past ASCII, such as `[a-\xFF]`.
+- Groups nested deeper than the pattern parser's limit, 250 in a release build, the groups
+  around the backticks counting with the byte-pattern's, since deeper nesting would overflow
+  the stack.
+
 Every construct on this page runs in one file,
 [examples/patterns.rs](https://github.com/Variably-Constant/trex/blob/main/examples/patterns.rs),
 where each demo asserts its match count against the real engine.
+
+### Part of a token
+
+A named group between backticks, `(?<name>...)`, `(?P<name>...)` or `(...):name`, binds the part
+of the token it took as a register. It counts among the pattern's bindings in written order, so
+`${1}` goes on meaning the first binding, and a plain group only groups. Where several readings
+take the whole token, the one the pattern prefers binds.
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '`(?<word>[a-z]+)(?<num>\d+)`' --text 'abc123'
+[0..6] "abc123"  captures: num="123", word="abc"
+$ trex rewrite '`(?<word>[a-z]+)(?<num>\d+)`' '${2}-${1}' --text 'abc123 x9'
+123-abc 9-x
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let p = trex::parse(r"`(?<word>[a-z]+)(?<num>\d+)`").expect("valid pattern");
+let t = trex::Template::parse("${2}-${1}", &p.capture_names()).expect("valid template");
+assert_eq!(trex::rewrite(&p, &t, b"abc123 x9"), b"123-abc 9-x");
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> import trex
+>>> trex.Pattern(r"`(?<word>[a-z]+)(?<num>\d+)`").find("abc123").captures
+{'num': '123', 'word': 'abc'}
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> 'abc123 x9' | Edit-TrexText '`(?<word>[a-z]+)(?<num>\d+)`' '${2}-${1}'
+123-abc 9-x
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+A `:name` after the closing backtick binds the whole token and nests the group's register under
+it, as `whole.num`. A token class binds nothing and a shape names a kind of token, so neither
+takes a named group. Write `\:` for a colon.
+
+### A raw search
+
+A raw search reads a byte-pattern as a regular expression over the input's bytes. A match can
+start and end at any byte, inside a token or across several, and no token kind is read. The
+CLI's `scan`, `rewrite`, `redact`, `count-by`, `top` and `uniq` take one with `--bytes`, and
+`trex grep -P` is one; Rust reads one with `trex::parse_bytes`, Python with `bytes=True` and
+PowerShell with `-Bytes`.
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan --bytes '(?<=\$)\d+' --text 'cost $42, then 7'
+[6..8] "42"
+$ trex scan --bytes '\b(\w+) \1\b' --text 'the the cat sat sat on'
+[0..7] "the the"  captures: 1="the"
+[12..19] "sat sat"  captures: 1="sat"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let found = |pat: &str, text: &str| -> Vec<String> {
+    let p = trex::parse_bytes(pat).expect("valid pattern");
+    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
+};
+assert_eq!(found(r"(?<=\$)\d+", "cost $42, then 7"), ["42"]);
+assert_eq!(found(r"\b(\w+) \1\b", "the the cat sat sat on"), ["the the", "sat sat"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> import trex
+>>> [m.text for m in trex.Pattern(r"(?<=\$)\d+", bytes=True).scan("cost $42, then 7")]
+['42']
+>>> m = trex.Pattern(r"\b(\w+) \1\b", bytes=True).find("the the cat sat sat on")
+>>> m.text, m.captures
+('the the', {'1': 'the'})
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '(?<=\$)\d+' -InputObject 'cost $42, then 7' -Bytes -Raw
+42
+PS> Select-TrexMatch '\b(\w+) \1\b' -InputObject 'the the cat sat sat on' -Bytes -Raw
+the the
+sat sat
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+The language is the byte-pattern language above, and a raw search also takes what a token
+refuses:
+
+- `^` and `$` match at a line's start and end, and `\A` and `\z` at the input's. `(?m)` and
+  `(?s)` are on by default, so `(?-m)` keeps `^` and `$` to the input's ends and `(?-s)` keeps
+  `.` off a line feed.
+- `(...)` captures, numbered from 1 by its opening parenthesis, and `(?<name>...)`,
+  `(?P<name>...)` or a group followed by `:name` captures by name as well. `(?:...)` groups
+  without capturing. A template reads them as `${1}` and `${name}`.
+- `(?=...)` and `(?!...)` look ahead, and `(?<=...)` and `(?<!...)` look behind. A lookbehind's
+  longest match must be bounded, so `(?<=a{1,8})` is read and `(?<=a+)` is refused.
+- `\1` to `\99`, `\g1`, `\g{N}`, `\g{-N}`, `\g{name}`, `(?P=name)`, `\k<name>`, `\k{name}` and
+  `\k'name'` match the bytes a group last took. A reference to a group that has taken nothing
+  fails.
+- `(?>...)` keeps the reading it prefers, and a `+` after a quantifier makes it possessive, the
+  same thing around the quantifier, so `\d++5` finds nothing in `12345`.
+- `.`, a negated class, `\D`, `\W` and `\S` match one character, or one byte where no
+  character starts, so a raw search reads a binary file as well as text.
+
+A raw search reports leftmost-first matches, as Perl, Python's `re` and Rust's `regex` do, and
+never backtracks, lookaround, references and atomic groups included. Where a match could also
+end later, `--longest-end`, Python's `longest_end=True`, PowerShell's `-LongestEnd` and Rust's
+`trex::longest_end` give where its longest reading ends: `a|ab` over `ab` matches `a`, whose
+longest reading ends at 2. A raw search reads a file as its own bytes, a byte order mark among
+them, at the file's offsets; `--decode`, `decode=True` or `-Decode` reads it decoded, as a token
+pattern's scan does.
+
+### A raw span
+
+`\{bytes:PATTERN}` runs a raw search inside a token pattern. The span starts at a token's first
+byte and ends at a token's last, over any number of tokens and the whitespace between, and the
+atoms around it see whole tokens. The pattern is a raw search's language whole, anchors, flags,
+lookaround and references among it, and its assertions read the input around the span.
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '\I \{bytes:\s+-\s+} \T' --text '10.0.0.1  -  2026-11-04T10:00:00Z up'
+[0..33] "10.0.0.1  -  2026-11-04T10:00:00Z"
+$ trex scan '\{bytes:.*} "x"' --text 'x y x z'
+[0..5] "x y x"
+$ trex scan '"a" \{bytes:,?} "b"' --text 'a,b a b'
+[0..3] "a,b"
+[4..7] "a b"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let found = |pat: &str, text: &str| -> Vec<String> {
+    let p = trex::parse(pat).expect("valid pattern");
+    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
+};
+assert_eq!(found(r#"\{bytes:.*} "x""#, "x y x z"), ["x y x"]);
+assert_eq!(found(r#""a" \{bytes:,?} "b""#, "a,b a b"), ["a,b", "a b"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> import trex
+>>> [m.text for m in trex.Pattern(r'"a" \{bytes:,?} "b"').scan("a,b a b")]
+['a,b', 'a b']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '"a" \{bytes:,?} "b"' -InputObject 'a,b a b' -Raw
+a,b
+a b
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+- Every token edge the pattern's readings reach is offered, in the order the pattern prefers them,
+  and what follows picks among them as it picks among an alternation's branches, so
+  `\{bytes:.*} "x"` finds the last `x`. `(?>...)` around the atom keeps the first alone.
+- An empty reading takes no token, so `,?` stays optional. A pattern that takes nothing is not a
+  match.
+- The span starts on the whitespace at its position where it can, and otherwise on the next
+  significant token. A pattern that can open with the atom can open on a whitespace token through
+  it, as `\{bytes:\s+-}` does, which no other match does.
+- A named group binds as it does between backticks, and a plain group only groups, though `\1`
+  reads it.
+- A `}` in the pattern closes a `{` opened in it or is written `\}`.
+- Inside a bracket group the span keeps to the group's interior.
+- A followed file reports a match once no later byte can change it. A span that keeps to a line, as
+  `\{bytes:(?-s).*}` does, settles when the next line starts, and a lazy one, as in
+  `"a" \{bytes:.*?} "z"`, at its first end. One that can still run on, as `\{bytes:.*}` can, waits
+  to report its match and those after it until the input ends. A pattern that also contains a
+  token assertion refuses to follow.
+
+### A byte leaf
+
+`(?bytes:PATTERN)` runs a raw search inside a token pattern from any byte to any byte, inside a
+token as well as at its edges. Where the leaf's edge is inside a token, the token is cut there, and
+the atom beside the leaf takes the part on its side. The part keeps the token's kind, and a
+literal, a byte-pattern between backticks or a value reads the part's own bytes. A part of the
+version `10.0.1` is part of a version and never a number, so `\N (?bytes:\.) \N` finds nothing in
+it.
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '(?bytes:ed\b)' --text 'walked jumped ed'
+[4..6] "ed"
+[11..13] "ed"
+[14..16] "ed"
+$ trex scan '\W (?bytes:ed\b)' --text 'walked jumped ed'
+[0..6] "walked"
+[7..16] "jumped ed"
+$ trex scan '\W (?bytes:_) \W' --text 'foo_bar x'
+[0..7] "foo_bar"
+$ trex scan '\N (?bytes:\.) \N' --text 'v 10.0.1 and 3 . 4'
+[13..18] "3 . 4"
+$ trex scan '\W:stem (?bytes:ed\b)' --text 'walked'
+[0..6] "walked"  captures: stem="walk"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let found = |pat: &str, text: &str| -> Vec<String> {
+    let p = trex::parse(pat).expect("valid pattern");
+    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
+};
+assert_eq!(found(r"\W (?bytes:ed\b)", "walked jumped ed"), ["walked", "jumped ed"]);
+assert_eq!(found(r"\W (?bytes:_) \W", "foo_bar x"), ["foo_bar"]);
+assert_eq!(found(r"\N (?bytes:\.) \N", "v 10.0.1 and 3 . 4"), ["3 . 4"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> import trex
+>>> [m.text for m in trex.Pattern(r'\W (?bytes:_) \W').scan("foo_bar x")]
+['foo_bar']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '\W (?bytes:_) \W' -InputObject 'foo_bar x' -Raw
+foo_bar
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+- A token is cut only at a leaf's edge: a token atom never takes part of a token on its own, so
+  `\W \W` finds nothing in `walked`.
+- A match begins inside a token only with a leaf.
+- `\{bytes:...}` keeps its span to token edges, and a leaf written with `\b`, as
+  `(?bytes:\bed\b)`, keeps to word edges: `\W (?bytes:\bed\b)` finds `jumped ed` and not
+  `walked`.
+- Between two items at a token edge the whitespace token is skipped, as between any two items, so
+  `(?bytes:ab)(?bytes:c)` matches `ab c` as well as `abc`. A leaf that ends inside a token is
+  followed at that byte.
+- The readings are offered in the order the pattern prefers them, and what follows picks among them
+  as it does for `\{bytes:...}`.
+- A pattern that is one leaf, where every reading takes a byte, finds what the raw search of its
+  pattern finds.
+- The leaf ends at the first `)` before which its pattern parses: a `)` that closes a group the
+  pattern opened, or is in a class, is the pattern's own, and `\)` is a literal `)`.
+- A followed file and a stream report a match of a pattern with a leaf once no later byte can
+  change it, as they do for `\{bytes:...}`, a match that begins or ends inside a token as well.
 
 ## Sequence, choice, and repetition
 
 | Form | Meaning |
 |---|---|
-| `A B` | sequence (whitespace between atoms is insignificant) |
-| `A \| B` | leftmost-first choice: the first branch that can match wins |
-| `A \|\| B` | leftmost-longest choice: no preference, the longest overall match wins |
-| `A \|> B` | committed choice: the first branch that matches wins outright and is never reconsidered |
-| `A*` `A+` `A?` | zero-or-more, one-or-more, optional (greedy) |
-| `A{m}` `A{m,n}` | counted repetition |
-| `A*?` `A+?` `A??` `A{m,n}?` | the lazy forms: prefer the shortest |
-| `A*+` `A++` `A?+` | the possessive forms: the greedy match with its other lengths discarded |
-| `(?>A)` | atomic group: `A`'s preferred match, never backed out of |
-| `(A)` | a logical group; it binds nothing |
+| `A B` | A sequence (whitespace between atoms is insignificant). |
+| `A \| B` | Leftmost-first choice: the first branch that can match wins. |
+| `A \|\| B` | Leftmost-longest choice: no preference, the longest overall match wins. |
+| `A \|> B` | Committed choice: the first branch that matches wins outright and is never reconsidered. |
+| `A*` `A+` `A?` | Zero-or-more, one-or-more, optional (greedy). |
+| `A{m}` `A{m,n}` | Counted repetition. |
+| `A*?` `A+?` `A??` `A{m,n}?` | The lazy forms, which prefer the shortest match. |
+| `A*+` `A++` `A?+` | The possessive forms: the greedy match with its other lengths discarded. |
+| `(?>A)` | An atomic group: `A`'s preferred match, which is never given up. |
+| `(A)` | A logical group. It binds nothing. |
 
 The three choices are different answers. For `("a" | "a" "b") "c"` over `a b c`, `|` and `||`
 both match the whole span while `|>` matches nothing, because it takes the short branch and
@@ -315,7 +691,9 @@ PS> Select-TrexMatch '(?>\N+) \N' -InputObject '1 2 3' -Raw
 
 A class is a set expression over single-token atoms, so it composes with every atom the
 language has. `[A B]` unions, `[^A B]` complements, `[A && B]` intersects and `[A -- B]`
-subtracts; a literal hyphen or ampersand must be quoted (`["-"]`).
+subtracts; a literal hyphen or ampersand must be quoted (`["-"]`). Union applies first, then
+the operators from left to right: `[A B && C]` matches a token that is A or B and is also C, and
+`[A && B && C]` matches a token that is all three.
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -369,21 +747,25 @@ compares there: an address as an address, a version as a version, a size as a co
 
 | Form | Meaning |
 |---|---|
-| `\N{>500}` `\N{500..599}` `\N{>=1.5,<2}` `\N{!=200}` | the number's value: `> >= < <= = !=`, an inclusive range `a..b`, clauses joined by `,` |
-| `\I{in:10.0.0.0/8}` `\I{v4}` `\I{v6}` `\I{10.0.0.1..10.0.0.9}` | an address inside a block, of a family, in a range |
-| `\C{contains:10.1.2.3}` `\C{in:10.0.0.0/8}` `\C{prefix>=24}` | a block holding an address, inside a block, or by its prefix length |
-| `\T{age<24h}` `\T{>2026-09-01}` `\T{2026-09-01..2026-09-15}` `\T{<now}` `\T{hour>=22}` | an instant against the clock, an instant, a range; `year` `month` `day` `hour` `minute` `second` as fields |
-| `\V{>=2.0,<3}` `\V{major=1,minor>=4}` `\V{pre:rc*}` | semver precedence; the numeric parts; the pre-release identifiers |
-| `\Z{>1GiB}` `\R{>500ms}` `\${>1000}` `\%{>50}` | a byte count with the unit normalized (`KB` is 1000, `KiB` 1024), a duration (a value needs a unit), an amount, a percentage |
-| `\{qty}{>5kg}` `\{qty}{=435cm}` `\{qty}{<0°C}` `\{qty}{5kg..6kg}` `\{qty}{unit:kg}` `\{qty}{family:mass}` `\{qty}{in:@limits.txt}` | a quantity's value in its family's base unit, whatever unit it was written in (`12 lb` is more than `5kg`, `0.1 kg` equals `100g`); the symbol as written; the family; a set of quantities |
-| `\U{host:*.internal}` `\U{scheme:https}` `\U{port>1024}` `\U{path:/api/*}` `\U{query:*token=*}` | a URL's fields; a port a URL leaves out is its scheme's |
-| `\E{domain:example.com}` `\E{user:admin*}` | an email's fields |
-| `\L{ext:log}` `\L{name:app.*}` `\L{dir:/var/*}` | a path's fields |
-| `\{creditcard}{issuer:visa}` `\{card}{last4:1111}` `\{card}{len=16}` | a card's issuer, last four digits, digit count |
-| `\{phone}{cc=44}` `\{uuid}{version=4}` `\{mac}{oui:00:1a:2b}` `\D{algo:sha256}` `\{geo}{lat>0,long<0}` | a phone's country code, a UUID's version, a MAC's first three octets, a digest's algorithm, a coordinate's parts |
-| `\W{len>8}` `\Q{len<=2}` | a word's or a string's length in characters |
-| `\{jwt}{alg:none}` `\{jwt}{exp<now}` `\{base64}{bits>7}` | what a token encodes rather than how it is written; see [decoded content](#decoded-content) |
-| `\T{>+1h:t}` `\T{<+500ms:t}` `\T{<-30m:t}` | this instant against the one the register holds: a signed duration compared with the difference between them, so `>+` is a gap, `<+` a burst and `<-` a stamp earlier than the bound one |
+| `\N{>500}` `\N{500..599}` `\N{>=1.5,<2}` `\N{!=200}` | The number's value: `> >= < <= = !=`, an inclusive range `a..b`, clauses joined by `,`. |
+| `\I{in:10.0.0.0/8}` `\I{v4}` `\I{v6}` `\I{10.0.0.1..10.0.0.9}` | An address inside a block, of a family, or in a range. |
+| `\C{contains:10.1.2.3}` `\C{in:10.0.0.0/8}` `\C{prefix>=24}` | A block that contains an address, a block inside a block, or a block by its prefix length. |
+| `\T{age<24h}` `\T{>2026-09-01}` `\T{2026-09-01..2026-09-15}` `\T{<now}` `\T{hour>=22}` | An instant against the clock, an instant, or a range, with `year` `month` `day` `hour` `minute` `second` as fields. |
+| `\V{>=2.0,<3}` `\V{major=1,minor>=4}` `\V{pre:rc*}` | Semver precedence, the numeric parts, and the pre-release identifiers. |
+| `\Z{>1GiB}` `\R{>500ms}` `\${>1000}` `\%{>50}` | A byte count with the unit normalized (`KB` is 1000, `KiB` 1024), a duration (a value needs a unit), an amount, a percentage. |
+| `\{qty}{>5kg}` `\{qty}{=435cm}` `\{qty}{<0°C}` `\{qty}{5kg..6kg}` `\{qty}{unit:kg}` `\{qty}{family:mass}` `\{qty}{in:@limits.txt}` | A quantity's value in its family's base unit, whatever unit it was written in (`12 lb` is more than `5kg`, `0.1 kg` equals `100g`); the symbol as written; the family; a set of quantities. |
+| `\U{host:*.internal}` `\U{scheme:https}` `\U{port>1024}` `\U{path:/api/*}` `\U{query:*token=*}` | A URL's fields. A port a URL leaves out is its scheme's. |
+| `\E{domain:example.com}` `\E{user:admin*}` | An email's fields. |
+| `\L{ext:log}` `\L{name:app.*}` `\L{dir:/var/*}` | A path's fields. |
+| `\{creditcard}{issuer:visa}` `\{card}{last4:1111}` `\{card}{len=16}` | A card's issuer, last four digits and digit count. |
+| `\{phone}{cc=44}` `\{uuid}{version=4}` `\{mac}{oui:00:1a:2b}` `\D{algo:sha256}` `\{geo}{lat>0,long<0}` | A phone's country code, a UUID's version, a MAC's first three octets, a digest's algorithm, a coordinate's parts. |
+| `\W{len>8}` `\Q{len<=2}` | A word's or a string's length in characters. |
+| `\{sample}{>1000}` `\{sample}{<-2000}` `\{sample}{abs>-6dB}` `\{sample}{abs>0.5fs}` `\{sample}{ch=1}` `\{sample}{t>1.5s}` `\{sample}{t>=66150f}` | A sample's value as its bytes write it, signed; `abs` its amplitude's magnitude; a level in decibels against full scale with `dB` or as a fraction of it with `fs`; `ch` its channel in the frame, counted from zero; `t` its time, in seconds, milliseconds or frames from the stream's start. See [samples](#samples). |
+| `\{pixel}{=#ff0000}` `\{pixel}{!=#000000}` `\{pixel}{=3}` `\{pixel}{r>200,g<10}` `\{pixel}{a<255}` `\{pixel}{lum>128}` `\{pixel}{x=0,y>10}` `\{pixel}{range<16}` `\{pixel}{grad>64,dir=0}` `\{pixel}{flat=8}` | A pixel's color as hex, `=` or `!=`, at the pixel's stored depth; its one stored value, a gray level or a palette index, as a number; its channels `r`, `g`, `b`, `a` and its luma `lum`; its column `x` and row `y` from zero; and the 3x3 superpixel around it: `mean`, `min`, `max`, `range`, `grad`, `dir` and `flat`. See [pixels](#pixels). |
+| `\{atom}{>4000}` `\{atom}{=410}` `\{atom}{!=0}` `\{atom}{x=0}` `\{atom}{y>2}` | An atom's stored value, signed where the `bits` body says `signed`, and its place in its row `x` and its row `y`, from zero. See [bits](#bits). |
+| `\{instruction}{mnemonic=call}` `\{instruction}{opcode=0xE8}` `\{instruction}{imm=0x20}` `\{instruction}{imm<0}` `\{instruction}{disp>=0x1000}` `\{instruction}{target=0x401000}` `\{instruction}{len>5}` `\{instruction}{size=64}` `\{instruction}{rex=1}` | An instruction's mnemonic, `=` or `!=`; its opcode, immediate, displacement and branch target as numbers, decimal or hex after `0x`, signed; its length in bytes; its operand size in bits; and its `lock`, `rep`, `rex`, `vex` and `evex` prefixes as 1 or 0. See [instructions](#instructions). |
+| `\{jwt}{alg:none}` `\{jwt}{exp<now}` `\{base64}{bits>7}` | What a token encodes rather than how it is written. See [decoded content](#decoded-content). |
+| `\T{>+1h:t}` `\T{<+500ms:t}` `\T{<-30m:t}` | This instant against the one in the register: a signed duration compared with the difference between them, so `>+` is a gap, `<+` a burst and `<-` a stamp earlier than the bound one. |
 
 A clause is `[field] op value`: the ordering operators on an ordered value, `field:value` on a
 text field with `*` and `?` as globs, `a..b` an inclusive range, and `in:` / `contains:` for
@@ -399,13 +781,13 @@ That same read is what a report prints. A register binding a single typed kind c
 in Python and a group's `Value` in PowerShell, all from one parse, so a value in a report cannot
 disagree with the clause that selected the match. Each kind reports its base unit: a byte size
 in bytes on `KB` of 1000 and `KiB` of 1024, a duration in nanoseconds on `d` of 24h, `w` of 7d
-and `y` of 365d, a timestamp as its epoch second, an address as the integer it orders by, a
-version as the parts and pre-release identifiers that decide semver order, with build metadata absent,
-money and a percentage as exact decimals. A register binding a run, a repetition or an
+and `y` of 365d, a timestamp as its epoch second, an address as the integer by which it orders, a
+version as the parts and pre-release identifiers that decide semver order, with build metadata
+absent, money and a percentage as exact decimals. A register binding a run, a repetition or an
 alternation of two or more has no one kind and reports no value.
 
-`\T{>+1h:t}` is the one form here that does not read the clock. It compares this instant with the one
-the register holds - the last instant bound to it - so a gap between records, a burst and a
+`\T{>+1h:t}` is the one form here that does not read the clock. It compares this instant with
+the one in the register - the last instant bound to it - so a gap between records, a burst and a
 clock running backward are the same construct with different operators. A `<` form admits a
 stamp earlier than the bound one as well as one close after it, so a burst that must run
 forward names the direction too: `\T:t \W (@order:asc \T{<+1m:t})`.
@@ -491,7 +873,7 @@ PS> Set-TrexClock -SystemClock
 {{< /tabs >}}
 
 A value written `@file` is a set read from the file when the pattern is parsed, one member a
-line, blank lines and `#` lines skipped, and the clause holds of a token that is one of them, in
+line, blank lines and `#` lines skipped, and the clause matches a token that is one of them, in
 the field's own type: `\I{in:@cidrs.txt}` is an address inside any listed block or equal to any
 listed address, `\C{in:@blocks.txt}` a block inside a listed one, `\N{in:@ports.txt}` a number
 equal to a listed one, `\V{in:@versions.txt}` a version, `\W{in:@words.txt}` a word equal to a
@@ -500,8 +882,8 @@ listed line under the field's own case rule. `in:GROUP:@file` folds the token an
 under an orbit group first, so `\W{in:case:@words.txt}` takes the words in any case. `!=@file`
 is the complement. A relative path is read from the current directory, and from beside the
 pattern file for a `let` that names it; a missing file or a line that is not a member is a
-parse error naming the line. A word list is one hashed lookup a token, an address list one
-lookup a prefix length, however long the list.
+parse error naming the line. A word list is one hashed lookup per token, an address list one
+lookup per prefix length, however long the list.
 
 ```console
 $ cat cidrs.txt
@@ -570,11 +952,11 @@ Two quantities of different families are never ordered and never equal.
 
 | Form | Meaning |
 |---|---|
-| `\{qty}{>5kg}` `\{qty}{5kg..6kg}` `\{qty}{=435cm}` | the value in the family's base unit, whatever unit it was written in |
-| `\{qty}{unit:kg}` `\{qty}{unit:k*}` | the symbol as written, by glob |
-| `\{qty}{family:mass}` | the family |
-| `\{qty}{in:@limits.txt}` | a set of quantities read from a file |
-| `${q:value}` `${q:unit}` | in a rewrite, the number and the symbol as written |
+| `\{qty}{>5kg}` `\{qty}{5kg..6kg}` `\{qty}{=435cm}` | The value in the family's base unit, whatever unit it was written in. |
+| `\{qty}{unit:kg}` `\{qty}{unit:k*}` | The symbol as written, by glob. |
+| `\{qty}{family:mass}` | The family. |
+| `\{qty}{in:@limits.txt}` | A set of quantities read from a file. |
+| `${q:value}` `${q:unit}` | In a rewrite, the number and the symbol as written. |
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -637,7 +1019,7 @@ the symbol, with a word of the unit's family or another quantity of that family 
 thirty-two significant tokens before the number or after the symbol. `\{kelvin}`, `\{inch}`,
 `\{meter}`, `\{second}`, `\{hour}`, `\{gram}`, `\{tonne}`, `\{ampere}`, `\{volt}`, `\{watt}`,
 `\{newton}`, `\{joule}`, `\{calorie}`, `\{liter}`, `\{gallon}` and `\{bar}` read that way, and
-`\{qty}` holds them all. Each family's vocabulary is a sub-pattern of its own
+`\{qty}` includes them all. Each family's vocabulary is a sub-pattern of its own
 (`\{temperature_word}`, `\{length_word}`, and so on) and the cue that admits a quantity as well
 is `\{temperature_cue}` and its kin, so a corpus that spells things differently can shadow any of
 them with a declaration of the same name.
@@ -690,6 +1072,584 @@ PS> Select-TrexMatch '\{qty}{>1h}' -InputObject '2 h elapsed' -Raw
 {{< /tab >}}
 {{< /tabs >}}
 
+## Samples
+
+A PCM stream read through the `samples` cut ([tokens through a lens](../records/#tokens-through-a-lens))
+is its stored samples, and a pattern over it reads sound: `trex tokens --lens 'wav samples'
+take.wav` lists the samples of a WAV, each with its channel, its frame, its first bit and its
+width, and a token listing given no lens reads a WAV that way through detection. The cut keeps no
+token for a sample: a position counts samples, so a span is `[k..k+1]` for sample `k`, and the
+tokens a scan reads are made from the layout on its first need and kept. Each token's kind is
+`sample`, and the form in which its bytes are read, 8, 16, 24 or 32-bit integers of either sign
+and byte order or 32 or 64-bit floats, is part of the kind, so a sample's value is read from the
+token and its bytes wherever a token's value is read: a predicate, a report's value, the magnitude axis, an
+aggregate. A sample is its value as stored, at the stream's depth: a 12-bit FLAC stream's samples
+are -2048 to 2047, and full scale, a clip and a level in decibels are read at that depth.
+
+| Form | Meaning |
+|---|---|
+| `\{sample}` | One sample, of any form. |
+| `\{sample}{>1000}` `\{sample}{<-2000}` `\{sample}{=0}` | The value as the bytes write it, signed. An unsigned 8-bit sample is 0 to 255. |
+| `\{sample}{abs>500}` | The amplitude's magnitude: the value centered on zero, so an unsigned sample reads with its midpoint subtracted. |
+| `\{sample}{abs>-6dB}` `\{sample}{<-0.5fs}` | A level in decibels against full scale (`dB`, of the magnitude, where full scale is 32768 at 16 bits and 1.0 for a float), or a fraction of full scale (`fs`, signed on the value, a magnitude under `abs`). A zero amplitude is below every decibel level. |
+| `\{sample}{ch=1}` | The channel in the frame, counted from zero. |
+| `\{sample}{t>1.5s}` `\{sample}{t<500ms}` `\{sample}{t>=66150f}` | The sample's time from the stream's start, in seconds, milliseconds or frames. |
+| `@frame` | The first sample of a frame, so `@frame \{sample}{ch=0} \{sample}{ch=1}` is one stereo instant. |
+| `@super:silence` `@super:clip` `@super:steady` `@super:moving` | The run of frames the sample is in has that role. |
+| `@super:silence{>1s}` `@super:moving{>=100f,<2s}` `@super:clip{len>=2}` | The run's length satisfies every clause: a bare number is frames, `f` frames, `s` and `ms` time. |
+| `@super:wave` | The sample is in a wave: one cycle of the stream. |
+| `@super:wave{period>=100f}` `@super:wave{period=440Hz}` `@super:wave{period<2.5ms,fit>0.9}` `@super:wave{peak>-6dB,rms>0.1fs}` | The wave's fields satisfy every clause: `period` (the first field; frames, time or `Hz`), `len` (the same frames), `peak` and `rms` (raw, `dB` or `fs`), `fit` (0 to 1). |
+
+The runs are maximal, tile the stream, and take the first role that fits a frame, in the
+order clip, silence, steady, moving. A frame is silence when every sample's amplitude is within
+-60 dBFS of zero, one thousandth of full scale, the noise level ffmpeg's silencedetect filter
+takes unless told another; a silence lasts at least 25 ms, half the period of 20 Hz, the lowest
+audible frequency, so no zero crossing of an audible tone is a silence whatever its amplitude,
+and a shorter dip joins the moving run around it; with no sample rate the minimum is 1103 frames,
+25 ms at 44.1 kHz. A clip is every sample at the form's extreme, 32767 or -32768 at 16 bits,
+magnitude one or more as a float, for at least two frames. A steady run has the same bytes in
+every frame, for at least two frames: a DC hold, a stuck converter, a test signal. Everything
+else is moving.
+
+Over the runs the cut adds a layer of waves, another grouping of the same tokens. A wave is one
+cycle of the frame mean, the mean of a frame's channel amplitudes, from one upward crossing of
+zero to the next; a crossing ends a cycle only after the mean has been above the silence floor
+and below its negative since the cycle began, a crossing before the mean has left the floor at
+all moves the cycle's start to itself, and one after it has left the floor on one side only is a
+wiggle inside the cycle, so noise about zero makes no cycles. A wave contains every token of its
+frames and folds to its period in frames, its peak, its root mean square, and its fit, the
+normalized correlation of the cycle with a sine of its own period, 0 to 1; a cosine is the same
+wave a quarter period on, so one number says how much of a sinusoid the cycle is. `@super`
+opens at a wave's first sample as it opens at a run's, and a sample is in its run and in its
+wave at once: `@super:moving` and `@super:wave` can both match it.
+
+A time in seconds or a frequency, on a sample, a run or a wave, needs the stream's sample rate,
+which the `wav` lens carries and the measured detector cannot give; a reading with no rate
+refuses such a pattern, naming the frames unit and `samples{rate=N}` as the ways to write it, a
+reading that is not a sample stream refuses `@frame`, a body on an audio role and a channel or
+time clause outright, and an image refuses them naming itself. In Rust the scan is
+`engine::scan_reading(&pattern, &reading)` and its captures `engine::captures_reading`; the
+command line, Python and PowerShell list the tokens, and only Rust scans through a lens.
+
+## Pixels
+
+An image read through the `pixels` cut ([tokens through a lens](../records/#tokens-through-a-lens))
+is its stored values, and a pattern over it reads the picture: `trex tokens --lens 'png pixels'
+icon.png` lists the pixels of a PNG, each with its stored value, its place, its first bit and its
+width, and a token listing given no lens reads a PNG that way through detection, as it reads
+headerless pixel rows the measured detector names. A channel has one to thirty-two bits, the
+depth the file stores, so a 1-bit image's pixels are 0 and 1 and a 12-bit one's 0 to 4095. The
+cut keeps no token for a pixel: a position counts pixels, and the tokens a scan reads, each of
+kind `pixel` with the form in which its values are stored (one to four channels, gray, gray and
+alpha, red-green-blue, red-green-blue-alpha, at eight, sixteen or thirty-two bits), are made from
+the layout on the scan's first need and kept. A palette image's pixels are its indexes, listed with the
+color the palette gives each beside it; CMYK inks are listed with the red, green and blue they
+leave beside them; a scan of either reads the colors. The layout, the width, the height, the depth
+and how the rows are packed, comes from the fields the lenses before the cut carried, as `bmp`,
+`png`, `gif`, `jpeg` and `tiff` carry them, else from the measured pixel detector, and a body on
+the lens overrides any key: `pixels{width=640,channels=3,bits=12,big}`, with `height=N` and
+`little` as the other keys.
+
+| Form | Meaning |
+|---|---|
+| `\{pixel}` | One pixel, of any form. |
+| `\{pixel}{=#ff0000}` `\{pixel}{!=#000000}` `\{pixel}{=#ff000080}` | The color as hex, two hex digits per channel or four, alpha last, scaled to the pixel's stored depth and rounded, so `#ff0000` is pure red at any depth and `#ffffff` is a 1-bit image's 1. A literal with no alpha matches any alpha. |
+| `\{pixel}{=3}` `\{pixel}{>100}` | The one stored value of a pixel of one channel: a gray pixel's level at its depth, a palette image's index. |
+| `\{pixel}{r>200,g<10,b=0}` `\{pixel}{a<255}` | The channels at the stored depth, 0 to 255 at eight bits and 0 to 4095 at twelve. A gray pixel's gray is its red, green and blue, and a pixel with no alpha channel reads the depth's largest value. |
+| `\{pixel}{lum>128}` | The luma, BT.601's weights rounded to the nearest whole value. |
+| `\{pixel}{x=0}` `\{pixel}{y>10}` | The column and the row, from zero. |
+| `\{pixel}{mean>128}` `\{pixel}{min=0,max=255}` `\{pixel}{range<16}` | The 3x3 superpixel around the pixel, on luma: its mean, least, greatest and range. Past a border, the nearest inside pixel is read. |
+| `\{pixel}{grad>64}` `\{pixel}{dir=0}` | The gradient at the pixel: its size, Sobel's sums over the superpixel divided by four so a step between two levels reads as the step, and its octant through the plane's reflection group, 0 to 7 with `x` to the east and `y` down the image, 8 for flat ground. |
+| `\{pixel}{flat=8}` | How many of the eight neighbors are the same pixel as the center. |
+| `@row` | The first pixel of a row. |
+| `@edge>32` `@edge>=255` | A pixel whose largest channel step from the pixel before it in the row passes the number. A row's first pixel is not an edge. |
+| `@super:blank` `@super:flat` `@super:textured` | The run of pixels the pixel is in has that role. |
+| `@super:row` | Every pixel is in its row, a layer over the runs. |
+| `@super:patch` | Every pixel has its superpixel, a unit computed at the pixel and never stored. |
+| `@super:flat{>=100px}` `@super:row{flatness>=6}` `@super:row{activity<2,current=0}` `@super:patch{range<16,grad<4}` | The unit's fold satisfies every clause: a run's or a row's `len` in pixels (`px` or a bare number), `flatness` (how many of the unit's pixels repeat their west, in eighths, 0 to 8), `activity` (the mean magnitude of the change over it) and `current` (the flow octant most of its pixels take, 8 for flat ground); a patch's `mean`, `min`, `max`, `range`, `grad`, `dir` and `flat`, each named. |
+
+The runs are the partition over the pixels and tile the image: `blank` is one color across a
+whole row, `flat` one color repeated for two or more pixels inside a row, `textured` the rest of a
+row; a run ends where its row ends, and the first role that fits a pixel wins in that order. The
+rows are a layer over the runs, one unit per row, so `@super` opens at every row's first pixel and at
+every run's, and a pixel is in its run and in its row at once. A run and a row fold as the raster
+axes fold rows into bands: how many pixels, how many repeat their west, their magnitudes summed,
+their flow votes, which `flatness`, `activity` and `current` read.
+
+The axes read over an image what the raster module reads over a pixel's causal neighborhood, the
+pixels to its west and north on luma: `\M{>=3}` is a pixel around which the change, the
+differences along its row and the row above, has an order of magnitude of three bits or more,
+flat ground reading zero; `@seam` matches at a pixel through which an edge runs, the row's
+differences against the column's in CALIC's seven classes, and `@seam>k` at one at least `k`
+classes from none, 0 to 3; `@nested>=k` matches at a pixel ending a run of `k` or more pixels
+equal to their west; `@echo`, `@echoed`, `@novel` and `@echo:period` key a pixel by its neighborhood's content
+address, so a repeated tile is content that recurs at a regular spacing; `\F{entropy>k}` reads
+the leaky level of the prediction error along the scan as a share of its range, and `\F{onset}` a
+pixel through which an edge runs; `\F{period}` and `\F{texture}` are readings of text and match no
+pixel.
+
+A reading that is not an image refuses `@row`, `@edge`, a body on an image role and a position or
+superpixel clause outright, and a sample stream refuses them naming itself. The `png` and `tiff`
+lenses hand over the samples as the file stores them, at their own depth; the `bmp` lens eight-bit
+pixels, or indexes with their palette; the `gif` lens indexes with their palette; the `jpeg` lens,
+and the `tiff` lens over a JPEG-coded or YCbCr image, the decoded pixels at eight bits or sixteen
+big-endian.
+
+## Bits
+
+Bytes read through the `bits` cut ([tokens through a lens](../records/#tokens-through-a-lens))
+are atoms: values of one to sixty-four bits on a grid of rows, at any bit of the bytes, the
+grid a body on the lens sets. `trex tokens --lens 'bits{width=12,high,first=0,stride=880,across=73}'
+scan.raw` lists the twelve-bit samples of rows 880 bits apart, 73 to a row, and
+`candump{id=0x3D2} bits{width=16,low,first=8}` reads one signal of a CAN trace, a row per frame.
+The keys are `width`, the one every body needs; `high` or `low`, the order in which a value's bits
+are read, high bit first where neither is written; `first`, the bit at which the first row starts;
+`stride`,
+the bits from one row's start to the next's; `across`, the atoms in a row; `rows` and `last`,
+how many rows there are and the atoms of the last; and `signed`, which reads each atom as its
+two's complement. With neither `stride` nor `across` the atoms are one row to the end; `across`
+alone lays rows with no bits between them, and `stride` alone one atom per row.
+
+The cut keeps the layout and no token, so a position counts atoms and a listing shows each atom's
+value, its place, its first bit and its width beside it. A scan reads atoms as tokens of kind
+`atom`, made from the layout, each storing its value in the fewest whole bytes of one, two, four
+or eight. A pattern whose matches are bounded and contain an atom with a bounded value, such as
+`\{atom}{>4000} \{atom}{<100}`, reads only the windows around the chunks of 2 KB whose kept range
+of values may include such an atom, the ranges made across the cores on the first scan that needs
+them; every other pattern reads every atom, through a view made on the first such scan and kept.
+
+| Form | Meaning |
+|---|---|
+| `\{atom}` | One atom. |
+| `\{atom}{>4000}` `\{atom}{=410}` `\{atom}{!=0}` | The value as stored, signed where the body says `signed`. |
+| `\{atom}{x=0}` `\{atom}{y>2}` | The atom's place in its row, and its row, from zero. |
+| `@row` | The first atom of a row. |
+
+A reading that is not a bit cut's atoms refuses a place clause on `\{atom}`, naming what it is.
+
+## Instructions
+
+Machine code read through the `instructions` cut ([tokens through a lens](../records/#tokens-through-a-lens))
+is one token per instruction, and a pattern over it reads the code: `trex tokens app.exe/.text`
+lists the instructions of an executable's code section as their mnemonics with their numbers,
+`trex tokens app.exe` every section's, and detection reads a section an executable's header marks
+code that way whatever its size, as it reads headerless bytes the measured code detector names.
+Each token's kind is `instruction`, and its class, what the instruction does in one vocabulary
+over every architecture, rides in the kind: `call`, `ret`, `jump`, `branch` (conditional), `mov`
+(data movement, loads and stores among it), `stack`, `arith`, `logic` (with the shifts, rotates,
+bit and flag operations), `compare`, `string_op` (the string operations, `movs`, `stos` and the
+rest), `syscall`, `system` (privileged instructions, traps and fences), `nop` (and hints),
+`vector` (SIMD and floating point) and `invalid` (a byte that opens no instruction, one byte
+long). The layout, the architecture and its mode, comes from the
+fields the lenses before the cut carried, as an executable's section carries `architecture` and
+`bits`, else from the measured code detector, and a body on the lens overrides either:
+`instructions{arch=x86-64}`, `instructions{arch=x86,bits=16}`, `instructions{arch=arm64}`. x86
+is decoded in its 16, 32 and 64-bit modes by one length decoder over the legacy, REX, VEX and
+EVEX prefixes, the one-, two- and three-byte opcode maps, ModRM, SIB, the displacement and the
+immediate; arm64 by its fixed four-byte width and its encoding groups. The one- and two-byte
+maps and the ModRM groups name their mnemonic; a VEX, EVEX, 0F38 or 0F3A encoded instruction
+is `vector` with its opcode as a number, apart from the BMI instructions, which are named.
+
+| Form | Meaning |
+|---|---|
+| `\{instruction}` | One instruction, of any class. |
+| `\{call}` `\{ret}` `\{jump}` `\{branch}` `\{syscall}` `\{nop}` | One instruction of that class, and so for every class name above. A name a pattern file declares keeps its own meaning. |
+| `\{instruction}{mnemonic=call}` `\{instruction}{mnemonic!=nop}` | The mnemonic, where the maps name one. An instruction with no mnemonic reads as its class name. |
+| `\{instruction}{opcode=0xE8}` `\{instruction}{opcode=0x0F05}` | The opcode as a number: x86's escape and opcode bytes, arm64's top byte of the word. |
+| `\{instruction}{imm=0x20}` `\{instruction}{imm<0}` `\{instruction}{disp>=0x1000}` `\{instruction}{target=0x401000}` | The immediate, sign-extended, a branch's displacement among them; the displacement of a memory operand, or the offset a load or store adds to its base; where a branch, a call or a PC-relative address lands, an offset in the section, which can be outside it. Each is decimal or hex after `0x`, signed. |
+| `\{instruction}{len>5}` `\{instruction}{size=64}` | The length in bytes, 1 to 15, and the operand size in bits, 0 where the instruction has none. |
+| `\{instruction}{lock=1}` `\{instruction}{rep=1}` `\{instruction}{rex=1}` `\{instruction}{vex=1}` `\{instruction}{evex=1}` | The prefixes and encodings the instruction carries, 1 or 0. |
+| `@super:entry` `@super:body` `@super:exit` `@super:pad` `@super:data` | The basic block the instruction is in has that role. |
+| `@super:function` `@super:prologue` | The instruction is in a function, a layer over the blocks, or in a frame-pointer prologue, another layer. |
+| `@super:function{calls>=2,frame>=64}` `@super:entry{len<4}` `@super:prologue{frame=40}` | The unit's fold satisfies every clause: `len` (instructions, the first field), `bytes`, `calls`, `branches` (branches and jumps) and `frame`, the stack bytes the unit reserves, its pushes, `sub sp` immediates, `enter` frames and pre-indexed stores below the stack pointer. A code unit's fields are counts and take no unit. |
+
+The basic blocks are the partition over the instructions and tile the section: a block ends
+after a jump, a branch, a return or a syscall, and before an instruction on which some jump,
+branch or call in the section lands; `entry` opens a function, at a call's target, a prologue, or
+the first instruction after fill; `exit` ends in a return; `pad` is fill between functions,
+no-ops and the traps a linker uses as padding (`int3`, `ud2`, `brk`, `udf`); `data` is bytes that
+do not decode as an instruction; `body` is the rest. The functions are a layer over the blocks,
+each from one entry to the next with the fill left out, and the prologues another, each `push rbp; mov rbp, rsp` with
+the `sub rsp, N` after it where there is one, or arm64's `stp x29, x30, [sp, #-N]!; mov x29, sp`.
+`@super` opens at every block's, function's and prologue's first instruction, and an instruction
+is in its block, its function and its prologue at once.
+
+The axes read over code what they read over text, the class sequence and the token stream, with
+two readings of their own: `\M{>=32}` is an instruction carrying an address-sized number, the
+magnitude being the bit length of its largest immediate or displacement, and `\M{<=0}` one with
+neither; `@echo`, `@echoed`, `@novel` and `@echo:period` key an instruction by its shape, the
+encoding with its immediate and displacement zeroed, so an idiom recurs though its addresses
+differ. A listing shows an instruction as its mnemonic with its numbers, `call rel=+0x1a4 ->
+0x1b2`, `mov imm=0x10 disp=-0x8`, `b.eq -> 0x40`, and `--json` carries that text as the value.
+
+A reading that is not code refuses an instruction's fields and a body on a code role naming
+itself, and a sample stream or an image is read through its own cut. The decoding is measured on
+real code: over the 10 MB of x86-64 in TREX's own test binary and the 3 to 4 MB of arm64, x86-64
+and x86 in ripgrep's release binaries, every branch aimed inside the section lands on a decoded
+instruction, and every byte of ripgrep's decodes into an instruction.
+
+## Databases
+
+A SQLite database is a container ([archives](../detection/#archives)): each table is a member,
+`app.db/users`, holding the table's rows as TREX lays them out from the file's b-tree pages, with
+overflow pages joined and UTF-16 text written as UTF-8; `sqlite_schema` is a member, whose `sql`
+cells hold the `CREATE` statements as searchable text; each index is a member of references,
+`app.db/idx_users_email`, one rowid per entry in index order, or a `WITHOUT ROWID` table's
+primary-key cells; and `sqlite_free` holds the records recovered from free space that fit no one
+table. A member reads through the `rows` cut, which detection applies: `trex tokens app.db/users`
+lists a table's tokens, `trex tokens app.db` every member's. A row opens with a token of kind
+`rowid`, its value the rowid; each cell follows as one token of its storage class, `null`,
+`integer`, `real` or `blob` over the cell whole, and a text cell as a head token of kind `text`
+whose value is the whole string, the standard cut's tokens over the text after it, words, numbers,
+punctuation and the typed recognizers, so a pattern written for text matches inside a cell. The
+listing shows each token with its row and its column, `[12..17] word "alice" row=3
+column=name`, and `--super` lists the units in their place.
+
+| Form | Meaning |
+|---|---|
+| `\{rowid}` `\{rowid}{=42}` | The rowid opening a row, as a number. |
+| `\{integer}{>30}` `\{real}{<0.5}` `\{integer}{len=1}` | A cell of that class: its value as a number, its length in bytes, `type` its class. |
+| `\{text}{=admin}` `\{text}{:*@corp*}` `\{text}{!=guest}` `\{text}{len>20}` | A text cell's head: the whole text with `=`, `!=` or a glob after `:`, its length in bytes of UTF-8. |
+| `\{blob}{len>1000}` `\{null}` | A blob by its length, and a `NULL` cell, which `\{null}` names together with a JSON `null` ([structured data](#structured-data)). |
+| `\{cell}` `\{cell}{column=email,text:*@corp*}` `\{cell}{type=integer,value>30}` `\{cell}{rowid=5}` | A whole cell as one step: `column`, `declared` (the declared type) and `type` (the storage class) as text, `value` a number, `text` the text, `len` and `bytes` counts, `rowid` the row's. |
+| `\{row}` `\{row}{rowid=5}` `\{row}{cells=5,page=3}` `\{row}{origin=live}` `\{row}{rank.idx_users_email<10}` | A whole row as one step: `rowid`, `cells`, `len` (cells too), `bytes`, `page`, `origin` (`live`, `deleted`, `orphan`) and `rank.INDEX`, its rank in that index. |
+| `\{deleted}` `\{orphan}` | A row recovered from free space, and an index entry whose row is not in the table. Both take the fields of a row. |
+| `\{page}{rows<3}` `\{page}{free>2000}` `\{page}{deleted=1}` | A leaf page's rows as one step: `page`, `rows`, `cells`, `bytes`, `free`, `freeblocks`, `fragmented`, `deleted`. |
+| `\{subtree}{depth=1}` `\{subtree}{pages>10}` | An interior page with every page below it: `page`, `depth` (1 at the root), `pages`, `rows`, `cells`, `bytes`. |
+| `\{key}{entries>1}` | In an index member, the entries sharing one key: `entries`, `bytes`. |
+| `@super:row{rowid>100}` `@super:row{idx_users_email=1}` `@super:cell{len>5}` `@super:page{free>2000}` `@super:subtree{depth=2}` `@super:key{entries>1}` `@super:deleted` | The anchors on the same units, zero-width at any token in the unit. A body reads the counts, and a row's rank by its index's name. |
+
+The units are at every scale of the file: the standard cut's own groupings inside each text cell
+(a call, a key and value, a list, a run of numbers, plain text, so a JSON value in a cell has its
+units), the cells, the rows, the leaf pages, the interior pages of the b-tree as subtrees one layer
+per depth, and, in an index member, the keys. Each fold is the monoid over the folds below it: the
+row from its cells, the page from its rows, the subtree from its pages. The rows are the partition,
+every token in one, live rows first in the b-tree's order, then the rows recovered from the free
+pages, the freeblocks and the unallocated tail of each page, each of the role `deleted`, placed in
+the one table its column count and storage classes fit (a record fitting no table or several is in
+`sqlite_free`), then the orphans. A row carries its rank in every index on its table, read by
+walking each index once; an entry whose row is missing is an orphan, and a row that is not in an
+index has rank 0 there. A recovered row whose rowid the freeblock header overwrote has rowid 0.
+
+The axes read over a member what they read over text: `\M{>=6}` is an integer cell of a million or
+more, the magnitude of a numeric cell being its number's decimal order and of a text head, a blob or
+a `NULL` zero; `@echo` keys a cell by its bytes, so a repeated value recurs. A pattern reading a
+database member over text, a sample stream, an image or code, or one of those over a member, is
+refused naming the reading. The decoding is measured against the SQLite engine on real data: over
+ten databases of the corpus, among them SQLite's own sample files with `WITHOUT ROWID` tables,
+UTF-16 text, overflow chains and 60 000 rows, every table's cells, every index's entries and every
+row's ranks agree with what Python's sqlite3 reads.
+
+## Music
+
+A MIDI file reads as its events through the `midi` lens and the `events` cut, which detection
+applies: `trex tokens song.mid` lists the events of every track merged by tick, so the notes that
+sound together are next to each other, each event carrying its track from 1, its tick, its delta
+from the event before it and its time in seconds under the tempo map; `trex tokens song.mid/2`
+lists one track alone, by its number or by its name, `song.mid/Soprano`, timed by the whole
+file's tempo map. A RIFF file of form `RMID` unwraps through the `rmi` lens to the file inside it.
+An event is one token of its class, `note_on`, `controller`, `tempo` and the rest, over its
+record; a text-bearing event, a lyric, a marker, a track name, is a head token whose value is the
+whole text, the standard cut's tokens over the text after it, so `\{lyric}{=Glo-}` and a pattern
+written for text both match. A note's value is its name, `C4` being middle C, and its `pitch` the
+number, 60. Every tempo event applies from its tick whatever track it is in, as players read a
+file; the specification keeps the tempo map in the first track of a format 1 file, and where a
+tempo event is elsewhere each event also carries `spec_time`, the time that reading gives, and
+the reading's `tempo_tracks` names the tracks holding them. A format 2 file's tracks are
+independent sequences, read one after another, each from tick 0 with its own tempo map. Running
+status continues across a meta event and a system exclusive message, as players read it.
+
+| Form | Meaning |
+|---|---|
+| `\{note_on}` `\{note_on}{=C4}` `\{note_on}{note=C4}` `\{note_on}{pitch>=60,velocity>100}` `\{note_off}{channel=9}` | A note struck or released: `pitch` 0 to 127 and `note` its name, `velocity`, `channel` from 0. |
+| `\{aftertouch}{pitch=60,value>64}` `\{controller}{controller=7,value<32}` `\{program}{=25}` `\{pressure}{>100}` `\{bend}{<0}` | The other channel messages: a controller by its `controller` and `value`, a program, a channel pressure, a bend centered on zero. |
+| `\{tempo}{=120}` `\{tempo}{bpm>=140}` `\{tempo}{tempo=500000}` | A tempo: its value and `bpm` in beats per minute, `tempo` in microseconds per beat. |
+| `\{time_signature}{=3/4}` `\{time_signature}{numerator=6,denominator=8}` | A time signature: its value as `N/D`, `numerator`, `denominator`, `clocks`, `thirty_seconds`. |
+| `\{key_signature}{=F# minor}` `\{key_signature}{sharps<0}` `\{key_signature}{minor=1}` | A key signature: its value as the key's name, `key` the same, `sharps` (negative for flats), `minor`. |
+| `\{lyric}{=Gloria}` `\{lyric}{:Glo*}` `\{marker}{len>10}` `\{track_name}{=Soprano}` `\{text_event}` `\{copyright}` `\{cue}` `\{instrument}` `\{program_name}` `\{device_name}` | A text-bearing event's head: the whole text with `=`, `!=` or a glob after `:`, its `len` in bytes. |
+| `\{smpte_offset}{hour=1}` `\{sequence}{=2}` `\{channel_prefix}` `\{port}` `\{end_of_track}` `\{sysex}{len>4}` `\{sequencer}` `\{meta}{type=0x7f}` `\{system_message}` `\{invalid}` | The rest: an SMPTE offset's `hour`, `minute`, `second`, `frames` and `subframes`; a sequence number, a channel prefix or a port as its number; a system exclusive message, a sequencer event or another meta event by its payload's `len` and a meta event's `type`; a system message a file is not meant to contain; bytes that do not decode as an event. |
+| `\{event}{track=2}` `\{event}{tick>=960}` `\{event}{time>1.5s}` `\{event}{delta=0}` `\{event}{spec_time>2s}` | Every event's place: `track` from 1, `tick`, `time` in seconds, `delta` in ticks from the event before it, `spec_time` the specification's reading of its time. |
+| `\{measure}` `\{measure}{number=1}` `\{measure}{numerator=3,notes>=3}` `\{measure}{bpm=120}` `\{measure}{seconds<2s}` | A whole measure as one step: `number` from 1 in its sequence, `numerator` and `denominator` of the time signature in force, `tempo` in microseconds per beat and `bpm` as it opens, `notes` struck in it, `events` (`len` too), `ticks` and `seconds` its length, `tick` and `time` where it opens, `track` for a format 2 sequence or a track member. |
+| `\{beat}{number=1,notes>=2}` `\{beat}{measure=4}` | A whole beat: `number` from 1 in its measure, `measure`, `notes`, `events`, `ticks`, `seconds`, `tick`, `time`. |
+| `\{chord}{notes>=3}` `\{chord}{span=7}` `\{chord}{low=48,high<72}` | The notes struck at one tick, two or more: `notes`, `low` and `high` pitches, `span` in semitones, `tick`, `time`, `track` of the first. |
+| `\{note}` `\{note}{note=G4,seconds=1s}` `\{note}{pitch=67,duration=480}` `\{note}{velocity>=90} \{note}` | A note struck as one step, its fold folding to its release: `pitch` and `note`, `velocity`, `duration` in ticks and `seconds`, `channel`, `track`, `tick`, `time`. |
+| `@super:measure{bpm=120,notes=3}` `@super:beat{measure=1,number=2}` `@super:chord{span=4}` `@super:note{seconds>=1s}` | The anchors on the same units, zero-width at any token in the unit. A time in a body takes `s` or `ms`. |
+
+The units are at every scale of the piece: the standard cut's own groupings inside each text
+event, the notes, the chords, the beats, and the measures, which are the partition, every event in
+one, under the time signature in force, 4/4 where none has sounded, a signature inside a measure
+ending it where it sounds. Each fold is the monoid over the folds below it: the beat from its
+notes, the measure from its beats. A note's unit spans its note on alone, so two notes sounding
+together do not overlap as units; its release, a note off or a note on at velocity zero of the
+same pitch and channel in the same track, gives its length, and a note never released lasts
+until the last event of its sequence.
+
+The axes read over a stream what they read over text: `\M` of a note is its octave (`C4` is 5),
+of a controller, a pressure, a bend or a program the decimal order of its value, of a tempo that
+of its beats per minute; `@echo` keys a note by its pitch and its duration class, so a repeated
+phrase recurs, and under `(?orbit:shape ...)` by its interval from the note before it in its
+track, so a phrase recurs at any transposition; `@echo:period` finds a repeating phrase length;
+any other event keys by its bytes and a text event by its text. A pattern reading an event stream
+over text, a sample stream, an image, code or a database member, or one of those over a stream,
+is refused naming the reading. The decoding is measured against the mido library on real data:
+over eighty files of the corpus, a reader's test suite of formats 0, 1 and 2, running status,
+delta times of two to four bytes, system exclusive and registered parameter messages, karaoke
+text and tempo tracks, with three pieces LilyPond wrote, every event agrees in its track, its
+tick, its time, its class and its bytes, and every file mido refuses is one in which TREX finds a
+fault.
+
+## Structured data
+
+A JSON text reads as its values through the `json` cut, which detection applies to a text whose
+root is an object or an array: `trex tokens data.json` lists one token per value, each with its path
+as a JSON Pointer (RFC 6901), `[18..31] string "alice smith" path=/user/name`. A member's name is a
+token of kind `name` over its quoted literal; a string is a head token of kind `string` whose value
+is its text with the escapes undone, the standard cut's tokens over that text after it, words,
+numbers, punctuation and the typed recognizers, each on the bytes that spell it, so a pattern
+written for text matches inside a string; a number is a token of kind `number`, `true` and `false`
+are of kind `boolean`, and `null` is of kind `null`. The braces, brackets, colons and commas are
+not tokens, and objects and arrays nest to any depth. A JSON Lines file, one JSON text per line,
+reads through the `jsonl` cut, which detection applies where nine in ten non-blank lines, and two
+or more, are JSON records with a key of the template, the keys more than half of the records
+have, an array's keys being its positions: each line is cut as `json` cuts a text, and each path
+is led by its line, `/3/user/name`. A line that is not a JSON text, as the last line of a log cut
+short is, is a record of its own of type `text`, the standard cut's tokens over its bytes with the
+path `/3`, so `\{record}{type=text}` finds it and a pattern written for text reads its words.
+
+A table of separated values reads through the `csv` cut, or `tsv` where a tab separates the
+fields, which detection applies to a table it reads ([detection](../detection/#types)): each row
+below the header is a record of members, as a JSON Lines line is, a header field a token of kind
+`name` and every other field a head token of kind `string`, its text with the doubled quotes
+undone, the standard cut's tokens after it; an empty field is not a token. Rows and columns are
+counted from one as RFC 7111 counts them, a header as row 1, so a field's path is `/2/email`, its
+column by the header's name, or `/2/3` by its number where there is no header. Whether the first
+row is a header is read from each column, the first cell against the cells below it by what TREX's
+lexer finds in each: a word over numbers, dates or addresses names its column, as a number
+written in another shape than the numbers below it does, a year over amounts, while a first cell
+written as the cells below it are, `E1` over `E2`, is one of them. A header is unlike the data it
+heads, so a first row that no column can tell apart from the rows below it is data. Fields are read as Python's `csv`
+module reads them in its strict mode: a quote inside an unquoted field is a character, and text
+after a closing quote, or a quote never closed, is refused.
+
+An XML document reads through the `xml` cut, which detection applies to a document that reads
+whole, an svg drawing among them: each element is a record and each attribute a member, as a
+JSON Lines line and its members are. A start tag's element name, an attribute's name and a
+processing instruction's target are tokens of kind `name`; an end tag's name is a token of kind
+`endtag`, paired with its start tag's name as a closing bracket is with its opening one, so
+`\{name}` counts each element once. An attribute's value, a text, a CDATA section's among them,
+and an instruction's data are head tokens of kind `string` whose value is the text the document
+gives, a character reference or a predefined entity read as its character and an attribute's
+whitespace normalized, and a comment is a head token of kind `comment`, each with the standard
+cut's tokens over its text after it. A text of whitespace alone makes no token, and the XML
+declaration and the document type declaration are read by the standard cut. Every token has its
+path, an XPath as lxml writes one with the names as written: `/catalog/book[2]/@id`,
+`/catalog/book[2]/text()`, `/catalog/comment()`, a position in brackets where siblings share a
+name. The document's own DTD applies: its internal subset, internal
+parameter entities included, declares the entities and the attribute defaults an element takes.
+A reference to an entity is kept as written, a token of kind `reference` whose value is the
+entity's name: in content it has a path of its own, `/doc/reference()`, and inside an attribute's
+value it is among the value's tokens, at the attribute's path. An internal entity's text is
+checked where it is referenced and never takes the reference's place. TREX sums the bytes the
+text would take with every reference in it replaced, without building it, and the listing names
+each such entity with that length in a note, so the billion laughs' `&lol9;` is one token whose
+entity would take 3,000,000,000 bytes. A namespace declaration's value is read with its references
+replaced, since the namespace it binds is that text, and one that would not fit in the memory and
+the spill folder's free space is refused, naming its length. Nothing outside the file is read: a
+reference to an entity whose text is outside it, an external entity or one declared only in an
+external subset, is a reference token with no length, `&nbsp;`, and the listing names the entity
+in a warning ([tokens through a lens](../records/#tokens-through-a-lens)). Where XML requires
+every entity to be declared in the file, in a document marked standalone or one with no external subset
+and no parameter entity reference, an undeclared reference is refused, as is a reference to an
+external entity inside an attribute value. Elements, entity references, parameter entity
+references and a content model's groups nest to any depth. A document declaring version 1.1
+reads by XML 1.1's rules, NEL and LS among its line ends, and names are XML 1.0 fifth edition's.
+A document in another encoding reads through the `text` lens first, which decodes it by the
+encoding its declaration names, measured against the bytes ([declared encodings](../detection/#declared-encodings)).
+
+A YAML stream reads through the `yaml` cut, by YAML 1.2.2 and its core schema, which detection
+applies to a stream that reads whole, where some document's root is a block mapping or sequence,
+every mapping's keys are unique and at least one value is written, or to one that declares itself
+YAML ([detection](../detection/#types)): each document is a record, each mapping an object and
+each sequence an array, as a JSON text's are, and each entry of a mapping a member; mappings and
+sequences nest to any depth. A key, and every scalar inside a key, is a token of kind `name`. A scalar is a head token of kind `string`,
+`number`, `boolean` or `null`, of the type its tag names, so `!!str 123` is a string and
+`!!int "42"` a number; with no such tag, a quoted or a block scalar is a string, and a plain one
+is read by the core schema, so `yes` is a string and `0x1F` a number. A string and a comment are
+head tokens followed by the standard cut's tokens over their text, a string's lines folded and its
+escapes undone, each token on the bytes that spell it. An anchor `&base`, an alias `*base` and a
+tag `!!str` are tokens of kinds `anchor`, `alias` and `tag`, and an alias is one token where it is
+written, not a copy of the node its anchor marks. The directives and the document markers are read
+by the standard cut, and an empty value, which has no bytes, makes no token. Every token has its
+path, a JSON Pointer whose first step is its document's number, counted from 0:
+`/0/jobs/build/steps/1/run`. A key is at its entry's path, a collection key written as its flow
+text on one line, `/0/[a, b]`, and a comment is at the mapping or sequence around it, or else at
+its document's root. A block mapping or sequence and a document end at their last node, and the
+rest of that node's line, its spaces and a comment, is their tail, which their unit reaches: a
+comment after a mapping's last entry is in that mapping, at its path, as one after any other
+entry is.
+
+A DICOM file reads through the `dicom` cut, which detection applies to a file that opens with a
+preamble and `DICM` and reads whole ([detection](../detection/#types)): its data set is a record,
+each element a member, each sequence an array and each of its items an object, nesting as the
+file does, a member's `name` its keyword in the PS3.6 data dictionary and its `type` its VR. Each
+element's header is a token of kind `other`; a text value, a name's, a date's or a UID's, is read
+by the standard cut, so a pattern written for text matches inside it; each value of a binary VR,
+`US`, `SS`, `UL`, `SL`, `FL`, `FD` or `AT`, is a token of kind `value` with its form beside it as a
+sample's is, read as the number it writes, `\{value}{>100}`; and every other value, the pixel data
+among them, each fragment of encapsulated pixel data, each item's header and each delimiter is one
+token of kind `other`. Every token has its path, the keywords and the item numbers that reach its
+element, `/ReferencedImageSequence/0/ReferencedSOPInstanceUID`; a tag for which the dictionary has
+no keyword, a private one's, is written as its eight hex digits, as PS3.18's JSON model writes a tag,
+`/00091002`. A path a pattern writes may give any tag step as its eight hex digits, `/00100010`, or
+as `(gggg,eeee)`, `/(0010,0010)`, in either case, and names the same element its keyword names. A
+deflated data set's elements are read from the bytes it inflates to, so its bytes are one token and
+the meta information's elements are its only units.
+
+Through any of these readings a pattern reads a value either whole, by its head, or by the words
+inside it, never the head and then its own words, so a value of one word answers a text atom or
+`.` once.
+
+| Form | Meaning |
+|---|---|
+| `\{name}` `\{name}{=user}` `\{name}{len>3}` | A member's name: its text with the escapes undone, its length in characters. |
+| `\{string}{=admin}` `\{string}{:alice*}` `\{string}{!=a}` `\{string}{len>5}` | A string's head: the whole text with `=`, `!=` or a glob after `:`, its length in characters. |
+| `\N{>20}` `\{boolean}{=true}` `\{null}` | A number by its value; `true` or `false`; `null`, which `\{null}` names in a database member too. |
+| `\{member}` `\{member}{name=user}` `\{member}{type=array}` `\{member}{path=/user/tags}` `\{member}{depth=2}` | A member, its name and its value, as one step, a table's field under its column's name among them: `name`, `type` (its value's kind: `object`, `array`, `string`, `number`, `boolean` or `null`) and `path` as text, `len` (the name's characters), `depth` (the containers around it) and `bytes` as counts. |
+| `\{object}{keys>3}` `\{object}{depth=1,len=5}` `\{array}{len=2}` `\{array}{path=/user/tags}` | An object or an array as one step: `len` its values, `keys` an object's distinct names, `depth`, `bytes` and `path`. |
+| `\{record}{line=3}` `\{record}{type=object}` `\{record}{type=text}` | A record of a JSON Lines file, or a row of a table, as one step: `line`, the line it starts on, `type` (its root's kind, `object` for a row, `text` for a line that is not a JSON text), `path`, `len` (its root's values, or its fields) and `bytes`. |
+| `\{name}{=book}` `\{endtag}{=book}` `\{comment}{:*TODO*}` | An XML start tag's element name or an attribute's name, an end tag's name, a comment's head and its text. |
+| `\{record}{name=book}` `\{record}{len>2}` `\{record}{keys=1}` `\{record}{defaulted=lang}` `\{member}{namespace=urn:x}` | An XML element as one step: `name` as written, `namespace`, `path` and `defaulted` (the attributes the DTD gives it by default) as text, `line`, `len` (its child elements), `keys` (its attributes, the defaulted among them), `depth` and `bytes` as counts. An attribute, a member, has a `namespace` too. |
+| `\{reference}` `\{reference}{=nbsp}` | An XML entity reference, kept as written, by the name of the entity it names. |
+| `@super:reference{replaced>1000000} \{reference}` `@super:reference{depth=1}` | A reference's unit, read on its anchor, since `\{reference}` names the token: `name` and `path` as text, `replaced` (the bytes its entity's text would take with every reference in it replaced, none for an entity TREX does not read), `bytes` (its own) and `depth` as counts. `\{reference}{replaced>1000000}` is refused, naming the anchor. |
+| `\{anchor}` `\{alias}{=base}` `\{tag}{:*str}` | A YAML anchor; an alias by the name of the anchor it names; a tag by what its directives resolve it to, `tag:yaml.org,2002:str` for `!!str`. |
+| `\{member}{anchor=base}` `\{member}{type=alias}` `\{object}{tag=!local}` `\{record}{keys=5}` `\{object}{tail>0}` | The `tag` and the `anchor` of a YAML mapping, a sequence or an entry's value, as text, an entry whose value is an alias having the anchor the alias names; a document as a record, its `line`, and its root's `len` and `keys`; a unit's `bytes`, its own from its first node to its last, and its `tail`, the rest of its last line, 0 for every unit a bracket, a quote, a tag or a line's end closes. |
+| `\{member}{path=/PatientName}` `\{member}{path=/(0010,0010)}` `\{member}{name=00091002}` `\{member}{type=PN}` `\{array}{path=/ReferencedImageSequence}` | A DICOM element as one step, by its `path`, its `name` (its keyword, or its tag's eight hex digits where the dictionary has none) and its `type` (its VR), with `depth` and `bytes`; a sequence's value as an array and each item as an object, each with its `len`. A tag step written as eight hex digits or as `(gggg,eeee)` names the element its keyword names. |
+| `@super:object{depth=1}` `@super:array` `@super:member{depth=2}` `@super:record{line=1}` `@super:record{depth=1,keys=1}` | The anchors on the same units, zero-width at any token in the unit. A body reads the counts. |
+
+The units are at every scale of the text: the standard cut's own groupings inside each string, the
+members, the arrays and the objects, which nest as the text does, so a token is in every member,
+array and object around it. The root object or array is the partition, every token in one; in a
+JSON Lines file the records are, and in an XML document the root element is, the elements inside
+it records of the `records` layer, the attributes members of the `members` layer and the entity
+references units of the `references` layer. In a YAML stream the documents are the partition, and
+the mappings, the sequences and the entries are units of the `objects`, `arrays` and `members`
+layers. In a DICOM file the data set is the partition, and the elements, the sequences' values
+and the items are units of the `members`, `arrays` and `objects` layers. A unit atom takes the
+unit opening at the current token, its first name or value, and a match spans the tokens it
+takes, from the first name or value inside to the last; where arrays open at one token, as in
+`[[1, 2], [3]]`, the outermost whose body matches is taken. An empty object or array has no token, so a pattern does not reach it. A name repeated in
+an object is a member each time and counts once among the keys, and a lone surrogate escape reads
+as U+FFFD.
+
+A pattern reading a JSON text over text, a sample stream, an image, code, a database member or an
+event stream, or one of those over a JSON text, is refused naming the reading. The reading is
+measured against Python's json module, given the bytes as UTF-8 with `NaN` and the infinities
+refused as RFC 8259 refuses them: over the JSON parsing test suite's 318 files, the 95 a parser
+must read, the 188 it must refuse and the 35 it may read either way, its 22 files that parsers
+read differently, the corpus's own JSON, and 194 JSON Lines files written from the suite, among
+them logs cut short in their last line or opening in the middle of their first and logs with one
+and two lines in ten broken, TREX refuses what Python refuses, and over the rest every value
+agrees in its path, its kind, its text and its counts, a line Python's reading of it refuses is a
+text record in TREX's, and detection names JSON and JSON Lines where Python's reading, weighed by
+the same rule, says they are. The table reader is measured against Python's `csv` module in its
+strict mode: over csv-spectrum's twelve files, the 34 tables of the Loghub samples, two skeleton
+TSV files, every one of those tables of three rows or more written again without its first row,
+and every csv-spectrum file written again with tabs, every record agrees in the line on which it
+starts and in its fields, and detection reads each table of two rows or more at its separator, with a header exactly where its
+source says one opens it. Of 7,146 code files and 1,521 test fixtures from public repositories
+whose lines split steadily at a separator, 120 and 605 read as tables, and of the 319 tables the
+other signals read, the corpus's 101 and 218 in those repositories' csv, tsv and psv files, 312
+read as tables. The XML reader is measured against Python's `xml.etree` over expat, each
+document read twice: xml.etree's own reading gives the refusal, and expat with a default handler
+set gives the nodes, each entity reference a node, as it is in TREX. Each name is compared as the
+`{namespace}name` xml.etree writes: of the W3C XML conformance suite's 2585 tests, 1733 read as
+their catalog says and as expat reads them, node for node where both read, and each of the other
+852 is counted by its cause, among them verdicts written for the editions before the fifth, names
+the fifth edition admits and expat's older tables refuse, documents expat reads by XML 1.0's rules
+where 1.1's apply, the Japanese encodings expat does not decode, and text outside the document,
+which neither reader reads: an entity whose references TREX keeps as written is one xml.etree
+calls undefined, and a document whose fault is in such an entity's text reads in TREX. Each of the
+corpus's own 1575 XML documents reads as expat reads it, refused where expat refuses it and
+otherwise node for node, but one whose declaration names an encoding other than its byte order
+mark's, which TREX reads as the mark says and expat refuses. The YAML reader is measured against the YAML test suite and
+against PyYAML: of the suite's 402 tests, each of the 308 it marks valid gives the events its
+`test.event` lists, each of the 94 it marks errors is refused, and each of the 279 valid tests with
+an `in.json` loads as that JSON says, document for document. Each of the corpus's 935 YAML
+streams, SchemaStore's 932 test files among them, reads as PyYAML reads it, every node agreeing in
+its path, its kind, its text, its counts, its anchor and its tag, and every alias in the anchor it
+names, but where PyYAML follows YAML 1.1's rules and types a scalar differently from the core
+schema: 80 keys and values written `yes`, `no`, `on` or `off`, which YAML 1.1 reads as booleans,
+7 numbers with an exponent but no point, or no sign to the exponent, which it reads as strings, 2
+dates, which it reads as timestamps, one merge key, `<<`, and one integer with its digits grouped
+by underscores. The DICOM reader is measured against pydicom: each of the corpus's DICOM files,
+pydicom's test files and data store, the file-type and small fixtures and five of the sets on
+which dcm2niix is tested, reads with the transfer syntax, the image pixel module, each frame's
+position, the orientation, the spacing and the pixel data pydicom reads, and the decoded frames'
+values pydicom gives, or imagecodecs' libjpeg-turbo and CharLS for JPEG frames, a file cut short
+refused where its last whole element ends.
+
+## Meshes
+
+An STL, a PLY or a GLB file reads through the `mesh` cut, which detection applies after the
+`stl`, `ply` or `gltf` lens, each of which hands the bytes on as they are with what the file says
+about itself as fields ([lenses](../records/#tokens-through-a-lens)): `trex tokens part.stl` lists
+one token per value the file writes as a binary number, of kind `value` with its form beside it as
+a sample's is, a binary STL's count, its facets' twelve 32-bit floats and their attributes, a
+binary PLY's properties in their declared types, a list its count and then its items, and the
+components of every accessor a GLB's primitives read; text, an ASCII file's, a PLY header's and a
+GLB's JSON chunk's, is read by the standard cut, and bytes with no value the mesh reads, an
+STL's header, a GLB's chunk types and the bytes outside every accessor a primitive reads, are one
+token each of kind `other`. A value reads as the number it writes, `\{value}{>100}`.
+
+Each face record and each vertex record is a unit: an STL's facets are the partition, each
+`face`, with its three corners inside it as the layer `vertices`, each `vertex`; a PLY's records
+are the partition, a `vertex` element's records each a `vertex`, a `face` element's each a
+`face` and any other element's each an `element`; a GLB's vertices, each primitive's `POSITION`
+elements, and its triangles, each primitive's three indices or three corners in order, are the
+layers `vertices` and `faces`. A body reads a unit's fields by name, each a number:
+
+| Form | Meaning |
+|---|---|
+| `\{face}` `\{face}{nz>0.9}` `\{face}{attribute>0}` `\{face}{corners=4}` | A face record: `index`, its number in its file or, in a GLB, in its primitive, `corners`, an STL facet's normal `nx`, `ny` and `nz` and, in a binary STL, its `attribute`, and a PLY face's own scalar properties by their names. |
+| `\{vertex}` `\{vertex}{x>0,z<1}` `\{vertex}{red=255}` | A vertex record: `index`, its position `x`, `y` and `z`, and a PLY vertex's own scalar properties by their names, its normal `nx`, `ny` and `nz` where the file writes them. |
+| `\{element}{vertex2>10}` | A record of a PLY element that is neither a vertex nor a face, by its properties' names. |
+| `@super:face{nz>0.9}` `@super:vertex{y<0}` | The anchors on the same units, zero-width at any token in the unit. |
+
+A GLB is a container of its parts ([archives](../detection/#archives)): a walk lists its JSON
+chunk, `model.glb/json`, read by the json cut, each encoded image in a buffer view, once,
+`model.glb/images/0`, read through detection, each buffer view neither an image nor a primitive
+reads, `model.glb/views/0`, and each primitive of each mesh, `model.glb/meshes/0/0`, a mesh member;
+the views a primitive reads, a normal's or a texture coordinate's among them, are not members of
+their own. An STL's corners welded into vertices are members a path names, though a walk reads
+the file whole as its facets: `part.stl/mesh`, the corners whose values
+are equal one vertex, `+0` and `-0` alike and a NaN apart from every corner, and
+`part.stl/mesh/writing`, the corners that write the same one vertex. A PLY's mesh is its own
+indices, and it has no member. A mesh member holds each vertex's coordinates, 32-bit floats or
+64-bit ones holding an ASCII file's numbers, then each triangle's three vertex indices, 32-bit,
+every number little-endian, with `vertices` and `faces` as fields, which lay its bytes out for the
+mesh cut: its vertices and triangles are its partition.
+
+A pattern reading a mesh over text, a sample stream, an image, code, a database member, an event
+stream or structured data, or one of those over a mesh, is refused naming the reading.
+
+## Unit atoms
+
+A unit atom, `\{cell}`, `\{row}`, `\{page}`, `\{wave}`, `\{block}`, `\{function}`, `\{measure}`,
+`\{note}`, `\{member}`, `\{object}`, takes a whole supertoken as one step: the unit of that role
+opening at the current token, of the cut's partition or of any layer, every token of it consumed,
+so `\{rowid} \{cell}{column=id} \{cell}{column=name}` reads two cells of a row as two steps and
+`\{function}{calls>=2} \{function}` two functions. Where units of the role nest and open at the
+same token, the outermost whose body matches is taken. The body is a typed predicate on the
+unit's fold, each field in the fold's own units: a database unit's, a music unit's and a JSON
+unit's fields are listed above; a wave takes `period`, `len` (frames), `peak`, `rms` and `fit`; a
+run of samples `len`; a run or a row of pixels `len` (pixels), `flatness`, `activity` and
+`current`; a block, a function or a prologue `len` (instructions), `bytes`, `calls`, `branches`
+and `frame`; a face, a vertex or an element `bytes` and the fields its file names
+([meshes](#meshes)). The zero-width anchor on the same unit stays `@super:ROLE{...}`. A text unit, a call, a key and value, a list,
+takes no body, and the patch, computed at a pixel, is not a unit to take. `\{call}` names the
+instruction class; the text role call is reached by `@super:call`. A measure of music is spelled
+`measure`, since `bar` is the library's unit of pressure.
+
 ## Decoded content
 
 A token that carries an encoding is testable on what it encodes. `\{jwt}` reads its decoded
@@ -698,15 +1658,15 @@ signature is not checked, because checking one needs a key.
 
 | Form | Meaning |
 |---|---|
-| `\{jwt}{alg:none}` `\{jwt}{typ:JWT}` `\{jwt}{kid:k-*}` | a registered header parameter: `alg`, `typ`, `kid`, `cty`, `crit`, `enc`, `zip`, `jku`, `x5u` |
-| `\{jwt}{role:admin}` `\{jwt}{iss:*.internal}` `\{jwt}{ver=2}` | any other name is a payload claim, compared as what it holds: a number numerically, anything else by glob |
-| `\{jwt}{exp<now}` `\{jwt}{exp<2026-09-16}` `\{jwt}{iat>=2026-09-01}` | `exp`, `nbf` and `iat` are NumericDate, so they take the timestamp grammar and the same clock `\T{age<24h}` reads |
-| `\{jwt}{header.alg:none}` `\{jwt}{payload.sub:123}` | a half named outright, for a claim whose name is also a header parameter's |
-| `\{jwt}{header:*none*}` `\{jwt}{payload:*admin*}` | a half's whole decoded text |
-| `\{base64}{text:*BEGIN*}` `\{jwt}{text:*admin*}` | decoded content as text (a JWT's is its payload) |
-| `\{base64}{bits>7}` `\{base64}{bits<4}` | the Shannon entropy of the decoded bytes, in bits per byte, from 0 to 8 |
-| `\{base64}{texture:code}` `\{base64}{period=16}` | the texture class and the dominant byte-period of the decoded bytes |
-| `\{base64}{match:name}` | a declared sub-pattern matches somewhere in the decoded bytes |
+| `\{jwt}{alg:none}` `\{jwt}{typ:JWT}` `\{jwt}{kid:k-*}` | A registered header parameter: `alg`, `typ`, `kid`, `cty`, `crit`, `enc`, `zip`, `jku`, `x5u`. |
+| `\{jwt}{role:admin}` `\{jwt}{iss:*.internal}` `\{jwt}{ver=2}` | Any other name is a payload claim, compared by its value: a number numerically, anything else by glob. |
+| `\{jwt}{exp<now}` `\{jwt}{exp<2026-09-16}` `\{jwt}{iat>=2026-09-01}` | `exp`, `nbf` and `iat` are NumericDate, so they take the timestamp grammar and the same clock `\T{age<24h}` reads. |
+| `\{jwt}{header.alg:none}` `\{jwt}{payload.sub:123}` | A half named outright, for a claim whose name is also a header parameter's. |
+| `\{jwt}{header:*none*}` `\{jwt}{payload:*admin*}` | A half's whole decoded text. |
+| `\{base64}{text:*BEGIN*}` `\{jwt}{text:*admin*}` | Decoded content as text (a JWT's is its payload). |
+| `\{base64}{bits>7}` `\{base64}{bits<4}` | The Shannon entropy of the decoded bytes, in bits per byte, from 0 to 8. |
+| `\{base64}{texture:code}` `\{base64}{period=16}` | The texture class and the dominant byte-period of the decoded bytes. |
+| `\{base64}{match:name}` | A declared sub-pattern matches somewhere in the decoded bytes. |
 
 `bits` is not `\F{entropy>k}`: `bits` is the entropy of what a blob decodes to, in bits per
 byte, and `\F{entropy>k}` is the pooled spectral reading of the token as it is written,
@@ -775,22 +1735,26 @@ AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd
 
 | Form | Meaning |
 |---|---|
-| `A:name` | bind the matched span to a register |
-| `A::name` | bind, scoped to the enclosing balanced group (dropped at its close) |
-| `(A:k B:v):pair` | a register bound inside a bound pattern is named through it: `pair`, `pair.k` and `pair.v`, whether the inner bindings were written in place or inlined from a `let`; every reference inside follows (`=pair.k`), a reference to a register bound outside does not |
-| `(A:k)+`, `(A:k){2,4}` | a register bound under a repetition keeps every binding it made, oldest first, beside its last: `${k[0]}` and `${pair[1].k}` in a template, `${k[*]}` for every binding joined with a comma, `--json` as an array, `Match::list` in Rust |
-| `=name` | a later token equal to the bound value (exact back-reference) |
-| `=shape name` / `=case name` / `=notation name` | a later token in the bound token's orbit (fuzzy back-reference) |
-| `=editk name` | a later token within `k` edits of the bound one, `k` always written; under `(?orbit:G ...)` the two are folded first |
-| `=ip name` `=url name` `=time name` `=path name` `=fold name` `=numeric name` | equality up to representation: the same address in any written form, the same URL under RFC 3986 normalization, the same instant in any form or zone, the same path under either separator, the same word with compatibility forms, diacritics and case folded, the same number in any notation |
-| `=subnet name` / `=subnet/16 name` | a later address in the bound address's network: /24 or /64 by family, or the width written |
-| `=domain e` `=user e` `=host u` `=port u` `=day t` `=hour t` `=month t` `=year t` `=major v` `=minor v` `=patch v` `=magnitude n` `=issuer c` `=last4 c` `=cc p` `=ext f` `=dir f` `=name f` `=oui m` `=algo h` `=family a` `=prefix b` `=len w` | a later token equal to the bound one under a typed relation: the same mail domain, URL host, calendar day as written, major version, order of magnitude, card issuer, and the rest |
-| `=kin name` / `=kin:byte name` / `=kin:super name` | a later token whose unit is of the type the bound value starts in, or of a type the input's pair field places in one gravity class with it, at the named grain (the token by default) |
-| `(?orbit:G A)` | every literal inside `A`, every plain `=name`, and every echo or join anchor compares under symmetry group `G`: `case`, `shape`, `notation`, `e8`, `ip`, `url`, `time`, `path`, `fold`, `numeric`, or any typed relation, which takes its width where it has one (`subnet/24`). One scope at a time |
-| `(A B C)~k` | a run of tokens within `k` token edits of the atoms: a token the run lacks, a token it has extra, or a token that matches no atom in its place. Every element is a single-token atom, optionally bound; `k` is always written and is less than the number of atoms |
-| `\B(...)` `\B[...]` `\B{...}` | a balanced group of that bracket kind, interior matches `...` |
+| `A:name` | Binds the matched span to a register. |
+| `A::name` | Binds, scoped to the enclosing balanced group (dropped at its close). |
+| `(A:k B:v):pair` | A register bound inside a bound pattern is named through it: `pair`, `pair.k` and `pair.v`, whether the inner bindings were written in place or inlined from a `let`. Every reference inside follows (`=pair.k`), and a reference to a register bound outside does not. |
+| `(A:k)+`, `(A:k){2,4}` | A register bound under a repetition keeps every binding it made, oldest first, beside its last: `${k[0]}` and `${pair[1].k}` in a template, `${k[*]}` for every binding joined with a comma, `--json` as an array, `Match::list` in Rust. |
+| `=name` | A later token equal to the bound value (exact back-reference). |
+| `=shape name` / `=case name` / `=notation name` | A later token in the bound token's orbit (fuzzy back-reference). `=case/ascii name`, `=case/full name` and `=case/lower name` name a width of the case group. |
+| `=editk name` | A later token within `k` edits of the bound one, `k` always written. Under `(?orbit:G ...)` the two are folded first. |
+| `=ip name` `=url name` `=time name` `=path name` `=fold name` `=numeric name` | Equality up to representation: the same address in any written form, the same URL under RFC 3986 normalization, the same instant in any form or zone, the same path under either separator, the same word with compatibility forms, diacritics and case folded, the same number in any notation. |
+| `=subnet name` / `=subnet/16 name` | A later address in the bound address's network: /24 or /64 by family, or the width written. |
+| `=domain e` `=user e` `=host u` `=port u` `=day t` `=hour t` `=month t` `=year t` `=major v` `=minor v` `=patch v` `=magnitude n` `=issuer c` `=last4 c` `=cc p` `=ext f` `=dir f` `=name f` `=oui m` `=algo h` `=family a` `=prefix b` `=len w` | A later token equal to the bound one under a typed relation: the same mail domain, URL host, calendar day as written, major version, order of magnitude, card issuer, and the rest. |
+| `=kin name` / `=kin:byte name` / `=kin:super name` | A later token whose unit is of the type the bound value starts in, or of a type the input's pair field places in one gravity class with it, at the named grain (the token by default). |
+| `(?orbit:G A)` | Every literal inside `A`, every plain `=name`, and every echo or join anchor compares under symmetry group `G`: `case`, which takes a width (`case/ascii`, `case/full`, `case/lower`), `shape`, `notation`, `e8`, `ip`, `url`, `time`, `path`, `fold`, `numeric`, or any typed relation, which takes its width where it has one (`subnet/24`). One scope at a time. |
+| `(A B C)~k` | A run of tokens within `k` token edits of the atoms: a token the run lacks, a token it has extra, or a token that matches no atom in its place. Every element is a single-token atom, optionally bound, and `k` is always written and is less than the number of atoms. |
+| `\B(...)` `\B[...]` `\B{...}` | A balanced group of that bracket kind, whose interior matches `...`. |
 
 `(?orbit:case ...)` is what a regex spells `(?i)`; the other rungs have no regex counterpart.
+`case` folds by Unicode simple case folding, so a letter is one letter in each of its forms, and
+a width after a slash names another fold: `case/ascii` the ASCII letters alone, `case/full`
+Unicode full case folding, under which `STRASSE` is `straße`, and `case/lower` the text
+lowercased whole. The [orbit page](../axes/orbit/#the-widths-of-case) has each.
 
 A typed relation projects both the bound span and the later token through a field of the kind
 and compares the projections, so `=subnet a` reads two addresses as addresses and `=day t` two
@@ -813,6 +1777,11 @@ $ trex scan '(?orbit:fold "cafe")' --text 'Café CAFE cafe cafes'
 [0..5] "Café"
 [6..10] "CAFE"
 [11..15] "cafe"
+
+$ trex scan '(?orbit:case/full "strasse")' --text 'STRASSE straße Strasse'
+[0..7] "STRASSE"
+[8..15] "straße"
+[16..23] "Strasse"
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -824,6 +1793,7 @@ let found = |pat: &str, text: &str| -> Vec<String> {
 assert_eq!(found(r#""login" \I:a .*? "login" =subnet a"#, "login 10.0.0.5 ok; login 10.0.0.77 ok; login 10.0.9.1"), ["login 10.0.0.5 ok; login 10.0.0.77"]);
 assert_eq!(found(r"\E:e .*? =domain e", "bob@x.com ann@y.org eve@X.COM"), ["bob@x.com ann@y.org eve@X.COM"]);
 assert_eq!(found(r#"(?orbit:fold "cafe")"#, "Café CAFE cafe cafes"), ["Café", "CAFE", "cafe"]);
+assert_eq!(found(r#"(?orbit:case/full "strasse")"#, "STRASSE straße Strasse"), ["STRASSE", "straße", "Strasse"]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -835,6 +1805,8 @@ assert_eq!(found(r#"(?orbit:fold "cafe")"#, "Café CAFE cafe cafes"), ["Café", 
 ['bob@x.com ann@y.org eve@X.COM']
 >>> [m.text for m in trex.Pattern('(?orbit:fold "cafe")').scan("Café CAFE cafe cafes")]
 ['Café', 'CAFE', 'cafe']
+>>> [m.text for m in trex.Pattern('(?orbit:case/full "strasse")').scan("STRASSE straße Strasse")]
+['STRASSE', 'straße', 'Strasse']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
@@ -849,6 +1821,11 @@ PS> Select-TrexMatch '(?orbit:fold "cafe")' -InputObject 'Café CAFE cafe cafes'
 Café
 CAFE
 cafe
+
+PS> Select-TrexMatch '(?orbit:case/full "strasse")' -InputObject 'STRASSE straße Strasse' -Raw
+STRASSE
+straße
+Strasse
 ```
 {{< /tab >}}
 {{< /tabs >}}
@@ -893,12 +1870,12 @@ A back-reference that names a comparison of its own keeps it, so `=case a` insid
 `(?orbit:domain ...)` scope still compares case-folded text; only a plain `=a`, which names
 none, takes the scope's. A scope cannot be nested inside another.
 
-The calendar is where the two readings differ. `=day t` does not hold an absent year against a
-written one, so `Sep 15` relates to a day in 2026 and to the same day in 2025, which do not
-relate to each other - that is no equivalence and has no representative. The rung keeps the
-year as written and is the finer of the two: two days a year apart never fold, so a join across
-inputs cannot report a match across years. A text the projection cannot read stands for itself
-behind a `?`, which no projected key carries, so a bare word never folds onto a value read out
+The calendar is where the two readings differ. `=day t` does not count a missing year as a
+difference from a written one, so `Sep 15` relates to a day in 2026 and to the same day in 2025,
+which do not relate to each other - that is not an equivalence and has no representative. The
+rung keeps the year as written and is the finer of the two: two days a year apart never fold, so
+a join across inputs cannot report a match across years. A text the projection cannot read is
+keyed as itself behind a `?`, which no projected key carries, so a bare word never folds onto a value read out
 of an address.
 
 A register bound inside a bound pattern is named through it, and a register bound under a
@@ -1063,8 +2040,8 @@ alpha beta
 {{< /tabs >}}
 
 Each element matches its token as it would alone, so a kind, a class, a predicate and a byte
-pattern all work where a literal does, and one may be bound - the register takes the token its
-atom aligned with:
+pattern all work where a literal does, and one may be bound - the register takes the token with
+which its atom aligned:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -1100,13 +2077,13 @@ The group requires three things. Every element is a single-token atom: a quantif
 alternation of sequences, a nested group or an anchor inside is a parse error naming what the
 group takes. The count is less than the number of atoms, because at the atom count every atom
 could be dropped and the group would match a run resembling none of them. And the run always
-holds at least one token.
+has at least one token.
 
 Every run within the count is offered, cheapest first and then longest, so what follows the
 group chooses among the alignments the way it chooses among an alternation's branches:
 `("a" "b" "c")~1` takes three tokens of `a b c d` on its own, four when `"d"` follows it. Where
 two alignments cost the same the walk prefers to align the atom at hand with the token beside
-it, so a register may take a token a different equal-cost reading would have left it without.
+it, so a register may take a token that another reading of the same cost would not have given it.
 A `=name` inside the group reads the registers as they were before the group.
 
 {{< tabs >}}
@@ -1159,14 +2136,16 @@ vector and vectors
 
 | Form | Meaning |
 |---|---|
-| `~"lit"` | the forward window must contain `lit` (zero-width; a prefilter answers it) |
-| `!~"lit"` | the forward window must not contain `lit` |
-| `~(A)` `!~(A)` | lookahead: `A` must (not) match starting here, consuming nothing |
-| `~<(A)` `!~<(A)` | lookbehind: `A` must (not) match ending here; `A` needs a bounded length |
-| `~>k(A)` `!~>k(A)` | proximity: `A` must (not) match at one of the next `k` significant tokens |
-| `~>k{m,n}(A)` | of those `k` tokens, between `m` and `n` are positions where `A` starts a match |
-| `~#(A)` `!~#(A)` | region: `A` must (not) match somewhere inside the balanced group opening here |
-| `~#{m,n}(A)` | that group holds between `m` and `n` positions where `A` starts a match |
+| `~"lit"` | The forward window must contain `lit` (zero-width; a prefilter answers it). |
+| `!~"lit"` | The forward window must not contain `lit`. |
+| `~(A)` `!~(A)` | Lookahead: `A` must (not) match starting here, consuming nothing. |
+| `~<(A)` `!~<(A)` | Lookbehind: `A` must (not) match ending here. `A` needs a bounded length. |
+| `~>k(A)` `!~>k(A)` | Proximity: `A` must (not) match at one of the next `k` significant tokens. |
+| `~>k{m,n}(A)` | Of those `k` tokens, between `m` and `n` are positions where `A` starts a match. |
+| `~#(A)` `!~#(A)` | Region: `A` must (not) match somewhere inside the balanced group opening here. |
+| `~#{m,n}(A)` | That group has between `m` and `n` positions where `A` starts a match. |
+| `~during(@FILE: A)` `!~during(@FILE: A)` | Time: the unit that contains the next token, a cue, a log entry or a sample frame, is (not) inside a unit of the stream `FILE` where `A` matches. See [time](#time). |
+| `~before{2s}(@FILE: A)` `~within{<500ms}(@FILE{zone=+02:00}: A)` | The other [time relations](#time), a reach in braces bounding the gap, the stream's offset and zone in braces after its name. |
 
 The last four ask what a regular expression cannot. Distance in tokens is a unit a token stream
 has and a byte stream does not, counting how many times something occurs nearby is not a
@@ -1174,7 +2153,7 @@ regular property, and a region's extent is found by counting brackets. `{m}` is 
 `{m,}` a floor, `{m,n}` both ends; with no brace the assertion asks only whether there is any,
 which is one and no ceiling.
 
-`~>k` bounds the count by a distance the pattern names, so a scanner holding `k` tokens past a
+`~>k` bounds the count by a distance the pattern names, so a scanner keeping `k` tokens past a
 match can still finalize it. `~#` bounds it by a structure the input has, so no fixed reserve
 covers it and the pattern leaves the prefix path. A position that opens no group has an empty
 region and a count of zero, which keeps `~#` and `!~#` complements everywhere rather than only
@@ -1186,8 +2165,8 @@ numbers:
 
 | Pattern | Matches | Why |
 |---|---|---|
-| `\W ~#{3,}(\N) \B` | nothing | the region is `(1, 2)` and stops at the bracket, so it counts two |
-| `\W ~>9{3,}(\N) \B` | `f(1, 2)` | nine tokens of reach cross the bracket and count five |
+| `\W ~#{3,}(\N) \B` | Nothing | The region is `(1, 2)` and stops at the bracket, so it counts two. |
+| `\W ~>9{3,}(\N) \B` | `f(1, 2)` | Nine tokens of reach cross the bracket and count five. |
 
 The region reaches its own close through nesting. Over `f(a(1, 2), 3) g(b(1), 2)`,
 `\W ~#{3,}(\N) \B` matches only `f(a(1, 2), 3)`: finding where f's region ends means counting
@@ -1237,17 +2216,136 @@ z
 {{< /tab >}}
 {{< /tabs >}}
 
+### Time
+
+A time assertion joins the scanned input to a second input, a stream, by when things happen in
+each. `~during(@talk.wav: A) \W` matches a word whose unit is inside a unit of the stream
+`talk.wav` where `A` matches: over captions read against their audio, the words shown while the
+audio is silent. Each kind of input divides into units, each with a time:
+
+| Input | Unit | Its time |
+|---|---|---|
+| WebVTT or SubRip | A cue, its timing line and its text. | From the cue's start to its end, in milliseconds. |
+| A log | An entry: a stamped line and the lines up to the next one. | The instant its stamp writes, to the nanosecond. |
+| A WAV, as the stream | A sample frame. | One sample period. |
+
+The assertion asks about the unit that contains the next token, as every assertion reads at its
+own position, so it is written before the token in question. A token in no unit, such as a cue file's
+header or a timing line, has no time: `~during` fails there and `!~during` holds.
+
+| Relation | Meaning, for the unit here against a unit of the stream |
+|---|---|
+| `before` | The unit here ends before the other starts. |
+| `after` | The unit here starts after the other ends. |
+| `meets` | The unit here ends where the other starts. |
+| `metby` | The unit here starts where the other ends. |
+| `overlaps` | The unit here starts first and ends inside the other. |
+| `overlappedby` | The unit here starts inside the other and ends after it. |
+| `starts` | The unit here starts with the other and ends first. |
+| `startedby` | The unit here starts with the other and ends after it. |
+| `during` | The unit here starts after the other starts and ends before it ends. |
+| `contains` | The unit here starts before the other starts and ends after it ends. |
+| `finishes` | The unit here ends with the other and starts after it. |
+| `finishedby` | The unit here ends with the other and starts before it. |
+| `equals` | The unit here starts and ends with the other. |
+| `within{d}` | The unit here is at most `d` from the other, and nothing apart where the two overlap. |
+
+The first thirteen are Allen's interval relations, each strict as he defines it, so `during`
+does not hold for a unit that shares an end with the other. `before`, `after` and `within` take
+a reach in braces: `{2s}` allows at most two seconds between the two, `{<2s}` less than two.
+`within` needs one. A reach is a whole number and a unit: `ns`, `us`, `ms`, `s`, `min` or `h`.
+
+The stream is named after `@`, as a [join](#axis-predicates-and-anchors) names its second input,
+and read once when the pattern is parsed: from the path written, relative to the pattern file
+where there is one, or from bytes a Rust caller supplies under that name to
+`parser::parse_with_inputs`. A name containing a space, a colon, a brace or a closing bracket is
+quoted, `@"my talk.wav"`, and a backslash in quotes escapes the character after it, so a Windows
+path is written with forward slashes. A stream is a WAV, a cue file or a log. Its sub-pattern is
+matched over it once per pattern, on the first scan that asks, and what it matches is kept for as
+long as the pattern is, and for a later pattern that names the same bytes with the same
+sub-pattern, offset and zone, which reads it again rather than matching anew; what is kept counts
+against the process's memory limit, `TREX_LATTICE_MEMORY`, as every kept reading does. A WAV is
+read through the [samples](#samples) cut, so `@super:silence` and `\{sample}` read its sound. A
+WAV's units are the stretches of frames its sub-pattern's matches cover, the matches that meet or
+overlap joined: `@super:silence \{sample}` matches each
+silent sample, and its units are the silent runs.
+
+The two inputs meet on one time line:
+
+- A WAV and a cue file count from the media's start, so a cue written at 2 s meets the audio 2 s
+  in.
+- A log's stamps are instants. A stamp written with no zone is read at the zone written for its
+  stream, `@db.log{zone=+02:00}`, or at `--tz` where none is.
+- An offset written for a stream moves it along the line: `@captions.vtt{offset=1300ms}` later,
+  `{offset=-1300ms}` earlier. An offset written as an instant,
+  `{offset=2026-09-15T08:00:00Z}`, puts a cue file's or a WAV's zero there; a log's stamps
+  place it, so a log moves by a duration only. Both are written together as
+  `{offset=-2s,zone=+02:00}`.
+- A log and a WAV or a cue file share no clock. Joined with no offset to place one of them, the
+  assertion holds nowhere, and the scan says why on standard error.
+
+Times compare exactly. Each join keys both inputs' times on the narrowest form that represents
+them with no two times sharing a key: a grid of 64-bit integers, a grid of 128-bit integers, and
+binary128 numbers past 128 bits. The captions shown while the audio is silent:
+
+```console
+$ cat talk.vtt
+WEBVTT
+
+00:00:00.100 --> 00:00:00.400
+hello there
+
+00:00:00.600 --> 00:00:01.000
+[pause]
+
+00:00:01.200 --> 00:00:01.500
+goodbye now
+```
+
+talk.wav plays a tone from 0 to 0.5 s and again from 1.1 s, and is silent between.
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '~during(@talk.wav: @super:silence \{sample}) \W' talk.vtt
+[82..87] "pause"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let wav = std::fs::read("tests/documented/talk.wav").expect("the WAV, which tests/documented holds");
+let captions = "WEBVTT\n\n00:00:00.100 --> 00:00:00.400\nhello there\n\n00:00:00.600 --> 00:00:01.000\n[pause]\n\n00:00:01.200 --> 00:00:01.500\ngoodbye now\n";
+let pat = trex::parser::parse_with_inputs(r"~during(@talk.wav: @super:silence \{sample}) \W", &trex::ShapeSet::new(), &[("talk.wav", wav.as_slice())]).expect("valid pattern");
+let found: Vec<&str> = trex::scan(&pat, captions.as_bytes()).iter().map(|s| &captions[s.range()]).collect();
+assert_eq!(found, ["pause"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> import trex
+>>> [m.text for m in trex.Pattern(r"~during(@talk.wav: @super:silence \{sample}) \W").scan(open("talk.vtt").read())]
+['pause']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '~during(@talk.wav: @super:silence \{sample}) \W' -Path ./talk.vtt -Raw
+pause
+```
+{{< /tab >}}
+{{< /tabs >}}
+
 ## Position anchors
 
-| Form | Holds when |
+| Form | Meaning |
 |---|---|
-| `^` | the current token is the first significant token of its line |
-| `$` | the current token is the last significant token of its line |
-| `\A` | the current token is the first significant token of the input |
-| `\z` | the current token is the last significant token of the input |
-| `\G` | the match begins exactly where the previous one ended: a run that abuts, and stops at the first gap |
-| `\K` | report the match as beginning here; everything before it is still required |
-| `@k A` | anchor `A` to the k-th comma-delimited field |
+| `^` | The current token is the first significant token of its line. |
+| `$` | The current token is the last significant token of its line. |
+| `\A` | The current token is the first significant token of the input. |
+| `\z` | The current token is the last significant token of the input. |
+| `\G` | The match begins exactly where the previous one ended: a run that abuts, and stops at the first gap. |
+| `\K` | Reports the match as beginning here. Everything before it is still required. |
+| `@k A` | Anchors `A` to the k-th comma-delimited field. |
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -1299,15 +2397,15 @@ A lens expands a structural shape into a token pattern.
 
 | Lens | Shape |
 |---|---|
-| `@call` | an identifier followed by a balanced paren group |
-| `@block` | a balanced brace group |
-| `@nesting` | a balanced group of any bracket kind |
-| `@string` / `@number` / `@ident` | a quoted, numeric, or word token |
-| `@assignment` | an identifier immediately followed by `=` |
-| `@kv` | a word followed by `:` or `=` (a key/value head) |
-| `@flag` | a `-` or `--` command-line flag |
-| `@list` | a comma-separated run |
-| `@range` | two numbers joined by `..`, `-`, or `:` |
+| `@call` | An identifier followed by a balanced paren group. |
+| `@block` | A balanced brace group. |
+| `@nesting` | A balanced group of any bracket kind. |
+| `@string` / `@number` / `@ident` | A quoted, numeric, or word token. |
+| `@assignment` | An identifier immediately followed by `=`. |
+| `@kv` | A word followed by `:` or `=` (a key/value head). |
+| `@flag` | A `-` or `--` command-line flag. |
+| `@list` | A comma-separated run. |
+| `@range` | Two numbers joined by `..`, `-`, or `:`. |
 
 The `#"..."` silhouette matches any token sequence by its class shape: `W` a word, `N` a
 number, `.` any token, and any other character a literal. `#"W(N,N)"` matches a word followed
@@ -1316,39 +2414,47 @@ by a parenthesised pair of numbers.
 ## Axis predicates and anchors
 
 These query a [property axis](../axes/) from inside a pattern. A token matches when the
-predicate holds of the axis field over that token's span.
+predicate holds for the axis field over that token's span.
 
-| Form | Holds when |
+| Form | Meaning |
 |---|---|
-| `\M{>k}` / `\M{<k}` | the token's magnitude (order of magnitude) crosses `k` |
-| `\N{mag>k}` | a number atom intersected with a magnitude predicate; `\N{>k}` without `mag` compares the value ([typed value predicates](#typed-value-predicates)) |
-| `\F{entropy>k}` / `\F{entropy<k}` | pooled [spectral](../axes/spectral/) entropy crosses the threshold |
-| `\F{period=k}` / `\F{period}` | the dominant byte-period equals `k`, or any strong period is present |
-| `\F{texture:code}` / `:prose` / `:math` / `:data` | the pooled texture class matches |
-| `\F{onset}` | a spectral change-point is within the token's span |
-| `@seam` / `@seam:byte` / `@seam:super` | zero-width anchor at a predictive-segmentation break: in the sequence of token kinds, in the bytes, or in the sequence of supertoken roles. `@seam:token` spells the default. The token and supertoken grains take every cut the reading finds, the byte grain the cuts at least one standard deviation above the input's mean strength; no grain holds at the input's first unit |
-| `@seam>k` / `@seam:byte>=k` / `@seam:super>k` | of the cuts the reading finds, one whose strength is more than `k` standard deviations above the input's mean strength, or at least `k` with `>=`; bare `@seam:byte` is `@seam:byte>=1` |
-| `@nested>k` / `@nested>=k` | zero-width anchor on tokens at least that many brackets deep |
-| `@ambiguous` / `@ambiguous:token` / `@ambiguous:super` | zero-width anchor at a vantage-dependent (garden-path) point, at the named grain; a bare `@ambiguous` reads the bytes |
-| `@ambiguous>k` / `@ambiguous:token>=k` | a point whose disagreement is more than `k`, or at least `k` with `>=`, `k` running from 0 to 1; a bare anchor is `>=0.2` |
-| `@strain>90` / `@strain:byte>99` / `@strain:super>2.5b` | the unit's past pushes it away under the input's pair field: its mean potential against the units before it, in bits, above a percentile of the input's own readings or, with `b`, a value in bits. The grain names the unit - the token, its first byte, or the supertoken holding it |
-| `@bound<10` / `@bound:byte<1` / `@bound:super<=-1b` | a cut across which the input holds together least: the mean attraction over the pairs of units that straddle the cut before the unit, below a percentile of the input's readings or a value in bits per pair. At the supertoken grain it holds only at a token that opens its supertoken. The input's first unit has no cut before it, and neither anchor holds there |
-| `@kin("x")` / `@kin:byte("e")` / `@kin:super("f(x)")` | the unit is of `x`'s type, or of a type the pair field places in one gravity class with it; `x` is one byte at `:byte`, and otherwise names the first token or supertoken it forms |
-| `@novel` | zero-width anchor on the first occurrence of a token's content (the echo axis) |
-| `@echoed` | zero-width anchor on content that recurs elsewhere in the input |
-| `@echo>k` `@echo=k` `@echo<k` `@echo!=k` | how many times the token's content occurs in the input, one for content that occurs once; bare `@echo` is `@echoed` |
-| `@echo:nth=k` `@echo:nth>k` | which occurrence this one is, counting from one; `nth=1` is `@novel` |
-| `@echo:nth=-1` `@echo:nth=-2` | counting back from the last occurrence |
-| `@echo:period` `@echo:period=k` | the content recurs at a regular spacing, of `k` bytes |
-| `@order:asc` `@order:desc` | this timestamp is no earlier than the timestamp token before it in the stream, or no later |
-| `@shape:rare` `@shape:rare<5` `@shape:rare<1%` | this token's line has a rare template, lines being grouped by token-kind silhouette as `trex templates` groups them: one covering fewer lines than the mean template, or fewer than 5, or less than 1% of the lines with a template |
-| `@echoed:@other.log` `@novel:@other.log` | the token's content occurs somewhere in a second input, or nowhere in it, keyed exactly or at the rung an `(?orbit:G ...)` scope names; the second input is read and lexed once when the pattern is parsed, from the path written, or from bytes a Rust caller supplies under that name to `parser::parse_with_inputs` |
-| `@super` | zero-width anchor on the first token of a [supertoken](../../explanation/architecture/#supertokens) |
-| `@super:call` / `:assign` / `:kv` / `:list` / `:numeric` / `:plain` | the supertoken containing the token has that role |
+| `\M{>k}` / `\M{<k}` | The token's magnitude (order of magnitude) crosses `k`. |
+| `\N{mag>k}` | A number atom intersected with a magnitude predicate. `\N{>k}` without `mag` compares the value ([typed value predicates](#typed-value-predicates)). |
+| `\F{entropy>k}` / `\F{entropy<k}` | Pooled [spectral](../axes/spectral/) entropy crosses the threshold. |
+| `\F{period=k}` / `\F{period}` | The dominant byte-period equals `k`, or any strong period is present. |
+| `\F{texture:code}` / `:prose` / `:math` / `:data` | The pooled texture class matches. |
+| `\F{onset}` | A spectral change-point is within the token's span. |
+| `@seam` / `@seam:byte` / `@seam:super` | A zero-width anchor at a predictive-segmentation break: in the sequence of token kinds, in the bytes, or in the sequence of supertoken roles. `@seam:token` spells the default. The token and supertoken grains take every cut the reading finds, and the byte grain the cuts at least one standard deviation above the input's mean strength. No grain matches at the input's first unit. |
+| `@seam>k` / `@seam:byte>=k` / `@seam:super>k` | Of the cuts the reading finds, one whose strength is more than `k` standard deviations above the input's mean strength, or at least `k` with `>=`. Bare `@seam:byte` is `@seam:byte>=1`. |
+| `@nested>k` / `@nested>=k` | A zero-width anchor on tokens at least that many brackets deep. |
+| `@ambiguous` / `@ambiguous:token` / `@ambiguous:super` | A zero-width anchor at a vantage-dependent (garden-path) point, at the named grain. A bare `@ambiguous` reads the bytes. |
+| `@ambiguous>k` / `@ambiguous:token>=k` | A point whose disagreement is more than `k`, or at least `k` with `>=`, `k` running from 0 to 1. A bare anchor is `>=0.2`. |
+| `@strain>90` / `@strain:byte>99` / `@strain:super>2.5b` | The unit's past pushes it away under the input's pair field: its mean potential against the units before it, in bits, above a percentile of the input's own readings or, with `b`, a value in bits. The grain names the unit: the token, its first byte, or the supertoken containing it. |
+| `@bound<10` / `@bound:byte<1` / `@bound:super<=-1b` | A cut across which the input holds together least: the mean attraction over the pairs of units that straddle the cut before the unit, below a percentile of the input's readings or a value in bits per pair. At the supertoken grain it matches only at a token that opens its supertoken. The input's first unit has no cut before it, and neither anchor matches there. |
+| `@kin("x")` / `@kin:byte("e")` / `@kin:super("f(x)")` | The unit is of `x`'s type, or of a type the pair field places in one gravity class with it. `x` is one byte at `:byte`, and otherwise names the first token or supertoken it forms. |
+| `@novel` | A zero-width anchor on the first occurrence of a token's content (the echo axis). |
+| `@echoed` | A zero-width anchor on content that recurs elsewhere in the input. |
+| `@echo>k` `@echo=k` `@echo<k` `@echo!=k` | How many times the token's content occurs in the input, one for content that occurs once. Bare `@echo` is `@echoed`. |
+| `@echo:nth=k` `@echo:nth>k` | Which occurrence this one is, counting from one. `nth=1` is `@novel`. |
+| `@echo:nth=-1` `@echo:nth=-2` | The same, counting back from the last occurrence. |
+| `@echo:period` `@echo:period=k` | The content recurs at a regular spacing, of `k` bytes. |
+| `@order:asc` `@order:desc` | This timestamp is no earlier than the timestamp token before it in the stream, or no later. |
+| `@shape:rare` `@shape:rare<5` `@shape:rare<1%` | This token's line has a rare template, lines being grouped by token-kind silhouette as `trex templates` groups them: one covering fewer lines than the mean template, or fewer than 5, or less than 1% of the lines with a template. |
+| `@echoed:@other.log` `@novel:@other.log` | The token's content occurs somewhere in a second input, or nowhere in it, keyed exactly or at the rung an `(?orbit:G ...)` scope names. The second input is read and lexed once when the pattern is parsed, from the path written, or from bytes a Rust caller supplies under that name to `parser::parse_with_inputs`. |
+| `@super` | A zero-width anchor on the first token of a [supertoken](../../explanation/architecture/#supertokens): a unit of the cut's partition, or of any layer the cut added over it (the rows of an image, the waves of a sample stream, the functions and prologues of code). |
+| `@super:call` / `:assign` / `:kv` / `:list` / `:numeric` / `:plain` | The supertoken containing the token has that role. |
+| `@super:silence` / `:clip` / `:steady` / `:moving` / `:wave` | A run of sample frames, or a wave, containing the token has that role, over a stream read through the `samples` cut. See [samples](#samples). |
+| `@super:blank` / `:flat` / `:textured` / `:row` / `:patch` | A run of pixels or a row containing the token has that role, or, for `patch`, the token is a pixel, over an image read through the `pixels` cut. See [pixels](#pixels). |
+| `@super:entry` / `:body` / `:exit` / `:pad` / `:data` / `:function` / `:prologue` | A basic block, a function or a prologue containing the token has that role, over code read through the `instructions` cut. See [instructions](#instructions). |
+| `@super:cell` / `:row` / `:deleted` / `:orphan` / `:page` / `:subtree` / `:key` | A cell, a row, a row recovered from free space, an index entry whose row is missing, a page, a subtree of the b-tree or a run of index entries sharing a key containing the token has that role, over a database member read through the `rows` cut. `@super:row{idx_users_email=1}` reads a row's rank in the index of that name. See [databases](#databases). |
+| `@super:silence{>1s}` / `@super:wave{period>=100f,fit>0.9}` / `@super:row{flatness>=6}` / `@super:patch{range<16}` / `@super:function{calls>=2,frame>=64}` | A body on a unit anchor: every clause holds for the unit's fold, a field of the role, an ordering and a value in the field's unit. A clause with no field reads the role's first, the length of a run, the period of a wave or the instructions of a block. The units are `f` (frames), `s` and `ms` (time), `Hz`, `px`, `dB` and `fs`, and a code unit's fields take none. See [samples](#samples), [pixels](#pixels) and [instructions](#instructions). |
+| `@frame` | A zero-width anchor on the first sample of a frame of a sample stream: `@frame \{sample}{>0} \{sample}{<0}` is a stereo instant positive on the left and negative on the right. |
+| `@row` | A zero-width anchor on the first pixel of a row of an image. |
+| `@edge>k` / `@edge>=k` | A zero-width anchor on a pixel whose largest channel step from the pixel before it in its row passes `k`, 0 to 65535. A row's first pixel is not an edge. |
 
 The echo anchors count a token's content against the whole input, before and after it, and count
 punctuation and brackets not at all: those recur by grammar rather than by content, so the axis
-leaves them unkeyed and no reading of it holds. The rung they count at is the one an
+leaves them unkeyed and no reading of it matches them. The rung at which they count is the one an
 `(?orbit:G ...)` scope around them names, so `(?orbit:case @echo>5)` counts `Error` and `error`
 as one piece of content. A scan builds one recurrence field per rung a pattern names.
 
@@ -1497,17 +2603,17 @@ A magnitude predicate can be relative to a [context](../axes/context/) the rolli
 at every token, instead of a number written into the pattern. A signed delta makes it relative;
 `:name` after the delta picks the context.
 
-| Form | Holds when |
+| Form | Meaning |
 |---|---|
-| `\N{>+1}` | the token is an order of magnitude above the mean of the window of tokens before it |
-| `\N{>+2s}` | two of that window's standard deviations above its mean |
-| `\N{<-1}` | an order of magnitude below the window's mean |
-| `\N{>+1:phase}` | an order above the earlier values in the token's column of a periodic record |
-| `\N{>+1:regime}` | an order above the tokens since the byte grain's last regime change |
-| `\N{>+1:echo}` / `\N{>+1:enclosing}` | an order above the token's earlier occurrences / the heads of the brackets enclosing it |
-| `"key":k "=" \N{>+1:k}` | an order above the values bound by `=` or `:` to earlier occurrences of the key register `k` holds |
-| `@phase:k` | zero-width anchor at column `k` of a periodic record, counted in significant tokens, no delimiter named |
-| `@phase:k/p` / `@phase:k#n` | column `k` of the `p`-token period, or of the `n`-th strongest, where that period is live in the stream by the gate the strongest must clear; `#1` is the period plain `@phase:k` counts in. Two periods of nearly one strength can trade ranks between slices of one input, so `#n` can name a different period on another slice where `/p` cannot |
+| `\N{>+1}` | The token is an order of magnitude above the mean of the window of tokens before it. |
+| `\N{>+2s}` | The token is two of that window's standard deviations above its mean. |
+| `\N{<-1}` | The token is an order of magnitude below the window's mean. |
+| `\N{>+1:phase}` | The token is an order above the earlier values in its column of a periodic record. |
+| `\N{>+1:regime}` | The token is an order above the tokens since the byte grain's last regime change. |
+| `\N{>+1:echo}` / `\N{>+1:enclosing}` | The token is an order above its earlier occurrences, or above the heads of the brackets enclosing it. |
+| `"key":k "=" \N{>+1:k}` | The value is an order above the values bound by `=` or `:` to earlier occurrences of the key in register `k`. |
+| `@phase:k` | A zero-width anchor at column `k` of a periodic record, counted in significant tokens, no delimiter named. |
+| `@phase:k/p` / `@phase:k#n` | Column `k` of the `p`-token period, or of the `n`-th strongest, where that period is live in the stream by the gate the strongest must clear. `#1` is the period in which plain `@phase:k` counts. Two periods of nearly one strength can trade ranks between slices of one input, so `#n` can name a different period on another slice where `/p` cannot. |
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -1555,8 +2661,9 @@ PS> Select-TrexMatch '@phase:2 \N' -InputObject 'a , 1 , x ; b , 2 , y ; c , 3 ,
 {{< /tab >}}
 {{< /tabs >}}
 
-A context with nothing in it is no baseline, so the first occurrence of a key and the first token
-of a stream never match a relative form, and a sigma form needs a spread to measure in.
+A context with nothing in it is not a baseline, so the first occurrence of a key and the first
+token of a stream never match a relative form, and a sigma form needs a spread before it can
+measure.
 
 ## Declared names and the library
 
@@ -1573,9 +2680,9 @@ In a rewrite template, `${name}` renders a capture, `${0}` the whole match, and 
 Accessors are the transforms `upper` / `lower`, the slices `trim` / `firstN` / `lastN` of any
 capture, and the typed sub-field extractors that slice a captured atom by its known shape:
 
-| On | Accessors |
+| Atom | Accessors |
 |---|---|
-| any | `firstN` / `lastN`: the first or last N characters |
+| Any | `firstN` / `lastN`: the first or last N characters. |
 | `\I` (IPv4) | `octetN` / `octetN-M` |
 | `\I` (IPv6) | `groupN` / `groupN-M` |
 | `\U` | `scheme` / `host` / `port` / `path` / `query` |
@@ -1583,7 +2690,7 @@ capture, and the typed sub-field extractors that slice a captured atom by its kn
 | `\V` | `major` / `minor` / `patch` |
 | `\T` | `year` / `month` / `day` / `hour` / `minute` / `second` |
 | `\L` | `dir` / `name` / `ext` |
-| `\{qty}` `\{quantity}` `\Z` `\R` `\%` | `value` / `unit`, each as written |
+| `\{qty}` `\{quantity}` `\Z` `\R` `\%` | `value` / `unit`, each as written. |
 
 So `${ip:octet1-2}` keeps the first two IPv4 octets. Because the capture is a typed atom, the
 slice is a lookup of a known shape, not a second match. The same accessors name what a
@@ -1609,16 +2716,21 @@ and a quantifier or binding written after one applies to it.
 
 | Regex | TREX |
 |---|---|
-| `[a-z]` | `` `[a-z]` `` inside a token |
-| `[^\N]` | a token class |
-| `a\|b` | `\|`, with `\|\|` and `\|>` for the other two choices |
-| `\1` | `=name`; `=shape name` up to a symmetry; `=ip name` up to a representation; `=subnet name` up to a typed relation |
-| `(?i)` | `(?orbit:case ...)` |
+| `[a-z]` | `` `[a-z]` `` inside a token. |
+| `[^\N]` | A token class. |
+| `a\|b` | `\|`, with `\|\|` and `\|>` for the other two choices. |
+| `\1` | `=name`; `=shape name` up to a symmetry; `=ip name` up to a representation; `=subnet name` up to a typed relation. |
+| `(?i)` | `(?orbit:case ...)`, and `(?i)` inside a byte-pattern. |
 | `(?=P)` `(?!P)` `(?<=P)` `(?<!P)` | `~(P)` `!~(P)` `~<(P)` `!~<(P)` |
-| nothing | `~>k{m,n}(P)` and `~#{m,n}(P)`: counting over a window and over a region |
-| `\b` | `@seam`, a predictive boundary rather than a character-class edge |
-| `^` `$` `\A` `\z` `\G` `\K` | the same spellings, over significant tokens |
-| `(?>P)` `P*+` | the same spellings |
-| `$1` | `${1}` in a template |
-| `\p{L}` | inside a byte-pattern |
-| `(?R)` recursion, `(?(c)a\|b)` conditionals, `(?&r)` subroutine calls | `\B(...)` as a primitive, and the grammar engine for the rest; conditionals and subroutines are not in the language |
+| Nothing | `~>k{m,n}(P)` and `~#{m,n}(P)`: counting over a window and over a region. |
+| `\b` | `\b` inside a byte-pattern, and `@seam`, a predictive boundary rather than a character-class edge. |
+| `^` `$` `\A` `\z` `\G` `\K` | The same spellings, over significant tokens. |
+| `(?>P)` `P*+` | The same spellings. |
+| `$1` | `${1}` in a template. |
+| `\p{L}` | The same spelling, inside a byte-pattern. |
+| `[[:alpha:]]` | The same spelling, inside a byte-pattern. |
+| `\x41` `\u0041` | `\x41` or `\x{41}` inside a byte-pattern, or the character itself, `A`. |
+| `(?R)` recursion, `(?(c)a\|b)` conditionals, `(?&r)` subroutine calls | `\B(...)` as a primitive, and the grammar engine for the rest. Conditionals and subroutines are not in the language. |
+
+A [raw search](#a-raw-search) takes regex's own spellings over the input's bytes, lookaround,
+`\1` and `$` at a line's end among them.

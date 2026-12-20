@@ -29,11 +29,11 @@
 /// chunk.
 ///
 /// This reaches for the vector scan on every call, behind a short scalar
-/// probe. The selections do not call it: they hold an [`EndsWalk`], which
-/// chooses between this and [`next_match_from_scalar`] per call, because the
-/// vector bodies lose to the scalar walk where matches are a few anchors
-/// apart. Measured at avx512 over 5,162,460 anchors: 3.63x the scalar walk at
-/// 83 anchors between matches, 0.70x at 2.80.
+/// probe. A selection asks [`takes_vector`] once and runs its whole walk on
+/// this or on [`next_match_from_scalar`], because the vector bodies lose to
+/// the scalar walk where matches are a few anchors apart. Measured at avx512
+/// over 5,162,460 anchors: 3.63x the scalar walk at 83 anchors between
+/// matches, 0.70x at 2.80.
 #[must_use]
 #[inline]
 pub fn next_match_from(ends: &[i32], from: usize, limit: usize) -> Option<usize> {
@@ -68,11 +68,14 @@ pub fn next_match_from_unprobed(ends: &[i32], from: usize, limit: usize) -> Opti
         // rung below it - so reaching an arm is the guarantee that the
         // features its body was compiled for are present.
         match crate::isa::tier() {
-            crate::isa::Tier::Avx512 => {
+            crate::isa::Tier::V4 => {
                 return unsafe { next_match_from_avx512(ends, from, limit) };
             }
-            crate::isa::Tier::Avx2 => return unsafe { next_match_from_avx2(ends, from, limit) },
-            crate::isa::Tier::Sse2 | crate::isa::Tier::Scalar => {}
+            crate::isa::Tier::V3 => return unsafe { next_match_from_avx2(ends, from, limit) },
+            crate::isa::Tier::V2
+            | crate::isa::Tier::V1
+            | crate::isa::Tier::Neon
+            | crate::isa::Tier::Scalar => {}
         }
     }
     next_match_from_scalar(ends, from, limit)
@@ -86,23 +89,13 @@ const PROBE: usize = 4;
 /// where a call crosses about 19, 1.03x at about 3.4, and 0.70x at about 0.3.
 const WIDE: usize = 8;
 
-/// A walk over the per-anchor match ends that chooses its scan by how far the
-/// last calls actually reached.
+/// Whether a walk over `ends` should take the vector scan, from a sample of
+/// its head.
 ///
 /// The vector bodies run their setup once a call, so they win only when a call
 /// crosses enough anchors to amortize it. A pattern matching one anchor in
 /// eighty crosses that easily; one matching every third anchor never does, and
-/// running the setup there costs more than the scalar step it replaces. Which
-/// of the two a pattern is cannot be known before the walk, and a document
-/// holds stretches of both, so the estimate is carried and updated rather than
-/// decided once.
-///
-/// Both of the selections hold one of these across their whole walk. In
-/// `select_parts` that means across chunks: a chunk boundary ends the inner
-/// loop without ending the walk, and an estimate rebuilt per chunk would learn
-/// nothing.
-/// Whether a walk over `ends` should take the vector scan, from a sample of
-/// its head.
+/// running the setup there costs more than the scalar step it replaces.
 ///
 /// The caller asks once and then runs a loop that only ever calls the scan it
 /// chose. Testing per call costs about 0.7 cycles each - one load and a

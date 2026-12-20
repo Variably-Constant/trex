@@ -17,6 +17,8 @@ string divides:
 ```console
 $ trex seam --english --text 'thebirdsflyoverthehouses'
 trex seam: 24 bytes, order 3, 6 segments (bidirectional branching entropy)
+  lean over bytes: 24 units, ahead 29.2%, behind 70.8%, even 0.0%; 12 turns, persistence 1.263
+  lean over tokens: 1 units, ahead 0.0%, behind 100.0%, even 0.0%; 0 turns, persistence none
   segments:
     [     0..3     ] "the"
     [     3..8     ] "birds"

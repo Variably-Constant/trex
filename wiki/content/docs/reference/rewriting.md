@@ -70,7 +70,9 @@ PS> 'x = 1' | Edit-TrexText '\W:a "=" \N:b' '${2} := ${1}'
 {{< /tabs >}}
 
 A template naming a register the pattern does not bind, or an accessor the register's kind
-does not have, is refused before anything is rewritten.
+does not have, is refused before anything is rewritten. A register that took no part in a
+match, as the first group of `(a)|(b)` over `b` does, renders as an empty text, as one that
+matched nothing does ([matching](../matching/)).
 
 ## The first matches
 
@@ -282,13 +284,13 @@ and asks:
 
 | Answer | Does |
 |---|---|
-| `y` | applies this change |
-| `n` | skips it |
-| `e` | takes another replacement, in the editor `VISUAL` or `EDITOR` names, or typed at the prompt where neither is set |
-| `t` | applies this change and every later one of its template |
-| `T` | skips this change and every later one of its template |
-| `a` | applies this change and every one after it |
-| `q` | stops, leaving every file as it was |
+| `y` | Applies this change. |
+| `n` | Skips it. |
+| `e` | Takes another replacement, in the editor `VISUAL` or `EDITOR` names, or typed at the prompt where neither is set. |
+| `t` | Applies this change and every later one of its template. |
+| `T` | Skips this change and every later one of its template. |
+| `a` | Applies this change and every one after it. |
+| `q` | Stops, leaving every file as it was. |
 
 The accepted changes are written once the last one has been answered, so a session that ends
 early leaves every file as it was. `-U` (`--update-all`) applies every change without asking.

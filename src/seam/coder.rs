@@ -415,7 +415,7 @@ pub fn ppm_byte_bits_learned_orbit(input: &[u8], max_order: usize, rho: f32) -> 
 /// same class at the same step and reads the same distribution. Nothing
 /// here consults a byte that has not been coded yet.
 ///
-/// A context stays private until it has been seen [`PLACE_AFTER`] times.
+/// A context stays private until it has been seen `PLACE_AFTER` times.
 /// Placing on first sight would match on a single observation, which every
 /// context agrees with, and would collapse the model to one class; waiting
 /// gives the context enough shape to be placed on what it predicts.
@@ -614,8 +614,8 @@ fn squash(x: f64) -> f64 {
 // is bit-identical under any SIMD lane order, which a floating-point
 // dot-product is not.
 fn stretch_squash_tables() -> &'static ([i16; 4096], [i16; 4096]) {
-    static T: std::sync::OnceLock<([i16; 4096], [i16; 4096])> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
+    static T: crate::set_once::SetOnce<([i16; 4096], [i16; 4096])> = crate::set_once::SetOnce::new();
+    T.get_or_build(|| {
         let mut st = [0i16; 4096];
         let mut sq = [0i16; 4096];
         for (p, s) in st.iter_mut().enumerate() {
@@ -1245,12 +1245,14 @@ pub fn load_byte_ngram(blob: &[u8]) -> Vec<PreloadTable> {
 /// 58,109,862 rows in about two seconds. It comes with the `compress` feature,
 /// so a build without that feature carries none of it.
 const BAKED_MODEL_BR: &[u8] = include_bytes!("../../_corpus/baked_model.br");
-static BAKED_MODEL: std::sync::OnceLock<Vec<PreloadTable>> = std::sync::OnceLock::new();
+static BAKED_MODEL: crate::set_once::SetOnce<Vec<PreloadTable>> = crate::set_once::SetOnce::new();
 
-/// The baked, expanded byte-level model, cached after its first decode.
+/// The baked, expanded byte-level model, cached after its first decode. Two
+/// first calls at once would each decode it and keep one, so a caller that
+/// fans out takes it once before it does.
 #[must_use]
 pub fn baked_model() -> &'static [PreloadTable] {
-    BAKED_MODEL.get_or_init(|| load_byte_ngram(BAKED_MODEL_BR))
+    BAKED_MODEL.get_or_build(|| load_byte_ngram(BAKED_MODEL_BR))
 }
 
 /// The compiled-in byte-ngram prior as it was serialized, before any decode.
@@ -1300,7 +1302,7 @@ fn code_in_chunks(input: &[u8], n_chunks: usize, code: &(dyn Fn(&[u8]) -> f64 + 
     // n_chunks == 0 means "all logical cores" (the production default) - SMT
     // siblings included, since the coder is memory-latency-bound and siblings
     // help there.
-    let auto = std::thread::available_parallelism().map_or(1, |p| p.get());
+    let auto = crate::cores::count();
     let nc = (if n_chunks == 0 { auto } else { n_chunks }).clamp(1, n);
     let chunk = n.div_ceil(nc);
     let bounds: Vec<(usize, usize)> =
@@ -1433,7 +1435,7 @@ impl RhythmReadings {
 
     /// The selector of `shape` over `input`, the stretch these readings were
     /// read from. A byte reads the bank at the last line before it that a
-    /// decoder has whole ([`rhythm_values`]), so the kind set and the power's
+    /// decoder has whole (`rhythm_values`), so the kind set and the power's
     /// bin edges, sent ahead, are all a decoder needs beyond the bytes it has
     /// decoded.
     ///
@@ -1895,7 +1897,7 @@ fn logistic_mix_core<P: PriorLookup + ?Sized>(
         // that cannot be read or names no group stops the run rather than
         // coding under a group nobody asked for.
         let group = match std::env::var("TREX_SHAPE_ORBIT") {
-            Err(std::env::VarError::NotPresent) => crate::orbit::OrbitGroup::Case,
+            Err(std::env::VarError::NotPresent) => crate::orbit::OrbitGroup::Case(crate::orbit::CaseFold::Simple),
             Err(e) => panic!("TREX_SHAPE_ORBIT cannot be read: {e}"),
             Ok(s) => crate::orbit::OrbitGroup::parse(&s)
                 .unwrap_or_else(|| panic!("TREX_SHAPE_ORBIT={s:?} names no orbit group")),
@@ -1993,8 +1995,8 @@ fn logistic_mix_core<P: PriorLookup + ?Sized>(
     let mut ml = 0usize;
     const APM_RATE: f64 = 0.04;
     const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
-    // Hoist the fixed-point tables once per call (not per lookup) - the OnceLock
-    // fetch on every one of ~57M stretches was the scalar-integer overhead.
+    // The fixed-point tables are fetched once a call, not once a lookup: a fetch
+    // from their cell on each of ~57M stretches is the scalar-integer overhead.
     let (stab, sqtab) = stretch_squash_tables();
     let stretch_i = |p12: i32| i32::from(stab[p12.clamp(0, 4095) as usize]);
     let squash_i = |x: i32| i32::from(sqtab[(x.clamp(-2048, 2047) + 2048) as usize]).clamp(1, 4095);

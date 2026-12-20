@@ -6,13 +6,22 @@
 //! boundary is crossed once per file rather than once per line. A directory
 //! is walked as the `trex` command walks one, with `.gitignore` and
 //! `.ignore` rules applied and hidden and binary files skipped.
+//!
+//! -Bytes reads the patterns as raw searches, each file as its own bytes, and
+//! -InputBytes reads an array as a file holding those bytes is read. A raw
+//! search's match over a string raises where it starts or ends inside a
+//! character, since a string has no offset there.
 
 use pwrs::prelude::*;
+use trex::files::ReadAs;
 use trex::report::untouched_lines;
 
-use crate::atoms::{TrexLibrary, atoms_for};
-use crate::common::{Offsets, arg_err, read_err, shape_err, units_of};
-use crate::pattern::{Compiled, Engine, TrexMatch, explanation_of, pattern_arg};
+use crate::atoms::TrexLibrary;
+use crate::common::{
+    OffsetUnit, Offsets, arg_err, exact_bytes, inside_character, read_err, shape_err, split_character, walk_under,
+    whole_characters,
+};
+use crate::pattern::{Compiled, Engine, TrexMatch, atoms_under, explanation_of, pattern_arg, raw_read_of};
 use crate::query::record_unit;
 use crate::structure::{RegionKind, region_kind};
 
@@ -21,41 +30,85 @@ use crate::structure::{RegionKind, region_kind};
 pub(crate) fn resolved(ps: &Pipeline<'_>, paths: &[String], literal: bool) -> PsResult<Vec<String>> {
     let mut out = Vec::new();
     for given in paths {
-        out.extend(ps.resolve_path(given, literal)?);
+        match ps.resolve_path(given, literal) {
+            Ok(paths) => out.extend(paths),
+            // A path with no item behind it may name a member of a
+            // container, `app.exe/.text`, which the walk resolves; it is
+            // passed on as written, and the walk names what is missing.
+            Err(not_an_item) => match ps.resolve_path(given, true) {
+                Ok(paths) => out.extend(paths),
+                Err(_no_literal_path_either) => return Err(not_an_item),
+            },
+        }
     }
     Ok(out)
 }
 
-/// The files `paths` name: a file as itself, a directory walked under
-/// `opts`, a wildcard expanded by the provider first unless `literal`.
+/// A walk that hands over the files `paths` names, one at a time. A file is
+/// handed over as itself, and a directory is walked under `opts`. Unless
+/// `literal` is set, the provider expands each wildcard first. A container's
+/// members are dropped before the next container is opened. The errors met
+/// while finding the files are written now; a container's own errors are
+/// written by [`next_file`] when the walk opens it.
 pub(crate) fn files_of(
     ps: &Pipeline<'_>,
     paths: &[String],
     literal: bool,
     opts: &trex::files::WalkOptions,
-) -> PsResult<Vec<trex::files::Source>> {
-    let (sources, errors) = trex::files::collect(&resolved(ps, paths, literal)?, opts);
-    for e in errors {
-        ps.write_error(&PsError::new(ErrorCategory::ReadError, "TrexWalk", e))?;
+) -> PsResult<trex::files::Walk> {
+    walk_of(ps, &resolved(ps, paths, literal)?, opts)
+}
+
+/// A walk that hands over the files of `paths`, already resolved by the
+/// provider, under `opts`, writing to `out` the errors met while finding
+/// them: the part of [`files_of`] a job's thread can run.
+pub(crate) fn walk_of(out: &impl Streams, paths: &[String], opts: &trex::files::WalkOptions) -> PsResult<trex::files::Walk> {
+    let mut walk = trex::files::Walk::new(paths, opts);
+    for e in walk.errors_found() {
+        out.write_error(&PsError::new(ErrorCategory::ReadError, "TrexWalk", e).with_exception("System.IO.IOException"))?;
     }
-    Ok(sources)
+    Ok(walk)
+}
+
+/// The next file `walk` hands over. Each error a container gives when the
+/// walk opens it is written to `out` on the way.
+pub(crate) fn next_file(out: &impl Streams, walk: &mut trex::files::Walk) -> PsResult<Option<trex::files::Source>> {
+    for found in walk.by_ref() {
+        match found {
+            Ok(source) => return Ok(Some(source)),
+            Err(e) => out.write_error(&PsError::new(ErrorCategory::ReadError, "TrexWalk", e).with_exception("System.IO.IOException"))?,
+        }
+    }
+    Ok(None)
 }
 
 /// A file's text, decoded from whatever UTF encoding its byte-order mark
 /// declares, or none for a binary file unless `binary` asks for those too.
-pub(crate) fn read_text(path: &std::path::Path, binary: bool) -> Result<Option<String>, PsError> {
-    Ok(read_whole(path, binary)?.map(|(_, text)| text))
-}
-
-/// A file's bytes and its text, as [`read_text`] reads it: the bytes are
-/// what edits of the text are written back into.
-pub(crate) fn read_whole(path: &std::path::Path, binary: bool) -> Result<Option<(Vec<u8>, String)>, PsError> {
-    let shown = path.display().to_string();
-    let bytes = std::fs::read(path).map_err(|e| read_err(&shown, e))?;
+pub(crate) fn read_text(src: &trex::files::Source, binary: bool) -> Result<Option<String>, PsError> {
+    let bytes = trex::files::read_source(src).map_err(|e| read_err(&src.name(), e))?;
     if !binary && trex::files::is_binary(&bytes) {
         return Ok(None);
     }
-    let text = String::from_utf8_lossy(&trex::encoding::text_of(&bytes)).into_owned();
+    Ok(Some(String::from_utf8_lossy(&trex::encoding::text_of(&bytes)).into_owned()))
+}
+
+/// A file's bytes and its text as a scan reads it.
+pub(crate) type ReadWhole = (Vec<u8>, Vec<u8>);
+
+/// A file's bytes and its text, as [`read_text`] reads it, or under a raw
+/// search as `raw` reads it, binary or not: the bytes are what edits of the
+/// text are written back into. A member of an archive gives the bytes it
+/// carries.
+pub(crate) fn read_whole(
+    src: &trex::files::Source,
+    binary: bool,
+    raw: Option<ReadAs>,
+) -> Result<Option<ReadWhole>, PsError> {
+    let bytes = trex::files::read_source(src).map_err(|e| read_err(&src.name(), e))?;
+    if !binary && raw.is_none() && trex::files::is_binary(&bytes) {
+        return Ok(None);
+    }
+    let text = raw.unwrap_or(ReadAs::Lossy).text(&bytes).into_owned();
     Ok(Some((bytes, text)))
 }
 
@@ -67,15 +120,18 @@ pub(crate) enum Scanning {
 }
 
 impl Scanning {
-    /// The patterns a cmdlet was given: one, several given one by one and
-    /// named by their text, or the members of a pattern file under their
-    /// names.
+    /// The patterns a cmdlet was given, and how they read a file: one, several
+    /// given one by one and named by their text, or the members of a pattern
+    /// file under their names. `raw` is what -Bytes and -Decode ask for;
+    /// without it, a compiled raw search reads as it was compiled, and
+    /// patterns that differ read a file as token patterns do.
     pub(crate) fn of(
         ps: &Pipeline<'_>,
         patterns: &[PsObject],
         pattern_file: &Option<String>,
         library: &Option<PsProxy<TrexLibrary>>,
-    ) -> PsResult<Self> {
+        raw: Option<ReadAs>,
+    ) -> PsResult<(Self, Option<ReadAs>)> {
         match (pattern_file, patterns) {
             (Some(_), [_, ..]) => {
                 Err(arg_err("TrexPatternFile", "-Pattern and -PatternFile each give the patterns; give one"))
@@ -85,24 +141,72 @@ impl Scanning {
                 let Some(path) = resolved.pop() else {
                     return Err(arg_err("TrexPatternFile", format!("{file} names no file")));
                 };
-                let mut shapes = atoms_for(ps, library)?;
+                let mut shapes = atoms_under(ps, library, raw)?;
                 let set = trex::PatternSet::from_file(std::path::Path::new(&path), &mut shapes)
                     .map_err(|e| shape_err(&e))?;
-                Ok(Scanning::Set(Box::new(set)))
+                if let Some(why) = set.patterns().iter().find_map(trex::engine::refusal_over_text) {
+                    return Err(arg_err("TrexPatternReadsALayout", why));
+                }
+                Ok((Scanning::Set(Box::new(set)), raw))
             }
             (None, []) => Err(arg_err("TrexNoPattern", "a pattern is required: give -Pattern or -PatternFile")),
-            (None, [one]) => Ok(Scanning::One(Box::new(pattern_arg(ps, one, library)?))),
+            (None, [one]) => {
+                let c = pattern_arg(ps, one, library, raw)?;
+                let reads = c.raw_read;
+                Ok((Scanning::One(Box::new(c)), reads))
+            }
             (None, many) => {
                 let mut pats = Vec::with_capacity(many.len());
                 let mut names = Vec::with_capacity(many.len());
+                let mut reads = Vec::with_capacity(many.len());
                 for given in many {
-                    let c = pattern_arg(ps, given, library)?;
+                    let c = pattern_arg(ps, given, library, raw)?;
                     names.push(c.source.clone());
+                    reads.push(c.raw_read);
                     pats.push(c.inner);
                 }
-                Ok(Scanning::Set(Box::new(trex::PatternSet::named(pats, names).under(atoms_for(ps, library)?))))
+                let shared = reads.iter().copied().reduce(|a, b| if a == b { a } else { None }).flatten();
+                let set = trex::PatternSet::named(pats, names).under(atoms_under(ps, library, raw)?);
+                Ok((Scanning::Set(Box::new(set)), shared))
             }
         }
+    }
+
+    /// The longest end of each of `found`, this scan's matches over `bytes`,
+    /// in their order.
+    pub(crate) fn longest_ends(&self, bytes: &[u8], found: &[(Option<usize>, trex::Match)]) -> Vec<usize> {
+        let matches: Vec<trex::Match> = found.iter().map(|(_, m)| m.clone()).collect();
+        match self {
+            Scanning::One(c) => trex::longest_ends_with_shapes(&c.inner, bytes, &c.shapes, &matches),
+            Scanning::Set(set) => {
+                let members: Vec<usize> = found.iter().map(|(member, _)| member.unwrap_or(0)).collect();
+                set.longest_ends(bytes, &members, &matches)
+            }
+        }
+    }
+
+    /// Refuse a match of `found` over `read`, a string's text, that starts or
+    /// ends inside a character, or binds a register that does, or whose longest
+    /// end does.
+    pub(crate) fn refuse_split(
+        &self,
+        read: &crate::window::Read,
+        found: &[(Option<usize>, trex::Match)],
+        ends: Option<&[usize]>,
+    ) -> PsResult<()> {
+        if read.holds_any_span() {
+            return Ok(());
+        }
+        for (k, (member, m)) in found.iter().enumerate() {
+            if !self.pattern(*member).can_split_a_character() {
+                continue;
+            }
+            whole_characters(&read.bytes, m)?;
+            if ends.is_some_and(|ends| inside_character(&read.bytes, ends[k])) {
+                return Err(split_character());
+            }
+        }
+        Ok(())
     }
 
     /// Every match, each with the member that made it where a set ran, in
@@ -125,6 +229,45 @@ impl Scanning {
             }
             Scanning::Set(_) => (self.found(bytes), None),
         }
+    }
+
+    /// [`Self::found_by`], and the input's log entries where `wanted` reads
+    /// them: the one pattern's read over the lex its scan read, a set's over
+    /// a lex of their own, as the `trex` command reads each.
+    fn found_by_entries(&self, bytes: &[u8], engine: Engine, wanted: EntriesWanted) -> Scanned {
+        match self {
+            Scanning::One(c) if wanted != EntriesWanted::No => {
+                let (found, note, entries) = c.found_by_entries(bytes, engine, wanted == EntriesWanted::Always);
+                Scanned { found: found.into_iter().map(|m| (None, m)).collect(), note, entries }
+            }
+            _ => {
+                let (found, note) = self.found_by(bytes, engine);
+                let entries = if wanted.reads(!found.is_empty()) { trex::measured::log_entries(bytes) } else { Ok(None) };
+                Scanned { found, note, entries }
+            }
+        }
+    }
+
+    /// [`Self::found`] over everything in `read`: where it is the whole of a
+    /// `Trex.Input`, one pattern's scan reads what the input keeps, such as
+    /// its lex, and keeps what it makes. A set scans the input's bytes.
+    pub(crate) fn found_of(&self, read: &crate::window::Read) -> Vec<(Option<usize>, trex::Match)> {
+        match self {
+            Scanning::One(c) if read.kept().is_some() && read.bytes.len() <= u32::MAX as usize => {
+                c.resolved(&read.bytes, &c.spans_of(read)).into_iter().map(|m| (None, m)).collect()
+            }
+            Scanning::One(_) | Scanning::Set(_) => self.found(&read.bytes),
+        }
+    }
+
+    /// [`Self::found_by_entries`] over everything in `read`: where one
+    /// pattern is scanned by the routed engine and no log entries are read,
+    /// the whole of a `Trex.Input` is scanned through what it keeps.
+    fn found_of_entries(&self, read: &crate::window::Read, engine: Engine, wanted: EntriesWanted) -> Scanned {
+        if engine.is_plain() && wanted == EntriesWanted::No && read.kept().is_some() {
+            return Scanned { found: self.found_of(read), note: None, entries: Ok(None) };
+        }
+        self.found_by_entries(&read.bytes, engine, wanted)
     }
 
     /// Each member's first match, in position order: the one pattern's
@@ -190,47 +333,58 @@ impl Scanning {
     }
 }
 
-/// A line's text without the carriage return a CRLF file ends it with.
-fn line_text(text: &str, (s, e): (usize, usize)) -> String {
-    text[s..e].strip_suffix('\r').unwrap_or(&text[s..e]).to_string()
+/// A line's bytes without the carriage return a CRLF file ends it with.
+fn line_bytes(bytes: &[u8], (s, e): (usize, usize)) -> &[u8] {
+    bytes[s..e].strip_suffix(b"\r").unwrap_or(&bytes[s..e])
+}
+
+/// A line's text, as [`line_bytes`] gives it.
+fn line_text(bytes: &[u8], span: (usize, usize)) -> String {
+    String::from_utf8_lossy(line_bytes(bytes, span)).into_owned()
 }
 
 /// The matches of `found` that cover their line, from its first character
 /// that is not whitespace to its last, what -WholeLine keeps.
 fn whole_lines(
-    text: &str,
+    bytes: &[u8],
     index: &trex::files::LineIndex,
     mut found: Vec<(Option<usize>, trex::Match)>,
 ) -> Vec<(Option<usize>, trex::Match)> {
-    found.retain(|(_, m)| trex::report::covers_its_line(text.as_bytes(), index, m));
+    found.retain(|(_, m)| trex::report::covers_its_line(bytes, index, m));
     found
 }
 
-/// A whole line as a Trex.Match, for -NotMatch: its text, its position,
-/// its number the one `index` gives, and no registers.
-fn line_match(text: &str, units: &mut Offsets<'_>, index: &trex::files::LineIndex, line: usize) -> PsResult<TrexMatch> {
+/// A whole line as a Trex.Match, for -NotMatch: its text, under a `raw`
+/// search its bytes, its position, its number the one `index` gives, and no
+/// registers.
+fn line_match(
+    bytes: &[u8],
+    units: &mut Offsets<'_>,
+    index: &trex::files::LineIndex,
+    line: usize,
+    raw: bool,
+) -> PsResult<TrexMatch> {
     let (s, e) = index.line_span(line);
-    let shown = line_text(text, (s, e));
+    let kept = line_bytes(bytes, (s, e));
+    let start = units.at(s);
+    let end = units.at(s + kept.len());
     Ok(TrexMatch {
         line_number: index.number(line) as i64,
         column: 1,
-        start: units.at(s) as i64,
-        length: shown.encode_utf16().count() as i64,
-        text: shown,
-        captures: std::collections::HashMap::<String, String>::new().into_ps()?,
+        start: start as i64,
+        length: (end - start) as i64,
+        text: String::from_utf8_lossy(kept).into_owned(),
+        bytes: exact_bytes(raw, kept)?,
+        captures: crate::pattern::captures_table()?.into_ps()?,
         ..TrexMatch::default()
     })
 }
 
-/// A walked file's texture, where its text reads mostly as one.
-fn texture_of(path: &std::path::Path) -> Option<RegionKind> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        // A file the read cannot open says nothing about its texture; the
-        // scan that follows reports the read itself.
-        Err(_unreadable) => return None,
-    };
-    trex::shape::dominant_kind(&trex::encoding::decode(bytes)).map(|kind| region_kind(kind).0)
+/// A walked file's texture, where its text reads mostly as one, or the error
+/// that kept the file from being read.
+fn texture_of(src: &trex::files::Source) -> std::io::Result<Option<RegionKind>> {
+    let bytes = trex::files::read_source(src)?;
+    Ok(trex::shape::dominant_kind(&trex::encoding::decode(bytes)).map(|kind| region_kind(kind).0))
 }
 
 /// The engine a scan runs on.
@@ -239,7 +393,7 @@ fn texture_of(path: &std::path::Path) -> Option<RegionKind> {
 pub enum Backend {
     /// Chosen per input: the CPU engine, or for a pattern that reads only
     /// token kinds where a device is present, the input split between the
-    /// cores and the device, by what this process has measured at the
+    /// cores and the device, by what has been measured on this host at the
     /// input's size.
     #[default]
     Auto,
@@ -260,8 +414,8 @@ impl Backend {
     }
 }
 
-/// The depth -Color and -Passthru paint at, as the `trex` command's `--color`
-/// names it.
+/// The color depth at which -Color and -Passthru paint, as the `trex`
+/// command's `--color` names it.
 #[psenum(name = "Trex.ColorDepth")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ColorDepth {
@@ -312,12 +466,12 @@ impl ValueSpelling {
     }
 }
 
-/// The unit -Json writes a duration's value in, as the `trex` command's
+/// The unit in which -Json writes a duration's value, as the `trex` command's
 /// `--duration-unit` names it.
 #[psenum(name = "Trex.DurationUnit")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DurationUnit {
-    /// The nanoseconds a duration is held and compared in.
+    /// Nanoseconds, the unit in which a duration is kept and compared.
     #[default]
     Nanoseconds,
     /// Milliseconds, by an exact decimal shift.
@@ -336,7 +490,7 @@ impl DurationUnit {
     }
 }
 
-/// What -Sort orders the files read by.
+/// The key by which -Sort orders the files read.
 #[psenum(name = "Trex.SortKey")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SortKey {
@@ -362,13 +516,13 @@ impl SortKey {
     }
 }
 
-/// How many records of an input hold a match, or how many matches it holds.
+/// How many records of an input contain a match, or how many matches it has.
 #[psclass(name = "Trex.MatchCount")]
 #[derive(Clone, Default)]
 pub struct TrexMatchCount {
     /// The file counted, empty for text.
     pub path: String,
-    /// The records holding a match, or under -NotMatch holding none; under
+    /// The records with a match, or under -NotMatch with none; under
     /// -CountMatches, the matches.
     pub count: i64,
 }
@@ -381,7 +535,7 @@ pub struct TrexScanStats {
     pub matches: i64,
     /// The lines those matches touch.
     pub matched_lines: i64,
-    /// The inputs holding a match.
+    /// The inputs with a match.
     pub files_with_matches: i64,
     /// The inputs scanned; each string piped in is one.
     pub files_searched: i64,
@@ -433,13 +587,13 @@ enum Written {
     Format(trex::Template),
     /// Whether any input matched, once, after the last.
     Quiet,
-    /// How many records hold one, per file or over all the text.
+    /// How many records contain one, per file or over all the text.
     Count,
     /// How many there are, per file or over all the text.
     CountMatches,
-    /// The path of each file holding one.
+    /// The path of each file with one.
     FilesWithMatches,
-    /// The path of each file holding none.
+    /// The path of each file with none.
     FilesWithoutMatch,
     /// The matches as the `trex` command's `--json` writes them.
     Json,
@@ -474,7 +628,7 @@ impl Written {
 /// add up.
 #[derive(Default)]
 struct Seen {
-    /// Whether it holds a match, or under -NotMatch a record none touches.
+    /// Whether it has a match, or under -NotMatch a record no match touches.
     hit: bool,
     /// What -Count or -CountMatches counts in it.
     count: usize,
@@ -542,47 +696,114 @@ struct Around {
 impl Around {
     /// Whether -Context asked for anything.
     fn any(&self) -> bool {
-        self.context().any()
+        self.context(None).any()
     }
 
-    /// What -Context asks for, as TREX's reports read it.
-    fn context(&self) -> trex::report::Context<'_> {
+    /// What -Context asks for, as TREX's reports read it, `entries` playing
+    /// the part of lines where the entry default gives an input its log's
+    /// records.
+    fn context<'s>(&'s self, entries: Option<&'s [(usize, usize)]>) -> trex::report::Context<'s> {
         trex::report::Context {
             before: self.before,
             after: self.after,
             record: self.unit.as_ref().map(|(unit, before, after)| (unit, *before, *after)),
+            entries,
         }
-    }
-
-    /// The zero-based lines from `from` up to `to` that a match on line
-    /// `line` spanning `span` is shown among, as TREX's reports place them.
-    fn lines(
-        &self,
-        index: &trex::files::LineIndex,
-        records: Option<&[(usize, usize)]>,
-        line: usize,
-        span: (usize, usize),
-    ) -> (usize, usize) {
-        self.context().lines(index, records, line, span)
     }
 }
 
+/// Which inputs a scan reads the log entries of, as the `trex` command reads
+/// them: none, those with a match, or every one, for a report that writes
+/// the records no match touches.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum EntriesWanted {
+    #[default]
+    No,
+    WhereMatched,
+    Always,
+}
+
+impl EntriesWanted {
+    /// Whether an input that `matched` or not has its entries read.
+    fn reads(self, matched: bool) -> bool {
+        self == EntriesWanted::Always || (self == EntriesWanted::WhereMatched && matched)
+    }
+}
+
+/// What a scan of one input found: its matches in position order, each with
+/// the member that made it where a set ran; a note of how the scan ran where
+/// there is one; and what it read of the input's log entries, the entries,
+/// `None` where it read none or the input reads as no log of several-line
+/// entries, or the reading's error.
+struct Scanned {
+    found: Vec<(Option<usize>, trex::Match)>,
+    note: Option<String>,
+    entries: Result<Option<trex::measured::LogEntries>, String>,
+}
+
+/// The zero-based lines of the records of `records` that no match of `found`
+/// touches, every line of each, the first `cap` records of them where `cap`
+/// is given: what -NotMatch selects where the records play the part of
+/// lines, as TREX's lines report selects them.
+///
+/// # Errors
+///
+/// What TREX's grep reports: see [`trex::report::grep_lines`].
+fn untouched_records(
+    input: &[u8],
+    found: &[(Option<usize>, trex::Match)],
+    index: &trex::files::LineIndex,
+    records: &[(usize, usize)],
+    cap: Option<usize>,
+) -> PsResult<Vec<usize>> {
+    let matches: Vec<trex::Match> = found.iter().map(|(_, m)| m.clone()).collect();
+    let alone = trex::report::Context { before: 0, after: 0, record: None, entries: Some(records) };
+    let lines =
+        trex::report::grep_lines(input, &matches, index, &alone, true, cap).map_err(crate::common::records_err)?;
+    Ok(lines.into_iter().map(|g| g.line).collect())
+}
+
+/// The lines -Context asks for around a match on zero-based line `line`
+/// spanning `span`, as `around` places them.
+fn context_lines(
+    bytes: &[u8],
+    index: &trex::files::LineIndex,
+    around: &trex::report::LinesAround<'_>,
+    line: usize,
+    span: (usize, usize),
+) -> (Vec<String>, Vec<String>) {
+    let (from, to) = around.of_match(index, line, span);
+    let pre = (from..line).map(|l| line_text(bytes, index.line_span(l))).collect();
+    let post = (line + 1..to).map(|l| line_text(bytes, index.line_span(l))).collect();
+    (pre, post)
+}
+
 /// How many records of `unit` a match touches, or under `invert` how many
-/// none does, counting to `cap` at most.
+/// no match touches, counting to `cap` at most. Where the entry default gives the
+/// input its log's records, `entries`, they are the records counted.
 ///
 /// The records and the matches both ascend, so one walk settles every
 /// record. A match wider than a record is left in place rather than passed,
-/// because it holds the records after it too.
+/// because it covers the records after it too.
+///
+/// # Errors
+///
+/// What the unit's records report: see [`trex::records::RecordUnit::records`].
 fn records_touched(
     unit: &trex::records::RecordUnit,
     input: &[u8],
     found: &[(Option<usize>, trex::Match)],
     invert: bool,
     cap: usize,
-) -> usize {
+    entries: Option<&[(usize, usize)]>,
+) -> PsResult<usize> {
+    let records = match entries {
+        Some(records) => records.to_vec(),
+        None => unit.records(input).map_err(crate::common::records_err)?,
+    };
     let mut held = 0usize;
     let mut at = 0usize;
-    for (start, end) in unit.records(input) {
+    for (start, end) in records {
         if held >= cap {
             break;
         }
@@ -594,7 +815,7 @@ fn records_touched(
             held += 1;
         }
     }
-    held
+    Ok(held)
 }
 
 /// Finds every match of a TREX pattern in text, files or directories and
@@ -622,14 +843,22 @@ fn records_touched(
 /// line. -FileType and -Texture keep the walked files of a type or a
 /// texture, and -Sort orders the files read.
 ///
+/// Over a log whose entries run several lines, such as a stack trace under
+/// a stamped line, each entry plays the part of a line in -Context,
+/// -NotMatch, -Passthru and -Count, as it does for the `trex` command: a
+/// match brings in its whole entry, -Context counts entries, -NotMatch
+/// writes every line of each entry no match touches, and -Count counts
+/// entries. Where -Record, -RecordStart or -RecordSpan names a unit other
+/// than the entry, the entries play no part.
+///
 /// In place of the matches, -Raw writes their text and -Format a report
 /// template rendered at each, which reads `${path}`, `${line}` and `${col}`
 /// beside the registers, and `${@axis}` for what -Explain reads. -Count
-/// writes how many lines of each file hold a match and -CountMatches how
-/// many matches it holds, each as a Trex.MatchCount for a file with any, and
-/// over text as one count of every string, after the last. -FilesWithMatches
-/// and -FilesWithoutMatch write the path of each file holding a match or
-/// none, and -Quiet one boolean. -Stats adds a Trex.ScanStats after the
+/// writes how many lines of each file contain a match and -CountMatches how
+/// many matches the file has, each as a Trex.MatchCount for a file with any,
+/// and over text as one count of every string, after the last.
+/// -FilesWithMatches and -FilesWithoutMatch write the path of each file with
+/// a match, or with none, and -Quiet one boolean. -Stats adds a Trex.ScanStats after the
 /// report.
 ///
 /// -Json, -Color and -Passthru write what the `trex` command prints for the
@@ -643,13 +872,33 @@ fn records_touched(
 /// in its Pattern property: patterns given one by one are named by their
 /// text, and the members of a -PatternFile by the names the file gives,
 /// `let name = pattern`, or by their line numbers. -SingleMatch keeps each
-/// member's first match. -RequireMatch writes an error when no input held
-/// a match, for a script that stops on one.
+/// member's first match. -RequireMatch writes an error when no input had a
+/// match, for a script that stops on one.
 ///
 /// One pattern's scan runs where -Backend says, the CPU engine or the
 /// device, or with -DualGrain as the byte and token grains in a pipeline,
 /// or with -ChunkSize over each input fed in chunks; every choice finds the
 /// same matches, and how the scan ran is written as verbose output.
+///
+/// -Bytes reads each pattern as a raw search, a byte-pattern matched anywhere
+/// in the input, with no token kinds. A file is read as its own bytes, a byte
+/// order mark among them, binary or not, and a walk opens file archives
+/// alone; -Decode reads it decoded as a token pattern's scan does. Over a file
+/// or -InputBytes, Start and Length count bytes, and each match's Bytes holds
+/// the bytes it matched. Text, and anything written as a string, reads a byte
+/// that is not text as U+FFFD. Over a string, offsets stay in UTF-16 code units
+/// and a match starting or ending inside a character raises, naming -Path and
+/// -InputBytes. -InputBytes reads a byte[] as a file holding those bytes is
+/// read: a token pattern decodes it. Piping an array reads each byte as the
+/// text of a number, since -InputObject is a string, so name the parameter.
+/// -LongestEnd fills each match's LongestEnd with where its longest reading
+/// ends, which -Format reads as `${longest_end}` and `${0:longest}`.
+///
+/// -AsJob takes every input first and then scans them all in one job that
+/// Get-Job, Wait-Job, Receive-Job and Stop-Job work on, and the command
+/// returns the job when its input ends. -Follow and -Index are refused with
+/// it: a followed file never ends, and -Index asks before it writes, which a
+/// job cannot.
 ///
 /// # Examples
 /// Select-TrexMatch '\E:e' -InputObject 'ping bob@x.com'
@@ -667,7 +916,11 @@ fn records_touched(
 /// Select-TrexMatch '\I:ip' -Path ./logs -Json | Set-Content ./matches.json
 /// Select-TrexMatch '"ERROR"' -Path ./logs -Color -Context 2
 /// Select-TrexMatch '\N{>=500}' -Path ./app.log -Passthru -Color
-#[cmdlet(verb = "Select", noun = "TrexMatch", alias = "Select-TxMatch", default_parameter_set = "Text", supports_should_process, output = ["Trex.Match", "System.String", "System.Boolean", "Trex.MatchCount", "Trex.ScanStats"])]
+/// Select-TrexMatch -Bytes '\xFF\xD8\xFF' -Path ./photos -FilesWithMatches
+/// Select-TrexMatch -Bytes 'rror' -InputBytes ([IO.File]::ReadAllBytes('./app.bin'))
+/// Select-TrexMatch -Bytes 'val|value' -InputObject 'value' -LongestEnd
+/// Select-TrexMatch '"error"' -Path ./logs -AsJob | Wait-Job | Receive-Job
+#[cmdlet(verb = "Select", noun = "TrexMatch", alias = "Select-TxMatch", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/matching/#select-trexmatch", default_parameter_set = "Piped", supports_should_process, as_job, output =["Trex.Match", "System.String", "System.Boolean", "Trex.MatchCount", "Trex.ScanStats"])]
 #[derive(Default)]
 pub struct SelectTrexMatch {
     /// The patterns: TREX source text or Trex.Pattern objects; several scan
@@ -683,19 +936,47 @@ pub struct SelectTrexMatch {
     pub pattern_file: Option<String>,
     /// The text to scan. Strings piped in are the lines of one input, as
     /// Get-Content writes a file's, unless -PerString is given.
-    #[param(mandatory, position = 1, set = "Text", value_from_pipeline, allow_empty_string)]
-    pub input_object: String,
+    #[param(mandatory, position = 1, set = "Text", attribute(type = "System.Management.Automation.AllowEmptyStringAttribute"))]
+    pub input_object: PsString,
+    /// A string piped in, read as the text -InputObject takes.
+    #[param(mandatory, set = "Piped", value_from_pipeline, dont_show, allow_empty_string)]
+    pub piped_line: String,
+    /// A Trex.Input from New-TrexInput to scan, read in place as the string
+    /// it was made from. One pattern's scan of the whole input reads the lex
+    /// the input keeps and keeps the one it makes, and -Head, -Tail and
+    /// -Lines find their lines from the line feeds it keeps. Each input piped
+    /// in is scanned on its own.
+    #[param(mandatory, position = 1, set = "Input", value_from_pipeline)]
+    pub input: Option<PsProxy<crate::input::TrexInput>>,
     /// Scans each string piped in as an input of its own, rather than as
     /// the next line of one input.
-    #[param(set = "Text")]
+    #[param(set = ["Text", "Piped"])]
     pub per_string: bool,
     /// Files or directories to scan; wildcards expand.
-    #[param(mandatory, set = "Path")]
+    #[param(mandatory, set = "Path", supports_wildcards)]
     pub path: Vec<String>,
     /// Files or directories to scan, read as written, as Get-ChildItem
     /// pipes them.
     #[param(mandatory, set = "LiteralPath", literal_path)]
     pub literal_path: Vec<String>,
+    /// A byte[] to scan, read as a file holding those bytes is read. Name
+    /// this parameter: piping an array reads each byte as the text of a
+    /// number.
+    #[param(mandatory, set = "InputBytes", allow_empty_collection)]
+    pub input_bytes: Option<Vec<u8>>,
+    /// Reads every pattern given as text as a raw search: a byte-pattern
+    /// matched anywhere in the input, which reads a file as its own bytes, a
+    /// byte order mark among them, binary or not, at byte offsets.
+    #[param]
+    pub bytes: bool,
+    /// With -Bytes, reads a file decoded, as a token pattern's scan reads
+    /// one, in place of its own bytes.
+    #[param]
+    pub decode: bool,
+    /// Fills each match's LongestEnd with where its longest reading ends, or
+    /// adds it to what -Json and -Color write.
+    #[param]
+    pub longest_end: bool,
     /// The atoms a source-text pattern is compiled against, in place of the
     /// session's.
     #[param]
@@ -712,7 +993,7 @@ pub struct SelectTrexMatch {
     /// The lines to add around each match: one count for both sides, or two,
     /// the lines before and the lines after. A record unit in place of a
     /// count, such as `paragraph` or `block`, adds the rest of the record
-    /// holding the match on that side, and `record` names the one -Unit,
+    /// holding the match on that side, and `record` names the one -Record,
     /// -RecordStart or -RecordSpan defines.
     #[param]
     pub context: Vec<String>,
@@ -730,8 +1011,9 @@ pub struct SelectTrexMatch {
     pub max_count: Option<u32>,
     /// A report template to write at each match in place of the match:
     /// `${name}` a register, `${path}`, `${line}` and `${col}` its file,
-    /// line and column, `${start}` and `${end}` its offsets in UTF-16 code
-    /// units, as Start counts, `${@axis}` an axis the pattern read.
+    /// line and column, `${start}` and `${end}` its offsets in the units
+    /// Start counts, `${longest_end}` and `${0:longest}` its longest end,
+    /// `${@axis}` an axis the pattern read.
     #[param]
     pub format: Option<String>,
     /// Writes the matches as the `trex` command's `--json` writes them: an
@@ -749,7 +1031,7 @@ pub struct SelectTrexMatch {
     /// kind and its exact text.
     #[param]
     pub value_spelling: Option<ValueSpelling>,
-    /// The unit -Json writes a duration in, as the `trex` command's
+    /// The unit in which -Json writes a duration, as the `trex` command's
     /// `--duration-unit` takes it: Nanoseconds when absent, Milliseconds or
     /// Seconds.
     #[param]
@@ -760,7 +1042,7 @@ pub struct SelectTrexMatch {
     /// -Explain and -NotMatch add their lines as the command's flags do.
     #[param]
     pub color: bool,
-    /// The depth -Color and -Passthru paint at, as the `trex` command's
+    /// The color depth at which -Color and -Passthru paint, as the `trex` command's
     /// `--color` names it: None, which paints nothing, as `--color never`;
     /// Ansi16, Ansi256 or TrueColor. What the environment says when absent,
     /// as `--color always` reads it.
@@ -775,33 +1057,33 @@ pub struct SelectTrexMatch {
     /// Writes every line of each input as the `trex` command's `--passthru`
     /// prints it, a line a string, the matches painted: where the report
     /// names its inputs, with its path and line number ahead of it, joined by
-    /// `:` for a line holding a match and by `-` for the rest.
+    /// `:` for a line with a match and by `-` for the rest.
     /// -ColorDepth None writes the lines unpainted.
     #[param]
     pub passthru: bool,
-    /// Writes how many records of each file hold a match, or under
-    /// -NotMatch hold none, as a Trex.MatchCount for each file with any; over
+    /// Writes how many records of each file contain a match, or under
+    /// -NotMatch contain no match, as a Trex.MatchCount for each file with any; over
     /// text, one count of every string, after the last. A record is a line
-    /// unless -Unit, -RecordStart or -RecordSpan says otherwise.
+    /// unless -Record, -RecordStart or -RecordSpan says otherwise.
     #[param]
     pub count: bool,
-    /// Writes how many matches each file holds, as -Count writes the records
-    /// holding one; under -NotMatch it counts the records none touches.
+    /// Writes how many matches each file has, as -Count writes the records
+    /// with one; under -NotMatch it counts the records no match touches.
     #[param]
     pub count_matches: bool,
-    /// Writes the path of each file holding a match, or under -NotMatch a
-    /// record no match touches.
+    /// Writes the path of each file with a match, or under -NotMatch each
+    /// file with a record no match touches.
     #[param(set = ["Path", "LiteralPath"])]
     pub files_with_matches: bool,
-    /// Writes the path of each file holding no match, or under -NotMatch
-    /// each file whose every record holds one.
+    /// Writes the path of each file with no match, or under -NotMatch each
+    /// file in which every record has one.
     #[param(set = ["Path", "LiteralPath"])]
     pub files_without_match: bool,
     /// What a record is for -Count and -Context record, and what -Head, -Tail
     /// and -Lines count: a line when absent, or a unit Find-TrexRecord reads,
     /// such as `paragraph`, `file` or `block`.
     #[param]
-    pub unit: Option<String>,
+    pub record: Option<String>,
     /// A pattern whose every match starts a record that runs to the next,
     /// for -Count and -Context record.
     #[param]
@@ -811,16 +1093,16 @@ pub struct SelectTrexMatch {
     #[param]
     pub record_span: Option<PsObject>,
     /// Writes a Trex.ScanStats after the report: the matches, the lines they
-    /// touch, the inputs scanned and those holding a match, the bytes
-    /// scanned and the time taken.
+    /// touch, the inputs scanned and those with a match, the bytes scanned
+    /// and the time taken.
     #[param]
     pub stats: bool,
     /// Keeps the first match of each pattern of a set in each input, where
     /// several patterns or -PatternFile give one.
     #[param]
     pub single_match: bool,
-    /// Writes an error after the last input when none held a match, or
-    /// under -NotMatch when every line of every input held one.
+    /// Writes an error after the last input when no input had a match, or
+    /// under -NotMatch when every line of every input had one.
     #[param]
     pub require_match: bool,
     /// The engine one pattern's scan runs on: Auto when absent, Cpu, or
@@ -846,8 +1128,13 @@ pub struct SelectTrexMatch {
     /// Reads files an ignore rule excludes.
     #[param(set = ["Path", "LiteralPath"])]
     pub no_ignore: bool,
-    /// Reads files that hold a NUL byte, which a walk treats as binary.
+    /// Reads an archive or an executable as one input rather than each of
+    /// its members as an input of its own, named a.zip/dir/file or
+    /// app.exe/.text.
     #[param(set = ["Path", "LiteralPath"])]
+    pub no_open: bool,
+    /// Reads files that hold a NUL byte, which a walk treats as binary.
+    #[param(set = ["Path", "LiteralPath", "InputBytes"])]
     pub binary: bool,
     /// Keeps a walked file only when a glob matches it (`*.log`), or drops
     /// it for a glob that starts with `!`.
@@ -867,7 +1154,9 @@ pub struct SelectTrexMatch {
     /// Reverses the order -Sort names.
     #[param(set = ["Path", "LiteralPath"])]
     pub descending: bool,
-    /// Keeps a walked file only when its text reads mostly as one of these.
+    /// Keeps a walked file only when its text reads mostly as one of these. A
+    /// walked file that cannot be read is kept, and reading it writes the
+    /// error.
     #[param(set = ["Path", "LiteralPath"])]
     pub texture: Vec<RegionKind>,
     /// Drops a walked file whose text reads mostly as one of these.
@@ -877,18 +1166,18 @@ pub struct SelectTrexMatch {
     /// every later scan of the tree opens only the files that can match.
     #[param(set = ["Path", "LiteralPath"])]
     pub index: bool,
-    /// Reads no index, whatever the trees hold.
+    /// Reads no index, whatever the trees contain.
     #[param(set = ["Path", "LiteralPath"])]
     pub no_index: bool,
-    /// Scans the first this many lines of each input, or records of -Unit,
+    /// Scans the first this many lines of each input, or records of -Record,
     /// reading a file no further.
     #[param(alias = ["First"])]
     pub head: Option<u32>,
-    /// Scans the last this many lines of each input, or records of -Unit,
+    /// Scans the last this many lines of each input, or records of -Record,
     /// reading a file backward from its end.
     #[param(alias = ["Last"])]
     pub tail: Option<u32>,
-    /// Scans a range of lines of each input, or records of -Unit, counted
+    /// Scans a range of lines of each input, or records of -Record, counted
     /// from one: `"100..200"`, `"100.."`, `"..200"`, `"7"`, or PowerShell's
     /// `100..200`. A match counts only if it is wholly inside the part
     /// read, and every match reports the input's own line and offset.
@@ -912,6 +1201,7 @@ pub struct SelectTrexMatch {
     engine: Engine,
     records: Option<trex::records::RecordUnit>,
     around: Around,
+    entries: EntriesWanted,
     totals: Totals,
     started: Option<std::time::Instant>,
     recording: Option<trex::trace::Recording>,
@@ -920,6 +1210,26 @@ pub struct SelectTrexMatch {
     prefixed: bool,
     json_objects: Vec<String>,
     joined: Option<Joined>,
+    /// How a raw search reads a file, `None` for token patterns.
+    raw_read: Option<ReadAs>,
+    /// Whether -AsJob was given, read once before input arrives.
+    in_job: bool,
+    /// The inputs taken for the job -AsJob starts once input ends.
+    gathered: Vec<Taken>,
+}
+
+/// One input Select-TrexMatch -AsJob takes for its job, which reads it as the
+/// command reads it.
+enum Taken {
+    /// The bytes -InputBytes gave.
+    Bytes(Vec<u8>),
+    /// What a Trex.Input keeps.
+    Kept(std::sync::Arc<crate::input::Kept>),
+    /// A string, as the module remembers it.
+    Text(crate::remembered::Remembered),
+    /// The files and directories -Path or -LiteralPath named, wildcards
+    /// expanded, and the walk that reads them.
+    Paths(Vec<String>, trex::files::WalkOptions),
 }
 
 impl SelectTrexMatch {
@@ -929,27 +1239,39 @@ impl SelectTrexMatch {
         self.explain || matches!(&self.written, Written::Format(t) if t.reads_explanation())
     }
 
+    /// Whether what is written reads each match's longest end: -LongestEnd,
+    /// or a -Format template writing one.
+    fn reads_longest(&self) -> bool {
+        self.longest_end || matches!(&self.written, Written::Format(t) if t.reads_longest())
+    }
+
     /// Whether `read`, the part read of the input at `path`, is an empty
     /// string whose one line the window reaches: a string is a line even when
     /// it is empty, as each line Get-Content yields is, and an empty file has
-    /// none.
-    fn blank_string(&self, read: &crate::window::Read, path: &str) -> bool {
-        if !path.is_empty() || read.input_len != 0 {
-            return false;
+    /// none, as an empty array, read as a file, has none.
+    fn blank_string(&self, read: &crate::window::Read, path: &str) -> PsResult<bool> {
+        if !path.is_empty() || read.input_len != 0 || self.input_bytes.is_some() {
+            return Ok(false);
         }
         let unit = match &self.records {
             Some(unit) => unit.clone(),
             None => trex::records::RecordUnit::Line,
         };
-        self.window.is_none_or(|w| !trex::window::range_of(b"\n", w, &unit).is_empty())
+        Ok(match self.window {
+            None => true,
+            Some(w) => !trex::window::range_of(b"\n", w, &unit).map_err(crate::common::records_err)?.is_empty(),
+        })
     }
 
     /// Whether the matches of strings piped in are written as they settle,
     /// where the `trex` command streams its standard input: one scan on the
     /// CPU engine, writing the matches alone, with no window, context, grep
-    /// flag, statistics or explanation, each of which reads the whole input.
+    /// flag, statistics, explanation or longest end, each of which reads the
+    /// whole input, and not for -AsJob, whose job starts once every string
+    /// is in.
     fn streams(&self) -> bool {
-        self.engine.is_plain()
+        !self.in_job
+            && self.engine.is_plain()
             && matches!(self.written, Written::Matches | Written::Raw | Written::Format(_) | Written::Json | Written::Text)
             && self.window.is_none()
             && !self.around.any()
@@ -960,40 +1282,48 @@ impl SelectTrexMatch {
             && !self.single_match
             && !self.stats
             && !self.reads_why()
+            && !self.reads_longest()
     }
 
     /// Reads the string piped in as the next line of the one input the
     /// strings make: scanned now, writing the matches it settles, where the
     /// report streams, and gathered for the end where it does not.
     fn join(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        // The string piped in, bound into the cmdlet's one reused buffer:
+        // refused where it is an input's name, and else the next line, which
+        // ends where it does not end with a newline of its own.
+        crate::input::refuse_named("InputObject", &self.piped_line)?;
         let Some(sc) = &self.scanning else {
             return Ok(());
         };
         let mut joined = match self.joined.take() {
             Some(joined) => joined,
             None if self.streams() => {
-                let empty = crate::window::Read::of_text("", None, &trex::records::RecordUnit::Line);
+                let empty = crate::window::Read::of_text("", None, &trex::records::RecordUnit::Line)?;
                 Joined::Streamed(Box::new(crate::follow::FollowedScan::new(
                     std::path::PathBuf::new(),
                     String::new(),
                     &empty,
                     sc,
+                    None,
                 )?))
             }
             None => Joined::Gathered(String::new()),
         };
-        // Each string ends a line, where it does not end with a newline of
-        // its own.
-        let ended = self.input_object.ends_with('\n');
+        let ended = self.piped_line.ends_with('\n');
         match &mut joined {
             Joined::Streamed(stream) => {
-                let line = if ended { self.input_object.clone() } else { format!("{}\n", self.input_object) };
-                if let Some(batch) = stream.push_text(&line, sc) {
+                let mut line = String::with_capacity(self.piped_line.len() + 1);
+                line.push_str(&self.piped_line);
+                if !ended {
+                    line.push('\n');
+                }
+                if let Some(batch) = stream.push_text(line.as_bytes(), sc) {
                     self.write_batch(ps, stream, batch)?;
                 }
             }
             Joined::Gathered(text) => {
-                text.push_str(&self.input_object);
+                text.push_str(&self.piped_line);
                 if !ended {
                     text.push('\n');
                 }
@@ -1005,7 +1335,7 @@ impl SelectTrexMatch {
 
     /// Ends the one input strings piped in made: the matches its stream held
     /// until the end, or the whole of it reported at once.
-    fn end_joined(&mut self, ps: &Pipeline<'_>, joined: Joined) -> PsResult<()> {
+    fn end_joined(&mut self, ps: &impl Streams, joined: Joined) -> PsResult<()> {
         match joined {
             Joined::Streamed(mut stream) => {
                 let Some(sc) = &self.scanning else {
@@ -1021,7 +1351,7 @@ impl SelectTrexMatch {
                     Some(unit) => unit.clone(),
                     None => trex::records::RecordUnit::Line,
                 };
-                let read = crate::window::Read::of_text(&text, self.window, &unit);
+                let read = crate::window::Read::of_text(&text, self.window, &unit)?;
                 let seen = self.report(ps, &read, "")?;
                 self.totals.add(&seen);
             }
@@ -1068,25 +1398,29 @@ impl SelectTrexMatch {
     /// Writes one input's report as the `trex` command prints it: under -Json
     /// its array, or where the report names its inputs its objects, kept for
     /// the array written after the last input; under -Color its text report;
-    /// under -Passthru every line.
-    // The eight are one input's report: the pipeline, the input and its name,
-    // what the scan found, the input's line index, the route its scan took,
-    // and what it came to.
+    /// under -Passthru every line. `entries` are the input's records where
+    /// the entry default gives it its log's records, and `longest` each
+    /// match's longest end where the report writes them.
+    // The ten are one input's report: the streams it is written to, the
+    // input and its name, what the scan found, the input's line index, the
+    // route its scan took, the records the entry default gives it, the
+    // longest ends, and what it came to.
     #[allow(clippy::too_many_arguments)]
     fn cli_report(
         &self,
-        ps: &Pipeline<'_>,
-        text: &str,
+        ps: &impl Streams,
+        bytes: &[u8],
         path: &str,
         found: &[(Option<usize>, trex::Match)],
         index: &trex::files::LineIndex,
         route: &str,
+        entries: Option<&[(usize, usize)]>,
+        longest: Option<&[usize]>,
         seen: &mut Seen,
     ) -> PsResult<()> {
         let Some(sc) = &self.scanning else {
             return Ok(());
         };
-        let bytes = text.as_bytes();
         let matches: Vec<trex::Match> = found.iter().map(|(_, m)| m.clone()).collect();
         let of: Vec<usize> = found.iter().map(|(member, _)| member.unwrap_or(0)).collect();
         let (members, count) = match sc {
@@ -1117,7 +1451,8 @@ impl SelectTrexMatch {
                     Some(p) => {
                         for (k, m) in matches.iter().enumerate() {
                             let (line, col) = index.line_col(bytes, m.start);
-                            let extra = trex::report::json_extras(m, members, k, explaining.as_ref());
+                            let reach = longest.map(|ends| index.offset(ends[k]));
+                            let extra = trex::report::json_extras_with(m, members, k, explaining.as_ref(), reach);
                             seen.json.push(trex::report::match_json(
                                 bytes,
                                 m,
@@ -1128,27 +1463,31 @@ impl SelectTrexMatch {
                             ));
                         }
                     }
-                    None => sink(&trex::report::json_report(
+                    None => sink(&trex::report::json_report_with(
                         bytes,
                         &matches,
                         index,
                         members,
                         explaining.as_ref(),
                         Some(&values),
+                        longest,
                     )),
                 }
             }
             Written::Passthru => {
-                let context = trex::report::Context { before: 0, after: 0, record: None };
-                trex::report::lines_report(prefix, bytes, &matches, index, false, max_count, &context, painter, &mut sink);
+                let context = trex::report::Context { before: 0, after: 0, record: None, entries };
+                trex::report::lines_report(prefix, bytes, &matches, index, false, max_count, &context, painter, &mut sink)
+                    .map_err(crate::common::records_err)?;
             }
             Written::Text if self.not_match => {
-                let context = self.around.context();
-                trex::report::lines_report(prefix, bytes, &matches, index, true, max_count, &context, painter, &mut sink);
+                let context = self.around.context(entries);
+                trex::report::lines_report(prefix, bytes, &matches, index, true, max_count, &context, painter, &mut sink)
+                    .map_err(crate::common::records_err)?;
             }
             Written::Text if prefix.is_some() || self.around.any() => {
-                let context = self.around.context();
-                trex::report::context_report(
+                let context = self.around.context(entries);
+                let mut sink_bytes = |line: &[u8]| sink(&String::from_utf8_lossy(line));
+                trex::report::context_report_bytes(
                     prefix,
                     bytes,
                     &matches,
@@ -1157,11 +1496,22 @@ impl SelectTrexMatch {
                     painter,
                     members,
                     explaining.as_ref(),
-                    &mut sink,
-                );
+                    longest,
+                    &mut sink_bytes,
+                )
+                .map_err(crate::common::records_err)?;
             }
             Written::Text => {
-                trex::report::human_report(bytes, &matches, index, painter, members, explaining.as_ref(), &mut sink);
+                trex::report::human_report_with(
+                    bytes,
+                    &matches,
+                    index,
+                    painter,
+                    members,
+                    explaining.as_ref(),
+                    longest,
+                    &mut sink,
+                );
             }
             Written::Matches
             | Written::Raw
@@ -1189,24 +1539,8 @@ impl SelectTrexMatch {
         }
     }
 
-    /// The lines -Context asks for around a match on zero-based line `line`
-    /// spanning `span`, read from `records` where it names a unit.
-    fn context_lines(
-        &self,
-        text: &str,
-        index: &trex::files::LineIndex,
-        records: Option<&[(usize, usize)]>,
-        line: usize,
-        span: (usize, usize),
-    ) -> (Vec<String>, Vec<String>) {
-        let (from, to) = self.around.lines(index, records, line, span);
-        let pre = (from..line).map(|l| line_text(text, index.line_span(l))).collect();
-        let post = (line + 1..to).map(|l| line_text(text, index.line_span(l))).collect();
-        (pre, post)
-    }
-
     /// What -Context asks for: each side a count, or a record unit, one unit
-    /// at most; `record` is the unit -Unit, -RecordStart or -RecordSpan
+    /// at most; `record` is the unit -Record, -RecordStart or -RecordSpan
     /// defines, given here as `defined`.
     fn around_asked(&self, defined: Option<&trex::records::RecordUnit>) -> PsResult<Around> {
         let (before, after) = match self.context.as_slice() {
@@ -1249,7 +1583,7 @@ impl SelectTrexMatch {
                         ("record", None) => {
                             return Err(arg_err(
                                 "TrexContext",
-                                "-Context record names the record -Unit, -RecordStart or -RecordSpan defines; give one",
+                                "-Context record names the record -Record, -RecordStart or -RecordSpan defines; give one",
                             ));
                         }
                         (other, _) => trex::records::RecordUnit::parse(other)
@@ -1318,7 +1652,7 @@ impl SelectTrexMatch {
     /// Writes what a report that sums each input up says of one: its count
     /// for a file, or its path where it is listed. A count of text is
     /// written after the last string, as one.
-    fn sum_up(&self, ps: &Pipeline<'_>, path: &str, seen: &Seen) -> PsResult<()> {
+    fn sum_up(&self, ps: &impl Streams, path: &str, seen: &Seen) -> PsResult<()> {
         match self.written {
             Written::Count | Written::CountMatches if !path.is_empty() && seen.count > 0 => {
                 ps.write(TrexMatchCount { path: path.to_string(), count: seen.count as i64 })
@@ -1329,15 +1663,14 @@ impl SelectTrexMatch {
         }
     }
 
-    /// Scans one input, the part of it `read` holds, and writes what it comes
-    /// to, answering what the answers after the last input add up; `path` is
-    /// empty for a string.
-    fn report(&self, ps: &Pipeline<'_>, read: &crate::window::Read, path: &str) -> PsResult<Seen> {
+    /// Scans one input, the part of it in `read`, and writes what it comes to,
+    /// which the answers written after the last input add up; `path` is empty
+    /// for a string.
+    fn report(&self, ps: &impl Streams, read: &crate::window::Read, path: &str) -> PsResult<Seen> {
         let Some(sc) = &self.scanning else {
             return Ok(Seen::default());
         };
-        let text = read.text.as_str();
-        let bytes = text.as_bytes();
+        let bytes = read.bytes.as_slice();
         let mut seen = Seen { bytes: bytes.len(), ..Seen::default() };
         // Whether the input matches is known at its first match, where the
         // report needs nothing more from the scan.
@@ -1350,23 +1683,35 @@ impl SelectTrexMatch {
         }
         let index = read.index();
         let began = std::time::Instant::now();
-        let mut found = if self.single_match {
-            sc.first_found(bytes)
+        let from = if path.is_empty() { "text" } else { path };
+        let (mut found, entries_read) = if self.single_match {
+            let found = sc.first_found(bytes);
+            let entries = if self.entries.reads(!found.is_empty()) { trex::measured::log_entries(bytes) } else { Ok(None) };
+            (found, entries)
         } else {
-            let (found, note) = sc.found_by(bytes, self.engine);
+            let Scanned { found, note, entries } = sc.found_of_entries(read, self.engine, self.entries);
             if let Some(note) = note {
-                let from = if path.is_empty() { "text" } else { path };
                 ps.verbose(&format!("{from}: {note}"))?;
             }
-            found
+            (found, entries)
         };
         seen.searching = began.elapsed();
+        // The records the entry default gives the input: each line before
+        // its log's first entry, then each entry. A reading that failed is
+        // written as an error, and the input keeps its lines.
+        let entries = match entries_read {
+            Ok(entries) => entries.map(|e| e.records(bytes)),
+            Err(why) => {
+                ps.write_error(&crate::common::records_err(format!("{from}: the lines were not read as a log: {why}")))?;
+                None
+            }
+        };
         // The rungs this input's scan kept, taken as soon as it is done so
         // the next input's scan starts from none.
         let reads_why = self.reads_why();
         let route = if reads_why { trex::explain::route_of(&trex::trace::take_recorded()) } else { String::new() };
         if self.whole_line {
-            found = whole_lines(text, &index, found);
+            found = whole_lines(bytes, &index, found);
         }
         let cap = self.cap();
         // Under -NotMatch the cap is on the lines no match touches, so every
@@ -1378,13 +1723,14 @@ impl SelectTrexMatch {
         if self.stats {
             seen.matched_lines = index.lines() - untouched_lines(found.iter().map(|(_, m)| m), &index).len();
         }
-        self.write_found(ps, read, path, found, &route, &mut seen)?;
+        let ends = self.reads_longest().then(|| sc.longest_ends(bytes, &found));
+        self.write_found(ps, read, path, found, &route, entries.as_deref(), ends.as_deref(), &mut seen)?;
         Ok(seen)
     }
 
     /// Follows every file read, writing each match its growth settles, until
     /// the pipeline is stopped or -MaxCount has written all it will from
-    /// each; a file truncated, replaced or removed is said so as a warning
+    /// each; a file truncated, replaced or removed is reported as a warning
     /// and scanned again from its start.
     fn follow_files(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let mut followed = std::mem::take(&mut self.followed);
@@ -1401,7 +1747,9 @@ impl SelectTrexMatch {
             return Ok(());
         }
         let watched: Vec<(std::path::PathBuf, usize)> = followed.iter().map(|f| (f.path.clone(), f.offset())).collect();
-        let failed = |e: std::io::Error| PsError::new(ErrorCategory::ReadError, "TrexFollow", format!("cannot follow {e}"));
+        let failed = |e: std::io::Error| {
+            PsError::new(ErrorCategory::ReadError, "TrexFollow", format!("cannot follow {e}")).with_exception(crate::common::io_exception(&e))
+        };
         let mut follower = trex::follow::Follower::new(&watched).map_err(failed)?;
         if let Some(why) = follower.unnotified() {
             ps.warning(&format!("no change notifications ({why}); looking at the files once a second"))?;
@@ -1452,7 +1800,7 @@ impl SelectTrexMatch {
     /// report writes an input's matches.
     fn write_batch(
         &self,
-        ps: &Pipeline<'_>,
+        ps: &impl Streams,
         followed: &mut crate::follow::FollowedScan,
         batch: crate::follow::Batch,
     ) -> PsResult<()> {
@@ -1461,8 +1809,9 @@ impl SelectTrexMatch {
         };
         let crate::follow::Batch { read, mut found } = batch;
         let index = read.index();
+        sc.refuse_split(&read, &found, None)?;
         if self.whole_line {
-            found = whole_lines(&read.text, &index, found);
+            found = whole_lines(&read.bytes, &index, found);
         }
         // -SingleMatch runs over a set alone, whose every match names its
         // member.
@@ -1491,7 +1840,7 @@ impl SelectTrexMatch {
                 },
                 clock: trex::Clock::current(),
             };
-            let bytes = read.text.as_bytes();
+            let bytes = read.bytes.as_slice();
             let base = read.base()?;
             for (member, m) in &found {
                 let at = self.prefixed.then(|| {
@@ -1504,35 +1853,48 @@ impl SelectTrexMatch {
             return Ok(());
         }
         let mut seen = Seen::default();
-        self.write_found(ps, &read, &followed.shown, found, "", &mut seen)
+        self.write_found(ps, &read, &followed.shown, found, "", None, None, &mut seen)
     }
 
     /// Writes what the matches `found` of `read`, the part of an input
     /// scanned, come to, as the report asks; `path` is empty for a string.
+    /// `entries` are the input's records where the entry default gives it
+    /// its log's records: each plays the part of a line, selected or carried
+    /// whole and counted as one. `ends` are the matches' longest ends where
+    /// the report reads them.
+    // The nine are one input's answer: the streams it is written to, the
+    // part read and its name, what the scan found, the route its scan took,
+    // the records the entry default gives it, the longest ends, and what it
+    // came to.
+    #[allow(clippy::too_many_arguments)]
     fn write_found(
         &self,
-        ps: &Pipeline<'_>,
+        ps: &impl Streams,
         read: &crate::window::Read,
         path: &str,
         found: Vec<(Option<usize>, trex::Match)>,
         route: &str,
+        entries: Option<&[(usize, usize)]>,
+        ends: Option<&[usize]>,
         seen: &mut Seen,
     ) -> PsResult<()> {
         let Some(sc) = &self.scanning else {
             return Ok(());
         };
-        let text = read.text.as_str();
-        let bytes = text.as_bytes();
+        let bytes = read.bytes.as_slice();
         let index = read.index();
         let reads_why = self.reads_why();
         let cap = self.cap();
+        if !self.not_match && !self.written.summarizes() {
+            sc.refuse_split(read, &found, ends)?;
+        }
         if matches!(self.written, Written::Json | Written::Text | Written::Passthru) {
-            seen.hit = if self.not_match {
-                !untouched_lines(found.iter().map(|(_, m)| m), &index).is_empty()
-            } else {
-                !found.is_empty()
+            seen.hit = match (self.not_match, entries) {
+                (true, Some(records)) => !untouched_records(bytes, &found, &index, records, Some(1))?.is_empty(),
+                (true, None) => !untouched_lines(found.iter().map(|(_, m)| m), &index).is_empty(),
+                (false, _) => !found.is_empty(),
             };
-            return self.cli_report(ps, text, path, &found, &index, route, seen);
+            return self.cli_report(ps, bytes, path, &found, &index, route, entries, ends, seen);
         }
 
         if self.written.summarizes() {
@@ -1540,10 +1902,10 @@ impl SelectTrexMatch {
             let unit = self.records.as_ref().unwrap_or(&line);
             let records = if !self.not_match && !matches!(self.written, Written::Count) {
                 0
-            } else if *unit == line && self.blank_string(read, path) {
+            } else if *unit == line && self.blank_string(read, path)? {
                 usize::from(found.is_empty() == self.not_match).min(cap)
             } else {
-                records_touched(unit, bytes, &found, self.not_match, cap)
+                records_touched(unit, bytes, &found, self.not_match, cap, entries)?
             };
             seen.hit = if self.not_match { records > 0 } else { !found.is_empty() };
             seen.count = match self.written {
@@ -1554,39 +1916,59 @@ impl SelectTrexMatch {
             return self.sum_up(ps, path, seen);
         }
 
-        let mut units = units_of(bytes);
-        // The records -Context reads, once for the input rather than once for
-        // each match, since every match asks the same list.
-        let around = self.around.unit.as_ref().map(|(unit, _, _)| unit.records(bytes));
-        let around = around.as_deref();
+        let mut units = read.units();
+        // What -Context reads around a match, the groups and the records,
+        // once for the input rather than once for each match, since every
+        // match reads the same lists.
+        let context = self.around.context(entries);
+        let around = if self.around.any() {
+            Some(trex::report::LinesAround::of(bytes, &index, &context).map_err(crate::common::records_err)?)
+        } else {
+            None
+        };
         if self.not_match {
-            let mut lines = if self.blank_string(read, path) {
-                if found.is_empty() { vec![0] } else { Vec::new() }
-            } else {
-                untouched_lines(found.iter().map(|(_, m)| m), &index)
+            let lines = match entries {
+                // The entries no match touches, every line of each, the cap
+                // counting entries.
+                Some(records) => untouched_records(bytes, &found, &index, records, Some(cap))?,
+                None => {
+                    let mut lines = if self.blank_string(read, path)? {
+                        if found.is_empty() { vec![0] } else { Vec::new() }
+                    } else {
+                        untouched_lines(found.iter().map(|(_, m)| m), &index)
+                    };
+                    lines.truncate(cap);
+                    lines
+                }
             };
-            lines.truncate(cap);
             seen.hit = !lines.is_empty();
             for line in lines {
                 if let Written::Format(t) = &self.written {
                     let (s, e) = index.line_span(line);
-                    let end = s + line_text(text, (s, e)).len();
+                    let end = s + line_bytes(bytes, (s, e)).len();
                     let bare: trex::Match = trex::Span { start: s as u32, end: end as u32 }.into();
                     let offsets = if t.reads_offsets() {
                         read.unit_base.map(|ahead| (ahead + units.at(s), ahead + units.at(end)))
                     } else {
                         None
                     };
-                    let place =
-                        trex::ReportAt { path, line: index.number(line), col: 1, offsets, pattern: None, rule: None };
+                    let place = trex::ReportAt {
+                        path,
+                        line: index.number(line),
+                        col: 1,
+                        offsets,
+                        longest_end: None,
+                        pattern: None,
+                        rule: None,
+                    };
                     ps.write(t.render_report(&bare, bytes, &place))?;
                     continue;
                 }
-                let mut m = line_match(text, &mut units, &index, line)?.moved(read.units_ahead()?);
+                let raw = self.raw_read.is_some() || read.offsets == OffsetUnit::Bytes;
+                let mut m = line_match(bytes, &mut units, &index, line, raw)?.moved(read.units_ahead()?);
                 m.path = path.to_string();
-                if self.around.any() {
-                    (m.pre_context, m.post_context) =
-                        self.context_lines(text, &index, around, line, index.line_span(line));
+                if let Some(around) = &around {
+                    (m.pre_context, m.post_context) = context_lines(bytes, &index, around, line, index.line_span(line));
                 }
                 if matches!(self.written, Written::Raw) {
                     ps.write(m.text)?;
@@ -1608,7 +1990,8 @@ impl SelectTrexMatch {
         // One explainer for each pattern that matched, built from the lex
         // and the axes that pattern reads.
         let mut explainers: Vec<(Option<usize>, trex::explain::Explainer<'_>)> = Vec::new();
-        for (member, m) in &found {
+        for (k, (member, m)) in found.iter().enumerate() {
+            let end = ends.map(|ends| ends[k]);
             let why = if reads_why {
                 if !explainers.iter().any(|(k, _)| k == member) {
                     explainers.push((*member, trex::explain::Explainer::new(sc.pattern(*member), bytes, sc.shapes())));
@@ -1621,15 +2004,22 @@ impl SelectTrexMatch {
             let (line, col) = index.line_col(bytes, m.start);
             if let Some(t) = template {
                 let pattern = if member.is_some() { Some(name.as_str()) } else { None };
-                let offsets = if t.reads_offsets() {
-                    read.unit_base.map(|ahead| (ahead + units.at(m.start), ahead + units.at(m.end)))
+                let (offsets, longest_end) = if t.reads_offsets() {
+                    (
+                        read.unit_base.map(|ahead| (ahead + units.at(m.start), ahead + units.at(m.end))),
+                        end.zip(read.unit_base).map(|(end, ahead)| ahead + units.at(end)),
+                    )
                 } else {
-                    None
+                    (None, None)
                 };
-                let place = trex::ReportAt { path, line, col, offsets, pattern, rule: None };
-                let rendered = match &why {
-                    Some(why) => t.render_explained(m, bytes, Some(&place), why),
-                    None => t.render_report(m, bytes, &place),
+                let place = trex::ReportAt { path, line, col, offsets, longest_end, pattern, rule: None };
+                let rendered = match (&why, end) {
+                    (Some(why), Some(end)) => {
+                        t.render_explained(&trex::Longest { m, end }, bytes, Some(&place), why)
+                    }
+                    (Some(why), None) => t.render_explained(m, bytes, Some(&place), why),
+                    (None, Some(end)) => t.render_report(&trex::Longest { m, end }, bytes, &place),
+                    (None, None) => t.render_report(m, bytes, &place),
                 };
                 ps.write(rendered)?;
                 continue;
@@ -1638,15 +2028,21 @@ impl SelectTrexMatch {
                 ps.write(String::from_utf8_lossy(&bytes[m.start..m.end]).into_owned())?;
                 continue;
             }
-            let mut out = TrexMatch::of(text, &mut units, m, &sc.pattern(*member).capture_kinds(), sc.shapes())?
+            // A match carries its bytes where a raw search made it and where
+            // the input answers as bytes, as a mapped file does.
+            let raw = matches!(sc.pattern(*member), trex::ast::Pattern::Raw(_)) || read.offsets == OffsetUnit::Bytes;
+            let mut out = TrexMatch::of(bytes, &mut units, m, &sc.pattern(*member).capture_kinds(), sc.shapes(), raw)?
                 .moved(read.units_ahead()?);
             out.path = path.to_string();
             out.line_number = line as i64;
             out.column = col as i64;
             out.pattern = name;
-            if self.around.any() {
+            if let Some(end) = end {
+                out.longest_end = ((read.units_ahead()? + units.at(end)) as i64).into_ps()?;
+            }
+            if let Some(around) = &around {
                 (out.pre_context, out.post_context) =
-                    self.context_lines(text, &index, around, index.line_of(m.start), (m.start, m.end));
+                    context_lines(bytes, &index, around, index.line_of(m.start), (m.start, m.end));
             }
             if self.explain
                 && let Some(why) = &why
@@ -1658,29 +2054,340 @@ impl SelectTrexMatch {
         Ok(())
     }
 
-    /// Whether a walked file is kept by -Texture and -ExcludeTexture.
-    fn keeps_texture(&self, path: &std::path::Path) -> bool {
+    /// Whether a walked file is kept by -Texture and -ExcludeTexture. A file
+    /// that cannot be read has no texture to judge: it is kept, and the scan's
+    /// own read writes the error, as it does for any file it cannot read.
+    fn keeps_texture(&self, src: &trex::files::Source) -> bool {
         if self.texture.is_empty() && self.exclude_texture.is_empty() {
             return true;
         }
-        let kind = texture_of(path);
+        let kind = match texture_of(src) {
+            Ok(kind) => kind,
+            Err(why) => {
+                trex::trace::event(format_args!("{}: {why}; kept for the scan to report", src.name()));
+                return true;
+            }
+        };
         if kind.is_some_and(|k| self.exclude_texture.contains(&k)) {
             return false;
         }
         self.texture.is_empty() || kind.is_some_and(|k| self.texture.contains(&k))
     }
+
+    /// The records the scan reads: -Record's, or lines.
+    fn unit(&self) -> trex::records::RecordUnit {
+        match &self.records {
+            Some(unit) => unit.clone(),
+            None => trex::records::RecordUnit::Line,
+        }
+    }
+
+    /// The walk -Path and -LiteralPath read, refused where its globs or file
+    /// types do not parse.
+    fn walk_options(&self) -> PsResult<trex::files::WalkOptions> {
+        let opts = walk_under(
+            trex::files::WalkOptions {
+                hidden: self.hidden,
+                no_ignore: self.no_ignore,
+                no_open: self.no_open,
+                follow: false,
+                archives_only: false,
+                whole_first: false,
+                globs: self.include.clone(),
+                types: self.file_type.clone(),
+                types_not: self.exclude_file_type.clone(),
+                sort: self.sort.map(|k| trex::files::Sort { key: k.key(), reverse: self.descending }),
+            },
+            self.raw_read,
+        );
+        opts.check().map_err(|e| arg_err("TrexWalk", e))?;
+        Ok(opts)
+    }
+
+    /// Scans `array`, bytes -InputBytes gave, as a file holding them is read,
+    /// and writes what it comes to; `None`, with a warning, where it holds a
+    /// NUL byte and is not read as binary.
+    fn bytes_seen(&self, out: &impl Streams, array: &[u8]) -> PsResult<Option<Seen>> {
+        match crate::window::read_array(array, self.window, &self.unit(), self.binary, self.raw_read)? {
+            Some(read) => Ok(Some(self.report(out, &read, "")?)),
+            None => {
+                out.warning(&crate::common::binary_notice("-InputBytes"))?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Scans what a Trex.Input keeps and writes what it comes to.
+    fn scan_kept(&mut self, out: &impl Streams, kept: std::sync::Arc<crate::input::Kept>) -> PsResult<()> {
+        let read = crate::window::Read::of_kept(kept, self.window, &self.unit())?;
+        let seen = self.report(out, &read, "")?;
+        self.totals.add(&seen);
+        Ok(())
+    }
+
+    /// Scans a string, through what the module keeps of it where it keeps
+    /// anything, and writes what it comes to.
+    fn scan_text(&mut self, out: &impl Streams, given: crate::remembered::Remembered) -> PsResult<()> {
+        let unit = self.unit();
+        let read = match given {
+            crate::remembered::Remembered::Kept(kept) => crate::window::Read::of_kept(kept, self.window, &unit)?,
+            crate::remembered::Remembered::Plain(own) => crate::window::Read::of_text(&own, self.window, &unit)?,
+        };
+        let seen = self.report(out, &read, "")?;
+        self.totals.add(&seen);
+        Ok(())
+    }
+
+    /// Scans the files and directories `given` names, wildcards expanded
+    /// already, and the files the walk `opts` finds under them, writing what
+    /// each comes to: the work of one -Path or -LiteralPath, which runs on
+    /// the pipeline's thread or on a job's. The indexes -Index built are
+    /// returned for the pipeline's thread to confirm and write.
+    fn scan_paths(
+        &mut self,
+        out: &impl Streams,
+        given: &[String],
+        opts: &trex::files::WalkOptions,
+    ) -> PsResult<Vec<trex::index::Index>> {
+        let unit = self.unit();
+        let named: Vec<std::path::PathBuf> = given.iter().map(std::path::PathBuf::from).collect();
+        let trees: Vec<std::path::PathBuf> = named.iter().filter(|p| p.is_dir()).cloned().collect();
+        // As the trex command decides whether a report names its inputs: a
+        // directory, several paths, or paths piped in one at a time do, and a
+        // file named alone reports as the command's one input.
+        self.prefixed = self.piped || named.len() > 1 || !trees.is_empty();
+        // The index of each directory named, read where it can only save
+        // work: -NotMatch and -FilesWithoutMatch report on the files an index
+        // would skip, and -Index is building it.
+        let reads_index = !self.no_index
+            && !self.index
+            && !self.not_match
+            && self.raw_read.is_none()
+            && !matches!(self.written, Written::FilesWithoutMatch);
+        let indexes: Vec<trex::index::Index> =
+            if reads_index { trees.iter().filter_map(|t| trex::index::Index::load(t)).collect() } else { Vec::new() };
+        let mut building: Vec<trex::index::Index> =
+            if self.index { trees.iter().map(|t| trex::index::Index::under(t)).collect() } else { Vec::new() };
+        let Some(sc) = &self.scanning else {
+            return Ok(Vec::new());
+        };
+        let patterns: Vec<&trex::ast::Pattern> = match sc {
+            Scanning::One(c) => vec![&c.inner],
+            Scanning::Set(set) => set.patterns().iter().collect(),
+        };
+        let mut walk = walk_of(out, given, opts)?;
+        while let Some(source) = next_file(out, &mut walk)? {
+            if out.stopping() {
+                break;
+            }
+            if source == trex::files::Source::Stdin {
+                continue;
+            }
+            // A file named outright is read whatever its texture and whatever
+            // an index says, as the trex command reads one; the filters are
+            // on what a walk found, every member of an archive among them.
+            let file = match &source {
+                trex::files::Source::File(path) => Some(path),
+                trex::files::Source::Member { .. } | trex::files::Source::Stdin => None,
+            };
+            let walked = !file.is_some_and(|path| named.contains(path));
+            if walked && !self.keeps_texture(&source) {
+                continue;
+            }
+            if walked && file.is_some_and(|path| indexes.iter().any(|t| t.refuses_every(&patterns, path))) {
+                continue;
+            }
+            // A report that writes matches places each on its line, so a tail
+            // counts the lines and the code units ahead of it; a count, a
+            // quiet answer and the file lists place nothing.
+            let placed = self.follow || !self.written.summarizes();
+            let shown = source.name();
+            let read = match crate::window::read_source(&source, self.window, &unit, self.binary, placed, self.raw_read) {
+                Ok(Some(read)) => read,
+                // A file named outright that holds a NUL byte is named in a
+                // warning, as Get-TrexLine names one; a walk passes over one.
+                Ok(None) => {
+                    if !walked {
+                        out.warning(&crate::common::binary_notice(&shown))?;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    out.write_error(&crate::common::going_on(e))?;
+                    continue;
+                }
+            };
+            if let Some(path) = file {
+                for index in &mut building {
+                    if path.starts_with(index.root()) {
+                        index.observe(path, &read.bytes);
+                    }
+                }
+            }
+            // A member of an archive is scanned once and not followed: the
+            // file that can change is the archive.
+            if self.follow && let Some(path) = file {
+                // The part read is scanned as the head of the stream the file
+                // goes on as, so a match reaching past where it ended is found
+                // once the rest arrives.
+                let mut followed = crate::follow::FollowedScan::new(path.clone(), shown, &read, sc, self.raw_read)?;
+                if !followed.commits_early() {
+                    return Err(PsError::new(
+                        ErrorCategory::InvalidOperation,
+                        "TrexFollow",
+                        "no match of these patterns is final before its input ends, since one reads a content guard, a field anchor, a token assertion or a whole-input axis, and a followed file does not end; run it without -Follow",
+                    )
+                    .with_exception("System.InvalidOperationException")
+                    .terminating());
+                }
+                if let Some(batch) = followed.push_text(&read.bytes, sc) {
+                    self.write_batch(out, &mut followed, batch)?;
+                }
+                self.followed.push(followed);
+                continue;
+            }
+            let mut seen = self.report(out, &read, &shown)?;
+            self.json_objects.append(&mut seen.json);
+            self.totals.add(&seen);
+        }
+        Ok(building)
+    }
+
+    /// Writes what the answers after the last input add up to: the one input
+    /// strings piped in made, a count or answer over strings, the -Json array
+    /// of the inputs a report names, the statistics, and the -RequireMatch
+    /// error.
+    fn finish(&mut self, out: &impl Streams) -> PsResult<()> {
+        if let Some(joined) = self.joined.take() {
+            self.end_joined(out, joined)?;
+        }
+        let text = self.path.is_empty() && self.literal_path.is_empty();
+        match self.written {
+            Written::Quiet => out.write(self.totals.hit)?,
+            Written::Count | Written::CountMatches if text => {
+                out.write(TrexMatchCount { path: String::new(), count: self.totals.count as i64 })?;
+            }
+            Written::Json if !text && self.prefixed => out.write(format!("[{}]", self.json_objects.join(",")))?,
+            _ => {}
+        }
+        if self.stats {
+            let t = &self.totals;
+            let mut stats = trex::stats::ScanStats {
+                matches: t.matches,
+                matched_lines: t.matched_lines,
+                files_with_matches: t.files_with_matches,
+                files_searched: t.files_searched,
+                bytes_searched: t.bytes_searched,
+                searching: t.searching,
+                elapsed: self.started.map_or(std::time::Duration::ZERO, |s| s.elapsed()),
+                ..trex::stats::ScanStats::default()
+            };
+            stats.read_trace();
+            out.write(TrexScanStats {
+                matches: stats.matches as i64,
+                matched_lines: stats.matched_lines as i64,
+                files_with_matches: stats.files_with_matches as i64,
+                files_searched: stats.files_searched as i64,
+                bytes_searched: stats.bytes_searched as i64,
+                searching: span(stats.searching),
+                elapsed: span(stats.elapsed),
+                tokens_lexed: stats.tokens_lexed as i64,
+                lexing: span(stats.lexing),
+                matching: span(stats.matching()),
+                device_bytes: stats.device_bytes as i64,
+                routes: stats.routes.into_iter().map(|r| TrexScanRoute { rung: r.rung, inputs: r.inputs as i64 }).collect(),
+            })?;
+        }
+        self.recording = None;
+        if self.require_match && !self.totals.hit {
+            let what = if self.not_match {
+                "-RequireMatch: every line of every input holds a match"
+            } else {
+                "-RequireMatch: no input holds a match"
+            };
+            out.write_error(&PsError::new(ErrorCategory::ObjectNotFound, "TrexNoMatch", what))?;
+        }
+        Ok(())
+    }
+
+    /// Starts the one job -AsJob asks for and writes it: the job scans every
+    /// input taken, in the order it arrived, then writes what they add up to.
+    fn scan_in_job(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let mut scan = std::mem::take(self);
+        let taken = std::mem::take(&mut scan.gathered);
+        let job = ps.start_job(Some("TrexMatch"), move |job| {
+            for input in taken {
+                if job.stopping() {
+                    return Ok(());
+                }
+                match input {
+                    Taken::Bytes(array) => {
+                        if let Some(seen) = scan.bytes_seen(job, &array)? {
+                            scan.totals.add(&seen);
+                        }
+                    }
+                    Taken::Kept(kept) => scan.scan_kept(job, kept)?,
+                    Taken::Text(given) => scan.scan_text(job, given)?,
+                    // -Index is refused with -AsJob, so the walk builds no
+                    // index for the job to write.
+                    Taken::Paths(given, opts) => {
+                        scan.scan_paths(job, &given, &opts)?;
+                    }
+                }
+            }
+            crate::notes::write(job)?;
+            scan.finish(job)
+        })?;
+        ps.write_object(&job)
+    }
 }
 
 impl Cmdlet for SelectTrexMatch {
     fn begin(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.in_job = ps.as_job()?;
+        if self.in_job && (self.follow || self.index) {
+            return Err(arg_err(
+                "TrexAsJob",
+                "-AsJob takes no -Follow or -Index: a followed file never ends, so its job would not, and -Index asks before it writes each index, which a job cannot; New-TrexIndex -AsJob writes an index in a job",
+            ));
+        }
         self.started = Some(std::time::Instant::now());
-        let sc = Scanning::of(ps, &self.pattern, &self.pattern_file, &self.library)?;
+        let asked = raw_read_of(self.bytes, self.decode, &self.library)?;
+        let (sc, raw) = Scanning::of(ps, &self.pattern, &self.pattern_file, &self.library, asked)?;
+        self.raw_read = raw;
         let written = self.written(&sc)?;
         self.window = crate::window::select_of(self.head, self.tail, &self.lines)?;
         if self.index && (self.window.is_some() || self.follow) {
             return Err(arg_err(
                 "TrexIndex",
                 "-Index summarizes whole files, and -Head, -Tail, -Lines and -Follow read part of each",
+            ));
+        }
+        if self.index && raw.is_some() {
+            return Err(arg_err(
+                "TrexIndex",
+                "-Bytes takes no -Index; an index summarizes each file's decoded text, and a raw search reads the file's bytes",
+            ));
+        }
+        let format_longest = matches!(&written, Written::Format(t) if t.reads_longest());
+        if self.longest_end
+            && (written.summarizes() || self.not_match || matches!(written, Written::Raw | Written::Passthru))
+        {
+            return Err(arg_err(
+                "TrexLongestEnd",
+                "-LongestEnd writes each match's longest end on its report, and takes no -Raw, -Quiet, -Count, -CountMatches, -FilesWithMatches, -FilesWithoutMatch, -NotMatch or -Passthru",
+            ));
+        }
+        if format_longest && self.not_match {
+            return Err(arg_err(
+                "TrexLongestEnd",
+                "-NotMatch writes the lines no match touches, so no longest end is there for -Format writing ${longest_end} or ${0:longest} to read",
+            ));
+        }
+        if self.follow && (self.longest_end || format_longest) {
+            return Err(arg_err(
+                "TrexFollow",
+                "a followed file never ends, so no match's longest end is ever known; -Follow takes no -LongestEnd, and no ${longest_end} or ${0:longest} in -Format",
             ));
         }
         if self.follow {
@@ -1718,8 +2425,8 @@ impl Cmdlet for SelectTrexMatch {
         if self.keep_count && self.max_count.is_none() {
             return Err(arg_err("TrexKeepCount", "-KeepCount keeps the count -MaxCount caps, and no -MaxCount was given"));
         }
-        let defined = if self.unit.is_some() || self.record_start.is_some() || self.record_span.is_some() {
-            Some(record_unit(ps, &self.unit, &self.record_start, &self.record_span, &self.library)?)
+        let defined = if self.record.is_some() || self.record_start.is_some() || self.record_span.is_some() {
+            Some(record_unit(ps, &self.record, &self.record_start, &self.record_span, &self.library, raw)?)
         } else {
             None
         };
@@ -1765,11 +2472,26 @@ impl Cmdlet for SelectTrexMatch {
         {
             return Err(arg_err(
                 "TrexRecordUnit",
-                "-Unit, -RecordStart and -RecordSpan say what -Count counts as a record, what -Context record adds and what -Head, -Tail and -Lines count, and under -NotMatch what -CountMatches, -Quiet and the file lists read",
+                "-Record, -RecordStart and -RecordSpan say what -Count counts as a record, what -Context record adds and what -Head, -Tail and -Lines count, and under -NotMatch what -CountMatches, -Quiet and the file lists read",
             ));
         }
         self.records = defined;
         self.around = around;
+        // The entry default, as the `trex` command applies it: where -Record,
+        // -RecordStart and -RecordSpan name no unit, or name the entry, an
+        // input that reads as a log whose entries run several lines takes
+        // its entries for its records in every report that reads records:
+        // -Count, -NotMatch, -Passthru and -Context. -NotMatch writes the
+        // records no match touches, so it reads every input's entries; the
+        // others read those of an input holding a match.
+        let reads_records =
+            matches!(written, Written::Count | Written::Passthru) || self.not_match || self.around.any();
+        let entry_unit = matches!(self.records, None | Some(trex::records::RecordUnit::Entry));
+        self.entries = match (entry_unit && reads_records, self.not_match) {
+            (false, _) => EntriesWanted::No,
+            (true, true) => EntriesWanted::Always,
+            (true, false) => EntriesWanted::WhereMatched,
+        };
         if self.descending && self.sort.is_none() {
             return Err(arg_err("TrexSort", "-Descending reverses the order -Sort names; give -Sort"));
         }
@@ -1819,184 +2541,67 @@ impl Cmdlet for SelectTrexMatch {
     }
 
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        let unit = match &self.records {
-            Some(unit) => unit.clone(),
-            None => trex::records::RecordUnit::Line,
-        };
+        if let Some(array) = &self.input_bytes {
+            if self.in_job {
+                self.gathered.push(Taken::Bytes(array.clone()));
+                return Ok(());
+            }
+            if let Some(seen) = self.bytes_seen(ps, array)? {
+                self.totals.add(&seen);
+            }
+            return Ok(());
+        }
+        if let Some(kept) = crate::input::given(&self.input)? {
+            if self.in_job {
+                self.gathered.push(Taken::Kept(kept));
+                return Ok(());
+            }
+            return self.scan_kept(ps, kept);
+        }
         if self.path.is_empty() && self.literal_path.is_empty() {
             if self.piped && !self.per_string {
                 return self.join(ps);
             }
-            let read = crate::window::Read::of_text(&self.input_object, self.window, &unit);
-            let seen = self.report(ps, &read, "")?;
-            self.totals.add(&seen);
+            let handed = crate::remembered::Handed::of(&self.input_object, &self.piped_line);
+            let given = crate::remembered::given_or_read(&None, "InputObject", handed)?;
+            if self.in_job {
+                self.gathered.push(Taken::Text(given));
+                return Ok(());
+            }
+            return self.scan_text(ps, given);
+        }
+        let (given, literal) = if self.literal_path.is_empty() { (&self.path, false) } else { (&self.literal_path, true) };
+        let opts = self.walk_options()?;
+        // Wildcards expand here: only the pipeline's thread reads the
+        // provider, and a job's cannot.
+        let named = resolved(ps, given, literal)?;
+        if self.in_job {
+            self.gathered.push(Taken::Paths(named, opts));
             return Ok(());
         }
-        let (given, literal) =
-            if self.literal_path.is_empty() { (self.path.clone(), false) } else { (self.literal_path.clone(), true) };
-        let opts = trex::files::WalkOptions {
-            hidden: self.hidden,
-            no_ignore: self.no_ignore,
-            globs: self.include.clone(),
-            types: self.file_type.clone(),
-            types_not: self.exclude_file_type.clone(),
-            sort: self.sort.map(|k| trex::files::Sort { key: k.key(), reverse: self.descending }),
-        };
-        opts.check().map_err(|e| arg_err("TrexWalk", e))?;
-        let named: Vec<std::path::PathBuf> =
-            resolved(ps, &given, literal)?.into_iter().map(std::path::PathBuf::from).collect();
-        let trees: Vec<std::path::PathBuf> = named.iter().filter(|p| p.is_dir()).cloned().collect();
-        // As the trex command decides whether a report names its inputs: a
-        // directory, several paths, or paths piped in one at a time do, and a
-        // file named alone reports as the command's one input.
-        self.prefixed = self.piped || named.len() > 1 || !trees.is_empty();
-        // The index of each directory named, read where it can only save
-        // work: -NotMatch and -FilesWithoutMatch report what a skipped file
-        // would have held, and -Index is building it.
-        let reads_index = !self.no_index
-            && !self.index
-            && !self.not_match
-            && !matches!(self.written, Written::FilesWithoutMatch);
-        let indexes: Vec<trex::index::Index> =
-            if reads_index { trees.iter().filter_map(|t| trex::index::Index::load(t)).collect() } else { Vec::new() };
-        let mut building: Vec<trex::index::Index> =
-            if self.index { trees.iter().map(|t| trex::index::Index::under(t)).collect() } else { Vec::new() };
-        let Some(sc) = &self.scanning else {
-            return Ok(());
-        };
-        let patterns: Vec<&trex::ast::Pattern> = match sc {
-            Scanning::One(c) => vec![&c.inner],
-            Scanning::Set(set) => set.patterns().iter().collect(),
-        };
-        for source in files_of(ps, &given, literal, &opts)? {
-            if ps.stopping() {
-                break;
-            }
-            let trex::files::Source::File(path) = source else {
-                continue;
-            };
-            // A file named outright is read whatever its texture and whatever
-            // an index says, as the trex command reads one; the filters are
-            // on what a walk found.
-            let walked = !named.contains(&path);
-            if walked && !self.keeps_texture(&path) {
-                continue;
-            }
-            if walked && indexes.iter().any(|t| t.refuses_every(&patterns, &path)) {
-                continue;
-            }
-            // A report that writes matches places each on its line, which a
-            // tail counts the lines and the code units ahead of it for; a
-            // count, a quiet answer and the file lists place nothing.
-            let placed = self.follow || !self.written.summarizes();
-            let read = match crate::window::read_file(&path, self.window, &unit, self.binary, placed) {
-                Ok(Some(read)) => read,
-                // A file named outright that holds a NUL byte is named in a
-                // warning, as Get-TrexLine names one; a walk passes over one.
-                Ok(None) => {
-                    if !walked {
-                        ps.warning(&crate::common::binary_notice(&path.display().to_string()))?;
-                    }
-                    continue;
-                }
-                Err(e) => {
-                    ps.write_error(&e)?;
-                    continue;
-                }
-            };
-            for index in &mut building {
-                if path.starts_with(index.root()) {
-                    index.observe(&path, read.text.as_bytes());
-                }
-            }
-            let shown = path.display().to_string();
-            if self.follow {
-                // The part read is scanned as the head of the stream the file
-                // goes on as, so a match reaching past where it ended is found
-                // once the rest arrives.
-                let mut followed = crate::follow::FollowedScan::new(path.clone(), shown, &read, sc)?;
-                if let Some(batch) = followed.push_text(&read.text, sc) {
-                    self.write_batch(ps, &mut followed, batch)?;
-                }
-                self.followed.push(followed);
-                continue;
-            }
-            let mut seen = self.report(ps, &read, &shown)?;
-            self.json_objects.append(&mut seen.json);
-            self.totals.add(&seen);
-        }
+        let building = self.scan_paths(ps, &named, &opts)?;
         for index in &building {
             let root = index.root().to_path_buf();
             if !ps.should_process(&root.join(trex::index::INDEX_FILE).display().to_string(), "Write the index")? {
                 continue;
             }
-            index.save(&root).map_err(|e| {
-                PsError::new(
-                    ErrorCategory::WriteError,
-                    "TrexIndexWrite",
-                    format!("{}: {e}", root.join(trex::index::INDEX_FILE).display()),
-                )
-            })?;
+            index
+                .save(&root)
+                .map_err(|e| crate::common::write_err("TrexIndexWrite", &root.join(trex::index::INDEX_FILE).display().to_string(), &e))?;
             ps.verbose(&format!("{}: indexed {} files; later scans of this tree prune with it", root.display(), index.len()))?;
         }
         Ok(())
     }
 
     fn end(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        if self.in_job {
+            return self.scan_in_job(ps);
+        }
         crate::notes::write(ps)?;
         if self.follow {
             return self.follow_files(ps);
         }
-        if let Some(joined) = self.joined.take() {
-            self.end_joined(ps, joined)?;
-        }
-        let text = self.path.is_empty() && self.literal_path.is_empty();
-        match self.written {
-            Written::Quiet => ps.write(self.totals.hit)?,
-            Written::Count | Written::CountMatches if text => {
-                ps.write(TrexMatchCount { path: String::new(), count: self.totals.count as i64 })?;
-            }
-            Written::Json if !text && self.prefixed => ps.write(format!("[{}]", self.json_objects.join(",")))?,
-            _ => {}
-        }
-        if self.stats {
-            let t = &self.totals;
-            let mut stats = trex::stats::ScanStats {
-                matches: t.matches,
-                matched_lines: t.matched_lines,
-                files_with_matches: t.files_with_matches,
-                files_searched: t.files_searched,
-                bytes_searched: t.bytes_searched,
-                searching: t.searching,
-                elapsed: self.started.map_or(std::time::Duration::ZERO, |s| s.elapsed()),
-                ..trex::stats::ScanStats::default()
-            };
-            stats.read_trace();
-            ps.write(TrexScanStats {
-                matches: stats.matches as i64,
-                matched_lines: stats.matched_lines as i64,
-                files_with_matches: stats.files_with_matches as i64,
-                files_searched: stats.files_searched as i64,
-                bytes_searched: stats.bytes_searched as i64,
-                searching: span(stats.searching),
-                elapsed: span(stats.elapsed),
-                tokens_lexed: stats.tokens_lexed as i64,
-                lexing: span(stats.lexing),
-                matching: span(stats.matching()),
-                device_bytes: stats.device_bytes as i64,
-                routes: stats.routes.into_iter().map(|r| TrexScanRoute { rung: r.rung, inputs: r.inputs as i64 }).collect(),
-            })?;
-        }
-        self.recording = None;
-        if self.require_match && !self.totals.hit {
-            let what = if self.not_match {
-                "-RequireMatch: every line of every input holds a match"
-            } else {
-                "-RequireMatch: no input holds a match"
-            };
-            ps.write_error(&PsError::new(ErrorCategory::ObjectNotFound, "TrexNoMatch", what))?;
-        }
-        Ok(())
+        self.finish(ps)
     }
 }
 
@@ -2005,15 +2610,19 @@ impl Cmdlet for SelectTrexMatch {
 /// With several inputs the answer is whether any of them matched, and with
 /// several patterns whether any of them did. -Head, -Tail and -Lines test
 /// only the first lines of each input, its last, or a range of them,
-/// counted in records of -Unit where it names one; a match counts only if
+/// counted in records of -Record where it names one; a match counts only if
 /// it is wholly inside. -First and -Last are -Head and -Tail.
+///
+/// -Bytes reads each pattern as a raw search, as Select-TrexMatch's does, and
+/// -InputBytes reads a byte[] as a file holding those bytes is read.
 ///
 /// # Examples
 /// Test-TrexMatch '\E' 'ping bob@x.com'
 /// 'a', 'bob@x.com' | Test-TrexMatch '\E'
 /// Test-TrexMatch -PatternFile ./secrets.trex -Path ./src
 /// Test-TrexMatch '"ERROR"' -Path ./app.log -Tail 100
-#[cmdlet(verb = "Test", noun = "TrexMatch", alias = "Test-TxMatch", default_parameter_set = "Text", output = ["System.Boolean"])]
+/// Test-TrexMatch -Bytes '\xFF\xD8\xFF' -Path ./photo.jpg
+#[cmdlet(verb = "Test", noun = "TrexMatch", alias = "Test-TxMatch", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/matching/#test-trexmatch", default_parameter_set = "Piped", output = ["System.Boolean"])]
 #[derive(Default)]
 pub struct TestTrexMatch {
     /// The patterns: TREX source text or Trex.Pattern objects.
@@ -2025,31 +2634,52 @@ pub struct TestTrexMatch {
     #[param]
     pub pattern_file: Option<String>,
     /// The text to test; each string piped in is tested on its own.
-    #[param(mandatory, position = 1, set = "Text", value_from_pipeline, allow_empty_string)]
-    pub input_object: String,
+    #[param(mandatory, position = 1, set = "Text", attribute(type = "System.Management.Automation.AllowEmptyStringAttribute"))]
+    pub input_object: PsString,
+    /// A string piped in, read as the text -InputObject takes.
+    #[param(mandatory, set = "Piped", value_from_pipeline, dont_show, allow_empty_string)]
+    pub piped_line: String,
+    /// A Trex.Input from New-TrexInput to test, read in place as the string
+    /// it was made from; each input piped in is tested on its own.
+    #[param(mandatory, position = 1, set = "Input", value_from_pipeline)]
+    pub input: Option<PsProxy<crate::input::TrexInput>>,
     /// Files to test; wildcards expand.
-    #[param(mandatory, set = "Path")]
+    #[param(mandatory, set = "Path", supports_wildcards)]
     pub path: Vec<String>,
+    /// A byte[] to test, read as a file holding those bytes is read. Name
+    /// this parameter: piping an array reads each byte as the text of a
+    /// number.
+    #[param(mandatory, set = "InputBytes", allow_empty_collection)]
+    pub input_bytes: Option<Vec<u8>>,
+    /// Reads every pattern given as text as a raw search: a byte-pattern
+    /// matched anywhere in the input, which reads a file as its own bytes, a
+    /// byte order mark among them, binary or not.
+    #[param]
+    pub bytes: bool,
+    /// With -Bytes, reads a file decoded, as a token pattern's scan reads
+    /// one, in place of its own bytes.
+    #[param]
+    pub decode: bool,
     /// The atoms a source-text pattern is compiled against, in place of the
     /// session's.
     #[param]
     pub library: Option<PsProxy<TrexLibrary>>,
-    /// Tests the first this many lines of each input, or records of -Unit,
+    /// Tests the first this many lines of each input, or records of -Record,
     /// reading a file no further.
     #[param(alias = ["First"])]
     pub head: Option<u32>,
-    /// Tests the last this many lines of each input, or records of -Unit,
+    /// Tests the last this many lines of each input, or records of -Record,
     /// reading a file backward from its end.
     #[param(alias = ["Last"])]
     pub tail: Option<u32>,
-    /// Tests a range of lines, or records of -Unit, counted from one:
+    /// Tests a range of lines, or records of -Record, counted from one:
     /// `"100..200"`, `"100.."`, `"..200"`, `"7"`, or PowerShell's `100..200`.
     #[param]
     pub lines: Option<PsObject>,
     /// What -Head, -Tail and -Lines count: a line when absent, or a unit
     /// Find-TrexRecord reads, such as `paragraph` or `block`.
     #[param]
-    pub unit: Option<String>,
+    pub record: Option<String>,
     scanning: Option<Scanning>,
     matched_any: bool,
     part: crate::window::Part,
@@ -2057,8 +2687,10 @@ pub struct TestTrexMatch {
 
 impl Cmdlet for TestTrexMatch {
     fn begin(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        self.scanning = Some(Scanning::of(ps, &self.pattern, &self.pattern_file, &self.library)?);
-        self.part = crate::window::Part::of(self.head, self.tail, &self.lines, &self.unit)?;
+        let asked = raw_read_of(self.bytes, self.decode, &self.library)?;
+        let (sc, raw) = Scanning::of(ps, &self.pattern, &self.pattern_file, &self.library, asked)?;
+        self.scanning = Some(sc);
+        self.part = crate::window::Part::of(self.head, self.tail, &self.lines, &self.record)?.under(raw);
         Ok(())
     }
 
@@ -2066,20 +2698,27 @@ impl Cmdlet for TestTrexMatch {
         let Some(sc) = &self.scanning else {
             return Ok(());
         };
-        if self.path.is_empty() {
-            let read = self.part.of_text(&self.input_object);
-            self.matched_any |= sc.is_match(read.text.as_bytes());
+        if let Some(array) = &self.input_bytes {
+            if let Some(read) = self.part.of_array(array, false)? {
+                self.matched_any |= sc.is_match(&read.bytes);
+            }
             return Ok(());
         }
-        let opts = trex::files::WalkOptions::default();
-        for source in files_of(ps, &self.path, false, &opts)? {
-            let trex::files::Source::File(path) = source else {
+        if self.path.is_empty() {
+            let read = self.part.of_given(crate::remembered::Handed::of(&self.input_object, &self.piped_line), &self.input)?;
+            self.matched_any |= sc.is_match(&read.bytes);
+            return Ok(());
+        }
+        let opts = walk_under(trex::files::WalkOptions::default(), self.part.raw);
+        let mut walk = files_of(ps, &self.path, false, &opts)?;
+        while let Some(source) = next_file(ps, &mut walk)? {
+            if source == trex::files::Source::Stdin {
                 continue;
-            };
-            match self.part.read(&path, false, false) {
-                Ok(Some(read)) => self.matched_any |= sc.is_match(read.text.as_bytes()),
+            }
+            match self.part.read(&source, false, false) {
+                Ok(Some(read)) => self.matched_any |= sc.is_match(&read.bytes),
                 Ok(None) => {}
-                Err(e) => ps.write_error(&e)?,
+                Err(e) => ps.write_error(&crate::common::going_on(e))?,
             }
         }
         Ok(())

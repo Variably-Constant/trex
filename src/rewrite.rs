@@ -18,7 +18,13 @@
 //! - `${1}`, `${2}` and so on render a capture by position: `${1}` is the
 //!   first name the pattern binds. TREX's `(...)` is a logical group and
 //!   binds nothing, so what is numbered is the bindings in written order,
-//!   rather than a second anonymous kind of capture alongside `:name`.
+//!   rather than a second anonymous kind of capture alongside `:name`. In a
+//!   raw search ([`crate::parse_bytes`]) a group without a name captures, as
+//!   a regex's does, and is the register named by its number.
+//! - A reference with no accessor renders the bytes it names as they are,
+//!   UTF-8 or not, so a rewrite keeps every byte its template does not
+//!   change; an accessor reads them as text, a byte that is no part of a
+//!   UTF-8 character as U+FFFD.
 //! - `${name:acc}` applies an accessor, and `${name:a|b}` chains them.
 //!   Accessors are the transforms `upper` / `lower`, the slices `trim` /
 //!   `firstN` / `lastN`, and the typed sub-field extractors that slice a
@@ -35,6 +41,12 @@
 //!   input's name, its line and column from one, and its offsets, counted in
 //!   the unit the surface's strings are indexed by ([`ReportAt::offsets`]).
 //!   They take accessors too (`${path:name}`).
+//! - `${0:longest}` renders the match from its start to its longest end, the
+//!   end [`crate::longest_end`] gives, and takes accessors after it
+//!   (`${0:longest:upper}`). `${longest_end}`, in a report's template, is that
+//!   end's offset, counted as `${end}` is. A caller rendering either gives the
+//!   match its end in a [`Longest`], as [`Template::reads_longest`] says, and
+//!   the rewrite functions find the end themselves.
 //! - `${@axis}` is a reading `--explain` computes for the match: the kinds it
 //!   spans (`${@kind}`), the guard each guarded kind passed (`${@guard}`),
 //!   the rung that answered (`${@route}`), and every axis the pattern read -
@@ -80,7 +92,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::ast::Pattern;
-use crate::engine::{Match, Span, captures, captures_with_lists, scan};
+use crate::engine::{Match, Span, WideSpan, captures, captures_with_lists, scan};
 use crate::explain::Explanation;
 use crate::gpu::{Backend, BackendUsed, Engine, Ran, scan_engine, scan_gpu, scan_with_backend};
 use crate::token::TokenKind;
@@ -451,6 +463,9 @@ enum Part {
     /// `${name[*]}`: every binding of a register, each through the accessor
     /// pipeline, joined with a comma.
     All(String, Vec<Accessor>),
+    /// `${0:longest}`: from the match's start to its longest end, with an
+    /// optional accessor pipeline.
+    Longest(Vec<Accessor>),
     /// `${path}` and the rest: the match's position, in a report's
     /// template, with an optional accessor pipeline.
     Where(ReportField, Vec<Accessor>),
@@ -498,6 +513,9 @@ pub enum ReportField {
     Start,
     /// The offset just past it.
     End,
+    /// The offset just past the match's longest reading, in the unit
+    /// [`ReportAt::offsets`] counts.
+    LongestEnd,
     /// The member of a set the match belongs to, by name, where the scan
     /// ran a set; nothing otherwise.
     Pattern,
@@ -520,6 +538,7 @@ impl ReportField {
             "col" => ReportField::Col,
             "start" => ReportField::Start,
             "end" => ReportField::End,
+            "longest_end" => ReportField::LongestEnd,
             "pattern" => ReportField::Pattern,
             "rule" => ReportField::Rule,
             "severity" => ReportField::Severity,
@@ -555,6 +574,10 @@ pub struct ReportAt<'a> {
     /// `None` where that place was not counted, which only a template
     /// writing no offset is rendered over.
     pub offsets: Option<(usize, usize)>,
+    /// Where the match's longest reading ends, in the unit `offsets` counts.
+    /// `None` where it was not found, which only a template writing no
+    /// `${longest_end}` is rendered over.
+    pub longest_end: Option<usize>,
     /// The member of a set the match belongs to, where the scan ran one.
     pub pattern: Option<&'a str>,
     /// The rule the match is a finding of, where the scan ran rules.
@@ -580,6 +603,9 @@ impl ReportAt<'_> {
             ReportField::Col => self.col.to_string(),
             ReportField::Start => self.placed().0.to_string(),
             ReportField::End => self.placed().1.to_string(),
+            ReportField::LongestEnd => {
+                self.longest_end.expect("a match's longest end is found wherever a template writes it").to_string()
+            }
             ReportField::Pattern => self.pattern.unwrap_or("").to_string(),
             ReportField::Rule => self.rule.map_or("", |r| r.name).to_string(),
             ReportField::Severity => self.rule.map_or("", |r| r.severity).to_string(),
@@ -619,7 +645,7 @@ impl Template {
 
     /// [`Self::parse`] for a report's template, which may also write the
     /// match's position - `${path}`, `${line}`, `${col}`, `${start}`,
-    /// `${end}` - and the readings `--explain` computes for it,
+    /// `${end}`, `${longest_end}` - and the readings `--explain` computes for it,
     /// `${@axis}` and `${@axis.piece}`. Both take accessors.
     ///
     /// A template written for a rewrite takes neither, because the bytes
@@ -661,6 +687,17 @@ impl Template {
                     };
                     match ReportField::parse(name) {
                         Some(field) if report => {
+                            // A register of the same name would render as the
+                            // field, so the template is refused rather than
+                            // printing the field where the register was meant.
+                            if bound.iter().any(|b| b == name) {
+                                return Err(TemplateError {
+                                    pos: start,
+                                    msg: format!(
+                                        "${{{name}}} is a report field and the pattern also binds a register named {name}; rename the register to write its value"
+                                    ),
+                                });
+                            }
                             let accs = if accs.is_empty() { Vec::new() } else { parse_accessors(accs, start)? };
                             parts.push(Part::Where(field, accs));
                         }
@@ -704,13 +741,55 @@ impl Template {
         Ok(Template { parts })
     }
 
-    /// Render this template for one match over `input`.
+    /// Render this template for one match over `input`, as text.
     ///
-    /// A rewrite splices the render into the match's place; a caller
-    /// grouping matches by a key renders the same way and keeps the string.
+    /// A caller grouping matches by a key renders this way and keeps the
+    /// string; a rewrite splices [`Self::render_bytes`] into the match's
+    /// place.
     #[must_use]
     pub fn render<M: Spanned>(&self, m: &M, input: &[u8]) -> String {
         self.render_at(m, input, None, None)
+    }
+
+    /// Render this template for one match over `input` as the bytes a rewrite
+    /// splices into the match's place: a reference with no accessor gives the
+    /// bytes it names as they are, UTF-8 or not, and one with an accessor
+    /// gives what [`Self::render`] gives, the bytes read as text with U+FFFD
+    /// for each byte that is no part of a character.
+    #[must_use]
+    pub fn render_bytes<M: Spanned>(&self, m: &M, input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.render_bytes_into(m, input, None, None, &mut out);
+        out
+    }
+
+    /// [`Self::render_bytes`], written onto the end of `out`, a part naming
+    /// the match's position or an axis reading it from `at` and `why`.
+    fn render_bytes_into<M: Spanned>(
+        &self,
+        m: &M,
+        input: &[u8],
+        at: Option<&ReportAt<'_>>,
+        why: Option<&Explanation>,
+        out: &mut Vec<u8>,
+    ) {
+        let mut text = String::new();
+        for part in &self.parts {
+            match part {
+                Part::WholeMatch(accs) if accs.is_empty() => out.extend_from_slice(&input[m.start()..m.end()]),
+                Part::Capture(name, accs) if accs.is_empty() => out.extend_from_slice(captured(m, input, name)),
+                Part::Item(name, index, accs) if accs.is_empty() => {
+                    out.extend_from_slice(item_bound(m, input, name, *index));
+                }
+                Part::All(name, accs) if accs.is_empty() => every_binding_bytes(m, input, name, out),
+                Part::Longest(accs) if accs.is_empty() => out.extend_from_slice(&input[m.start()..longest_of(m)]),
+                part => {
+                    text.clear();
+                    render_part(part, m, input, at, why, &mut text);
+                    out.extend_from_slice(text.as_bytes());
+                }
+            }
+        }
     }
 
     /// Render a report's template for one match, `at` being the match's
@@ -718,6 +797,15 @@ impl Template {
     #[must_use]
     pub fn render_report<M: Spanned>(&self, m: &M, input: &[u8], at: &ReportAt<'_>) -> String {
         self.render_at(m, input, Some(at), None)
+    }
+
+    /// [`Self::render_report`] as bytes: a reference with no accessor gives
+    /// the bytes it names as they are, as [`Self::render_bytes`] says.
+    #[must_use]
+    pub fn render_report_bytes<M: Spanned>(&self, m: &M, input: &[u8], at: &ReportAt<'_>) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.render_bytes_into(m, input, Some(at), None, &mut out);
+        out
     }
 
     /// Render this template for one match, `why` being the explanation of
@@ -737,6 +825,21 @@ impl Template {
         self.render_at(m, input, at, Some(why))
     }
 
+    /// [`Self::render_explained`] as bytes, as [`Self::render_report_bytes`]
+    /// is to [`Self::render_report`].
+    #[must_use]
+    pub fn render_explained_bytes<M: Spanned>(
+        &self,
+        m: &M,
+        input: &[u8],
+        at: Option<&ReportAt<'_>>,
+        why: &Explanation,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.render_bytes_into(m, input, at, Some(why), &mut out);
+        out
+    }
+
     fn render_at<M: Spanned>(
         &self,
         m: &M,
@@ -746,46 +849,7 @@ impl Template {
     ) -> String {
         let mut out = String::new();
         for part in &self.parts {
-            match part {
-                Part::Literal(s) => out.push_str(s),
-                // A place is written only where a report supplies one; a
-                // template parsed for a rewrite never holds a place.
-                Part::Where(field, accs) => {
-                    let value = at.map_or_else(String::new, |a| a.value(*field));
-                    out.push_str(&apply_all(accs, &value));
-                }
-                // An axis is read only where the caller supplies an
-                // explanation, which it builds when the template names one.
-                Part::Explain(named, accs) => {
-                    let value = why.map_or_else(String::new, |e| {
-                        e.field(&named.axis, named.piece.as_deref(), named.at)
-                    });
-                    out.push_str(&apply_all(accs, &value));
-                }
-                Part::WholeMatch(accs) => {
-                    let whole = String::from_utf8_lossy(&input[m.start()..m.end()]);
-                    out.push_str(&apply_all(accs, &whole));
-                }
-                Part::Capture(name, accs) => {
-                    let bytes = m
-                        .names()
-                        .iter()
-                        .position(|k| k == name)
-                        .and_then(|i| m.captures().get(i))
-                        .map_or(&[] as &[u8], |s| &input[s.range()]);
-                    let v = String::from_utf8_lossy(bytes);
-                    out.push_str(&apply_all(accs, &v));
-                }
-                Part::Item(name, index, accs) => {
-                    let bytes = m
-                        .history(name)
-                        .and_then(|all| all.get(*index))
-                        .map_or(&[] as &[u8], |s| &input[s.range()]);
-                    let v = String::from_utf8_lossy(bytes);
-                    out.push_str(&apply_all(accs, &v));
-                }
-                Part::All(name, accs) => out.push_str(&every_binding(m, input, name, accs)),
-            }
+            render_part(part, m, input, at, why, &mut out);
         }
         out
     }
@@ -815,7 +879,16 @@ impl Template {
     /// report rendering it over a window must place the window.
     #[must_use]
     pub fn reads_offsets(&self) -> bool {
-        self.parts.iter().any(|p| matches!(p, Part::Where(ReportField::Start | ReportField::End, _)))
+        self.parts
+            .iter()
+            .any(|p| matches!(p, Part::Where(ReportField::Start | ReportField::End | ReportField::LongestEnd, _)))
+    }
+
+    /// Whether a part reads a match's longest end, `${0:longest}` or
+    /// `${longest_end}`, so a caller must find it and render a [`Longest`].
+    #[must_use]
+    pub fn reads_longest(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p, Part::Longest(_) | Part::Where(ReportField::LongestEnd, _)))
     }
 
     /// Whether a part names an axis, so the caller must build an explainer
@@ -851,6 +924,7 @@ impl Template {
                 | Part::Capture(..)
                 | Part::Item(..)
                 | Part::All(..)
+                | Part::Longest(_)
                 | Part::Where(..)
                 | Part::Explain(..) => "",
             })
@@ -927,7 +1001,7 @@ impl Keep {
             Field::Whole => m.start()..m.end(),
             Field::Register(name) => {
                 let i = m.names().iter().position(|k| k == name)?;
-                m.captures().get(i)?.range()
+                m.register(i)?.range()
             }
             Field::Item(name, index) => m.history(name)?.get(*index)?.range(),
         };
@@ -1158,17 +1232,69 @@ pub trait Spanned: Sync {
     fn start(&self) -> usize;
     /// The byte offset just past it.
     fn end(&self) -> usize;
-    /// The register spans, in the order [`Self::names`] holds their names.
-    fn captures(&self) -> &[Span];
+    /// The span of register `i`, where `i` indexes [`Self::names`], or `None`
+    /// where there is no register `i`.
+    fn register(&self, i: usize) -> Option<WideSpan>;
     /// The register names, which belong to the pattern rather than to any one
     /// of its matches.
     fn names(&self) -> &[String];
     /// Every binding the register called `name` made, oldest first, where it
     /// is bound under a repetition; `None` where it is not, or where the
     /// match carries no such bindings.
-    fn history(&self, _name: &str) -> Option<&[Span]> {
+    fn history(&self, _name: &str) -> Option<&[WideSpan]> {
         None
     }
+    /// The byte offset just past the match's longest reading, where the
+    /// caller found it, as [`Longest`] carries it.
+    fn longest_end(&self) -> Option<usize> {
+        None
+    }
+}
+
+/// A match with its longest end beside it, for a template that reads one, as
+/// [`Template::reads_longest`] says. [`crate::longest_ends`] finds the ends.
+#[derive(Clone, Copy, Debug)]
+pub struct Longest<'m, M> {
+    /// The match.
+    pub m: &'m M,
+    /// The byte offset just past its longest reading.
+    pub end: usize,
+}
+
+impl<M: Spanned> Spanned for Longest<'_, M> {
+    fn start(&self) -> usize {
+        self.m.start()
+    }
+
+    fn end(&self) -> usize {
+        self.m.end()
+    }
+
+    fn register(&self, i: usize) -> Option<WideSpan> {
+        self.m.register(i)
+    }
+
+    fn names(&self) -> &[String] {
+        self.m.names()
+    }
+
+    fn history(&self, name: &str) -> Option<&[WideSpan]> {
+        self.m.history(name)
+    }
+
+    fn longest_end(&self) -> Option<usize> {
+        Some(self.end)
+    }
+}
+
+/// Where the longest reading of `m` ends.
+///
+/// # Panics
+///
+/// `m` carries no longest end: a caller rendering a template that reads one
+/// gives each match its end in a [`Longest`].
+fn longest_of<M: Spanned>(m: &M) -> usize {
+    m.longest_end().expect("a match carries its longest end wherever a template reads one")
 }
 
 impl Spanned for Span {
@@ -1180,8 +1306,8 @@ impl Spanned for Span {
         Span::end(self)
     }
 
-    fn captures(&self) -> &[Span] {
-        &[]
+    fn register(&self, _i: usize) -> Option<WideSpan> {
+        None
     }
 
     fn names(&self) -> &[String] {
@@ -1198,15 +1324,15 @@ impl Spanned for Match {
         self.end
     }
 
-    fn captures(&self) -> &[Span] {
-        &self.captures
+    fn register(&self, i: usize) -> Option<WideSpan> {
+        Match::register(self, i)
     }
 
     fn names(&self) -> &[String] {
         Match::names(self)
     }
 
-    fn history(&self, name: &str) -> Option<&[Span]> {
+    fn history(&self, name: &str) -> Option<&[WideSpan]> {
         self.list(name)
     }
 }
@@ -1229,6 +1355,73 @@ pub enum Field {
     All(String),
 }
 
+/// One part of a template rendered for `m` over `input`, written onto the
+/// end of `out` as text: a position where `at` gives one, an axis where `why`
+/// explains the match, and the bytes a reference names read as text.
+fn render_part<M: Spanned>(
+    part: &Part,
+    m: &M,
+    input: &[u8],
+    at: Option<&ReportAt<'_>>,
+    why: Option<&Explanation>,
+    out: &mut String,
+) {
+    match part {
+        Part::Literal(s) => out.push_str(s),
+        // A place is written only where a report supplies one; a template
+        // parsed for a rewrite never holds a place.
+        Part::Where(field, accs) => {
+            let value = at.map_or_else(String::new, |a| a.value(*field));
+            out.push_str(&apply_all(accs, &value));
+        }
+        // An axis is read only where the caller supplies an explanation,
+        // which it builds when the template names one.
+        Part::Explain(named, accs) => {
+            let value = why.map_or_else(String::new, |e| e.field(&named.axis, named.piece.as_deref(), named.at));
+            out.push_str(&apply_all(accs, &value));
+        }
+        Part::WholeMatch(accs) => {
+            out.push_str(&apply_all(accs, &String::from_utf8_lossy(&input[m.start()..m.end()])));
+        }
+        Part::Capture(name, accs) => out.push_str(&apply_all(accs, &String::from_utf8_lossy(captured(m, input, name)))),
+        Part::Item(name, index, accs) => {
+            out.push_str(&apply_all(accs, &String::from_utf8_lossy(item_bound(m, input, name, *index))));
+        }
+        Part::All(name, accs) => out.push_str(&every_binding(m, input, name, accs)),
+        Part::Longest(accs) => {
+            out.push_str(&apply_all(accs, &String::from_utf8_lossy(&input[m.start()..longest_of(m)])));
+        }
+    }
+}
+
+/// The bytes the register called `name` bound in `m`, none where it bound
+/// nothing.
+fn captured<'i, M: Spanned>(m: &M, input: &'i [u8], name: &str) -> &'i [u8] {
+    m.names().iter().position(|k| k == name).and_then(|i| m.register(i)).map_or(&[] as &[u8], |s| &input[s.range()])
+}
+
+/// The bytes the binding at `index`, counted from zero, of the register
+/// called `name` took in `m`, none where it made no such binding.
+fn item_bound<'i, M: Spanned>(m: &M, input: &'i [u8], name: &str, index: usize) -> &'i [u8] {
+    m.history(name).and_then(|all| all.get(index)).map_or(&[] as &[u8], |s| &input[s.range()])
+}
+
+/// [`every_binding`] with no accessor: each binding's bytes as they are,
+/// joined with a comma, written onto the end of `out`.
+fn every_binding_bytes<M: Spanned>(m: &M, input: &[u8], name: &str, out: &mut Vec<u8>) {
+    match m.history(name) {
+        Some(all) => {
+            for (k, s) in all.iter().enumerate() {
+                if k > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(&input[s.range()]);
+            }
+        }
+        None => out.extend_from_slice(captured(m, input, name)),
+    }
+}
+
 /// Every binding of the register `name` in `m`, each read through `accs`,
 /// joined with a comma: the bindings a repetition made, or the register's
 /// one binding where it was bound once.
@@ -1236,7 +1429,7 @@ fn every_binding<M: Spanned>(m: &M, input: &[u8], name: &str, accs: &[Accessor])
     let read = |range: std::ops::Range<usize>| apply_all(accs, &String::from_utf8_lossy(&input[range]));
     match m.history(name) {
         Some(all) => all.iter().map(|s| read(s.range())).collect::<Vec<_>>().join(","),
-        None => match m.names().iter().position(|k| k == name).and_then(|i| m.captures().get(i)) {
+        None => match m.names().iter().position(|k| k == name).and_then(|i| m.register(i)) {
             Some(s) => read(s.range()),
             None => String::new(),
         },
@@ -1296,6 +1489,14 @@ fn parse_ref(
 ) -> Result<Part, TemplateError> {
     if let Some(part) = parse_explain(body, pos, axes)? {
         return Ok(part);
+    }
+    // `longest` is no slice of the match, so it is no accessor: it names other
+    // bytes, and an accessor after it reads those.
+    if body == "0:longest" {
+        return Ok(Part::Longest(Vec::new()));
+    }
+    if let Some(accs) = body.strip_prefix("0:longest:") {
+        return Ok(Part::Longest(parse_accessors(accs, pos)?));
     }
     let (field, accs) = parse_field(body, pos, bound)?;
     Ok(match field {
@@ -1474,7 +1675,7 @@ impl Reference {
                 .names()
                 .iter()
                 .position(|k| k == name)
-                .and_then(|i| m.captures().get(i))
+                .and_then(|i| m.register(i))
                 .map_or(&[] as &[u8], |s| &input[s.range()]),
             Field::Item(name, index) => m
                 .history(name)
@@ -1617,23 +1818,28 @@ pub fn edits_at(
     shapes: &crate::custom::ShapeSet,
     spans: &[Span],
 ) -> Vec<crate::files::Edit> {
+    if template.reads_longest() {
+        let matches = resolve_with_shapes(pattern, template, input, shapes, spans);
+        let ends = crate::engine::longest_ends_with_shapes(pattern, input, shapes, &matches);
+        return matches
+            .iter()
+            .zip(ends)
+            .map(|(m, end)| crate::files::Edit {
+                start: m.start,
+                end: m.end,
+                replacement: template.render_bytes(&Longest { m, end }, input),
+            })
+            .collect();
+    }
     if template.reads_captures() {
         resolve_with_shapes(pattern, template, input, shapes, spans)
             .iter()
-            .map(|m| crate::files::Edit {
-                start: m.start,
-                end: m.end,
-                replacement: template.render(m, input).into_bytes(),
-            })
+            .map(|m| crate::files::Edit { start: m.start, end: m.end, replacement: template.render_bytes(m, input) })
             .collect()
     } else {
         spans
             .iter()
-            .map(|s| crate::files::Edit {
-                start: s.start(),
-                end: s.end(),
-                replacement: template.render(s, input).into_bytes(),
-            })
+            .map(|s| crate::files::Edit { start: s.start(), end: s.end(), replacement: template.render_bytes(s, input) })
             .collect()
     }
 }
@@ -1643,7 +1849,14 @@ pub fn edits_at(
 /// them and take no device, and otherwise as `engine` says, the first
 /// `max_count` of them where a count is given, each replaced by `template`.
 /// Beside them, what a scan the engine forced ran: a device declined where a
-/// device was requested for a pattern under declared shapes.
+/// device was requested for a pattern under declared shapes or for an input
+/// past 4 GiB, which the cores read as a stream.
+///
+/// # Panics
+///
+/// On an input longer than 4 GiB with a template that reads a match's longest
+/// end, which a stream of matches does not carry, or with a pattern whose
+/// matches settle only at the input's end.
 #[must_use]
 pub fn edits_by(
     pattern: &Pattern,
@@ -1653,6 +1866,21 @@ pub fn edits_by(
     engine: &Engine,
     max_count: Option<usize>,
 ) -> (Vec<crate::files::Edit>, Option<Ran>) {
+    // Past the 4 GiB a span can address, the matches come from a stream that
+    // reports usize offsets, lexed under the declared shapes, and each is
+    // rendered where it was found.
+    if input.len() > u32::MAX as usize {
+        assert!(
+            !template.reads_longest(),
+            "trex: a rewrite past 4 GiB reads matches as a stream, which does not carry a template's longest end"
+        );
+        let matches = crate::streaming::captures_streamed(pattern, input, shapes, template.reads_lists(), max_count);
+        let edits = matches
+            .iter()
+            .map(|m| crate::files::Edit { start: m.start, end: m.end, replacement: template.render_bytes(m, input) })
+            .collect();
+        return (edits, (engine.backend == Backend::Gpu).then_some(Ran::DeviceDeclined));
+    }
     let (mut spans, ran) = if !shapes.is_empty() {
         let declined = (engine.backend == Backend::Gpu).then_some(Ran::DeviceDeclined);
         (crate::engine::scan_with_shapes(pattern, input, shapes), declined)
@@ -1681,19 +1909,18 @@ pub fn edits_by(
 /// found with nothing declared: each span and the bytes rendered for it, the
 /// registers resolved as [`rewrite`] resolves them.
 fn rendered(pattern: &Pattern, template: &Template, input: &[u8], spans: &[Span]) -> Vec<crate::files::Edit> {
+    if template.reads_longest() {
+        return edits_at(pattern, template, input, &crate::custom::ShapeSet::new(), spans);
+    }
     if template.reads_captures() {
         resolve(pattern, template, input, spans)
             .iter()
-            .map(|m| crate::files::Edit { start: m.start, end: m.end, replacement: template.render(m, input).into_bytes() })
+            .map(|m| crate::files::Edit { start: m.start, end: m.end, replacement: template.render_bytes(m, input) })
             .collect()
     } else {
         spans
             .iter()
-            .map(|s| crate::files::Edit {
-                start: s.start(),
-                end: s.end(),
-                replacement: template.render(s, input).into_bytes(),
-            })
+            .map(|s| crate::files::Edit { start: s.start(), end: s.end(), replacement: template.render_bytes(s, input) })
             .collect()
     }
 }
@@ -1712,10 +1939,31 @@ pub fn rewrite_with_shapes(
         return rewrite(pattern, template, input);
     }
     let spans = crate::engine::scan_with_shapes(pattern, input, shapes);
+    if template.reads_longest() {
+        let matches = resolve_with_shapes(pattern, template, input, shapes, &spans);
+        let ends = crate::engine::longest_ends_with_shapes(pattern, input, shapes, &matches);
+        let held: Vec<Longest<'_, Match>> = matches.iter().zip(ends).map(|(m, end)| Longest { m, end }).collect();
+        return splice_parallel(input, &held, template);
+    }
     if template.reads_captures() {
         return splice_parallel(input, &resolve_with_shapes(pattern, template, input, shapes, &spans), template);
     }
     splice_parallel(input, &spans, template)
+}
+
+/// `input` with `template` rendered at `spans`, matches of `pattern` found
+/// with nothing declared, each with what the template reads of it found here.
+fn spliced(pattern: &Pattern, template: &Template, input: &[u8], spans: &[Span]) -> Vec<u8> {
+    if template.reads_longest() {
+        let matches = resolve(pattern, template, input, spans);
+        let ends = crate::engine::longest_ends(pattern, input, &matches);
+        let held: Vec<Longest<'_, Match>> = matches.iter().zip(ends).map(|(m, end)| Longest { m, end }).collect();
+        return splice_parallel(input, &held, template);
+    }
+    if template.reads_captures() {
+        return splice_parallel(input, &resolve(pattern, template, input, spans), template);
+    }
+    splice_parallel(input, spans, template)
 }
 
 /// The edits [`rewrite`] would make: each match's span and the bytes the
@@ -1730,11 +1978,7 @@ pub fn edits(pattern: &Pattern, template: &Template, input: &[u8]) -> Vec<crate:
 /// gaps between matches are copied verbatim.
 #[must_use]
 pub fn rewrite(pattern: &Pattern, template: &Template, input: &[u8]) -> Vec<u8> {
-    let spans = scan(pattern, input);
-    if template.reads_captures() {
-        return splice_parallel(input, &resolve(pattern, template, input, &spans), template);
-    }
-    splice_parallel(input, &spans, template)
+    spliced(pattern, template, input, &scan(pattern, input))
 }
 
 /// [`rewrite`] stopping after `n` matches, leaving the rest of `input`
@@ -1759,10 +2003,7 @@ pub fn rewrite_n(pattern: &Pattern, template: &Template, input: &[u8], n: usize)
     } else {
         crate::cursor::find_iter(pattern, input).take(n).collect()
     };
-    if template.reads_captures() {
-        return splice_parallel(input, &resolve(pattern, template, input, &spans), template);
-    }
-    splice_parallel(input, &spans, template)
+    spliced(pattern, template, input, &spans)
 }
 
 /// [`rewrite`] of the first match only.
@@ -1864,7 +2105,9 @@ impl<'a> Matched<'a> {
     }
 
     /// The bytes the register called `name` bound, or `None` where the
-    /// pattern names no such register.
+    /// pattern names no such register. A register that took no part in the
+    /// match reads empty here, as one that matched nothing does;
+    /// [`Match::capture_named`] on [`Self::inner`] tells the two apart.
     #[must_use]
     pub fn group(&self, name: &str) -> Option<&'a [u8]> {
         self.m.group(name, self.input)
@@ -1959,10 +2202,7 @@ where
 #[must_use]
 pub fn rewrite_gpu(pattern: &Pattern, template: &Template, input: &[u8]) -> Option<Vec<u8>> {
     let spans = scan_gpu(pattern, input)?;
-    if template.reads_captures() {
-        return Some(splice_parallel(input, &resolve(pattern, template, input, &spans), template));
-    }
-    Some(splice_parallel(input, &spans, template))
+    Some(spliced(pattern, template, input, &spans))
 }
 
 /// Rewrite on the backend chosen by `backend`, and report which one ran.
@@ -1977,6 +2217,20 @@ pub fn rewrite_with_backend(
     input: &[u8],
     backend: Backend,
 ) -> (Vec<u8>, BackendUsed) {
+    // Past the 4 GiB a span can address, the edits come from the cursor that
+    // reports usize offsets, and the bytes between them are copied as they are.
+    if input.len() > u32::MAX as usize {
+        let (edits, _ran) = edits_by(pattern, template, input, &crate::custom::ShapeSet::new(), &Engine::PLAIN, None);
+        let mut out = Vec::with_capacity(input.len());
+        let mut at = 0;
+        for e in &edits {
+            out.extend_from_slice(&input[at..e.start]);
+            out.extend_from_slice(&e.replacement);
+            at = e.end;
+        }
+        out.extend_from_slice(&input[at..]);
+        return (out, BackendUsed::Cpu);
+    }
     match backend {
         Backend::Cpu => (rewrite(pattern, template, input), BackendUsed::Cpu),
         Backend::Gpu => match rewrite_gpu(pattern, template, input) {
@@ -1985,12 +2239,7 @@ pub fn rewrite_with_backend(
         },
         Backend::Auto => {
             let (spans, used) = scan_with_backend(pattern, input, Backend::Auto);
-            let out = if template.reads_captures() {
-                splice_parallel(input, &resolve(pattern, template, input, &spans), template)
-            } else {
-                splice_parallel(input, &spans, template)
-            };
-            (out, used)
+            (spliced(pattern, template, input, &spans), used)
         }
     }
 }
@@ -2003,7 +2252,7 @@ pub(crate) fn splice<M: Spanned>(input: &[u8], matches: &[M], template: &Templat
     let mut pos = 0;
     for m in matches {
         out.extend_from_slice(&input[pos..m.start()]);
-        out.extend_from_slice(template.render(m, input).as_bytes());
+        template.render_bytes_into(m, input, None, None, &mut out);
         pos = m.end();
     }
     out.extend_from_slice(&input[pos..]);
@@ -2050,7 +2299,7 @@ pub(crate) fn splice_parallel<M: Spanned>(input: &[u8], matches: &[M], template:
     if template.renders_one_string() {
         return splice_one_string(input, matches, template.one_string().as_bytes());
     }
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = crate::cores::count();
     if matches.len() < PARALLEL_REWRITE_THRESHOLD || cores <= 1 {
         return splice(input, matches, template);
     }
@@ -2070,7 +2319,7 @@ pub(crate) fn splice_parallel<M: Spanned>(input: &[u8], matches: &[M], template:
         min_leaf,
         |start, slots| {
             for (i, slot) in slots.iter_mut().enumerate() {
-                *slot = template.render(&matches[start + i], input).into_bytes();
+                *slot = template.render_bytes(&matches[start + i], input);
             }
         },
     );
@@ -2284,6 +2533,60 @@ mod tests {
     }
 
     #[test]
+    fn a_report_field_a_register_also_names_is_refused() {
+        for name in ["path", "line", "col", "start", "end", "longest_end", "pattern", "rule", "severity", "message", "fix"] {
+            let pat = parse(&format!("\"at\" \\N:{name}")).unwrap();
+            let e = Template::parse_report(&format!("${{{name}}}"), &pat.capture_names()).unwrap_err();
+            assert!(e.msg.contains(&format!("register named {name}")), "{name}: {}", e.msg);
+            // The same register in a rewrite template is the register.
+            assert!(Template::parse(&format!("${{{name}}}"), &pat.capture_names()).is_ok(), "{name}");
+        }
+        // A report field the pattern binds no register of is the field.
+        let pat = parse("\"at\" \\N:lineno").unwrap();
+        assert!(Template::parse_report("${line}: ${lineno}", &pat.capture_names()).is_ok());
+    }
+
+    /// `${0:longest}` is the bytes from a match's start to its longest end, an
+    /// accessor after it reading those bytes, and it asks for the end by
+    /// itself on every way a rewrite runs.
+    #[test]
+    fn a_template_reads_a_match_as_far_as_its_longest_end() {
+        let pat = parse(r#""a" | "a" "b""#).expect("parses");
+        let t = Template::parse("<${0:longest}|${0:longest:upper}|${0}>", &[]).expect("a template");
+        assert!(t.reads_longest());
+        assert!(!t.reads_offsets(), "the bytes it names place nothing");
+        let input = b"a b a c";
+        let whole = b"<a b|A B|a> b <a|A|a> c";
+        assert_eq!(rewrite(&pat, &t, input), whole);
+        assert_eq!(rewrite_with_backend(&pat, &t, input, Backend::Cpu).0, whole);
+        assert_eq!(rewrite_n(&pat, &t, input, 1), b"<a b|A B|a> b a c");
+        let want = [
+            crate::files::Edit { start: 0, end: 1, replacement: b"<a b|A B|a>".to_vec() },
+            crate::files::Edit { start: 4, end: 5, replacement: b"<a|A|a>".to_vec() },
+        ];
+        assert_eq!(edits(&pat, &t, input), want);
+        let none = crate::custom::ShapeSet::new();
+        assert_eq!(edits_with_shapes(&pat, &t, input, &none), want);
+        let (first, _) = edits_by(&pat, &t, input, &none, &Engine::PLAIN, Some(1));
+        assert_eq!(first, want[..1]);
+        let mut shapes = crate::custom::ShapeSet::new();
+        shapes.declare("order = `[A-Z]{3}-[0-9]{4}`", crate::custom::Precedence::Before).expect("declare the shape");
+        let shaped = crate::parser::parse_with_shapes(r"\{order} | \{order} \W", &shapes).expect("parses");
+        let t = Template::parse("<${0:longest}>", &[]).expect("a template");
+        assert_eq!(rewrite_with_shapes(&shaped, &t, b"ABC-1234 x", &shapes), b"<ABC-1234 x> x", "the declared lex's end");
+    }
+
+    /// `${longest_end}` is a report's alone: a rewrite splices bytes into the
+    /// match's place, and they have no place to write.
+    #[test]
+    fn only_a_report_writes_the_offset_of_a_longest_end() {
+        assert!(Template::parse("${longest_end}", &[]).is_err());
+        let t = Template::parse_report("${longest_end}", &[]).expect("a report template");
+        assert!(t.reads_longest());
+        assert!(t.reads_offsets(), "the offset is placed as a match's start and end are");
+    }
+
+    #[test]
     fn ipv4_octet_slice() {
         // The user's case: capture an IP, keep the first two octets in one swoop.
         assert_eq!(rw("\\I:ip", "${ip:octet1-2}.0.0/16", "from 192.168.5.9"), "from 192.168.0.0/16");
@@ -2337,5 +2640,45 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&serial[..32])
         );
+    }
+
+    /// A reference with no accessor gives the matched bytes as they are, a
+    /// byte that is not UTF-8 included, over a raw search and a token pattern
+    /// alike and through every form of a rewrite, the parallel splice among
+    /// them; one with an accessor reads them as text.
+    #[test]
+    fn a_reference_gives_the_matched_bytes_as_they_are() {
+        let input: &[u8] = b"k=\xff\xfe; j=\xc3; ok=fine;";
+        let raw = crate::parse_bytes("(?<k>\\w+)=(?<v>[^;]*);").expect("parses");
+        let t = Template::parse("<${v}|${2}|${0}|${v[*]}>", &raw.capture_names()).expect("a template");
+        let want: &[u8] = b"<\xff\xfe|\xff\xfe|k=\xff\xfe;|\xff\xfe> <\xc3|\xc3|j=\xc3;|\xc3> <fine|fine|ok=fine;|fine>";
+        assert_eq!(rewrite(&raw, &t, input), want);
+        assert_eq!(rewrite_n(&raw, &t, input, 1), &b"<\xff\xfe|\xff\xfe|k=\xff\xfe;|\xff\xfe> j=\xc3; ok=fine;"[..]);
+        let edits = edits(&raw, &t, input);
+        assert_eq!(edits[1].replacement, b"<\xc3|\xc3|j=\xc3;|\xc3>");
+        let shaped = edits_at(&raw, &t, input, &crate::custom::ShapeSet::new(), &scan(&raw, input));
+        assert_eq!(shaped, edits);
+        let upper = Template::parse("${v:upper}", &raw.capture_names()).expect("a template");
+        assert_eq!(rewrite(&raw, &upper, input), "\u{FFFD}\u{FFFD} \u{FFFD} FINE".as_bytes());
+        // Past the parallel threshold the renders are made across cores.
+        let many = input.repeat(PARALLEL_REWRITE_THRESHOLD);
+        let rendered = rewrite(&raw, &t, &many);
+        let matches = captures(&raw, &many, &scan(&raw, &many));
+        assert_eq!(rendered, splice(&many, &matches, &t));
+        assert!(rendered == want.repeat(PARALLEL_REWRITE_THRESHOLD), "the parallel splice renders each copy as one");
+        // A token pattern keeps the bytes of the tokens it matches too.
+        let any = parse(".").expect("parses");
+        let wrap = Template::parse("[${0}]", &[]).expect("a template");
+        let text: &[u8] = b"a \xff\xfe b";
+        let mut kept = Vec::new();
+        let mut last = 0;
+        for s in scan(&any, text) {
+            kept.extend_from_slice(&text[last..s.start()]);
+            kept.extend_from_slice(&[b"[", &text[s.range()], b"]"].concat());
+            last = s.end();
+        }
+        kept.extend_from_slice(&text[last..]);
+        assert!(kept.contains(&0xff), "a token holds the stray bytes");
+        assert_eq!(rewrite(&any, &wrap, text), kept);
     }
 }

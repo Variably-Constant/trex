@@ -47,6 +47,22 @@ fn demo(title: &str, pattern: &str, input: &str, expect: usize) {
     println!();
 }
 
+/// [`demo`] for a raw search: the pattern read by [`trex::parse_bytes`] and
+/// matched anywhere in the input's bytes, across tokens.
+fn demo_raw(title: &str, pattern: &str, input: &str, expect: usize) {
+    let pat = trex::parse_bytes(pattern).unwrap_or_else(|e| panic!("{title}: pattern {pattern:?}: {e:?}"));
+    let matches = scan(&pat, input.as_bytes());
+    println!("  {title}");
+    println!("    pattern  {pattern} (a raw search)");
+    println!("    input    {input:?}");
+    for m in &matches {
+        let text = String::from_utf8_lossy(&input.as_bytes()[m.range()]);
+        println!("    match    [{}..{}] {text:?}", m.start, m.end);
+    }
+    assert_eq!(matches.len(), expect, "{title}: expected {expect} match(es), got {}", matches.len());
+    println!();
+}
+
 /// Like [`demo`], but for field-driven constructs where every qualifying
 /// token matches (spectral predicates, seam cuts): assert at least `min`
 /// matches and print the actual count.
@@ -142,6 +158,17 @@ fn main() {
     println!("== 4. Literals, byte-regex, grouping ==\n");
     demo("literal token", r#""ERROR""#, "info ERROR info", 1);
     demo("byte-regex whole-anchored to one token", r"`v[0-9]+`", "rel v2 and v17 but rev2", 2);
+    demo("byte-regex class holding escapes", r"`[\u\d]{2,}`", "codes AB12, Q7, x9 and IDs", 2);
+    demo("byte-regex class holding a POSIX name", r"`[[:upper:]]{2}\d{4}`", "plates AB1234 and ab1234", 1);
+    // A raw search reads the byte-pattern anywhere in the input, and takes
+    // what a token cannot hold: anchors, lookaround, references and atomic
+    // groups.
+    demo_raw("raw search inside a word", r"rror", "an error", 1);
+    demo_raw("raw search: a lookbehind", r"(?<=\$)\d+", "cost $42, then 7", 1);
+    demo_raw("raw search: a back-reference", r"\b(\w+) \1\b", "the the cat sat sat on", 2);
+    demo_raw("raw search: ^ at every line", r"^\w+", "one two\nthree four", 2);
+    demo_raw("raw search: an atomic group", r"(?>\d+)\.", "12. 345", 1);
+    demo_raw("raw search: a possessive run keeps every digit", r"\d++5", "12345", 0);
     demo("grouping with parens", r"(\W \N)+", "a 1 b 2 c 3", 1);
 
     println!("== 5. Quantifiers ==\n");
@@ -175,6 +202,27 @@ fn main() {
     demo("require a literal ahead", r#"~"CRITICAL" \T"#, "2026-07-06 10:00:00 CRITICAL disk", 1);
     demo("forbid a literal ahead", r#"!~"DEBUG" \T"#, "2026-07-06 10:00:00 CRITICAL disk", 1);
     demo("the same forbid with DEBUG present matches nothing", r#"!~"DEBUG" \T"#, "2026-07-06 10:00:00 DEBUG disk", 0);
+
+    println!("== 9b. Time assertions: a relation in time to a unit of another input ==\n");
+    // A database log that writes its local time, two hours east of UTC, with
+    // no zone, named as the stream `@db.log` and read at that zone. A caller
+    // holding its bytes supplies them under that name.
+    let db: &[u8] = b"2026-09-15 10:00:05 deadlock on orders\n";
+    let app = "2026-09-15T08:00:01Z order 41\n2026-09-15T08:00:05Z order 42\n";
+    for (title, pattern, expect) in [
+        ("the order a deadlock came within a second of", r#"~within{1s}(@db.log{zone=+02:00}: "deadlock") "order" \N"#, 1),
+        ("the orders before it", r#"~before(@db.log{zone=+02:00}: "deadlock") "order" \N"#, 1),
+    ] {
+        let pat = trex::parser::parse_with_inputs(pattern, &trex::ShapeSet::new(), &[("db.log", db)]).unwrap_or_else(|e| panic!("{title}: pattern {pattern:?}: {e:?}"));
+        let spans = scan(&pat, app.as_bytes());
+        println!("  {title}");
+        println!("    pattern  {pattern}");
+        for span in &spans {
+            println!("    match    [{}..{}] {:?}", span.start, span.end, &app[span.range()]);
+        }
+        assert_eq!(spans.len(), expect, "{title}: expected {expect} match(es), got {}", spans.len());
+        println!();
+    }
 
     println!("== 10. Field anchor: the k-th comma-delimited field ==\n");
     demo("number in the 2nd comma field (1-based)", r"@2 \N", "alice, 42, reader", 1);

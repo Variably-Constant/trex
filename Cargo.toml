@@ -3,14 +3,14 @@
 # `trex` command read as the documentation writes them.
 [package]
 name = "trex-re"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.98"
 authors = ["Mark Newton"]
 description = "TREX (Token Regular EXpression) is a regex-shaped pattern language over typed tokens, evaluated by derivatives with long-distance binding and no catastrophic backtracking."
 license = "MIT"
 repository = "https://github.com/Variably-Constant/trex"
-homepage = "https://variably-constant.github.io/trex/"
+homepage = "https://wiki.variablyconstant.com/trex/"
 documentation = "https://docs.rs/trex-re"
 readme = "README.crates.md"
 keywords = ["regex", "tokens", "pattern-matching", "text-search", "log-parsing"]
@@ -24,6 +24,7 @@ categories = ["text-processing", "command-line-utilities", "parsing"]
 include = [
     "/src/**/*",
     "/build.rs",
+    "/trex.manifest",
     "/kernels/*.cu",
     "/_corpus/prior_en.txt",
     "/wiki/content/docs/reference/**/*.md",
@@ -61,15 +62,23 @@ path = "src/main.rs"
 # placeholder and the binary still builds and runs CPU-only. Build with
 # --no-default-features for a pure-CPU binary that pulls in no CUDA
 # dependency at all.
-default = ["gpu", "tandem"]
-gpu = ["dep:cudarc"]
+default = ["gpu", "tandem", "calibration"]
+gpu = ["dep:cudarc", "flynnel/gpu-peer"]
+# Flynnel's per-host calibration table. A process's first dispatch reads the
+# dispatch profile a process on this host measured and stored, and stores its
+# own where there is none, in FLYNNEL_CALIBRATION_DIR, else a cache folder
+# (%LOCALAPPDATA%\flynnel\calibration on Windows, $XDG_CACHE_HOME or ~/.cache
+# elsewhere), saying on the standard error what it found unless trex::notice
+# has a sink. On by default; a library built without it measures its profile
+# at the first dispatch, keeps nothing and says nothing.
+calibration = ["flynnel/persisted-calibration"]
 # The compressor behind `trex compress` and the coder options of `trex seam`:
 # the context-mixing coders, the 21.6 MB byte-ngram prior compiled in for them,
 # the cache that maps that prior from disk, and, with `gpu` on as well, the
 # device coder and its kernel. The one feature outside `default`, so a default
 # build carries none of it; a binary built without it answers `trex compress`
 # with the flag that builds it: `cargo build --release --features compress`.
-compress = ["dep:brotli", "dep:memmap2"]
+compress = ["dep:brotli"]
 # CPU + GPU tandem dispatch: a batch of inputs is split across the device
 # and the cores and scanned concurrently through the extended-Flynn-taxonomy
 # scheduler's hybrid join. On by default, and it implies `gpu`.
@@ -94,15 +103,24 @@ cudarc = { version = "0.19", optional = true, default-features = false, features
 # accelerator join. One source across every crate in the constellation:
 # two Flynnels in one tree link as duplicate marker symbols, and 0.1 and
 # 0.2 are semver-incompatible, so a crate left behind pulls both. trex calls
-# the scheduler alone (JobPlan, par_iter, join_hybrid, sleep, call_site,
-# notice), none of the reference backends, so it takes only the scheduler's
-# per-host calibration table; the CUDA, GPU-peer, JAX, WASM, shared-memory
-# and verify-chain features stay off and their crates (wasmtime and
-# cranelift among them) stay out of every trex build.
-flynnel = { version = "0.6", default-features = false, features = ["persisted-calibration"] }
-# Maps the prior cache's tables (`compress --prior-cache DIR`); the `compress`
-# feature takes it.
-memmap2 = { version = "0.9", optional = true }
+# the scheduler (JobPlan, par_iter, join_hybrid, sleep, call_site, notice), the
+# `calibration` feature takes its per-host calibration table, and the `gpu`
+# feature takes the GPU peer for the device that grep's resident holds files
+# on; the CUDA, JAX, WASM,
+# shared-memory and verify-chain features stay off and their crates (wasmtime
+# and cranelift among them) stay out of every trex build.
+#
+# 0.7.1 keeps the placement a call site learns for the next process on the
+# host, a pool that starts and takes its first dispatch with no worker
+# spinning, a background lane for work that gives way to foreground dispatches
+# between leaves, one compiled dispatch for every call site, and a warm call
+# site's race of its two sides kept to about a thirty-second of its own time.
+# Its GPU peer kernels are CUDA 12.0's PTX, which loads on a 525-series driver
+# or later, as trex's own kernels do.
+flynnel = { version = "0.7.1", default-features = false }
+# Maps the resident's state file, and the prior cache's tables (`compress
+# --prior-cache DIR`) under the `compress` feature.
+memmap2 = "0.9"
 # The baked prior is brotli-compressed at quality 11 and compiled in: `seam
 # --build-model` writes it and the coder decodes it. The `compress` feature
 # takes it.
@@ -120,16 +138,33 @@ crossbeam-queue = "0.3.14"
 # ReadDirectoryChangesW, FSEvents, kqueue), which wake a follow of a growing
 # file.
 notify = "8.2.0"
+# XXH3-128, which makes an input's content key: each chunk's digest is a digit
+# of the key, so a buffer that changed reads no reading or route time kept of
+# the bytes it held before. Two forms of the one digest: xxhash-rust where the
+# build's CPU has AVX-512, whose code it compiles in and runs fastest there,
+# and twox-hash everywhere else, which picks its AVX2 code when the program
+# runs, so a build for the baseline CPU digests on one core near the speed of
+# one built for the machine. Both are MIT.
+xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
+twox-hash = { version = "2.1.5", default-features = false, features = ["std", "xxhash3_128"] }
+# The spill store: the records a reading holds past available memory go to a
+# SharedArray file in TREX_SPILL_DIR, or the system temp folder when it is
+# unset, and are read back as one slice. The resident's frame rings and doorbells
+# come from here too.
+subetha-cxc = "0.7.0"
 
 # The Windows console's switch for escape-code processing, which the colored
 # reports need on; the walk above already builds it on Windows.
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
 
+# The Unix calls that reserve a spill file's disk, posix_fallocate, fcntl and
+# fstatvfs, with each platform's own struct layouts; memmap2 and subetha-cxc
+# already take the crate.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
-# Measurement only, for the example that asks what SharedArray costs over a
-# raw mapping of the prior.
-subetha-cxc = "0.5.1"
 # Independent oracle for the differential correctness test: on the
 # pure-regular subset, trex match spans must equal this engine's.
 regex = "1.12"
@@ -310,6 +345,10 @@ harness = false
 
 [[bench]]
 name = "entropy_pass"
+harness = false
+
+[[bench]]
+name = "first_utf16_decode"
 harness = false
 
 [[bench]]

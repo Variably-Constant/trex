@@ -78,7 +78,7 @@ struct Fields<'a> {
     supers: Option<&'a crate::supertoken::SuperContext>,
     /// How each timestamp compares with the timestamp before it
     /// (`@order`): `Some(true)` at or after, `Some(false)` before, `None`
-    /// where the token is no timestamp or is the input's first.
+    /// where the token is not a timestamp or is the input's first.
     order: Option<&'a [Option<bool>]>,
     /// The input's line templates (`@shape:rare`): which template each
     /// token's line has, and how many lines each template covers.
@@ -100,23 +100,181 @@ struct Fields<'a> {
     /// so the anchor is an O(1) lookup.
     field_starts: Option<&'a [u32]>,
     /// The rolling window's fold at each token (`\N{>+1}`); index-aligned.
-    context: Option<&'a crate::context::ContextField>,
+    /// It folds magnitude alone, the one axis a relative predicate reads.
+    context: Option<&'a crate::context::ContextField<crate::profile::MagnitudeReading>>,
     /// The relation-admitted folds and the phase at each token
-    /// (`\N{>+1:phase}`, `\N{>+1:k}`, `@phase:2`); index-aligned.
-    relation: Option<&'a crate::context::RelationContext>,
+    /// (`\N{>+1:phase}`, `\N{>+1:k}`, `@phase:2`); index-aligned. Its folds
+    /// hold magnitude alone, as the window's do.
+    relation: Option<&'a crate::context::RelationContext<crate::profile::MagnitudeReading>>,
     /// The clock a typed predicate's timestamp clause reads (`\T{age<24h}`),
     /// one reading per scan.
     clock: crate::typed::Clock,
     /// The ids of the registers bound under a repetition, whose every
     /// binding a state keeps rather than the last.
     lists: &'a [u16],
+    /// The layout of the stream the reading's cut laid out (`@frame`,
+    /// `@row`, `@edge>k`, `@super:silence{>1s}`, `\{sample}{ch=1,t>1.5s}`,
+    /// `\{pixel}{x=0,range<16}`); `None` over a reading that is not a sample
+    /// stream or an image, where those mean nothing.
+    layout: Option<&'a crate::lens::Layout>,
+    /// The axes over every pixel of an image reading, which the magnitude,
+    /// spectral and seam atoms read in place of the token fields.
+    pixel_axes: Option<&'a crate::pixels::PixelAxes>,
+    /// The record stream's header over a database member, for the names a
+    /// cell's column and a row's rank clauses read.
+    rows: Option<&'a crate::rows::Header>,
+    /// The value of each head token over an XML document, which its bytes
+    /// alone do not give: the document's entities replace its references.
+    xml: Option<&'a crate::xml::Values>,
+    /// The value of each head token over a YAML stream, which its bytes
+    /// alone do not give: a scalar's text, its lines folded and its escapes
+    /// undone.
+    yaml: Option<&'a crate::yaml::Values>,
+    /// Whether a token can hold the tokens after it, as a value's head holds
+    /// the words inside it over a JSON text, a table, an XML document or a
+    /// YAML stream. A match that takes such a token goes on past the tokens
+    /// inside it, so a value is read whole or by the words inside it, never
+    /// the one followed by the other.
+    nests: bool,
+    /// What a `\{bytes:...}` atom reads besides the tokens; `None` for a pattern
+    /// with no such atom.
+    spans: Option<&'a SpanEdges>,
+    /// The whitespace token whose span is being watched for: a `\{bytes:...}`
+    /// atom taking bytes from this token's first byte marks its state, so an
+    /// attempt or a binding opening there can tell that reading from one that
+    /// stepped over the whitespace.
+    opening: Option<u32>,
+}
+
+impl Fields<'_> {
+    /// Whether a match can open on a whitespace token.
+    fn opens_on_space(&self) -> bool {
+        self.spans.is_some_and(|s| s.opens_on_space)
+    }
+
+    /// The bytes a `(?bytes:...)` leaf can begin a reading with, where the
+    /// pattern has one; see [`SpanEdges::cuts`].
+    fn cuts(&self) -> Option<[u64; 4]> {
+        self.spans.and_then(|s| s.cuts)
+    }
+}
+
+/// Whether the set of 256 bits `set` has the byte `b`.
+fn holds_byte(set: &[u64; 4], b: u8) -> bool {
+    set[usize::from(b >> 6)] & (1 << (b & 63)) != 0
+}
+
+/// `states` without those inside a token, for a step that reads whole tokens
+/// from their first bytes: a bracket group and a run within edits. Only a
+/// pattern with a `(?bytes:...)` leaf has a state inside a token.
+fn on_token_edges(mut states: Vec<State>, fields: &Fields<'_>) -> Vec<State> {
+    if fields.cuts().is_some() {
+        states.retain(|s| s.inside == 0);
+    }
+    states
+}
+
+/// What a scan of a pattern with a `\{bytes:...}` atom keeps beside the
+/// tokens.
+struct SpanEdges {
+    /// The ends of the tokens, ascending, each once: the edges a span can end
+    /// at.
+    ends: Vec<u32>,
+    /// Whether a match can open on the atom, and through it on whitespace.
+    opens_on_space: bool,
+    /// Over the part of a stream that has arrived, whether each attempt marks
+    /// what a later byte could change of it, in [`OPEN_READINGS`]; false over a
+    /// whole input, which has no later byte.
+    open: bool,
+    /// The bytes a `(?bytes:...)` leaf of the pattern can begin a reading
+    /// with, as a set of 256 bits, where the pattern has one: a token is cut
+    /// only before such a byte, and a match begins inside a token only there.
+    cuts: Option<[u64; 4]>,
+}
+
+/// The readings of one attempt that a later byte could change.
+struct OpenReadings {
+    /// The whitespace token the attempt is anchored on, where it is on one.
+    anchor: Option<usize>,
+    /// The best rank among those readings.
+    best: Option<Vec<u8>>,
+}
+
+thread_local! {
+    /// What a later byte could change of the attempt this thread is making over
+    /// the part of a stream that has arrived, from the attempt's start to its
+    /// take. Every reading of an attempt is made on the thread that starts it.
+    static OPEN_READINGS: std::cell::RefCell<Option<OpenReadings>> = const { std::cell::RefCell::new(None) };
+}
+
+impl SpanEdges {
+    /// What `pattern` reads over `toks`, where it holds such an atom. A token
+    /// can hold the ones after it, as a JSON string's head holds the words
+    /// inside it, so the ends in token order need not ascend.
+    fn of(pattern: &Pattern, toks: &[Token]) -> Option<SpanEdges> {
+        pattern.has_byte_span().then(|| {
+            let mut ends: Vec<u32> = toks.iter().map(|t| t.end).collect();
+            ends.sort_unstable();
+            ends.dedup();
+            SpanEdges { ends, opens_on_space: pattern.opens_with_byte_span(), open: false, cuts: pattern.any_byte_starts() }
+        })
+    }
+
+    /// Records a reading that a later byte could change, at `rank`, grown from
+    /// `s` and still on the token `on` where it took none. A reading that went
+    /// past the whitespace its attempt is anchored on, with no span taking that
+    /// whitespace, is not a reading of the attempt, so it counts for nothing.
+    fn mark_open(&self, rank: &Rank, s: &State, on: Option<usize>) {
+        if !self.open {
+            return;
+        }
+        OPEN_READINGS.with_borrow_mut(|open| {
+            let open = open.as_mut().expect("an attempt over a stream is read on the thread that started it");
+            if open.anchor.is_some_and(|token| on != Some(token)) && !s.env.contains_key(&OPENED) {
+                return;
+            }
+            if open.best.as_deref().is_none_or(|best| rank.as_slice() < best) {
+                open.best = Some(rank.as_slice().to_vec());
+            }
+        });
+    }
+
+    /// Begins an attempt, anchored on the whitespace token `anchor` where it is.
+    fn start_attempt(&self, anchor: Option<usize>) {
+        if self.open {
+            OPEN_READINGS.with_borrow_mut(|open| *open = Some(OpenReadings { anchor, best: None }));
+        }
+    }
+
+    /// The best rank marked over the attempt just made.
+    fn take_open(&self) -> Option<Vec<u8>> {
+        if !self.open {
+            return None;
+        }
+        OPEN_READINGS.with_borrow_mut(|open| open.take().expect("an attempt over a stream was started on this thread").best)
+    }
+}
+
+/// The reading `s` asked for a token past the end of those it was handed, which
+/// over the part of a stream that has arrived is not the input's end when `end`
+/// is the last of them. A bound inside them, as a bracket's mate is, is the same
+/// in any stream. `on` is the token the reading stays on, for a step that takes
+/// none.
+#[cold]
+#[inline(never)]
+fn ran_off(spans: Option<&SpanEdges>, toks: &[Token], end: usize, s: &State, on: Option<usize>) {
+    if end == toks.len()
+        && let Some(spans) = spans
+    {
+        spans.mark_open(&s.rank, s, on);
+    }
 }
 
 /// The context fields a pattern reads, built once per scan like the axis
 /// fields and only when the pattern asks for them.
 struct ContextBuild {
-    window: Option<crate::context::ContextField>,
-    relation: Option<crate::context::RelationContext>,
+    window: Option<crate::context::ContextField<crate::profile::MagnitudeReading>>,
+    relation: Option<crate::context::RelationContext<crate::profile::MagnitudeReading>>,
 }
 
 /// Build the context fields `pattern` reads over `toks`. The spectral and
@@ -128,16 +286,22 @@ fn build_context(
     toks: &[Token],
     spectral: Option<&SpectralField>,
     echo: Option<&crate::echo::EchoField>,
+    pixel_axes: Option<&crate::pixels::PixelAxes>,
+    code: Option<crate::instructions::CodeLayout>,
 ) -> ContextBuild {
-    use crate::context::{ContextConfig, fold_windows_parallel, record_period, relate};
-    use crate::profile::AxisCtx;
+    use crate::context::{ContextConfig, fold_windows_parallel_of, record_period, relate_of};
+    use crate::profile::{AxisCtx, MagnitudeProfile};
     let uses = pattern.context_uses();
-    // The predicates read magnitude, which is a function of the token's
-    // bytes, so the readings need no axis field behind them.
-    let ctx = AxisCtx::new(input);
+    // The predicates read magnitude alone, so the folds hold magnitude
+    // alone. It is a function of the token's bytes, so the readings need no
+    // axis field behind them; over an image the magnitude is the pixel
+    // axes', and over code it is decoded under the layout.
+    let mut ctx = AxisCtx::new(input);
+    ctx.pixel = pixel_axes;
+    ctx.code = code;
     let window = uses.window.then(|| {
         let supers = crate::supertoken::SuperContext::build(toks, input);
-        fold_windows_parallel(toks, &ctx, &supers, &ContextConfig::default())
+        fold_windows_parallel_of::<MagnitudeProfile>(toks, &ctx, &supers, &ContextConfig::default())
     });
     // Each input of the related context is built only for the scope that
     // reads it: the regime cuts come from a spectral pass, the echo and key
@@ -152,12 +316,8 @@ fn build_context(
                     // field is built for those alone: the period scan and the
                     // k-gram novelty would each be work at every byte of the
                     // input for a reading that nothing uses.
-                    let mut needs = crate::spectral::Needs::none();
-                    needs.onset = true;
-                    needs.entropy = true;
-                    needs.bands = true;
                     own_spectral =
-                        crate::spectral::analyze_needing(input, &Default::default(), needs);
+                        crate::spectral::analyze_needing(input, &Default::default(), crate::spectral::Needs::boundaries());
                     &own_spectral.boundaries
                 }
             }
@@ -169,7 +329,7 @@ fn build_context(
             match echo {
                 Some(e) => e,
                 None => {
-                    own_echo = crate::echo::analyze(toks, input);
+                    own_echo = crate::echo::analyze_across_cores(toks, input);
                     &own_echo
                 }
             }
@@ -179,7 +339,7 @@ fn build_context(
             &own_echo
         };
         let period = if uses.phase { record_period(toks, input) } else { None };
-        relate(toks, &ctx, cuts, echo, period)
+        relate_of::<MagnitudeProfile>(toks, &ctx, cuts, echo, period)
     });
     ContextBuild { window, relation }
 }
@@ -258,7 +418,9 @@ fn collect_registers(pat: &Pattern) -> Vec<String> {
             }
         };
         match pat {
-            Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) => {}
+            Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Raw(_) => {}
+            Pattern::ByteSpan(s) => s.names().for_each(|name| push(name, out)),
+            Pattern::Atom(Atom::BoundBytes(b)) => b.names().for_each(|name| push(name, out)),
             Pattern::Assert(p, _, _) => walk(p, out),
             Pattern::Atom(
                 Atom::RegisterEq(name, _)
@@ -309,6 +471,31 @@ fn reg_id(regs: &[String], name: &str) -> Option<u16> {
     regs.iter().position(|r| r == name).map(|i| i as u16)
 }
 
+/// The id under which a state's environment keeps [`Fields::opening`]'s mark:
+/// past every register's, so no name reads it and no match reports it.
+const OPENED: u16 = u16::MAX;
+
+/// Binds register `name` to `span` in `state`, keeping the binding where the
+/// register holds a list.
+fn write_register(state: &mut State, name: &str, span: (usize, usize), regs: &[String], fields: &Fields<'_>) {
+    let id = reg_id(regs, name).expect("a named group's register is collected");
+    Rc::make_mut(&mut state.env).insert(id, span);
+    if fields.lists.contains(&id) {
+        state.hist = Some(Rc::new(HistNode { id, span, prev: state.hist.take() }));
+    }
+}
+
+/// Binds in `state` the part each named group of `bound` took of the token at
+/// index `p`. Out of line, so the atoms that bind nothing read past a call.
+#[cold]
+#[inline(never)]
+fn bind_parts(bound: &crate::byte_search::BoundBytes, input: &[u8], toks: &[Token], p: usize, regs: &[String], fields: &Fields<'_>, state: &mut State) {
+    let (token, at) = (text(input, &toks[p]), toks[p].start());
+    for (name, (start, end)) in bound.bound_in(token) {
+        write_register(state, name, (at + start, at + end), regs, fields);
+    }
+}
+
 /// The branch taken at each enclosing [`crate::ast::AltMode::First`],
 /// outermost first.
 ///
@@ -319,7 +506,7 @@ fn reg_id(regs: &[String], name: &str) -> Option<u16> {
 /// nothing. Shared through `Rc` for the same reason [`Env`] is: a state is
 /// carried far more often than a branch is taken.
 ///
-/// Held in the state where it is short enough, and on the heap past that.
+/// Kept in the state where it is short enough, and on the heap past that.
 ///
 /// Measured over the crate's own source and over prose, every extension a scan
 /// makes produces a path of exactly one byte and none exceeds four, so the heap
@@ -344,7 +531,7 @@ enum Rank {
     Heap(Rc<[u8]>),
 }
 
-/// How many bytes a path holds before it goes to the heap.
+/// How many bytes of a path fit inline before it goes to the heap.
 const RANK_INLINE: usize = 7;
 
 impl Default for Rank {
@@ -378,6 +565,11 @@ impl Rank {
         Rank::Heap((0..n + 1).map(|i| if i < n { path[i] } else { branch }).collect())
     }
 
+    /// This path with `more` appended.
+    fn extended_by(&self, more: &[u8]) -> Rank {
+        Rank::of(&[self.as_slice(), more].concat())
+    }
+
     /// The path these bytes spell, inline where they fit.
     fn of(path: &[u8]) -> Rank {
         if path.len() <= RANK_INLINE {
@@ -405,7 +597,8 @@ type Hist = Option<Rc<HistNode>>;
 
 /// One reachable matcher state.
 ///
-/// `Eq` and `Hash` cover `pos` and `env` only, not `rank` or `hist`. Two
+/// `Eq` and `Hash` cover the position, `at` and `inside`, and `env` only, not
+/// `rank` or `hist`. Two
 /// derivations reaching the same position with the same registers have
 /// identical futures, so they are one state and the dedup collapses them; the
 /// branch path that got there decides only which of the two is preferred, and
@@ -418,8 +611,14 @@ type Hist = Option<Rc<HistNode>>;
 /// shrugs off adversarial input and one that stalls on it.
 #[derive(Clone, Debug)]
 struct State {
-    /// Token index reached.
-    pos: usize,
+    /// Token index reached, which [`State::pos`] reads as an index. Four bytes,
+    /// beside [`Self::inside`], keep a state the width the sweep was tuned for.
+    at: u32,
+    /// How far into the token at `at` the state is, in bytes, where a
+    /// `(?bytes:...)` leaf's edge cut the token; 0 at the token's first byte.
+    /// The [`PENDING`] bit marks a cut a token atom made by taking the token's
+    /// first part, which only a leaf goes on from.
+    inside: u32,
     /// Registers bound so far.
     env: Env,
     /// Preference path; see [`Rank`].
@@ -430,7 +629,7 @@ struct State {
 
 impl PartialEq for State {
     fn eq(&self, other: &Self) -> bool {
-        self.pos == other.pos && self.env == other.env
+        self.at == other.at && self.inside == other.inside && self.env == other.env
     }
 }
 
@@ -438,9 +637,16 @@ impl Eq for State {}
 
 impl std::hash::Hash for State {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        self.pos.hash(h);
+        self.at.hash(h);
+        self.inside.hash(h);
         self.env.hash(h);
     }
+}
+
+/// The token index `i` as a state keeps it, in four bytes: an input has under
+/// 4 Gi tokens wherever its spans' offsets, four bytes too, can name its end.
+fn token_index(i: usize) -> u32 {
+    u32::try_from(i).expect("a state's token index is under 4 Gi")
 }
 
 /// The empty environment, shared rather than built.
@@ -456,8 +662,8 @@ impl std::hash::Hash for State {
 /// is never written through.
 ///
 /// Per thread, because an `Rc` is not shared across threads - which is also
-/// where the parallel sweep wants it, each worker bumping a count no other
-/// worker's cache line holds.
+/// where the parallel sweep wants it, each worker bumping a count that is in
+/// no other worker's cache line.
 fn empty_env() -> Env {
     thread_local! {
         static EMPTY: Env = Rc::new(BTreeMap::new());
@@ -468,7 +674,12 @@ fn empty_env() -> Env {
 impl State {
     /// A state at `pos` with no registers and no branch choices.
     fn start(pos: usize) -> Self {
-        State { pos, env: empty_env(), rank: Rank::default(), hist: None }
+        State { at: token_index(pos), inside: 0, env: empty_env(), rank: Rank::default(), hist: None }
+    }
+
+    /// The token index reached.
+    fn pos(&self) -> usize {
+        self.at as usize
     }
 
     /// The bindings under a repetition, oldest first, as register id and
@@ -504,11 +715,12 @@ impl State {
     /// again. A map over a range does, so the extension is written as an index
     /// walk that yields the path and then the branch.
     fn with_branch(&self, branch: u8) -> Self {
-        // The length the extension produces, which is what the inline room has
-        // to hold before this reaches the heap at all.
+        // The length the extension produces, which is what has to fit in the
+        // inline room before this reaches the heap at all.
         note_extended(self.rank_slice().len() + 1);
         State {
-            pos: self.pos,
+            at: self.at,
+            inside: self.inside,
             env: self.env.clone(),
             rank: self.rank.extended(branch),
             hist: self.hist.clone(),
@@ -521,7 +733,7 @@ impl State {
 /// Every choice a derivation makes writes an entry, and each entry is already
 /// oriented so that the preferred option sorts lower: an earlier alternation
 /// branch, another iteration of a greedy quantifier, an earlier stop for a
-/// lazy one. Two derivations therefore agree entry by entry until the first
+/// lazy one. Two derivations therefore match entry by entry until the first
 /// point where they chose differently, and that entry decides, which is a
 /// plain lexicographic compare.
 fn cmp_rank(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
@@ -532,7 +744,7 @@ fn cmp_rank(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 /// Where the preferred derivation is in `states`, by the rank order, or
 /// `None` for an empty set.
 ///
-/// The index rather than the state, so a caller holding the vector can keep
+/// The index rather than the state, so a caller with the vector can keep
 /// the one it names and drop the rest in place. Ties go to the earliest, which
 /// is the order `min_by` takes over the states themselves.
 fn best_index(states: &[State]) -> Option<usize> {
@@ -554,7 +766,7 @@ fn count_key(g: Greed, iters: usize) -> u8 {
     }
 }
 
-/// How many register spans a match holds without allocating.
+/// How many register spans a match carries without allocating.
 ///
 /// Two spans are sixteen bytes, which is what the fat pointer of the shared
 /// form already costs, so carrying them inline widens nothing: [`Regs`] is the
@@ -566,7 +778,7 @@ pub const INLINE_REGS: usize = 2;
 ///
 /// A match's register count is a property of its pattern, not of the match, so
 /// every match of one pattern carries the same number. What changes with that
-/// number is which way of holding it is cheapest, and the two costs are both
+/// number is which way of keeping it is cheapest, and the two costs are both
 /// measured here: a heap allocation and its free is 60.5 nanoseconds a match,
 /// and a reference count's clone and drop is 10.
 ///
@@ -584,10 +796,10 @@ pub enum Regs {
     /// else: `captures` over a non-binding pattern is `Match::from` per span and
     /// no work besides. Filling a zeroed inline array there measured 6.8
     /// nanoseconds a match against writing a discriminant, which over eight rows
-    /// of the comparison was 3.41 ms - more than holding the registers inline
+    /// of the comparison was 3.41 ms - more than keeping the registers inline
     /// won back on the two rows that bind.
     None,
-    /// The spans a match holds itself, and how many of them are live.
+    /// The spans a match carries itself, and how many of them are live.
     Inline(u8, [Span; INLINE_REGS]),
     /// More spans than ride inline, counted rather than copied.
     Shared(std::sync::Arc<[Span]>),
@@ -609,16 +821,16 @@ impl Regs {
             return Regs::None;
         }
         if from.len() <= INLINE_REGS {
-            let mut held = [Span { start: 0, end: 0 }; INLINE_REGS];
-            held[..from.len()].copy_from_slice(from);
+            let mut inline = [Span { start: 0, end: 0 }; INLINE_REGS];
+            inline[..from.len()].copy_from_slice(from);
             let n = u8::try_from(from.len()).expect("at most INLINE_REGS");
-            Regs::Inline(n, held)
+            Regs::Inline(n, inline)
         } else {
             Regs::Shared(from.into())
         }
     }
 
-    /// The spans, whichever way they are held.
+    /// The spans, whichever way they are kept.
     #[must_use]
     #[inline]
     pub fn as_slice(&self) -> &[Span] {
@@ -632,7 +844,7 @@ impl Regs {
     /// The spans to write through, for a caller rebasing them onto another
     /// region of the input.
     ///
-    /// Spans another match still holds are copied before the first such write,
+    /// Spans another match still shares are copied before the first such write,
     /// so rebasing one match never rewrites another's registers.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [Span] {
@@ -643,7 +855,7 @@ impl Regs {
                 if std::sync::Arc::get_mut(spans).is_none() {
                     *spans = spans.to_vec().into();
                 }
-                std::sync::Arc::get_mut(spans).expect("no other holder remains")
+                std::sync::Arc::get_mut(spans).expect("no other owner remains")
             }
         }
     }
@@ -664,26 +876,26 @@ impl From<Vec<Span>> for Regs {
     }
 }
 
-// Filled straight into the form the match will hold, so a caller that has an
+// Filled straight into the form the match will keep, so a caller that has an
 // iterator and not a slice also allocates nothing for the counts that ride
 // inline. The first spans past the inline width are what says a vector is
 // needed, and it is built only then.
 impl FromIterator<Span> for Regs {
     fn from_iter<I: IntoIterator<Item = Span>>(iter: I) -> Self {
         let mut it = iter.into_iter();
-        let mut held = [Span { start: 0, end: 0 }; INLINE_REGS];
+        let mut inline = [Span { start: 0, end: 0 }; INLINE_REGS];
         let mut n = 0usize;
-        for slot in &mut held {
+        for slot in &mut inline {
             let Some(span) = it.next() else { break };
             *slot = span;
             n += 1;
         }
         match it.next() {
             None if n == 0 => Regs::None,
-            None => Regs::Inline(u8::try_from(n).expect("at most INLINE_REGS"), held),
+            None => Regs::Inline(u8::try_from(n).expect("at most INLINE_REGS"), inline),
             Some(over) => {
                 let mut all: Vec<Span> = Vec::with_capacity(n + 2);
-                all.extend_from_slice(&held[..n]);
+                all.extend_from_slice(&inline[..n]);
                 all.push(over);
                 all.extend(it);
                 Regs::Shared(all.into())
@@ -692,8 +904,8 @@ impl FromIterator<Span> for Regs {
     }
 }
 
-// By the spans and not by how they are held: the same registers held inline and
-// held shared are the same registers, and a caller comparing two matches is
+// By the spans and not by how they are kept: the same registers kept inline and
+// kept shared are the same registers, and a caller comparing two matches is
 // asking about the registers.
 impl PartialEq for Regs {
     fn eq(&self, other: &Self) -> bool {
@@ -717,24 +929,25 @@ pub struct Match {
     pub start: usize,
     /// Exclusive end byte offset of the match in the input.
     pub end: usize,
-    /// Captured registers as spans, in the order [`Self::names`] holds their
-    /// names, which is sorted by name.
+    /// Captured registers as spans, in the order of their names in
+    /// [`Self::names`], which is sorted by name.
     ///
     /// Spans rather than text, because the engine binds positions and the
-    /// text is a slice of the input the caller already holds. A register
-    /// that bound nothing carries an empty span.
+    /// text is a slice of the input the caller already has. A register
+    /// that matched nothing carries an empty span, and so does one that took
+    /// no part in the match, which `extra` names.
     ///
     /// Positions rather than pairs, because the names belong to the pattern and
     /// not to any one of its matches: carrying an owned name in each cost 58.4
     /// nanoseconds a match, half of what resolving a match cost at all.
     ///
     /// Read through [`Self::captures`], as the names are read through
-    /// [`Self::names`], so that how the spans are held stays this type's to
-    /// choose. Holding them in a `Vec` cost a heap allocation and its free per
+    /// [`Self::names`], so that how the spans are kept stays this type's to
+    /// choose. Keeping them in a `Vec` cost a heap allocation and its free per
     /// match, 60.5 nanoseconds, which on a pattern binding one register was
     /// more than the whole rest of resolving it.
     pub(crate) captures: Regs,
-    /// The register names, in the order `captures` holds their spans, and
+    /// The register names, in the order of their spans in `captures`, and
     /// nothing where the pattern names none.
     ///
     /// Shared with every other match of the same pattern, so a match carries a
@@ -743,56 +956,123 @@ pub struct Match {
     /// the two atomics of a clone and a drop a match, which on a scan reporting
     /// fifty thousand is half a millisecond to hand back nothing.
     names: Option<std::sync::Arc<[String]>>,
-    /// Every binding of each register bound under a repetition, oldest first,
-    /// keyed by the register's index in `names`; nothing for a pattern that
-    /// binds none under one, which is one word a match.
-    lists: Option<Box<Bindings>>,
+    /// What few matches carry beyond their spans: the bindings of registers
+    /// bound under a repetition, and the registers that took no part. Behind
+    /// one pointer, so a match that carries neither costs one word.
+    extra: Option<Box<Extra>>,
 }
 
 /// The bindings the registers under a repetition made in one match: each
 /// register's index in the match's names with its spans, oldest first.
-type Bindings = Vec<(usize, Vec<Span>)>;
+type Bindings = Vec<(usize, Vec<WideSpan>)>;
+
+/// What a [`Match`] carries that most matches do not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Extra {
+    /// Every binding of each register bound under a repetition, oldest first,
+    /// keyed by the register's index in the match's names.
+    lists: Bindings,
+    /// The registers that took no part in the match, by their index in the
+    /// match's names, ascending. Each holds an empty span in the captures, as
+    /// a register that took part and matched nothing does.
+    no_part: Vec<usize>,
+    /// Every register's span, in the order of the match's names, where one of
+    /// them ends past [`u32::MAX`] bytes into the input; empty otherwise, and
+    /// then the match's own registers are the spans.
+    wide: Vec<WideSpan>,
+}
 
 impl Match {
     /// A match with no registers bound.
     ///
-    /// Inlined because a cursor builds one a match: it is five field writes,
+    /// Inlined because a cursor builds one per match: it is five field writes,
     /// and a call to it across the module boundary costs more than the writes.
     #[must_use]
     #[inline]
     pub fn plain(start: usize, end: usize) -> Self {
-        Match { start, end, captures: Regs::none(), names: None, lists: None }
+        Match { start, end, captures: Regs::none(), names: None, extra: None }
+    }
+
+    /// This match's [`Extra`], made where it has none.
+    fn extra_mut(&mut self) -> &mut Extra {
+        self.extra.get_or_insert_with(Box::default)
+    }
+
+    /// This match with no [`Extra`] where its extra is empty, so two matches
+    /// carrying the same things compare equal however they were built.
+    fn tidied(mut self) -> Self {
+        if self.extra.as_deref().is_some_and(|extra| extra.lists.is_empty() && extra.no_part.is_empty() && extra.wide.is_empty()) {
+            self.extra = None;
+        }
+        self
     }
 
     /// This match carrying `lists`: every binding of each register bound
     /// under a repetition, keyed by its index in [`Self::names`].
     #[must_use]
     pub(crate) fn with_lists(mut self, lists: Bindings) -> Self {
-        self.lists = (!lists.is_empty()).then(|| Box::new(lists));
-        self
+        self.extra_mut().lists = lists;
+        self.tidied()
+    }
+
+    /// This match with the registers at the indices `no_part`, ascending,
+    /// named as ones that took no part in it.
+    #[must_use]
+    pub(crate) fn with_no_part(mut self, no_part: Vec<usize>) -> Self {
+        if no_part.is_empty() && self.extra.is_none() {
+            return self;
+        }
+        self.extra_mut().no_part = no_part;
+        self.tidied()
+    }
+
+    /// This match with `wide` as every register's span, for a match one of
+    /// whose registers ends past [`u32::MAX`] bytes. An empty `wide` leaves the
+    /// match's own registers as its spans.
+    #[must_use]
+    pub(crate) fn with_wide(mut self, wide: Vec<WideSpan>) -> Self {
+        if wide.is_empty() {
+            return self;
+        }
+        self.set_registers(wide);
+        self.tidied()
+    }
+
+    /// The indices, ascending, of the registers that took no part in this
+    /// match.
+    #[must_use]
+    pub(crate) fn no_part(&self) -> &[usize] {
+        self.extra.as_deref().map_or(&[][..], |extra| extra.no_part.as_slice())
+    }
+
+    /// Every register's span where one of them ends past [`u32::MAX`] bytes,
+    /// and nothing otherwise.
+    #[must_use]
+    pub(crate) fn wide_spans(&self) -> &[WideSpan] {
+        self.extra.as_deref().map_or(&[][..], |extra| extra.wide.as_slice())
     }
 
     /// Every binding the register called `name` made in this match, oldest
     /// first, where the register is bound under a repetition; `None` for a
-    /// register that is not, whose one binding [`Self::group_span`] holds.
+    /// register that is not, whose one binding [`Self::group_span`] gives.
     #[must_use]
-    pub fn list(&self, name: &str) -> Option<&[Span]> {
+    pub fn list(&self, name: &str) -> Option<&[WideSpan]> {
         let i = self.names().iter().position(|n| n == name)?;
-        self.lists.as_ref()?.iter().find(|(k, _)| *k == i).map(|(_, spans)| spans.as_slice())
+        self.extra.as_ref()?.lists.iter().find(|(k, _)| *k == i).map(|(_, spans)| spans.as_slice())
     }
 
     /// Every register bound under a repetition, with its bindings.
-    pub fn lists(&self) -> impl Iterator<Item = (&str, &[Span])> {
-        self.lists
+    pub fn lists(&self) -> impl Iterator<Item = (&str, &[WideSpan])> {
+        self.extra
             .as_deref()
-            .map_or(&[][..], Vec::as_slice)
+            .map_or(&[][..], |extra| extra.lists.as_slice())
             .iter()
             .map(|(k, spans)| (self.names()[*k].as_str(), spans.as_slice()))
     }
 
     /// A match with `captures`, named by `names` in the same order.
     ///
-    /// An empty `names` is held as none, so a match of a pattern naming no
+    /// An empty `names` is kept as none, so a match of a pattern naming no
     /// register is the same match however it was built.
     #[must_use]
     #[inline]
@@ -802,98 +1082,216 @@ impl Match {
         captures: Regs,
         names: std::sync::Arc<[String]>,
     ) -> Self {
-        Match { start, end, captures, names: (!names.is_empty()).then_some(names), lists: None }
+        Match { start, end, captures, names: (!names.is_empty()).then_some(names), extra: None }
     }
 
-    /// The register names, in the order [`Self::captures`] holds their spans.
+    /// The register names, in the order of their spans in [`Self::captures`].
     #[must_use]
     pub fn names(&self) -> &[String] {
         self.names.as_deref().unwrap_or(&[])
     }
 
-    /// The spans this match's registers bound, in the order [`Self::names`]
-    /// holds their names.
+    /// The spans this match's registers bound, in the order of their names in
+    /// [`Self::names`].
+    ///
+    /// A register that took no part in the match has an empty span here, as
+    /// one that took part and matched nothing does; [`Self::capture`]
+    /// distinguishes the two.
     #[must_use]
-    #[inline]
-    pub fn captures(&self) -> &[Span] {
-        self.captures.as_slice()
+    pub fn captures(&self) -> Vec<WideSpan> {
+        match self.wide_registers() {
+            Some(wide) => wide.to_vec(),
+            None => self.captures.iter().copied().map(WideSpan::from).collect(),
+        }
+    }
+
+    /// The span of the `i`th register, in the order of [`Self::names`], or
+    /// `None` where `i` names no register or that register took no part in
+    /// this match.
+    ///
+    /// A register that took part and matched nothing gives an empty span, so
+    /// the byte pattern `(a)|(b)` over `b` gives `None` for its first group,
+    /// and `(a*)b` over `b` an empty span for its one group.
+    #[must_use]
+    pub fn capture(&self, i: usize) -> Option<WideSpan> {
+        let span = self.register(i)?;
+        (self.no_part().binary_search(&i).is_err()).then_some(span)
+    }
+
+    /// The span of the register called `name`, or `None` where the pattern
+    /// names no such register or it took no part in this match, as
+    /// [`Self::capture`] reads it.
+    #[must_use]
+    pub fn capture_named(&self, name: &str) -> Option<WideSpan> {
+        self.capture(self.names().iter().position(|n| n == name)?)
+    }
+
+    /// The `i`th register's span, whichever way the match keeps it: in its
+    /// extra where a register ends past [`u32::MAX`] bytes, and as its own
+    /// otherwise.
+    pub(crate) fn register(&self, i: usize) -> Option<WideSpan> {
+        match self.wide_registers() {
+            Some(wide) => wide.get(i).copied(),
+            None => self.captures.get(i).copied().map(WideSpan::from),
+        }
+    }
+
+    /// Every register's span, kept in the extra where one of them ends past
+    /// [`u32::MAX`] bytes; `None` where the match's own registers are them.
+    fn wide_registers(&self) -> Option<&[WideSpan]> {
+        self.extra.as_deref().map(|extra| extra.wide.as_slice()).filter(|wide| !wide.is_empty())
+    }
+
+    /// `spans` as this match's register spans: its own registers where every
+    /// one ends within [`u32::MAX`] bytes, and its extra's otherwise, with its
+    /// own zeroed so that two matches of the same spans compare equal.
+    fn set_registers(&mut self, spans: Vec<WideSpan>) {
+        if spans.iter().all(|s| s.end <= u32::MAX as usize) {
+            for (slot, s) in self.captures.as_mut_slice().iter_mut().zip(&spans) {
+                slot.start = s.start as u32;
+                slot.end = s.end as u32;
+            }
+            if let Some(extra) = self.extra.as_mut() {
+                extra.wide.clear();
+            }
+        } else {
+            self.captures.as_mut_slice().fill(Span { start: 0, end: 0 });
+            self.extra_mut().wide = spans;
+        }
     }
 
     /// The register spans to write through, for a caller rebasing this match
     /// onto another region of the input.
+    ///
+    /// # Panics
+    ///
+    /// Where a register ends past [`u32::MAX`] bytes, which these narrow spans
+    /// cannot address; [`Self::shifted`] and [`Self::remapped`] rebase such a
+    /// match.
     #[inline]
     pub fn captures_mut(&mut self) -> &mut [Span] {
+        assert!(
+            self.wide_registers().is_none(),
+            "captures_mut on a match whose registers end past 4 GiB; rebase it with shifted or remapped"
+        );
         self.captures.as_mut_slice()
     }
 
     /// This match found over a window of a longer input, as a match of that
-    /// input: its span, its registers and every binding made under a
-    /// repetition moved by `by`, where the window begins in it.
-    ///
-    /// # Panics
-    ///
-    /// A register moved past the widest offset a span holds.
+    /// input: its span, the registers that took part in it and every binding
+    /// made under a repetition moved by `by`, where the window begins in it. A
+    /// register that took no part keeps the span it has, as a match found over
+    /// the whole input does. Registers that end within [`u32::MAX`] bytes stay
+    /// the match's own; once one ends past that, every register is kept wide
+    /// in the match's extra.
     #[must_use]
     pub fn shifted(mut self, by: usize) -> Match {
-        let by32 = u32::try_from(by).expect("a window begins within the widest offset a span holds");
-        let shift = |s: &mut Span| {
-            let moved = |at: u32| at.checked_add(by32).expect("a register ends within the widest offset a span holds");
-            s.start = moved(s.start);
-            s.end = moved(s.end);
-        };
         self.start += by;
         self.end += by;
-        self.captures.as_mut_slice().iter_mut().for_each(shift);
-        if let Some(lists) = self.lists.as_mut() {
-            lists.iter_mut().flat_map(|(_, spans)| spans.iter_mut()).for_each(shift);
+        let no_part = self.extra.as_deref().map_or(&[][..], |extra| extra.no_part.as_slice());
+        let took_part = |i: usize| no_part.binary_search(&i).is_err();
+        let narrow = self.wide_registers().is_none() && self.captures.iter().all(|s| s.end().saturating_add(by) <= u32::MAX as usize);
+        if narrow {
+            let by32 = by as u32;
+            for (i, s) in self.captures.as_mut_slice().iter_mut().enumerate() {
+                if took_part(i) {
+                    s.start += by32;
+                    s.end += by32;
+                }
+            }
+        } else {
+            let moved: Vec<WideSpan> = (0..self.captures.len())
+                .filter_map(|i| self.register(i).map(|s| (i, s)))
+                .map(|(i, s)| if took_part(i) { WideSpan { start: s.start + by, end: s.end + by } } else { s })
+                .collect();
+            self.set_registers(moved);
         }
-        self
+        if let Some(extra) = self.extra.as_mut() {
+            extra.lists.iter_mut().flat_map(|(_, spans)| spans.iter_mut()).for_each(|s| {
+                s.start += by;
+                s.end += by;
+            });
+        }
+        self.tidied()
     }
+
+    /// This match with every offset in it read through `start` and `end`:
+    /// its span's start and each register's start through `start`, their ends
+    /// through `end`, and every binding made under a repetition the same, as
+    /// a match over a view of a reading's atoms reads back as a match over
+    /// the reading. A register that took no part keeps the span it has.
+    /// Registers that end within [`u32::MAX`] bytes stay the match's own; once
+    /// one ends past that, every register is kept wide in the match's extra.
+    #[must_use]
+    pub fn remapped(mut self, start: impl Fn(usize) -> usize, end: impl Fn(usize) -> usize) -> Match {
+        self.start = start(self.start);
+        self.end = end(self.end);
+        let no_part = self.extra.as_deref().map_or(&[][..], |extra| extra.no_part.as_slice());
+        let mapped: Vec<WideSpan> = (0..self.captures.len())
+            .filter_map(|i| self.register(i).map(|s| (i, s)))
+            .map(|(i, s)| if no_part.binary_search(&i).is_err() { WideSpan { start: start(s.start), end: end(s.end) } } else { s })
+            .collect();
+        self.set_registers(mapped);
+        if let Some(extra) = self.extra.as_mut() {
+            extra.lists.iter_mut().flat_map(|(_, spans)| spans.iter_mut()).for_each(|s| {
+                s.start = start(s.start);
+                s.end = end(s.end);
+            });
+        }
+        self.tidied()
+    }
+
     /// The bytes the register called `name` bound, or `None` where the
     /// pattern has no such register.
     ///
     /// A register the pattern has but this match did not bind returns an
     /// empty slice, which is the same answer as binding nothing and is not
-    /// the same as the pattern never naming it.
+    /// the same as the pattern never naming it. [`Self::capture_named`]
+    /// answers `None` for a register that took no part in the match and an
+    /// empty span for one that matched nothing.
     #[must_use]
     pub fn group<'h>(&self, name: &str, input: &'h [u8]) -> Option<&'h [u8]> {
         self.group_span(name).map(|s| &input[s.range()])
     }
 
-    /// The span the register called `name` bound.
+    /// The span the register called `name` bound: an empty span where it took
+    /// no part, which [`Self::capture_named`] answers with `None`.
     #[must_use]
-    pub fn group_span(&self, name: &str) -> Option<Span> {
+    pub fn group_span(&self, name: &str) -> Option<WideSpan> {
         let i = self.names().iter().position(|n| n == name)?;
-        self.captures.get(i).copied()
+        self.register(i)
     }
 
-    /// The bytes of the `i`th register, in the order this match carries them.
+    /// The bytes of the `i`th register, in the order this match carries them,
+    /// empty where it took no part, which [`Self::capture`] answers with
+    /// `None`.
     ///
     /// Positional access exists because a caller that knows the pattern knows
     /// the positions; a caller that does not should ask by name, which is the
     /// handle the pattern actually gave the register.
     #[must_use]
     pub fn group_at<'h>(&self, i: usize, input: &'h [u8]) -> Option<&'h [u8]> {
-        self.captures.get(i).map(|s| &input[s.range()])
+        self.register(i).map(|s| &input[s.range()])
     }
 
     /// The whole match's own span.
     #[must_use]
     #[inline]
-    pub fn span(&self) -> Span {
-        Span { start: self.start as u32, end: self.end as u32 }
+    pub fn span(&self) -> WideSpan {
+        WideSpan { start: self.start, end: self.end }
     }
 
     /// The whole match and every register it bound, as a fixed-size array.
     ///
     /// The counterpart of the regex crate's `Captures::extract`, which exists
     /// to destructure a match in one binding rather than unwrapping a group at
-    /// a time. Registers arrive in the order [`Self::captures`] holds them,
+    /// a time. Registers arrive in the order of [`Self::captures`],
     /// sorted by name: every TREX binding is named and there are no numbered
     /// groups, so there is no group number to order them by.
     ///
     /// [`crate::static_captures_len`] is what says `N` is right for a pattern
-    /// before any input is seen.
+    /// before any input is seen. A register that took no part reads empty
+    /// here; [`Self::capture`] tells it from one that matched nothing.
     ///
     /// # Panics
     ///
@@ -960,6 +1358,70 @@ impl Span {
     }
 }
 
+/// A span whose offsets are as wide as an input can be: what a match's
+/// registers read as, so a capture past [`u32::MAX`] bytes into its input keeps
+/// its offsets. [`Span`] is the eight-byte form the scans report for inputs
+/// under that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WideSpan {
+    /// Inclusive start byte offset in the input.
+    pub start: usize,
+    /// Exclusive end byte offset in the input.
+    pub end: usize,
+}
+
+impl WideSpan {
+    /// The start offset.
+    #[must_use]
+    pub fn start(&self) -> usize {
+        self.start
+    }
+
+    /// The end offset.
+    #[must_use]
+    pub fn end(&self) -> usize {
+        self.end
+    }
+
+    /// How many bytes the span covers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    /// Whether the span covers no bytes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.end <= self.start
+    }
+
+    /// The covered bytes' range in the input.
+    #[must_use]
+    pub fn range(&self) -> std::ops::Range<usize> {
+        self.start..self.end
+    }
+}
+
+impl From<Span> for WideSpan {
+    fn from(s: Span) -> Self {
+        WideSpan { start: s.start(), end: s.end() }
+    }
+}
+
+/// Refuses an input `len` bytes long where a [`Span`] cannot address all of
+/// it, naming `call`, the function asked, and the call that gives offsets at
+/// any length.
+///
+/// # Panics
+///
+/// Where `len` is past [`u32::MAX`].
+pub(crate) fn within_span_reach(len: usize, call: &str) {
+    assert!(
+        len <= u32::MAX as usize,
+        "trex::{call}: the input is {len} bytes, past the 4 GiB a Span can address; captures_iter gives usize offsets at any length"
+    );
+}
+
 impl From<Span> for Match {
     /// The span with no captures.
     #[inline]
@@ -973,11 +1435,20 @@ impl From<Span> for Match {
 /// Equal to `!scan(pattern, input).is_empty()`, and cheaper where the answer
 /// can be reached before every match is found. The absent-literal refusal
 /// answers without lexing at all; the window route stops at the first window
-/// holding a match and never lexes the rest. Everywhere else the scan runs as
-/// it would have, since its routes read the input once and produce their
+/// containing a match and never lexes the rest. Everywhere else the scan runs
+/// as it would have, since its routes read the input once and produce their
 /// matches together.
 #[must_use]
 pub fn is_match(pattern: &Pattern, input: &[u8]) -> bool {
+    if let Some(first) = raw_first(pattern, input, 0) {
+        crate::trace::rung("is_match", "a raw search", input.len());
+        return first.is_some();
+    }
+    // Past the 4 GiB a span can address, a token pattern is read as a stream,
+    // which stops at its first match.
+    if input.len() > u32::MAX as usize {
+        return crate::cursor::captures_iter(pattern, input).next().is_some();
+    }
     if let Some(shapes) = crate::library::shapes_for(pattern) {
         return !scan_with_shapes(pattern, input, &shapes).is_empty();
     }
@@ -1023,7 +1494,7 @@ pub fn is_match(pattern: &Pattern, input: &[u8]) -> bool {
 /// Whether `pattern` matches anywhere in `input`, from a route that reads to
 /// the first match and stops, or `None` where every such route declined.
 ///
-/// The half of [`is_match`]'s ladder whose answer is a byte route's, held as
+/// The half of [`is_match`]'s ladder whose answer is a byte route's, kept as
 /// its own function so the bindings-off form asks it and not the rungs below,
 /// which lex. The counterpart of [`routed_first_early`], rung for rung.
 fn routed_is_match_early(pattern: &Pattern, input: &[u8]) -> Option<bool> {
@@ -1086,20 +1557,199 @@ fn routed_is_match_early(pattern: &Pattern, input: &[u8]) -> Option<bool> {
     None
 }
 
+/// A whole default lex of a scan's input, as the route that answered read
+/// it: the significant tokens in the lexer's parts, or every token in one
+/// vector. Both are the lexer's own buffers, moved out of the thread's held
+/// workspace: a reader that keeps the lex takes them with no copy made, and
+/// one that only reads leaves them to go back to the thread.
+pub(crate) enum Lexed<'a> {
+    Parts(&'a mut crate::parallel_lex::OwnedParts),
+    Tokens(&'a mut crate::parallel_lex::OwnedTokens),
+}
+
+/// What a scan hands the whole default lex it read its input through,
+/// together with the matches it found there, before what the reader leaves of
+/// the lex goes back to the thread's held buffers. A route that lexed no whole
+/// input never calls it, and the one that answered calls it once.
+pub(crate) type LexReader<'r, 'f> = Option<&'r mut (dyn FnMut(&[Span], Lexed<'_>) + 'f)>;
+
+/// When the chunk route of a scan through an input is asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChunkTurn {
+    /// Ahead of the search of the whole input for what the pattern requires,
+    /// priced against that search, with readings kept already.
+    AheadOfTheSearch,
+    /// After the routes that lex nothing, priced against the routes that lex or
+    /// walk the whole input, with whether the windows around a literal would run.
+    AfterTheSearch { windows: bool },
+}
+
+/// The chunk route ([`crate::lattice::chunks`]) a scan through an input may
+/// take, asked with the pattern and at which turn; `None` for a scan of bytes
+/// alone, which has no readings to ask.
+pub(crate) type ChunkRoute<'r> = Option<&'r dyn Fn(&Pattern, ChunkTurn) -> Option<Vec<Span>>>;
+
+/// What the way after the word-literal route costs a scan through an input, in
+/// picoseconds, asked once the route takes the pattern on an input large enough
+/// for a stretch; `None` for a scan of bytes alone, whose route runs as on a
+/// first scan.
+pub(crate) type WordBar<'b> = Option<&'b dyn Fn() -> Option<u64>>;
+
 /// Tokenize `input` and scan it for `pattern`, returning the
 /// leftmost, non-overlapping matches.
+///
+/// A scan that lexes the whole input keeps the lex for a later scan over the
+/// same buffer, which reads it where the buffer still holds the same bytes
+/// ([`crate::lattice::plain`]).
+///
+/// # Panics
+///
+/// On an input longer than 4 GiB, past what a [`Span`] can address;
+/// [`crate::captures_iter`] gives usize offsets at any length.
 #[must_use]
 pub fn scan(pattern: &Pattern, input: &[u8]) -> Vec<Span> {
+    within_span_reach(input.len(), "scan");
+    crate::lattice::plain::scan(pattern, input)
+}
+
+/// The spans of `pattern` where it is a raw search, from byte `from` on, as
+/// `byte_search` finds them; `None` for a token pattern. A pattern that is one
+/// `(?bytes:...)` leaf, every reading of which takes a byte, is the raw search
+/// of its pattern, and is answered here before any lex.
+pub(crate) fn raw_spans(pattern: &Pattern, input: &[u8], from: usize) -> Option<Vec<Span>> {
+    match pattern {
+        Pattern::Raw(r) => Some(r.regex().matches_from(input, from, None).map(|m| crate::byte_search::span(m.start, m.end)).collect()),
+        Pattern::ByteSpan(leaf) if leaf.any_byte() && !leaf.can_be_empty() => Some(leaf.matches_from(input, from)),
+        _token_pattern => None,
+    }
+}
+
+/// The first match of `pattern` at or after byte `at` where it is a raw
+/// search, a lone `(?bytes:...)` leaf among them as [`raw_spans`] reads one;
+/// `None` for a token pattern.
+pub(crate) fn raw_first(pattern: &Pattern, input: &[u8], at: usize) -> Option<Option<Span>> {
+    match pattern {
+        Pattern::Raw(r) => Some(r.regex().find_at(input, at).map(|m| crate::byte_search::span(m.start, m.end))),
+        Pattern::ByteSpan(leaf) if leaf.any_byte() && !leaf.can_be_empty() => Some(leaf.first_from(input, at)),
+        _token_pattern => None,
+    }
+}
+
+/// The bytes at an input's start a raw search of one word reads by the raw
+/// search first, before it chooses how to read the rest: 256 KiB. Of the
+/// prefixes timed over 24 searches of five 16 MB files, 64 KiB, 256 KiB and
+/// 1 MiB, with [`COLUMN_MATCHES_A_MIB`]: at 64 KiB prose's `\bdie\b`, denser
+/// there than over its file, read past the cut and took the column at 4.5
+/// times the raw search's time, and at 1 MiB the arms' read of the whole
+/// prefix cost the one dense search 16 ms, against 3.6 ms at 256 KiB.
+pub(crate) const WORD_PREFIX: usize = 256 << 10;
+
+/// The matches a MiB of [`WORD_PREFIX`] at or past which a raw search of one
+/// word reads the whole input by the split's column: 16,384. The raw search
+/// spends 0.6 to 0.7 us a match, so a word that dense costs it more than the
+/// column. Of the cuts timed, 64 to 16,384 a MiB, only this one left none of
+/// the 24 searches slower than the raw search alone: it takes the column for a
+/// log's `\bTRACE\b`, 23,664 matches a MiB, at 0.40 to 0.45 of the time, and
+/// leaves prose's `\bdie\b`, 13,892, to the raw search.
+pub(crate) const COLUMN_MATCHES_A_MIB: usize = 16_384;
+
+/// [`COLUMN_MATCHES_A_MIB`] over [`WORD_PREFIX`]: 4,096 matches.
+pub(crate) const COLUMN_MATCHES: usize = COLUMN_MATCHES_A_MIB * WORD_PREFIX / (1 << 20);
+
+/// What the raw search over an input's first [`WORD_PREFIX`] bytes says about
+/// how a raw search of one word reads the input.
+pub(crate) enum FirstRead {
+    /// [`COLUMN_MATCHES`] or more matches start there: the split's column
+    /// reads the whole input.
+    ByColumn,
+    /// Fewer start there: every span, the raw search gone on from the prefix
+    /// with the prefix's matches kept, as [`raw_spans`] gives them.
+    Spans(Vec<Span>),
+}
+
+/// The [`FirstRead`] of `pattern` over `input` where it is a raw search of one
+/// word the split reads and does not read by the column first, over an input
+/// longer than [`WORD_PREFIX`]. The raw search's own iteration counts the
+/// matches starting in the prefix and stops at the [`COLUMN_MATCHES`]th;
+/// short of it, the iteration goes on past the prefix with every match kept,
+/// so a search the column does not take costs what the raw search alone does.
+/// `None` for any other search, and for an input no longer than the prefix,
+/// which the raw search reads whole.
+pub(crate) fn first_read(pattern: &Pattern, input: &[u8]) -> Option<FirstRead> {
+    let Pattern::Raw(r) = pattern else { return None };
+    let split = r.split()?;
+    if !split.one_word() || split.column_first() || input.len() <= WORD_PREFIX {
+        return None;
+    }
+    let mut matches = r.regex().find_iter(input);
+    let mut spans = Vec::new();
+    // The iteration goes on only from a match past the prefix: one that has
+    // ended searches again from the offset it ended at when asked for a next
+    // match.
+    while let Some(m) = matches.next() {
+        spans.push(crate::byte_search::span(m.start, m.end));
+        if m.start >= WORD_PREFIX {
+            spans.extend(matches.map(|m| crate::byte_search::span(m.start, m.end)));
+            break;
+        }
+        if spans.len() == COLUMN_MATCHES {
+            return Some(FirstRead::ByColumn);
+        }
+    }
+    Some(FirstRead::Spans(spans))
+}
+
+/// The match of the raw search `r` at each of `spans`, found again from
+/// where each starts.
+///
+/// # Panics
+///
+/// When a span is not a match of `r` over `input`.
+fn raw_captures(r: &crate::byte_search::RawSearch, input: &[u8], spans: &[Span]) -> Vec<Match> {
+    spans
+        .iter()
+        .map(|s| match r.regex().find_at(input, s.start()) {
+            Some(m) if m.start == s.start() && m.end == s.end() => r.to_match(&m),
+            _ => panic!("{s:?} is not a match of the raw search {:?}", r.source()),
+        })
+        .collect()
+}
+
+/// [`scan`], handing `read` the whole default lex of `input` where the route
+/// that answered read one: the kind route's and the single-pass engine's
+/// parts, or the set engine's tokens.
+pub(crate) fn scan_reading_lex(pattern: &Pattern, input: &[u8], mut read: LexReader<'_, '_>) -> Vec<Span> {
+    // A raw search reads the input's bytes and lexes nothing, but for a word
+    // its first read finds dense, which the split's column made for the call
+    // reads.
+    match first_read(pattern, input) {
+        Some(FirstRead::Spans(spans)) => {
+            crate::trace::rung("scan", "a raw search", input.len());
+            return spans;
+        }
+        Some(FirstRead::ByColumn) => {
+            let made = crate::lattice::Input::new(input);
+            if let Some(spans) = raw_split_spans(pattern, &made.read(), true) {
+                crate::trace::rung("scan", "the split's column made for the call, a raw search of a word dense in its first read", input.len());
+                return spans;
+            }
+        }
+        None => {}
+    }
+    if let Some(spans) = raw_spans(pattern, input, 0) {
+        crate::trace::rung("scan", "a raw search", input.len());
+        return spans;
+    }
     // A library kind exists only in a lex told to produce it, so a pattern
     // naming one takes the shaped lex before any route reads the bytes.
     if let Some(shapes) = crate::library::shapes_for(pattern) {
         return scan_with_shapes(pattern, input, &shapes);
     }
-    if let Some(spans) = routed_spans(pattern, input) {
+    if let Some(spans) = routed_spans_reading(pattern, input, None, None, read.as_deref_mut(), None, None) {
         // Named for what this rung knows, which is that the engine did not run.
         // Which route answered is the inner rung's to report, and only some of
-        // them skip the lex: the window route lexes a token's worth of bytes at
-        // every occurrence of the opening literal and reaches here too.
+        // them skip the lex: the window route lexes the lines around every
+        // occurrence of the opening literal and reaches here too.
         crate::trace::rung("scan", "a route, not the engine", input.len());
         return spans;
     }
@@ -1109,29 +1759,511 @@ pub fn scan(pattern: &Pattern, input: &[u8]) -> Vec<Span> {
     // patterns with a balanced group or field node, whose variable-length
     // advance the set-reachability engine below handles instead.
     //
-    // The two are named apart in the trace because they are different engines
-    // with different costs, and a reader attributing a pattern to "the engine"
-    // cannot tell which one answered it. Measured over one corpus: a balanced
-    // group takes the set engine at 44.6203 ms and a star the single-pass one
-    // at 37.3523, so a mechanism for either would be sized wrongly by a rung
-    // that named only "an engine".
-    if let Some(matches) = crate::nfa::scan_nfa(pattern, input) {
+    // The two are named separately in the trace because they are different
+    // engines with different costs, and a reader attributing a pattern to "the
+    // engine" cannot tell which one answered it. Measured over one corpus: a
+    // balanced group takes the set engine at 44.6203 ms and a star the
+    // single-pass one at 37.3523, so a mechanism for either would be sized
+    // wrongly by a rung that named only "an engine".
+    if let Some(matches) = crate::nfa::scan_nfa_reading(pattern, input, read.as_deref_mut()) {
         crate::trace::rung("scan", "the single-pass engine over a whole lex", input.len());
         return matches;
     }
     crate::trace::rung("scan", "the set engine over a whole lex", input.len());
-    scan_set_reachability(pattern, input)
+    scan_set_reachability_reading(pattern, input, read)
+}
+
+/// The matches of `pattern` in `input`, which is bytes or a
+/// [`crate::lattice::Input`]: the same matches [`scan`] finds in the bytes.
+///
+/// Through an `Input`, the scan reads what its lattice keeps. Where the
+/// lattice keeps the input's lex, nothing lexes the whole input again: the kind
+/// route and the engines read the kept lex. A route around a literal still
+/// lexes the windows around it. A scan that lexes the whole input keeps the
+/// lex, if it fits the memory limit.
+///
+/// # Panics
+///
+/// On an input longer than 4 GiB, past what a [`Span`] can address;
+/// [`crate::captures_iter`] gives usize offsets at any length.
+#[must_use]
+pub fn scan_in(pattern: &Pattern, input: &(impl crate::lattice::AsInput + ?Sized)) -> Vec<Span> {
+    use crate::lattice::input::sealed::{Given, Token};
+    match crate::lattice::AsInput::given(input, Token(())) {
+        Given::Bytes(bytes) => {
+            within_span_reach(bytes.len(), "scan_in");
+            scan(pattern, bytes)
+        }
+        Given::Input(input) => {
+            within_span_reach(input.bytes().len(), "scan_in");
+            scan_read(pattern, &input.read(), true)
+        }
+    }
+}
+
+/// Whether the automatic backend reads `pattern` separately from the routes on
+/// the cores: not for a raw search, which the device never takes, so the
+/// backend would run it as the raw search on the cores, as the fixed order
+/// does, or [`ScanRoute::Raw`](crate::route_table::ScanRoute::Raw) where the
+/// fixed order reads the search by the split's column first. The one function
+/// that decides it, for [`scan_by_route`].
+#[doc(hidden)]
+#[must_use]
+pub fn backend_reads_separately(pattern: &Pattern) -> bool {
+    !matches!(pattern, Pattern::Raw(_))
+}
+
+/// The matches of `pattern` in `input` by `route`, whatever the gates' prices say,
+/// so each route can be timed and checked on its own. `None` where the route
+/// does not take the pattern.
+#[doc(hidden)]
+#[must_use]
+pub fn scan_by_route(route: crate::route_table::ScanRoute, pattern: &Pattern, input: &crate::lattice::Input<'_>) -> Option<Vec<Span>> {
+    use crate::lattice::chunks::TokensFrom;
+    use crate::route_table::{ScanHeld, ScanRoute};
+    let read = input.read();
+    match route {
+        ScanRoute::Lattice => Some(scan_read(pattern, &read, true)),
+        ScanRoute::Windows => crate::prefilter::scan_by_literal_windows(pattern, read.bytes()),
+        ScanRoute::Chunks => {
+            let from = if crate::lattice::chunks::scan_held(pattern, &read) == Some(ScanHeld::Lex) { TokensFrom::Kept } else { TokensFrom::Lexed };
+            drop(read);
+            crate::lattice::chunks::scan_chunks(pattern, input, from, 1000)
+        }
+        // The device never takes a raw search, so the backend is not a route for one.
+        ScanRoute::Backend if !backend_reads_separately(pattern) => None,
+        ScanRoute::Backend => Some(crate::gpu::scan_engine(pattern, read.bytes(), &crate::gpu::Engine::PLAIN).0),
+        ScanRoute::EveryRun => raw_spans_by(pattern, read.bytes(), crate::byte_search::Jump::EveryRun),
+        ScanRoute::Waiting => raw_spans_by(pattern, read.bytes(), crate::byte_search::Jump::Waiting),
+        ScanRoute::Opening => raw_spans_by(pattern, read.bytes(), crate::byte_search::Jump::Opening),
+        ScanRoute::Column => raw_split_spans(pattern, &read, true),
+        ScanRoute::Walk => raw_split_spans(pattern, &read, false),
+        ScanRoute::Raw => raw_spans_alone(pattern, read.bytes()),
+    }
+}
+
+/// The spans of `pattern` in `input` by the raw search alone where it is a raw
+/// search the fixed order reads by the split's column first, a whole word under
+/// `(?i)` or one of several whole words of ASCII: the spans [`raw_spans`] gives.
+/// `None` for a token pattern, and for a raw search the fixed order reads by the
+/// raw search already, so no two routes are the same work.
+fn raw_spans_alone(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>> {
+    let Pattern::Raw(r) = pattern else { return None };
+    if !r.split().is_some_and(|split| split.column_first()) {
+        return None;
+    }
+    raw_spans(pattern, input, 0)
+}
+
+/// The spans of `pattern` in what `read` reads where it is a raw search the
+/// split reads, the spans [`raw_spans`] gives: by the column kept beside the
+/// input's tokens where `by_column` is true, else by a walk of every token, the
+/// tokens and the column made where they are not kept yet and kept where they
+/// fit the memory limit. `None` for a token pattern and a raw search the split
+/// does not read, and by the column for a run of words, which the column names
+/// no units for.
+fn raw_split_spans(pattern: &Pattern, read: &crate::lattice::Read<'_, '_>, by_column: bool) -> Option<Vec<Span>> {
+    let Pattern::Raw(r) = pattern else { return None };
+    let split = r.split()?;
+    if !by_column {
+        return Some(split.spans(read.bytes(), read.tokens()));
+    }
+    if !split.one_word() {
+        return None;
+    }
+    split.spans_by_column(read.bytes(), read.tokens(), read.column())
+}
+
+/// The spans of `pattern` by the split's column where it is a raw search the
+/// fixed order reads that way, a whole word under `(?i)` or one of several
+/// whole words of ASCII ([`crate::split::Split::column_first`]), whatever the
+/// input keeps: the tokens and the column are read where kept, else made for
+/// the read and kept where they fit the memory limit, and the spans are those
+/// [`raw_spans`] gives. Over 1 KiB to 16 MiB of prose, code, wiki text, logs
+/// and data, with nothing kept, readings kept or the lex kept, and what was
+/// not kept made inside its time, it took a median of 0.08 to 0.50 of the raw
+/// search's time over five rounds. `None` otherwise, which leaves the search
+/// to the raw search.
+fn raw_spans_by_column_first(pattern: &Pattern, read: &crate::lattice::Read<'_, '_>) -> Option<Vec<Span>> {
+    let Pattern::Raw(r) = pattern else { return None };
+    let split = r.split()?;
+    if !split.column_first() {
+        return None;
+    }
+    split.spans_by_column(read.bytes(), read.tokens(), read.column())
+}
+
+/// The spans of `pattern` in `input` where it is a raw search, the search
+/// jumping by the runs `jump` names: the spans [`raw_spans`] gives. `None`
+/// for a token pattern, and where that form reads as the fixed rule's does
+/// for the search, so no two routes are the same work.
+fn raw_spans_by(pattern: &Pattern, input: &[u8], jump: crate::byte_search::Jump) -> Option<Vec<Span>> {
+    let Pattern::Raw(r) = pattern else { return None };
+    let regex = r.regex();
+    regex.reads_apart(jump).then(|| regex.matches_by(input, jump).iter().map(|m| crate::byte_search::span(m.start, m.end)).collect())
+}
+
+/// [`scan_in`] over an input without the chunk route and without its readings'
+/// proof of no match, for a measurement that times the scan as it ran before
+/// either.
+#[doc(hidden)]
+#[must_use]
+pub fn scan_in_without_chunks(pattern: &Pattern, input: &crate::lattice::Input<'_>) -> Vec<Span> {
+    within_span_reach(input.bytes().len(), "scan_in_without_chunks");
+    scan_read(pattern, &input.read(), false)
+}
+
+/// [`scan`] over an input read through its lattice. It takes the routes a scan
+/// of the bytes takes, in the same order, with more where `chunked` is set. A
+/// raw search of a whole word under `(?i)`, or of one of several whole words
+/// of ASCII, goes by the split's column.
+/// First, where the lattice keeps readings that show something every match needs
+/// is in no chunk, the scan matches nothing and reads no more. Second, where
+/// readings are kept, the chunk route reads only the regions around the chunks
+/// they keep, where its prices say that costs less than searching the whole input
+/// for what the pattern requires. Third, after the routes that lex nothing, the
+/// chunk route is asked again, priced against the routes after it. Where the
+/// lattice keeps the input's lex, nothing lexes the whole input again. The kind
+/// route and the single-pass engine read the kept significant parts. The set engine
+/// reads the kept tokens. A scan that does lex the whole input keeps what it lexed,
+/// if it fits the memory limit, for the next operation on the input.
+pub(crate) fn scan_read(pattern: &Pattern, read: &crate::lattice::Read<'_, '_>, chunked: bool) -> Vec<Span> {
+    let input = read.bytes();
+    if let Some(spans) = raw_spans_by_column_first(pattern, read) {
+        crate::trace::rung("scan", "the split's column, a raw search of a word under (?i) or one of several words", input.len());
+        return spans;
+    }
+    // A raw search of one word reads its first bytes by the raw search, then
+    // the rest by it or, where the word is dense there, the whole input by the
+    // split's column, whatever the input keeps.
+    match first_read(pattern, input) {
+        Some(FirstRead::Spans(spans)) => {
+            crate::trace::rung("scan", "a raw search", input.len());
+            return spans;
+        }
+        Some(FirstRead::ByColumn) => {
+            if let Some(spans) = raw_split_spans(pattern, read, true) {
+                crate::trace::rung("scan", "the split's column, a raw search of a word dense in its first read", input.len());
+                return spans;
+            }
+        }
+        None => {}
+    }
+    if let Some(spans) = raw_spans(pattern, input, 0) {
+        crate::trace::rung("scan", "a raw search", input.len());
+        return spans;
+    }
+    if let Some(shapes) = crate::library::shapes_for(pattern) {
+        return scan_with_shapes(pattern, input, &shapes);
+    }
+    if chunked && crate::lattice::chunks::kept_readings_rule_out(pattern, read) {
+        crate::trace::rung("scan", "the kept readings hold nothing every match needs", input.len());
+        return Vec::new();
+    }
+    let by_chunks = |pattern: &Pattern, turn: ChunkTurn| match turn {
+        ChunkTurn::AheadOfTheSearch => crate::lattice::chunks::scan_ahead_of_the_search(pattern, read),
+        ChunkTurn::AfterTheSearch { windows } => crate::lattice::chunks::scan_priced(pattern, read, windows),
+    };
+    let chunks: ChunkRoute<'_> = if chunked { Some(&by_chunks) } else { None };
+    let mut keep = |_spans: &[Span], lexed: Lexed<'_>| {
+        let kept = match lexed {
+            Lexed::Parts(parts) => read.keep_lexer_parts(parts),
+            Lexed::Tokens(tokens) => read.keep_lexer_tokens(tokens),
+        };
+        if !kept {
+            crate::trace::event(format_args!("the lex of {} bytes was not kept: one is kept already, or it does not fit the memory limit", input.len()));
+        }
+    };
+    let bar_of = || word_literal_bar(read);
+    if let Some(spans) = routed_spans_reading(pattern, input, read.kept_parts(), Some(read), Some(&mut keep), chunks, Some(&bar_of)) {
+        crate::trace::rung("scan", "a route, not the engine", input.len());
+        return spans;
+    }
+    if let Some(parts) = read.kept_parts()
+        && let Some(spans) = crate::nfa::scan_nfa_parts(pattern, input, parts)
+    {
+        crate::trace::rung("scan", "the single-pass engine over the kept lex", input.len());
+        return spans;
+    }
+    if let Some(tokens) = read.kept_tokens() {
+        if let Some(spans) = crate::nfa::scan_nfa_over(pattern, input, tokens) {
+            crate::trace::rung("scan", "the single-pass engine over the kept tokens", input.len());
+            return spans;
+        }
+        let analyses = Analyses::build(pattern, input, tokens);
+        crate::trace::rung("scan", "the set engine over the kept tokens", input.len());
+        return scan_tokens(pattern, input, tokens, &analyses);
+    }
+    if let Some(matches) = crate::nfa::scan_nfa_reading(pattern, input, Some(&mut keep)) {
+        crate::trace::rung("scan", "the single-pass engine over a whole lex", input.len());
+        return matches;
+    }
+    crate::trace::rung("scan", "the set engine over a whole lex", input.len());
+    scan_set_reachability_reading(pattern, input, Some(&mut keep))
 }
 
 /// The matches of `pattern` from a route that answers without the engine, or
 /// `None` where every route declined and the engine must run.
 ///
-/// This is the front of [`scan`] held as its own function because a cursor
+/// This is the front of [`scan`] kept as its own function because a cursor
 /// takes the same routes and must reach the same verdict: a route that
 /// answers here answers for both, and only what falls through is walked one
 /// match at a time. A second copy of the ladder would be a second set of
 /// answers to the same question.
 pub(crate) fn routed_spans(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>> {
+    routed_spans_reading(pattern, input, None, None, None, None, None)
+}
+
+/// What the window routes' search for a literal costs a byte of input, in
+/// picoseconds. The search reads every byte before any window is lexed, and it
+/// is most of what those routes cost. Measured on one host over 80 scans of 1
+/// to 16 MB of prose, code, logs, data and wiki text: 0.476 ms a megabyte, plus
+/// 0.094 ms a thousand occurrences of the literal.
+const WINDOW_SEARCH_PS_PER_BYTE: u64 = 476;
+
+/// What the single-pass engine costs per significant token of a kept lex, in
+/// picoseconds. Measured over the same scans: 0.938 ms a million tokens.
+const KEPT_WALK_PS_PER_TOKEN: u64 = 938;
+
+/// What the word-literal route costs, in picoseconds: a byte of its input, an
+/// occurrence its search finds, one its probe reads, one a lex of its run reads,
+/// a byte its reader's quote scan searches and a string that scan reads, as
+/// [`crate::prefilter::WordRouteCounts`] counts them.
+struct WordRoutePrices {
+    byte: u64,
+    found: u64,
+    probed: u64,
+    lexed: u64,
+    quoted: u64,
+    strings: u64,
+}
+
+/// The word-literal route's prices in one pass, fitted by least squares with no
+/// constant and no price below zero over the 480 rows of
+/// `examples/what_the_word_route_costs.rs`: 20 files of prose, code, logs, data
+/// and wiki text at about 50 KB, 1, 4 and 16 MB, 24 literals from dense words to
+/// an absent one, the judged build on one host. The fit is within 0.76 to 1.98
+/// of the measured time on 80 of the rows in 100, and within 0.22 to 2.40 on
+/// all. A lex of an occurrence's run takes no price of its own: its cost in one
+/// pass is in the others.
+const WORD_ROUTE_PRICES: WordRoutePrices =
+    WordRoutePrices { byte: 21, found: 13_905, probed: 53_128, lexed: 0, quoted: 134, strings: 65_526 };
+
+/// How many times faster than in one pass the route reads its rest cut across
+/// the cores, where no piece of the cut is wider than that share of the rest:
+/// prose, logs and wiki text, cut into 89 to 96 pieces, read about 12 times
+/// faster across the 12 cores of the host the prices were fitted on. A piece
+/// wider than that share is read on one core, so the rest takes as long as that
+/// piece.
+const WORD_ROUTE_ACROSS: u128 = 12;
+
+/// The route stops only where its rest is priced at more than this many times
+/// what the way after it costs: the fitted prices run up to about twice the
+/// measured time on one row in ten, and a route stopped where it would have
+/// been faster leaves the scan slower than the route alone.
+const WORD_ROUTE_MARGIN: u64 = 2;
+
+/// What the word-literal route costs over the rest of its input past `stretch`,
+/// in picoseconds: the rest's bytes at the route's price a byte, and what the
+/// stretch's counts cost scaled by the rest's bytes over the stretch's; across
+/// the cores, that over [`WORD_ROUTE_ACROSS`], or that times the widest piece's
+/// share of the rest where that share is the larger, since one core reads that
+/// piece.
+fn word_route_rest_ps(stretch: crate::prefilter::Stretch) -> u64 {
+    let prices = &WORD_ROUTE_PRICES;
+    let counts = stretch.counts;
+    let in_the_stretch = u128::from(counts.found) * u128::from(prices.found)
+        + u128::from(counts.probed) * u128::from(prices.probed)
+        + u128::from(counts.lexed) * u128::from(prices.lexed)
+        + u128::from(counts.quoted) * u128::from(prices.quoted)
+        + u128::from(counts.strings) * u128::from(prices.strings);
+    let left = stretch.left as u128;
+    let serial = left * u128::from(prices.byte) + in_the_stretch * left / stretch.read.max(1) as u128;
+    let rest = if stretch.across {
+        let widest = stretch.widest as u128;
+        (serial / WORD_ROUTE_ACROSS).max(serial * widest / left.max(1))
+    } else {
+        serial
+    };
+    rest.min(u128::from(u64::MAX)) as u64
+}
+
+/// Whether the routes that lex the windows around a literal may run before
+/// `kept`, the kept lex of `input`, is read: only where their search of the
+/// bytes alone costs less than walking the kept lex. The corpora on which the
+/// costs were measured have 0.13 to 0.29 tokens per byte, and the walk wins on
+/// all of them. A lex denser than about half a token per byte leaves the
+/// windows their turn.
+fn windows_beat_the_kept_walk(input_len: usize, kept: &[crate::lexer::Significant]) -> bool {
+    let tokens: usize = kept.iter().map(|part| part.kinds.len()).sum();
+    (input_len as u64).saturating_mul(WINDOW_SEARCH_PS_PER_BYTE) < (tokens as u64).saturating_mul(KEPT_WALK_PS_PER_TOKEN)
+}
+
+/// What the chunk route ([`crate::lattice::chunks`]) costs, and what the route a
+/// scan takes in its place costs, in picoseconds, for one state of the lattice
+/// and one kind of walk. The chunk route costs `route_byte` per byte of the
+/// input and `route_chunk` per chunk its readings keep. The other route costs
+/// `other` per significant token of the kept lex where the lex is kept, and
+/// per byte of the input where it is not.
+struct ChunkPrices {
+    route_byte: u64,
+    route_chunk: u64,
+    other: u64,
+}
+
+/// The chunk route's prices, by [`crate::lattice::chunks::Held`] and then
+/// [`crate::lattice::chunks::Walk`], each fitted by least squares with no
+/// constant over the rows of `examples/what_the_chunk_route_saves.rs` that the
+/// walk answers today: 15 files of prose, code, logs, data and wiki text at 1, 4
+/// and 16 MB, 14 patterns, the release build on one host. With the lex kept, the
+/// route reads its regions out of the kept lex. With only readings kept, it lexes
+/// them, and the other route lexes the whole input. On a first scan the route
+/// also makes the byte values and the restart points, and the other route lexes
+/// the whole input and keeps the lex. Timed with the gate in place over the
+/// same 210 rows, the scans took 185 ms in all against 1,153 without the chunk
+/// route with the lex kept, 441 against 1,893 with only readings kept, and 1,947
+/// against 2,134 on a first scan.
+const CHUNK_ROUTE_PRICES: [[ChunkPrices; 4]; 3] = [
+    // The lex kept.
+    [
+        ChunkPrices { route_byte: 5, route_chunk: 1_907_000, other: 956 },
+        ChunkPrices { route_byte: 16, route_chunk: 2_132_000, other: 876 },
+        ChunkPrices { route_byte: 39, route_chunk: 4_107_000, other: 8_603 },
+        ChunkPrices { route_byte: 49, route_chunk: 2_830_000, other: 8_916 },
+    ],
+    // Readings kept, and no lex.
+    [
+        ChunkPrices { route_byte: 145, route_chunk: 5_168_000, other: 1_491 },
+        ChunkPrices { route_byte: 88, route_chunk: 8_417_000, other: 799 },
+        ChunkPrices { route_byte: 85, route_chunk: 8_978_000, other: 2_923 },
+        ChunkPrices { route_byte: 173, route_chunk: 16_065_000, other: 3_149 },
+    ],
+    // Nothing kept. A run of kinds and the windows around a literal never take
+    // the route on a first scan, which [`chunk_route_most_chunks`] says itself.
+    // The single-pass engine's prices are the ones with readings kept, with what
+    // making the byte values and the restart points cost a byte added, as the
+    // set engine's rows measured it.
+    [
+        ChunkPrices { route_byte: 0, route_chunk: 0, other: 0 },
+        ChunkPrices { route_byte: 0, route_chunk: 0, other: 0 },
+        ChunkPrices { route_byte: 325, route_chunk: 8_978_000, other: 2_923 },
+        ChunkPrices { route_byte: 413, route_chunk: 9_925_000, other: 2_605 },
+    ],
+];
+
+/// What searching the whole input for a literal it does not contain costs per
+/// byte, in picoseconds: by least squares with no constant over the 22 rows of
+/// `examples/what_the_route_table_saves.rs`, the lex kept, that a route lexing
+/// nothing answered with no match. By row it runs from 13 to 95, as the literal's
+/// bytes are rarer or commoner in the input.
+const ABSENT_SEARCH_PS_PER_BYTE: u64 = 35;
+
+/// What the chunk route costs where its readings keep few chunks, as the fixed
+/// cost and the cost per chunk, in picoseconds, by
+/// [`crate::lattice::chunks::Held`] and then [`crate::lattice::chunks::Walk`],
+/// fitted by least squares over the rows of at most 200 chunks of
+/// `examples/what_the_chunk_route_saves.rs`.
+const FEW_CHUNKS_PRICES: [[(u64, u64); 4]; 2] = [
+    // The lex kept.
+    [(50_800_000, 1_910_000), (88_900_000, 3_480_000), (122_500_000, 6_140_000), (220_000_000, 9_030_000)],
+    // Readings kept, and no lex.
+    [(819_100_000, 6_470_000), (773_600_000, 8_440_000), (462_500_000, 19_340_000), (698_700_000, 46_630_000)],
+];
+
+/// The most chunks the chunk route can keep and still cost less than searching
+/// the whole `bytes` bytes for a literal: a search for the chunks can stop past
+/// it. `None` where no count can, which includes a first scan, whose readings are
+/// not made yet.
+pub(crate) fn chunks_ahead_of_the_search(held: crate::lattice::chunks::Held, walk: crate::lattice::chunks::Walk, bytes: usize) -> Option<u64> {
+    let (fixed, chunk) = *FEW_CHUNKS_PRICES.get(held as usize)?.get(walk as usize)?;
+    let room = (bytes as u64).saturating_mul(ABSENT_SEARCH_PS_PER_BYTE).checked_sub(fixed)?;
+    Some(room.saturating_sub(1) / chunk)
+}
+
+/// What reading the scan's token reading out of a kept lex costs per
+/// significant token of it, in picoseconds: 36.9 ms over 21.8 million tokens
+/// of the same 15 files, timed by the same example.
+const TOKEN_READING_PS_PER_TOKEN: u64 = 1_700;
+
+/// What the chunk route costs before it reads a chunk, in picoseconds, by
+/// [`crate::lattice::chunks::Held`]: finding its regions and handing them to
+/// the cores. Read off the rows of the same timing where the readings kept one
+/// or two chunks: 11 to 25 us with the lex kept, and 35 to 55 us where the
+/// regions are lexed.
+const CHUNK_ROUTE_FIXED_PS: [u64; 3] = [20_000_000, 50_000_000, 50_000_000];
+
+/// The most chunks the chunk route can keep and still cost less than the route
+/// a scan would take in its place, over an input of `bytes` bytes whose kept
+/// lex, where `held` says one is kept, holds `kept_tokens` significant tokens:
+/// a search for the chunks can stop past it. `None` where no count can, which
+/// includes a first scan that a run of kinds or the windows around a literal
+/// answer: a first scan takes the route only for a costly engine, since it
+/// must make the byte values to find its chunks, and those two cost less than
+/// making them where the route cannot win.
+pub(crate) fn chunk_route_most_chunks(
+    held: crate::lattice::chunks::Held,
+    walk: crate::lattice::chunks::Walk,
+    bytes: usize,
+    kept_tokens: usize,
+    windows: bool,
+) -> Option<u64> {
+    use crate::lattice::chunks::{Held, Walk};
+    if held == Held::Nothing && matches!(walk, Walk::Kind | Walk::Literal) {
+        return None;
+    }
+    let prices = &CHUNK_ROUTE_PRICES[held as usize][walk as usize];
+    let before = CHUNK_ROUTE_FIXED_PS[held as usize].saturating_add((bytes as u64).saturating_mul(prices.route_byte));
+    let room = other_route_ps(held, walk, bytes, kept_tokens, windows).checked_sub(before)?;
+    Some(room.saturating_sub(1) / prices.route_chunk.max(1))
+}
+
+/// What the route a scan takes where the chunk route does not costs, by the
+/// prices above. Where a lex is kept and the windows around a literal would run,
+/// that route is the windows, at the window gate's own price.
+fn other_route_ps(held: crate::lattice::chunks::Held, walk: crate::lattice::chunks::Walk, bytes: usize, kept_tokens: usize, windows: bool) -> u64 {
+    use crate::lattice::chunks::{Held, Walk};
+    let prices = &CHUNK_ROUTE_PRICES[held as usize][walk as usize];
+    match held {
+        Held::Lex if walk == Walk::Literal && windows => (bytes as u64).saturating_mul(WINDOW_SEARCH_PS_PER_BYTE),
+        Held::Lex => (kept_tokens as u64).saturating_mul(prices.other),
+        Held::Readings | Held::Nothing => (bytes as u64).saturating_mul(prices.other),
+    }
+}
+
+/// Whether reading the scan's token reading out of a kept lex of `kept_tokens`
+/// significant tokens, and then taking the chunk route, can cost less than the
+/// route the scan would take in its place. The chunks the reading keeps are not
+/// known until it is made, so this prices the route at no chunk at all; once it
+/// is made, [`chunk_route_most_chunks`] decides with the chunks it keeps.
+pub(crate) fn token_reading_costs_less(walk: crate::lattice::chunks::Walk, bytes: usize, kept_tokens: usize, windows: bool) -> bool {
+    use crate::lattice::chunks::Held;
+    let prices = &CHUNK_ROUTE_PRICES[Held::Lex as usize][walk as usize];
+    let making = (kept_tokens as u64)
+        .saturating_mul(TOKEN_READING_PS_PER_TOKEN)
+        .saturating_add(CHUNK_ROUTE_FIXED_PS[Held::Lex as usize])
+        .saturating_add((bytes as u64).saturating_mul(prices.route_byte));
+    making < other_route_ps(Held::Lex, walk, bytes, kept_tokens, windows)
+}
+
+/// [`routed_spans`]. Where `kept` holds the significant parts of the whole
+/// default lex of `input`, a route that would lex the whole input reads them
+/// instead, and the routes that lex the windows around a literal run only
+/// where they cost less than walking `kept`. A route that does lex the whole
+/// input hands what it lexed to `read`, where given. Where `word_bar` prices the
+/// way after the word-literal route, that route prices its rest by its first
+/// stretch and stops where the rest costs more.
+fn routed_spans_reading(
+    pattern: &Pattern,
+    input: &[u8],
+    kept: Option<&[crate::lexer::Significant]>,
+    runs: Option<&dyn crate::kind_route::RunsOf>,
+    mut read: LexReader<'_, '_>,
+    chunks: ChunkRoute<'_>,
+    word_bar: WordBar<'_>,
+) -> Option<Vec<Span>> {
+    if let Some(spans) = raw_spans(pattern, input, 0) {
+        return Some(spans);
+    }
     // A binding records what a match consumed and constrains nothing, so where
     // no atom reads one back the same spans match without it - and the routes
     // are written against the shapes the language spells without bindings, so
@@ -1139,17 +2271,23 @@ pub(crate) fn routed_spans(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>>
     // off. A caller wanting the registers resolves them against the pattern it
     // was given, over these spans.
     if let Some(bare) = pattern.without_bindings()
-        && let Some(spans) = routed_spans(&bare, input)
+        && let Some(spans) = routed_spans_reading(&bare, input, kept, runs, read.as_deref_mut(), chunks, word_bar)
     {
         crate::trace::rung("scan", "a route, with the bindings off", input.len());
         return Some(spans);
     }
-    routed_spans_positional(pattern, input)
-        .or_else(|| routed_spans_selective(pattern, input))
+    let windows = kept.is_none_or(|parts| windows_beat_the_kept_walk(input.len(), parts));
+    chunks
+        .and_then(|route| route(pattern, ChunkTurn::AheadOfTheSearch))
+        .or_else(|| routed_spans_positional_under(pattern, input, word_bar))
+        .or_else(|| routed_spans_selective(pattern, input, kept, runs, windows, read, chunks))
         .or_else(|| {
-            // The literal windows, last because they do lex - a token's worth
-            // of bytes an atom, at the occurrences of the literal the pattern
-            // opens with, rather than the whole input. The routes above lex
+            if !windows {
+                return None;
+            }
+            // The literal windows, last because they do lex - the lines around
+            // the occurrences of the literal the pattern opens with, rather
+            // than the whole input. The routes above lex
             // nothing at all and answer their own shapes more cheaply.
             let spans = crate::prefilter::scan_by_literal_windows(pattern, input)?;
             crate::trace::rung("scan", "windows around the opening literal", input.len());
@@ -1174,7 +2312,7 @@ pub(crate) fn routed_spans(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>>
 /// answers here from the same route that answers a scan. Two of them read no
 /// further than the match they report - the byte routes, which stop at the
 /// first occurrence the bytes confirm, and the windows, which stop at the first
-/// window holding a match and lex none of the rest.
+/// window containing a match and lex none of the rest.
 ///
 /// The kind route is deliberately not among them. It reads the whole
 /// significant stream and returns every match, so taking its first is a scan
@@ -1183,7 +2321,8 @@ pub(crate) fn routed_spans(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>>
 /// wanting one match is better served by a path that stops at it, and the scan
 /// still takes the kind route through [`routed_spans_selective`].
 pub(crate) fn routed_first(pattern: &Pattern, input: &[u8]) -> Option<Option<Span>> {
-    routed_first_early(pattern, input)
+    raw_first(pattern, input, 0)
+        .or_else(|| routed_first_early(pattern, input))
         .or_else(|| routed_spans_positional(pattern, input).map(|v| v.into_iter().next()))
         .or_else(|| {
             // The windows, stopping at the first occurrence of the opening
@@ -1204,7 +2343,8 @@ pub(crate) fn routed_first(pattern: &Pattern, input: &[u8]) -> Option<Option<Spa
 /// earlier, which whole tokens of a fixed count guarantee and the selective
 /// routes do not.
 pub(crate) fn routed_first_positional(pattern: &Pattern, input: &[u8]) -> Option<Option<Span>> {
-    routed_first_early(pattern, input)
+    raw_first(pattern, input, 0)
+        .or_else(|| routed_first_early(pattern, input))
         .or_else(|| routed_spans_positional(pattern, input).map(|v| v.into_iter().next()))
         .or_else(|| {
             // The windows, which this half of the ladder may take for the same
@@ -1222,11 +2362,14 @@ pub(crate) fn routed_first_positional(pattern: &Pattern, input: &[u8]) -> Option
 /// [`routed_first`] for a caller anchored at byte `at`.
 ///
 /// The literal route begins its scan there rather than at the start, because
-/// the bytes before `at` hold no match the caller wants by definition. The
+/// the bytes before `at` contain no match the caller wants by definition. The
 /// other routes have no anchored form yet and fall through to the positional
 /// set, filtered - which is what every anchored entry point did for all of
 /// them before.
 pub(crate) fn routed_first_at(pattern: &Pattern, input: &[u8], at: usize) -> Option<Option<Span>> {
+    if let Some(first) = raw_first(pattern, input, at) {
+        return Some(first);
+    }
     if crate::prefilter::requires_absent(pattern, input) {
         return Some(None);
     }
@@ -1236,7 +2379,7 @@ pub(crate) fn routed_first_at(pattern: &Pattern, input: &[u8], at: usize) -> Opt
     }
     // The same routes over the pattern with its bindings off, for the reason
     // [`routed_spans`] takes them that way. Stripped here and not inside
-    // [`routed_first_at_reading`], whose caller asks once a piece: a pattern
+    // [`routed_first_at_reading`], whose caller asks once per piece: a pattern
     // rebuilt per ask would cost a copy of itself tens of thousands of times.
     if let Some(bare) = pattern.without_bindings()
         && let Some(first) = routed_first_at_reading(&bare, input, at, &mut None)
@@ -1253,8 +2396,8 @@ pub(crate) fn routed_first_at(pattern: &Pattern, input: &[u8], at: usize) -> Opt
     }
     let whole = routed_spans_positional(pattern, input)?;
     // Not a byte route from the offset: every match found, then filtered. The
-    // rung is named apart from the one above because they cost differently and
-    // a reader attributing a row needs to know which answered.
+    // rung is named separately from the one above because they cost
+    // differently and a reader attributing a row needs to know which answered.
     crate::trace::rung("routed_first_at", "the whole positional set, filtered", input.len());
     Some(whole.into_iter().find(|s| s.start() >= at))
 }
@@ -1275,8 +2418,11 @@ pub(crate) fn routed_first_at(pattern: &Pattern, input: &[u8], at: usize) -> Opt
 /// the other.
 #[must_use]
 pub(crate) fn routed_spans_at(pattern: &Pattern, input: &[u8], at: usize) -> Option<Vec<Span>> {
+    if let Some(spans) = raw_spans(pattern, input, at) {
+        return Some(spans);
+    }
     if crate::prefilter::requires_absent(pattern, input) {
-        crate::trace::rung("routed_spans_at", "a literal the input does not hold", input.len());
+        crate::trace::rung("routed_spans_at", "a literal the input does not contain", input.len());
         return Some(Vec::new());
     }
     let spans = crate::prefilter::scan_by_literal_windows_at(pattern, input, at)?;
@@ -1284,7 +2430,7 @@ pub(crate) fn routed_spans_at(pattern: &Pattern, input: &[u8], at: usize) -> Opt
     Some(spans)
 }
 
-/// The byte routes of [`routed_first_at`] over a reader the caller holds, and
+/// The byte routes of [`routed_first_at`] over a reader the caller keeps, and
 /// without its whole-set fallback.
 ///
 /// For a caller asking at one ascending position after another - a split taking
@@ -1293,9 +2439,9 @@ pub(crate) fn routed_spans_at(pattern: &Pattern, input: &[u8], at: usize) -> Opt
 /// every time, which makes such a loop quadratic.
 ///
 /// `None` means no byte route answered. It is the same refusal for every ask,
-/// so a caller meeting it falls back once rather than once a piece; the absent
-/// literal is left out here for the same reason, being a verdict on the whole
-/// input that a caller asks for once.
+/// so a caller meeting it falls back once rather than once per piece; the
+/// absent literal is left out here for the same reason, being a verdict on the
+/// whole input that a caller asks for once.
 ///
 /// The reader is made on the first ask that reaches a route needing one. A
 /// reader opens with a search for each quote byte over the whole input, which a
@@ -1306,10 +2452,13 @@ pub(crate) fn routed_first_at_reading<'i>(
     at: usize,
     reader: &mut Option<crate::prefilter::ByteReader<'i>>,
 ) -> Option<Option<Span>> {
+    if let Some(first) = raw_first(pattern, input, at) {
+        return Some(first);
+    }
     if let Some(lits) = crate::prefilter::byte_routable_literals(pattern) {
-        let held = reader.get_or_insert_with(|| crate::prefilter::ByteReader::new(input));
+        let byte_reader = reader.get_or_insert_with(|| crate::prefilter::ByteReader::new(input));
         if let Some(first) =
-            crate::prefilter::byte_route_first_word_literal_reading(&lits, held, at)
+            crate::prefilter::byte_route_first_word_literal_reading(&lits, byte_reader, at)
         {
             return Some(first);
         }
@@ -1317,9 +2466,9 @@ pub(crate) fn routed_first_at_reading<'i>(
     // The same literal behind `^`, read to the first occurrence at or after
     // `at` that leads its line.
     if let Some(lit) = crate::prefilter::byte_routable_line_anchored_literal(pattern) {
-        let held = reader.get_or_insert_with(|| crate::prefilter::ByteReader::new(input));
+        let byte_reader = reader.get_or_insert_with(|| crate::prefilter::ByteReader::new(input));
         if let Some(first) =
-            crate::prefilter::byte_route_first_line_anchored_literal_reading(lit, held, at)
+            crate::prefilter::byte_route_first_line_anchored_literal_reading(lit, byte_reader, at)
         {
             return Some(first);
         }
@@ -1328,9 +2477,9 @@ pub(crate) fn routed_first_at_reading<'i>(
     // ladder also takes, so the same pattern is answered from the bytes at any
     // offset.
     if let Some(punct) = crate::prefilter::byte_routable_word_then_punct(pattern) {
-        let held = reader.get_or_insert_with(|| crate::prefilter::ByteReader::new(input));
+        let byte_reader = reader.get_or_insert_with(|| crate::prefilter::ByteReader::new(input));
         if let Some(first) =
-            crate::prefilter::byte_route_first_word_then_punct_reading(punct, held, at)
+            crate::prefilter::byte_route_first_word_then_punct_reading(punct, byte_reader, at)
         {
             return Some(first);
         }
@@ -1338,9 +2487,9 @@ pub(crate) fn routed_first_at_reading<'i>(
     // A byte pattern, whose match opens with a literal prefix, so the search
     // starts at `at` and every match it reaches begins there or later.
     if let Some((bp, prefix)) = crate::prefilter::byte_routable_byte_pattern(pattern) {
-        let held = reader.get_or_insert_with(|| crate::prefilter::ByteReader::new(input));
+        let byte_reader = reader.get_or_insert_with(|| crate::prefilter::ByteReader::new(input));
         if let Some(first) =
-            crate::prefilter::byte_route_first_byte_pattern_reading(bp, &prefix, held, at)
+            crate::prefilter::byte_route_first_byte_pattern_reading(bp, &prefix, byte_reader, at)
         {
             return Some(first);
         }
@@ -1428,11 +2577,26 @@ pub fn routed_spans_public(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>>
 /// That is what [`routed_spans_selective`] cannot promise, which is why the
 /// ladder is cut here rather than kept whole.
 pub(crate) fn routed_spans_positional(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>> {
-    // Something every match must hold and the input does not: a byte string,
-    // or - for the kinds that name no byte string - a run of one byte class
-    // long enough to be a token. There is nothing to find, and answering here
-    // skips the lex, which a scan that cannot match otherwise runs in full and
-    // which costs 217 to 513 MB/s over the corpora it has been read on.
+    routed_spans_positional_under(pattern, input, None)
+}
+
+/// [`routed_spans_positional`] with the word-literal route bounded by
+/// `word_bar`, the price of the way after it, where there is one: the route
+/// prices its rest by its first stretch, and where the rest costs more it
+/// stops and the ladder goes on.
+fn routed_spans_positional_under(pattern: &Pattern, input: &[u8], word_bar: WordBar<'_>) -> Option<Vec<Span>> {
+    // A raw search's matches can cross any offset, so what it finds from a
+    // later one is not the tail of what it finds from the start; a caller
+    // anchored partway searches it from there.
+    if matches!(pattern, Pattern::Raw(_)) {
+        return None;
+    }
+    // Something every match must contain and the input does not: a byte
+    // string, or - for the kinds that name no byte string - a run of one byte
+    // class long enough to be a token. There is nothing to find, and answering
+    // here skips the lex, which a scan that cannot match otherwise runs in full
+    // and which costs 217 to 513 MB/s over the corpora on which it has been
+    // read.
     if crate::prefilter::requires_absent(pattern, input) {
         return Some(Vec::new());
     }
@@ -1440,9 +2604,12 @@ pub(crate) fn routed_spans_positional(pattern: &Pattern, input: &[u8]) -> Option
     // search for it, the lexer's own quote reader, a neighbor test, and the
     // lexer over an occurrence's own run where the neighbors do not settle
     // it. The route hands back `None` where even that cannot, and then the
-    // lex runs over the whole input.
+    // lex runs over the whole input. Bounded by a bar, it reads its first
+    // stretch and stops where its rest costs more than the way after it.
+    // An input too small for a stretch is read whole, so no bar is asked for it.
+    let sampled = input.len() >= 2 * crate::prefilter::WORD_STRETCH_MIN;
     if let Some(lits) = crate::prefilter::byte_routable_literals(pattern)
-        && let Some(spans) = crate::prefilter::byte_route_word_literals(&lits, input)
+        && let Some(spans) = word_literals_under(&lits, input, word_bar.filter(|_| sampled).and_then(|bar_of| bar_of()))
     {
         crate::trace::rung("scan", "a word literal route, no lex", input.len());
         return Some(spans);
@@ -1467,7 +2634,7 @@ pub(crate) fn routed_spans_positional(pattern: &Pattern, input: &[u8]) -> Option
     }
     // A byte pattern is a whole-token match, and every match opens with the
     // pattern's literal prefix, so each occurrence of that prefix that opens
-    // a token is the only place to try it.
+    // a token is the only position at which to try it.
     if let Some((bp, prefix)) = crate::prefilter::byte_routable_byte_pattern(pattern)
         && let Some(spans) = crate::prefilter::byte_route_byte_pattern(bp, &prefix, input)
     {
@@ -1475,6 +2642,40 @@ pub(crate) fn routed_spans_positional(pattern: &Pattern, input: &[u8]) -> Option
         return Some(spans);
     }
     None
+}
+
+/// The matches of `lits` by the word-literal route, bounded by `word_bar`, what
+/// the way after the route costs in picoseconds, where given; `None` where the
+/// route declines or stops.
+///
+/// The route reads its first stretch and goes on unless [`word_route_rest_ps`]
+/// prices the rest above [`WORD_ROUTE_MARGIN`] times the bar.
+fn word_literals_under(lits: &[&str], input: &[u8], word_bar: Option<u64>) -> Option<Vec<Span>> {
+    let Some(bar) = word_bar else {
+        return crate::prefilter::byte_route_word_literals(lits, input);
+    };
+    let most = bar.saturating_mul(WORD_ROUTE_MARGIN);
+    match crate::prefilter::byte_route_word_literals_sampled(lits, input, &|stretch| word_route_rest_ps(stretch) <= most)? {
+        crate::prefilter::Sampled::Spans(spans) => Some(spans),
+        crate::prefilter::Sampled::Stopped => {
+            crate::trace::rung("scan", "a word literal route, stopped after its first stretch", input.len());
+            None
+        }
+    }
+}
+
+/// What the way a scan through `read` takes in place of the word-literal route
+/// costs, in picoseconds, where the lattice keeps its lex: the walk of the kept
+/// lex or the windows around the literal, the cheaper. `None` where the lex is
+/// not kept, and the route runs unpriced, as on a first scan: with only the
+/// readings kept the route goes on over the inputs it was priced on, so pricing
+/// it there costs the stretch's counting and decides nothing. Asked only once
+/// the route takes the pattern.
+fn word_literal_bar(read: &crate::lattice::Read<'_, '_>) -> Option<u64> {
+    let parts = read.kept_parts()?;
+    let tokens: usize = parts.iter().map(|part| part.kinds.len()).sum();
+    let walk = (tokens as u64).saturating_mul(KEPT_WALK_PS_PER_TOKEN);
+    Some(walk.min((read.bytes().len() as u64).saturating_mul(WINDOW_SEARCH_PS_PER_BYTE)))
 }
 
 /// The part of the route ladder that selects leftmost non-overlapping matches
@@ -1485,12 +2686,24 @@ pub(crate) fn routed_spans_positional(pattern: &Pattern, input: &[u8]) -> Option
 /// matches the second and third, which the first selection rejected as
 /// overlapping. A caller anchored partway through must therefore run the
 /// engine rather than filter these.
-pub(crate) fn routed_spans_selective(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>> {
+///
+/// The kind route reads `kept`, where given, in place of a whole default lex
+/// of `input`. Where it does lex, it hands what it lexed to `read`, where given.
+/// The windows a literal opens are tried only where `windows` allows them.
+fn routed_spans_selective(
+    pattern: &Pattern,
+    input: &[u8],
+    kept: Option<&[crate::lexer::Significant]>,
+    runs: Option<&dyn crate::kind_route::RunsOf>,
+    windows: bool,
+    read: LexReader<'_, '_>,
+    chunks: ChunkRoute<'_>,
+) -> Option<Vec<Span>> {
     // A plain literal, a word token and one byte of plain punctuation,
     // `"let" \W "="`, answered from the bytes: the literal by the word
     // literal route, the word and the punctuation by the reader's probes
-    // at each anchor. First because it lexes nothing where the windows lex a
-    // token's worth of bytes at every occurrence of the literal, and
+    // at each anchor. First because it lexes nothing where the windows lex
+    // the lines around every occurrence of the literal, and
     // selective rather than positional because a match's word may itself
     // be the literal, so the selection from a later start can differ.
     let literal_word_punct = || {
@@ -1500,20 +2713,29 @@ pub(crate) fn routed_spans_selective(pattern: &Pattern, input: &[u8]) -> Option<
         Some(spans)
     };
     literal_word_punct()
-        // Every match holds the literals the pattern requires, and a match is
+        // The chunks the input's readings say a match can need, where reading
+        // only the regions around them costs less than the routes below would.
+        // After the routes that lex nothing and before every route that lexes or
+        // walks the whole input, the windows included, which it is priced
+        // against.
+        .or_else(|| chunks.and_then(|route| route(pattern, ChunkTurn::AfterTheSearch { windows })))
+        // Every match contains the literals the pattern requires, and a match is
         // at most so many tokens long, so the spans around those literals'
         // occurrences are the only places a match can be. Lexing those rather
         // than the input is the saving, so the windows come before the routes
-        // that lex the whole input; a pattern holding no literal to anchor on
+        // that lex the whole input; a pattern with no literal to anchor on
         // is handed back before a byte is read, and where the spans would cost
         // what the whole lex costs the route declines and the scan runs on.
         .or_else(|| {
+            if !windows {
+                return None;
+            }
             let spans = crate::prefilter::scan_required_windows(pattern, input)?;
             crate::trace::rung("scan", "the windows a literal opens", input.len());
             Some(spans)
         })
-        .or_else(|| routed_spans_kind(pattern, input))
-        .or_else(|| routed_spans_balanced(pattern, input))
+        .or_else(|| routed_spans_kind(pattern, input, kept, runs, read))
+        .or_else(|| routed_spans_balanced(pattern, input, runs.and_then(|kept| kept.kept_tokens())))
 }
 
 /// A balanced group with an unconstrained interior, read off the bracket
@@ -1527,8 +2749,14 @@ pub(crate) fn routed_spans_selective(pattern: &Pattern, input: &[u8]) -> Option<
 /// The significant parts rather than the full token vector: the parts carry
 /// mates of their own, so the route reads them where the chunks were lexed and
 /// no chunk is copied into one array first.
-fn routed_spans_balanced(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>> {
+///
+/// Where `kept` holds every token of the input's whole default lex, with the
+/// mates the lexer recorded, the route reads those and lexes nothing.
+fn routed_spans_balanced(pattern: &Pattern, input: &[u8], kept: Option<&[crate::token::Token]>) -> Option<Vec<Span>> {
     let kind = crate::kind_route::bare_balanced(pattern)?;
+    if let Some(tokens) = kept {
+        return Some(crate::kind_route::scan_balanced(kind, tokens));
+    }
     Some(crate::parallel_lex::lex_paired_parts_held(input, |parts| {
         crate::kind_route::scan_balanced_parts(kind, parts)
     }))
@@ -1537,25 +2765,69 @@ fn routed_spans_balanced(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>> {
 /// A fixed sequence of token kinds - `\W`, `\N`, `\W \N` - read as a window
 /// over the significant stream from the lexer's chunk parts in place.
 ///
-/// Held apart from the rest of [`routed_spans_selective`] because the ladder
+/// Kept separate from the rest of [`routed_spans_selective`] because the ladder
 /// has two orders to keep in step: a scan takes the rungs in this order, and
 /// so must a caller wanting one match, which reaches the windows after the
 /// positional set as a scan does and leaves this rung out, as
-/// [`routed_first`] says.
-fn routed_spans_kind(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>> {
+/// [`routed_first`] says. Where `kept` holds the significant parts of a whole
+/// default lex of `input`, the route reads them and lexes nothing. Otherwise it
+/// lexes, and hands `read`, where given, the parts it lexed, with its matches.
+/// An open run reads the runs of the kind stream where `runs` keeps them, which
+/// it does for a held input whose runs are long enough, and otherwise walks the
+/// kinds a token at a time.
+fn routed_spans_kind(
+    pattern: &Pattern,
+    input: &[u8],
+    kept: Option<&[crate::lexer::Significant]>,
+    runs: Option<&dyn crate::kind_route::RunsOf>,
+    read: LexReader<'_, '_>,
+) -> Option<Vec<Span>> {
+    // An open run of one kind and then fixed kinds, `\W+ \N`, read a run at a
+    // time: every start inside a run reaches the end the run's first token
+    // reaches, so one test per run answers every start in it, where an attempt
+    // from each start walks a run of r tokens about r*r/2 steps.
+    if let Some(open) = crate::kind_route::open_run(pattern) {
+        let walk = |parts: &[crate::lexer::Significant]| match runs.and_then(|runs| runs.kind_runs(parts)) {
+            Some(runs) => crate::kind_route::scan_open_run(&open, runs, parts),
+            None => crate::kind_route::scan_open_run_tokens(&open, parts),
+        };
+        if let Some(parts) = kept {
+            crate::trace::rung("scan", "the open run route over the kept lex", input.len());
+            return Some(walk(parts));
+        }
+        return Some(walked_parts(input, read, walk));
+    }
     if let Some(codes) = crate::kind_route::kind_sequence(pattern) {
-        return Some(crate::parallel_lex::lex_significant_parts_held(input, |parts| {
-            crate::kind_route::scan_kind_sequence(&codes, parts)
-        }));
+        if let Some(parts) = kept {
+            crate::trace::rung("scan", "the kind route over the kept lex", input.len());
+            return Some(crate::kind_route::scan_kind_sequence(&codes, parts));
+        }
+        return Some(walked_parts(input, read, |parts| crate::kind_route::scan_kind_sequence(&codes, parts)));
     }
     // A repeat whose bounds differ is a run rather than a fixed window, and the
     // same stream answers it: how many of one kind follow, capped at the upper
     // bound. `\W{2,4}` reached the per-anchor engine for that and read 11.3008
     // ms over 7.34 MB.
     let (code, lo, hi) = crate::kind_route::kind_run(pattern)?;
-    Some(crate::parallel_lex::lex_significant_parts_held(input, |parts| {
-        crate::kind_route::scan_kind_run(code, lo, hi, parts)
-    }))
+    if let Some(parts) = kept {
+        crate::trace::rung("scan", "the kind route over the kept lex", input.len());
+        return Some(crate::kind_route::scan_kind_run(code, lo, hi, parts));
+    }
+    Some(walked_parts(input, read, |parts| crate::kind_route::scan_kind_run(code, lo, hi, parts)))
+}
+
+/// The matches `walk` finds in the significant stream of `input`'s whole
+/// default lex. With no reader the lex is lent from the thread's held buffers
+/// for the walk. With one the buffers are moved out of the thread and handed
+/// to `read` with the matches, for it to take or to leave to go back.
+fn walked_parts(input: &[u8], read: LexReader<'_, '_>, walk: impl FnOnce(&[crate::lexer::Significant]) -> Vec<Span>) -> Vec<Span> {
+    let Some(read) = read else {
+        return crate::parallel_lex::lex_significant_parts_held(input, walk);
+    };
+    let mut owned = crate::parallel_lex::lex_significant_parts_owned(input);
+    let spans = walk(owned.parts());
+    read(&spans, Lexed::Parts(&mut owned));
+    spans
 }
 
 /// Tokenize `input` and scan it for `pattern` under a named empty-loop
@@ -1564,19 +2836,29 @@ fn routed_spans_kind(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>> {
 /// [`scan`] is this with [`EmptyLoop::Thompson`], which is the crate's reading
 /// and what a pattern gets when it names none.
 ///
-/// The reading is honored by choosing the engine that holds it, not by
-/// teaching either engine the other's. The single-pass engine expresses
+/// The reading is honored by choosing the engine that already reads that way,
+/// not by teaching either engine the other's. The single-pass engine expresses
 /// preference by the order it queues threads and cannot withdraw one it has
 /// already queued, which is what the backtracking reading needs when a body
 /// turns out to match empty; the set engine carries each derivation's path and
-/// can compare them, so it holds that reading natively. `\|>` and an atomic
+/// can compare them, so it has that reading natively. `\|>` and an atomic
 /// group route by the same rule and for the same reason.
 ///
 /// Only a repetition whose body can match without consuming a token is
-/// affected. Everywhere else the two readings agree, and the pattern stays on
+/// affected. Everywhere else the two readings match, and the pattern stays on
 /// the single-pass engine whichever it names.
+///
+/// A raw search keeps its own reading, the one
+/// [`crate::PatternBuilder::empty_loop`] gave it, so `empty` changes nothing
+/// it finds.
+///
+/// # Panics
+///
+/// On an input longer than 4 GiB, past what a [`Span`] can address;
+/// [`crate::captures_iter`] gives usize offsets at any length.
 #[must_use]
 pub fn scan_with_empty_loop(pattern: &Pattern, input: &[u8], empty: EmptyLoop) -> Vec<Span> {
+    within_span_reach(input.len(), "scan_with_empty_loop");
     if empty == EmptyLoop::Perl && crate::nfa::empty_loop_needs_set_engine(pattern) {
         return scan_set_reachability(pattern, input);
     }
@@ -1589,12 +2871,22 @@ pub fn scan_with_empty_loop(pattern: &Pattern, input: &[u8], empty: EmptyLoop) -
 /// the match: a `\{name}` atom in the pattern is matching a token the shape
 /// created. Pass the same set to [`crate::parser::parse_with_shapes`], or the
 /// atom naming a shape has no id to resolve.
+///
+/// # Panics
+///
+/// On an input longer than 4 GiB, past what a [`Span`] can address;
+/// [`crate::captures_iter`] gives usize offsets at any length.
 #[must_use]
 pub fn scan_with_shapes(
     pattern: &Pattern,
     input: &[u8],
     shapes: &crate::custom::ShapeSet,
 ) -> Vec<Span> {
+    within_span_reach(input.len(), "scan_with_shapes");
+    // A declared shape cuts tokens, which a raw search does not read.
+    if let Some(spans) = raw_spans(pattern, input, 0) {
+        return spans;
+    }
     // The library kinds the pattern names join the caller's shapes, so a
     // `\{iban}` beside a declared shape is lexed as both.
     let shapes = shapes.with_library_shapes(&pattern.library_kinds());
@@ -1622,8 +2914,11 @@ pub(crate) fn scan_with_shapes_from(
     shapes: &crate::custom::ShapeSet,
     at: usize,
 ) -> Vec<Span> {
+    if let Some(spans) = raw_spans(pattern, input, at) {
+        return spans;
+    }
     // This entry point lexes `input` whole however small `at` leaves the walk,
-    // so the three phases divide a cost that reads as one. A caller holding a
+    // so the three phases divide a cost that reads as one. A caller with a
     // lex of the same bytes already - the streaming commit is one - runs the
     // first two over again, and the division is what says how much that is.
     let preparing = crate::trace::phase("the resumed scan: its shapes and blob runs");
@@ -1651,12 +2946,12 @@ pub(crate) fn scan_with_shapes_from(
     scan_over_tokens_from(pattern, input, &toks, at)
 }
 
-/// [`scan_with_shapes_from`] over a lex of `input` the caller already holds.
+/// [`scan_with_shapes_from`] over a lex of `input` the caller already has.
 ///
 /// `toks` must be the lex this call would have taken itself. For a pattern
 /// drawing no library kinds that is what [`crate::lexer::lex`] returns:
 /// `lex` is [`crate::lexer::lex_with_shapes`] over an empty shape set, and the
-/// set this builds is empty exactly then, so the two agree token for token.
+/// set this builds is empty exactly then, so the two match token for token.
 #[must_use]
 pub(crate) fn scan_over_tokens_from(
     pattern: &Pattern,
@@ -1664,6 +2959,9 @@ pub(crate) fn scan_over_tokens_from(
     toks: &[Token],
     at: usize,
 ) -> Vec<Span> {
+    if let Some(spans) = raw_spans(pattern, input, at) {
+        return spans;
+    }
     let walking = crate::trace::phase("the resumed scan: its walk from the anchor");
     let start = toks.partition_point(|t| t.start() < at);
     let found = match crate::nfa::scan_nfa_over_serial_from(pattern, input, toks, start) {
@@ -1690,6 +2988,10 @@ pub fn captures(pattern: &Pattern, input: &[u8], spans: &[Span]) -> Vec<Match> {
         crate::trace::rung("captures", "nothing bound, the spans back", input.len());
         return spans.iter().copied().map(Match::from).collect();
     }
+    if let Pattern::Raw(r) = pattern {
+        crate::trace::rung("captures", "a raw search, from each span's start", input.len());
+        return raw_captures(r, input, spans);
+    }
     if let Some(shapes) = crate::library::shapes_for(pattern) {
         return captures_with_shapes(pattern, input, &shapes, spans);
     }
@@ -1704,10 +3006,10 @@ pub fn captures(pattern: &Pattern, input: &[u8], spans: &[Span]) -> Vec<Match> {
     }
     // A window at each span, for the reason the single-span case above gives: a
     // route found these without lexing, so reading a whole lex back to say what
-    // they bound costs exactly what the route saved. A window is bounded - a
-    // token's worth of bytes an atom - which is what a region settled per span
-    // is not, and that difference is why this generalizes where the region does
-    // not.
+    // they bound costs exactly what the route saved. A window is bounded - the
+    // lines that contain its span's tokens - which is what a region settled per
+    // span is not, and that difference is why this generalizes where the region
+    // does not.
     // The bytes of a match say where its atoms' tokens are, for the shape whose
     // atoms are literals and word tokens, so this resolves without lexing at
     // all - which is what the route that found these spans also did.
@@ -1733,7 +3035,7 @@ pub fn captures(pattern: &Pattern, input: &[u8], spans: &[Span]) -> Vec<Match> {
     // the scan that produced these spans ran on. It declines exactly what that
     // scan routes to the set engine, and only those reach the stitched lex.
     if let Some(ms) = crate::nfa::captures_over_parts(pattern, input, spans) {
-        crate::trace::rung("captures", "an attempt a span, over the lexer's parts", input.len());
+        crate::trace::rung("captures", "one attempt per span, over the lexer's parts", input.len());
         return ms;
     }
     crate::trace::rung("captures", "the set engine over a whole stitched lex", input.len());
@@ -1901,70 +3203,424 @@ fn captures_routed(
     empty: EmptyLoop,
     keep_lists: bool,
 ) -> Vec<Match> {
+    captures_routed_over(pattern, input, toks, spans, empty, keep_lists, Over::default())
+}
+
+/// [`captures_routed`] over a reading's supertokens and layout.
+fn captures_routed_over(
+    pattern: &Pattern,
+    input: &[u8],
+    toks: &[Token],
+    spans: &[Span],
+    empty: EmptyLoop,
+    keep_lists: bool,
+    over: Over<'_>,
+) -> Vec<Match> {
+    // A raw search's groups are read from the input's bytes, without regard
+    // to token boundaries.
+    if let Pattern::Raw(r) = pattern {
+        return raw_captures(r, input, spans);
+    }
+    // A reading the single-pass engine does not read was scanned by the set
+    // engine, and the single-pass engine reproduces that scan's spans only
+    // where it walks the reading as the set engine did.
     let set_engine = (empty == EmptyLoop::Perl && crate::nfa::empty_loop_needs_set_engine(pattern))
-        || (keep_lists && pattern.has_list_registers());
+        || (keep_lists && pattern.has_list_registers())
+        || over.reading.is_some_and(|reading| !single_pass_reads(reading) && !walked_the_same_way(pattern, reading));
     if !set_engine && let Some(matches) = crate::nfa::captures_over(pattern, input, toks, spans) {
         return matches;
     }
     let n = toks.len();
-    let analyses = Analyses::build(pattern, input, toks);
-    let fields = analyses.fields();
+    let analyses = Analyses::build_over(pattern, input, toks, over);
+    let fields = &analyses.fields();
+    let (absent, regs, list_ids) = (&analyses.absent, &analyses.regs, &analyses.lists);
+    let (opens, opening, leading) =
+        (crate::kind_route::first_kinds(pattern), crate::kind_route::opening_literal(pattern), crate::kind_route::leading_literal(pattern));
+    let on_space = fields.opens_on_space();
     // The registers in name order, which is the order the single-pass engine
     // reports them in: a match from either engine carries the same registers at
     // the same positions, and the names are built once for the whole scan.
-    let mut order: Vec<usize> = (0..analyses.regs.len()).collect();
-    order.sort_by(|&a, &b| analyses.regs[a].cmp(&analyses.regs[b]));
-    let names: std::sync::Arc<[String]> =
-        order.iter().map(|&i| analyses.regs[i].clone()).collect();
-    spans
-        .iter()
-        .map(|&span| {
-            let i = toks.partition_point(|t| t.start < span.start);
-            let (env, history) = (i < n)
-                .then(|| {
-                    best_at(pattern, input, toks, n, i, &analyses.absent, &analyses.regs, fields, &mut 0, |best| {
-                        (best.pos, best.env.clone(), best.history())
+    let mut order: Vec<usize> = (0..regs.len()).collect();
+    order.sort_by(|&a, &b| regs[a].cmp(&regs[b]));
+    let names: std::sync::Arc<[String]> = order.iter().map(|&i| regs[i].clone()).collect();
+    let any_byte = pattern.has_any_byte_span();
+    let resolve = |span: Span| {
+        // The attempt at the token the scan's selection took the span from, or
+        // for a pattern with a `(?bytes:...)` leaf, at the byte the span starts
+        // at, which can be inside a token.
+        let (env, history) = if any_byte {
+            byte_anchors(toks, span.start())
+                .into_iter()
+                .find_map(|(i, k)| {
+                    best_from(pattern, input, toks, n, i, k, absent, regs, fields, |best| {
+                        (end_byte(toks, i, best.pos(), best.inside), best.env.clone(), best.history())
                     })
                 })
-                .flatten()
-                .filter(|&(end, _, _)| toks[end - 1].end == span.end)
+                .filter(|&(end, _, _)| end == span.end)
                 .map(|(_, env, history)| (env, history))
-                .expect("a span a scan of this pattern returned is reproduced by the attempt at its start");
-            // Every register the pattern names, not only the ones this match
-            // bound: one that bound nothing carries an empty span, which is
-            // what tells it from a register the pattern never named and is how
-            // the single-pass engine reports it too.
-            let captures = order
-                .iter()
-                .map(|&id| {
-                    env.iter()
-                        .find(|entry| *entry.0 as usize == id)
-                        .map_or(Span { start: 0, end: 0 }, |entry| Span {
-                            start: entry.1.0 as u32,
-                            end: entry.1.1 as u32,
-                        })
+                .expect("a span a scan of this pattern returned is reproduced by the attempt at its start")
+        } else {
+            attempted_at(toks, input, span.start(), opens, opening, leading, on_space)
+                .find_map(|i| {
+                    best_at(pattern, input, toks, n, i, absent, regs, fields, &mut 0, |best| {
+                        (i, best.pos(), best.env.clone(), best.history())
+                    })
                 })
-                .collect();
-            if !keep_lists {
-                return Match::bound(span.start(), span.end(), captures, names.clone());
+                .filter(|&(i, end, _, _)| toks[end - 1].end == span.end || match_end(toks, i, end) == span.end)
+                .map(|(_, _, env, history)| (env, history))
+                .expect("a span a scan of this pattern returned is reproduced by the attempt at its start")
+        };
+        // Every register the pattern names, not only the ones this match
+        // bound: one that bound nothing carries an empty span, which is
+        // what tells it from a register the pattern never named and is how
+        // the single-pass engine reports it too. One the match never bound
+        // took no part in it, and is named so.
+        let captures = order
+            .iter()
+            .map(|&id| {
+                env.iter()
+                    .find(|entry| *entry.0 as usize == id)
+                    .map_or(Span { start: 0, end: 0 }, |entry| Span {
+                        start: entry.1.0 as u32,
+                        end: entry.1.1 as u32,
+                    })
+            })
+            .collect();
+        let no_part: Vec<usize> = order
+            .iter()
+            .enumerate()
+            .filter(|&(_, &id)| !env.iter().any(|entry| *entry.0 as usize == id))
+            .map(|(at, _)| at)
+            .collect();
+        if !keep_lists {
+            return Match::bound(span.start(), span.end(), captures, names.clone()).with_no_part(no_part);
+        }
+        // Every register bound under a repetition, with each binding it
+        // made in this match, oldest first, at its position in name order.
+        let mut lists: Bindings = list_ids
+            .iter()
+            .filter_map(|&id| order.iter().position(|&o| o == usize::from(id)).map(|at| (at, Vec::new())))
+            .collect();
+        for (id, (s, e)) in history {
+            if let Some(at) = order.iter().position(|&o| o == usize::from(id))
+                && let Some(slot) = lists.iter_mut().find(|(k, _)| *k == at)
+            {
+                slot.1.push(WideSpan { start: s, end: e });
             }
-            // Every register bound under a repetition, with each binding it
-            // made in this match, oldest first, at its place in name order.
-            let mut lists: Bindings = analyses
-                .lists
-                .iter()
-                .filter_map(|&id| order.iter().position(|&o| o == usize::from(id)).map(|at| (at, Vec::new())))
-                .collect();
-            for (id, (s, e)) in history {
-                if let Some(at) = order.iter().position(|&o| o == usize::from(id))
-                    && let Some(slot) = lists.iter_mut().find(|(k, _)| *k == at)
-                {
-                    slot.1.push(Span { start: s as u32, end: e as u32 });
-                }
-            }
-            Match::bound(span.start(), span.end(), captures, names.clone()).with_lists(lists)
+        }
+        Match::bound(span.start(), span.end(), captures, names.clone()).with_lists(lists).with_no_part(no_part)
+    };
+    // Each span's registers come from its own attempt, which reads none of
+    // the other spans', so the resolutions go across the cores as the
+    // single-pass engine's do, each into its span's position in the caller's
+    // order.
+    let mut out: Vec<Match> = spans.iter().map(|s| Match::plain(s.start(), s.end())).collect();
+    let cores = crate::cores::count();
+    let min_leaf = out.len().div_ceil(cores * 4).max(16);
+    let plan = flynnel::JobPlan::new(0, out.len() as u32).with_leaf_shape(flynnel::LeafShape::PortCompute);
+    flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf(&plan, &mut out, min_leaf, |start, slots| {
+        for (j, slot) in slots.iter_mut().enumerate() {
+            *slot = resolve(spans[start + j]);
+        }
+    });
+    out
+}
+
+/// Whether the single-pass engine walks `reading` as the set engine does for
+/// `pattern`, so that its attempt reproduces a span the set engine's scan
+/// returned and binds what that scan's attempt bound. Over a reading whose
+/// heads contain the words inside them, the set engine goes on past the words
+/// inside a head once it takes the head, where the single-pass engine reads
+/// them next: a pattern takes no head where every atom names a plain kind,
+/// and goes on past none where it is one atom. An image's axes and code's
+/// layout are read by the set engine alone.
+fn walked_the_same_way(pattern: &Pattern, reading: &crate::lens::Reading) -> bool {
+    reading.axes.is_none() && reading.instructions().is_none() && (pattern.takes_only_plain_kinds() || pattern.is_one_atom())
+}
+
+/// The tokens starting at byte `start` that the sweep makes an attempt at, in
+/// the order its leftmost selection reads them, under `opens`, `opening`,
+/// `leading` and `on_space` as [`worth_attempting`] reads them. The selection
+/// takes a match that starts at `start` from the first of them whose attempt
+/// matches. An unquoted value's head starts at the byte the first word inside
+/// it starts at, so more than one token can start at one byte, and the
+/// selection steps over a head whose attempt matched nothing to the word
+/// inside it, unless the head is the pattern's leading literal: the word's
+/// attempt would answer as the head's did, so the sweep makes none.
+fn attempted_at<'a>(
+    toks: &'a [Token],
+    input: &'a [u8],
+    start: usize,
+    opens: Option<crate::kind_route::OpeningKinds>,
+    opening: Option<&'a str>,
+    leading: Option<&'a str>,
+    on_space: bool,
+) -> impl Iterator<Item = usize> + 'a {
+    (toks.partition_point(|t| t.start() < start)..toks.len())
+        .take_while(move |&k| toks[k].start() == start)
+        .filter(move |&k| worth_attempting(opens, opening, leading, input, toks, k, on_space))
+}
+
+/// Where the longest match from `m`'s start ends: the furthest end among the
+/// readings of the attempt that found `m` which report the same start, so at
+/// `m.end` or after it. Where a pattern prefers a shorter reading, as
+/// `"a" | "a" "b"` prefers `a` over `a b`, this is where the longer one ends.
+/// A raw search's match answers from its own pass.
+///
+/// Each call lexes `input`, so a caller asking about more than one match of
+/// an input takes [`longest_ends`], which lexes it once.
+///
+/// # Panics
+///
+/// When `m` is not a match of `pattern` over `input`.
+#[must_use]
+pub fn longest_end(pattern: &Pattern, input: &[u8], m: &Match) -> usize {
+    longest_ends(pattern, input, std::slice::from_ref(m))[0]
+}
+
+/// [`longest_end`] for each of `matches`, in order, from one lex of `input`.
+/// A pattern with `\K` takes any of the matches [`scan`] reports, each once and
+/// in the order it reports them, since its attempts come from one walk of the
+/// input.
+///
+/// # Panics
+///
+/// When a match is not one of `pattern`'s over `input`.
+#[must_use]
+pub fn longest_ends(pattern: &Pattern, input: &[u8], matches: &[Match]) -> Vec<usize> {
+    longest_ends_with_empty_loop(pattern, input, EmptyLoop::Thompson, matches)
+}
+
+/// [`longest_end`] under a named empty-loop reading, for a match
+/// [`scan_with_empty_loop`] found under it.
+///
+/// # Panics
+///
+/// When `m` is not a match of `pattern` over `input` under `empty`.
+#[must_use]
+pub fn longest_end_with_empty_loop(pattern: &Pattern, input: &[u8], empty: EmptyLoop, m: &Match) -> usize {
+    longest_ends_with_empty_loop(pattern, input, empty, std::slice::from_ref(m))[0]
+}
+
+/// [`longest_ends`] under a named empty-loop reading. A raw search keeps the
+/// reading it was built with, whichever is named here.
+///
+/// # Panics
+///
+/// When a match is not one of `pattern`'s over `input` under `empty`.
+#[must_use]
+pub fn longest_ends_with_empty_loop(pattern: &Pattern, input: &[u8], empty: EmptyLoop, matches: &[Match]) -> Vec<usize> {
+    if matches.is_empty() {
+        return Vec::new();
+    }
+    if let Pattern::Raw(r) = pattern {
+        return raw_longest_ends(r, input, matches);
+    }
+    if let Some(shapes) = crate::library::shapes_for(pattern) {
+        let blobs = crate::lexer::blob_runs(input);
+        let toks = crate::lexer::lex_with_shapes(input, &blobs, &shapes, 0);
+        return longest_ends_over(pattern, input, &toks, empty, matches, Over::default(), true);
+    }
+    crate::parallel_lex::lex_parallel_held(input, |toks| {
+        longest_ends_over(pattern, input, toks, empty, matches, Over::default(), true)
+    })
+}
+
+/// [`longest_end`] for a match [`scan_with_shapes`] found under `shapes`.
+///
+/// # Panics
+///
+/// When `m` is not a match of `pattern` over `input` under `shapes`.
+#[must_use]
+pub fn longest_end_with_shapes(pattern: &Pattern, input: &[u8], shapes: &crate::custom::ShapeSet, m: &Match) -> usize {
+    longest_ends_with_shapes(pattern, input, shapes, std::slice::from_ref(m))[0]
+}
+
+/// [`longest_ends`] under `shapes`, over the lex they decide. A raw search
+/// reads no tokens, so no shape changes its answer.
+///
+/// # Panics
+///
+/// When a match is not one of `pattern`'s over `input` under `shapes`.
+#[must_use]
+pub fn longest_ends_with_shapes(
+    pattern: &Pattern,
+    input: &[u8],
+    shapes: &crate::custom::ShapeSet,
+    matches: &[Match],
+) -> Vec<usize> {
+    let shapes = shapes.with_library_shapes(&pattern.library_kinds());
+    if shapes.is_empty() || matches!(pattern, Pattern::Raw(_)) {
+        return longest_ends(pattern, input, matches);
+    }
+    let blobs = crate::lexer::blob_runs(input);
+    let toks = crate::lexer::lex_with_shapes(input, &blobs, &shapes, 0);
+    longest_ends_over(pattern, input, &toks, EmptyLoop::Thompson, matches, Over::default(), true)
+}
+
+/// [`longest_end`] for a match of [`scan_reading`].
+///
+/// # Errors
+///
+/// As [`scan_reading`].
+///
+/// # Panics
+///
+/// When `m` is not a match of `pattern` over the reading.
+pub fn longest_end_reading(pattern: &Pattern, reading: &crate::lens::Reading, m: &Match) -> Result<usize, String> {
+    Ok(longest_ends_reading(pattern, reading, std::slice::from_ref(m))?[0])
+}
+
+/// [`longest_ends`] for matches of [`scan_reading`], over the reading's tokens
+/// and on the engine that scan takes.
+///
+/// # Errors
+///
+/// As [`scan_reading`].
+///
+/// # Panics
+///
+/// When a match is not one of `pattern`'s over the reading.
+pub fn longest_ends_reading(pattern: &Pattern, reading: &crate::lens::Reading, matches: &[Match]) -> Result<Vec<usize>, String> {
+    if let Some(atoms) = reading.atoms() {
+        return atoms.longest_ends(pattern, matches);
+    }
+    if let Pattern::Raw(r) = pattern {
+        return Ok(raw_longest_ends(r, &reading.bytes, matches));
+    }
+    layout_for(pattern, reading)?;
+    let (input, toks) = (reading.bytes.as_slice(), reading.flat_tokens());
+    let values = HeadValues::of(reading)?;
+    Ok(longest_ends_over(
+        pattern,
+        input,
+        toks,
+        EmptyLoop::Thompson,
+        matches,
+        Over::of(reading, &values),
+        single_pass_reads(reading),
+    ))
+}
+
+/// The longest end of each of `matches`, for the raw search `r`: what the
+/// search finds at the match's start carries it.
+///
+/// # Panics
+///
+/// When a match is not one of `r`'s over `input`.
+fn raw_longest_ends(r: &crate::byte_search::RawSearch, input: &[u8], matches: &[Match]) -> Vec<usize> {
+    matches
+        .iter()
+        .map(|m| match r.regex().find_at(input, m.start) {
+            Some(found) if found.start == m.start && found.end == m.end => found.longest_end,
+            _ => panic!("{}..{} is not a match of the raw search {:?}", m.start, m.end, r.source()),
         })
         .collect()
+}
+
+/// The longest end of each of `matches` over the lex `toks` of `input`, on the
+/// engine the scan reads the pattern with: the single-pass engine where it
+/// takes the pattern under `empty` and `single_pass` allows it, the set engine
+/// otherwise, whose readings all survive to the end of an attempt.
+///
+/// # Panics
+///
+/// When a match is not one of `pattern`'s over `toks`.
+fn longest_ends_over(
+    pattern: &Pattern,
+    input: &[u8],
+    toks: &[Token],
+    empty: EmptyLoop,
+    matches: &[Match],
+    over: Over<'_>,
+    single_pass: bool,
+) -> Vec<usize> {
+    let set_engine = !single_pass || (empty == EmptyLoop::Perl && crate::nfa::empty_loop_needs_set_engine(pattern));
+    if !set_engine && let Some(ends) = crate::nfa::longest_ends_over(pattern, input, toks, matches) {
+        return ends;
+    }
+    let n = toks.len();
+    let analyses = Analyses::build_over(pattern, input, toks, over);
+    let fields = &analyses.fields();
+    let (opens, opening, leading) =
+        (crate::kind_route::first_kinds(pattern), crate::kind_route::opening_literal(pattern), crate::kind_route::leading_literal(pattern));
+    let on_space = fields.opens_on_space();
+    // A pattern with a `(?bytes:...)` leaf takes a match from the byte it starts
+    // at, which can be inside a token: the first anchor there whose attempt
+    // matches, as its scan took it.
+    if pattern.has_any_byte_span() {
+        let (absent, regs) = (&analyses.absent, &analyses.regs);
+        return matches
+            .iter()
+            .map(|m| {
+                let end = byte_anchors(toks, m.start)
+                    .into_iter()
+                    .find(|&(i, k)| best_from(pattern, input, toks, n, i, k, absent, regs, fields, |_| ()).is_some())
+                    .and_then(|(i, k)| furthest_from(pattern, input, toks, n, i, k, absent, regs, fields))
+                    .expect("a match of this pattern is reproduced by the attempt at its start") as usize;
+                assert!(end >= m.end, "a match's longest end is at its end or after it");
+                end
+            })
+            .collect();
+    }
+    matches
+        .iter()
+        .map(|m| {
+            // The token the scan's selection took the match from: the first
+            // at its start that the sweep attempts and whose attempt matches.
+            // The last such token needs no attempt to be the one, since the
+            // scan matched at one of them.
+            let mut attempted = attempted_at(toks, input, m.start, opens, opening, leading, on_space).peekable();
+            let mut anchor = None;
+            while let Some(k) = attempted.next() {
+                if attempted.peek().is_none()
+                    || best_at(pattern, input, toks, n, k, &analyses.absent, &analyses.regs, fields, &mut 0, |_| ()).is_some()
+                {
+                    anchor = Some(k);
+                    break;
+                }
+            }
+            let (i, furthest) = anchor
+                .and_then(|i| furthest_at(pattern, input, toks, n, i, &analyses.absent, &analyses.regs, fields).map(|furthest| (i, furthest)))
+                .expect("a match of this pattern is reproduced by the attempt at its start");
+            let end = match_end(toks, i, furthest) as usize;
+            assert!(end >= m.end, "a match's longest end is at its end or after it");
+            end
+        })
+        .collect()
+}
+
+/// The furthest token index any reading of `pattern` anchored at token index
+/// `i` reaches past `i`, or `None` where none does: what [`best_at`] chooses
+/// among, read for the furthest rather than the preferred.
+#[allow(clippy::too_many_arguments)]
+fn furthest_at(
+    pattern: &Pattern,
+    input: &[u8],
+    toks: &[Token],
+    n: usize,
+    i: usize,
+    absent: &HashSet<Vec<u8>>,
+    regs: &[String],
+    fields: &Fields<'_>,
+) -> Option<usize> {
+    let on_space = toks[i].kind == TokenKind::Whitespace;
+    if on_space && !fields.opens_on_space() {
+        return None;
+    }
+    let opening = if on_space { Some(i as u32) } else { fields.opening };
+    let results = advance(pattern, input, toks, n, vec![State::start(i)], absent, regs, &Fields { opening, ..*fields });
+    results.iter().filter(|s| opens_where_asked(s, i, on_space)).map(|s| s.pos()).filter(|&pos| pos > i).max()
+}
+
+/// Whether `state`, the end of an attempt anchored at token `i`, is a reading of
+/// that anchor. An attempt anchored on whitespace runs as any other, and its
+/// every atom skips that whitespace, so what opens there is a reading whose
+/// `\{bytes:...}` atom took bytes from the whitespace token's first byte. One
+/// that took nothing at all stays among the readings, where preferring it means
+/// no match, as it does at any other anchor.
+fn opens_where_asked(state: &State, i: usize, on_space: bool) -> bool {
+    !on_space || state.pos() == i || state.env.contains_key(&OPENED)
 }
 
 /// The per-scan analyses the set engine reads through [`Fields`]: the guard
@@ -1991,6 +3647,93 @@ struct Analyses {
     context: ContextBuild,
     /// The ids of the registers bound under a repetition.
     lists: Vec<u16>,
+    /// What a `\{bytes:...}` atom reads besides the tokens, where the pattern
+    /// holds one.
+    spans: Option<SpanEdges>,
+    /// Whether the scan runs over a reading whose heads hold the words inside
+    /// them, which [`Fields::nests`] carries to the matcher.
+    nests: bool,
+    /// The layout of the stream the tokens were cut from, where the scan
+    /// runs over a reading of a sample stream or an image.
+    layout: Option<crate::lens::Layout>,
+    /// The axes over every pixel, where the scan runs over an image.
+    pixel_axes: Option<crate::pixels::PixelAxes>,
+    /// The record stream's header, where the scan runs over a database
+    /// member: the column and index names a cell's or a row's clauses read.
+    rows: Option<crate::rows::Header>,
+    /// The value of each head token, where the scan runs over an XML
+    /// document.
+    xml: Option<crate::xml::Values>,
+    /// The value of each head token, where the scan runs over a YAML stream.
+    yaml: Option<crate::yaml::Values>,
+}
+
+/// What a scan over a reading has besides its tokens: the reading itself,
+/// the layout of its stream, the axes over its pixels, the header of its
+/// record stream where it is a database member, and the values of its heads
+/// where it is an XML document or a YAML stream. The scan reads the
+/// reading's supertokens, their folds and the layers the cut added in place
+/// of the units the text rules would make over the tokens.
+#[derive(Clone, Copy, Default)]
+struct Over<'a> {
+    reading: Option<&'a crate::lens::Reading>,
+    layout: Option<crate::lens::Layout>,
+    axes: Option<&'a crate::pixels::PixelAxes>,
+    rows: Option<&'a crate::rows::Header>,
+    xml: Option<&'a crate::xml::Values>,
+    yaml: Option<&'a crate::yaml::Values>,
+}
+
+impl<'a> Over<'a> {
+    /// What `reading` carries, with `values`, its header and its heads'
+    /// values.
+    fn of(reading: &'a crate::lens::Reading, values: &'a HeadValues) -> Over<'a> {
+        Over {
+            reading: Some(reading),
+            layout: reading.layout,
+            axes: reading.axes.as_ref(),
+            rows: values.rows.as_ref(),
+            xml: values.xml.as_ref(),
+            yaml: values.yaml.as_ref(),
+        }
+    }
+}
+
+/// What a scan over a reading reads from its bytes again when it starts:
+/// the header of a database member's record stream, and the value of each
+/// head token of an XML document or a YAML stream.
+#[derive(Default)]
+struct HeadValues {
+    rows: Option<crate::rows::Header>,
+    xml: Option<crate::xml::Values>,
+    yaml: Option<crate::yaml::Values>,
+}
+
+impl HeadValues {
+    /// The header of `reading`'s record stream, where its layout is a
+    /// database member's, and the values of its heads, where its layout is
+    /// an XML document's or a YAML stream's.
+    ///
+    /// # Errors
+    ///
+    /// A header that does not read again, or a store the header or the
+    /// values are kept in that the system refused, in words.
+    fn of(reading: &crate::lens::Reading) -> Result<HeadValues, String> {
+        let (input, toks) = (reading.bytes.as_slice(), reading.flat_tokens());
+        let rows = match reading.layout.and_then(crate::lens::Layout::rows) {
+            Some(_) => Some(crate::rows::RowsLayout::header(input)?),
+            None => None,
+        };
+        let xml = match reading.layout.and_then(crate::lens::Layout::xml) {
+            Some(_) => Some(crate::xml::values(toks, input)?),
+            None => None,
+        };
+        let yaml = match reading.layout.and_then(crate::lens::Layout::yaml) {
+            Some(_) => Some(crate::yaml::values(toks, input)?),
+            None => None,
+        };
+        Ok(HeadValues { rows, xml, yaml })
+    }
 }
 
 /// The periods a named phase anchor counts against, read once per scan.
@@ -2116,25 +3859,41 @@ impl Analyses {
     /// when the pattern queries it (`\F{...}` the spectral field, `@seam` the
     /// seam field); a pattern that queries no axis costs nothing.
     fn build(pattern: &Pattern, input: &[u8], toks: &[Token]) -> Self {
+        Self::build_over(pattern, input, toks, Over::default())
+    }
+
+    /// [`Self::build`] over a reading: its supertokens where it carries
+    /// them, in place of the ones the text rules make, and its layout.
+    fn build_over(pattern: &Pattern, input: &[u8], toks: &[Token], over: Over<'_>) -> Self {
         let absent = crate::prefilter::absent_guard_literals(pattern, input);
         let regs = collect_registers(pattern);
         let lists: Vec<u16> =
             pattern.list_registers().iter().filter_map(|name| reg_id(&regs, name)).collect();
         // Built for the readings this pattern's atoms name and no others: the
-        // field is a step a byte, so one it never reads would cost a step at
-        // every byte of the input.
-        let spectral = pattern.has_spectral().then(|| {
+        // field is one step per byte, so one it never reads would cost a step at
+        // every byte of the input. Over an image the pixel axes carry the
+        // spectral reading, so the byte field is not built.
+        let spectral = (pattern.has_spectral() && over.axes.is_none()).then(|| {
             let _building = crate::trace::phase("the spectral field");
             crate::spectral::analyze_needing(input, &Default::default(), pattern.spectral_needs())
         });
-        let seams = seam_lists(pattern, input, toks);
+        let seams = match over.axes {
+            Some(axes) => pixel_seam_lists(pattern, toks, axes),
+            None => seam_lists(pattern, input, toks),
+        };
         let depths = pattern.has_stress().then(|| {
             let _building = crate::trace::phase("the nesting depths");
-            crate::stress::depths(toks)
+            match over.axes {
+                // Over an image the stress axis is the run of pixels equal
+                // to their west that each pixel ends, capped at `u16::MAX`.
+                Some(axes) => axes.run.iter().map(|&r| u16::try_from(r).unwrap_or(u16::MAX)).collect(),
+                None => crate::stress::depths(toks),
+            }
         });
         let contested = contested_lists(pattern, input, toks);
         // One recurrence field per rung the pattern counts at, so a pattern
-        // naming no orbit builds the one `@novel` and `@echoed` read.
+        // naming no orbit builds the one `@novel` and `@echoed` read. Over an
+        // image a pixel recurs by its neighborhood's content address.
         let echo: Vec<(crate::orbit::OrbitGroup, crate::echo::EchoField)> = {
             let _building = crate::trace::phase("the recurrence fields");
             pattern
@@ -2142,13 +3901,28 @@ impl Analyses {
                 .into_iter()
                 .map(|g| {
                     let cfg = crate::echo::EchoConfig { orbit: g, ..Default::default() };
-                    (g, crate::echo::analyze_with(toks, input, &cfg))
+                    let field = match (over.axes, over.layout) {
+                        (Some(axes), _) => crate::echo::analyze_keyed_across_cores(toks, &axes.echo, &cfg),
+                        // Over code an instruction recurs by its shape.
+                        (None, Some(crate::lens::Layout::Instructions(l))) => {
+                            crate::echo::analyze_keyed_across_cores(toks, &crate::instructions::shape_keys(input, toks, l), &cfg)
+                        }
+                        (None, _) => crate::echo::analyze_across_cores_with(toks, input, &cfg),
+                    };
+                    (g, field)
                 })
                 .collect()
         };
         let supers = pattern.has_super().then(|| {
             let _building = crate::trace::phase("the supertoken tower");
-            crate::supertoken::SuperContext::build(toks, input)
+            // A clone of a store shares its records, so the window copies
+            // none of the reading's.
+            match over.reading {
+                Some(reading) => crate::supertoken::SuperContext::from_units(reading.supertokens.clone(), toks)
+                    .with_folds(reading.folds.clone(), reading.bytes.clone())
+                    .with_layers(reading.layers.clone(), toks),
+                None => crate::supertoken::SuperContext::build(toks, input),
+            }
         });
         let clock = crate::typed::Clock::current();
         let order = pattern.has_order().then(|| {
@@ -2163,7 +3937,7 @@ impl Analyses {
         // shape with none reads this as the cost of asking, which is the figure
         // that says whether the question is worth skipping.
         let joins: Vec<Join> = {
-            let _building = crate::trace::phase("the joins, one a named input");
+            let _building = crate::trace::phase("the joins, one per named input");
             pattern
                 .joins()
                 .into_iter()
@@ -2200,7 +3974,15 @@ impl Analyses {
         });
         let context = {
             let _building = crate::trace::phase("the context field");
-            build_context(pattern, input, toks, spectral.as_ref(), echo_at(&echo, crate::orbit::OrbitGroup::Identity))
+            build_context(
+                pattern,
+                input,
+                toks,
+                spectral.as_ref(),
+                echo_at(&echo, crate::orbit::OrbitGroup::Identity),
+                over.axes,
+                over.layout.and_then(crate::lens::Layout::instructions),
+            )
         };
         Analyses {
             absent,
@@ -2221,6 +4003,27 @@ impl Analyses {
             field_starts,
             context,
             lists,
+            spans: SpanEdges::of(pattern, toks),
+            // The readings that place a value's head over the words inside
+            // it: a JSON text or JSON Lines file, a table, an XML document
+            // and a YAML stream.
+            nests: over.layout.is_some_and(|layout| {
+                matches!(
+                    layout,
+                    crate::lens::Layout::Json(_) | crate::lens::Layout::Table(_) | crate::lens::Layout::Xml(_) | crate::lens::Layout::Yaml(_)
+                )
+            }),
+            layout: over.layout,
+            pixel_axes: over.axes.cloned(),
+            // The cut laid the reading out as rows after reading this
+            // header, which the scan read again when it started.
+            rows: over.rows.cloned(),
+            // What the heads of an XML document or a YAML stream are worth,
+            // read when the scan over the reading started: an XML value with
+            // its references replaced, a YAML scalar's text with its lines
+            // folded and its escapes undone.
+            xml: over.xml.cloned(),
+            yaml: over.yaml.cloned(),
         }
     }
 
@@ -2244,8 +4047,41 @@ impl Analyses {
             relation: self.context.relation.as_ref(),
             clock: self.clock,
             lists: &self.lists,
+            layout: self.layout.as_ref(),
+            pixel_axes: self.pixel_axes.as_ref(),
+            rows: self.rows.as_ref(),
+            xml: self.xml.as_ref(),
+            yaml: self.yaml.as_ref(),
+            nests: self.nests,
+            spans: self.spans.as_ref(),
+            opening: None,
         }
     }
+}
+
+/// The seam cuts every `@seam` anchor of `pattern` reads over an image: the
+/// pixels whose seam class says an edge runs through them, at every grain,
+/// as byte offsets. A cut `>k` or `>=k` is how far the class is from 3, no
+/// edge, 0 to 3.
+fn pixel_seam_lists(pattern: &Pattern, toks: &[Token], axes: &crate::pixels::PixelAxes) -> Vec<GrainCuts> {
+    let mut lists = Vec::new();
+    for (grain, cut) in pattern.seam_cuts() {
+        let cuts: Vec<usize> = toks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                let away = f64::from(axes.seam.get(*i).map_or(3u8, |&c| c.abs_diff(3)));
+                match cut {
+                    None => away > 0.0,
+                    Some(c) if c.strict() => away > c.value.get(),
+                    Some(c) => away >= c.value.get(),
+                }
+            })
+            .map(|(_, t)| t.start())
+            .collect();
+        lists.push((grain, cut, cuts));
+    }
+    lists
 }
 
 /// Scan using only the set-reachability engine, bypassing the
@@ -2253,22 +4089,226 @@ impl Analyses {
 /// field patterns, and the differential oracle the single-pass engine
 /// is checked against.
 pub(crate) fn scan_set_reachability(pattern: &Pattern, input: &[u8]) -> Vec<Span> {
+    scan_set_reachability_reading(pattern, input, None)
+}
+
+/// [`scan_set_reachability`], handing `read` its whole lex with its matches,
+/// after the engine's phases end.
+fn scan_set_reachability_reading(pattern: &Pattern, input: &[u8], read: LexReader<'_, '_>) -> Vec<Span> {
     // The three phases a scan here spends its time in, named so a reading says
     // which one a change reached. The lex is the whole of what happens before
     // the closure runs, so its phase ends as the closure begins.
-    let _whole = crate::trace::phase("the set engine");
+    let whole = crate::trace::phase("the set engine");
     let lexing = crate::trace::phase("its lex, stitched");
-    // Parallel lexer (serial under its own threshold) into this thread's
-    // held buffers, so large balanced and field scans incur neither a serial
-    // tokenization prefix nor fresh pages.
-    crate::parallel_lex::lex_parallel_held(input, |toks| {
+    let swept = |toks: &[Token]| {
         drop(lexing);
         let building = crate::trace::phase("its axis fields");
         let analyses = Analyses::build(pattern, input, toks);
         drop(building);
-        let _sweeping = crate::trace::phase("its sweep over the anchors");
-        scan_tokens(pattern, input, toks, &analyses)
+        let sweeping = crate::trace::phase("its sweep over the anchors");
+        let spans = scan_tokens(pattern, input, toks, &analyses);
+        drop(sweeping);
+        drop(whole);
+        spans
+    };
+    // Parallel lexer (serial under its own threshold) into this thread's
+    // held buffers, so large balanced and field scans incur neither a serial
+    // tokenization prefix nor fresh pages. With a reader the buffers are moved
+    // out of the thread and handed to it with the matches, for it to take or
+    // to leave to go back.
+    let Some(read) = read else {
+        return crate::parallel_lex::lex_parallel_held(input, swept);
+    };
+    let mut owned = crate::parallel_lex::lex_parallel_owned(input);
+    let spans = swept(owned.tokens());
+    read(&spans, Lexed::Tokens(&mut owned));
+    spans
+}
+
+/// The matches of `pattern` over a reading: the tokens its cut made, the
+/// supertokens the cut made over them, and the layout of its sample stream
+/// where the cut read one, so `\{sample}{>1000}`, `@frame` and
+/// `@super:silence{>1s}` read what the samples cut laid out.
+///
+/// # Errors
+///
+/// The pattern reads a sample stream's layout (`@frame`, a run length, a
+/// sample's channel or time) and the reading has none, or reads seconds and
+/// the reading's layout has no sample rate.
+pub fn scan_reading(pattern: &Pattern, reading: &crate::lens::Reading) -> Result<Vec<Span>, String> {
+    // A reading of atoms keeps no token; its scan reads views of the atoms.
+    if let Some(atoms) = reading.atoms() {
+        return atoms.scan(pattern);
+    }
+    // A raw search reads the reading's bytes, as a scan of them would.
+    if let Some(spans) = raw_spans(pattern, &reading.bytes, 0) {
+        return Ok(spans);
+    }
+    layout_for(pattern, reading)?;
+    let (input, toks) = (reading.bytes.as_slice(), reading.flat_tokens());
+    if single_pass_reads(reading)
+        && let Some(matches) = crate::nfa::scan_nfa_over(pattern, input, toks)
+    {
+        return Ok(matches);
+    }
+    let values = HeadValues::of(reading)?;
+    let analyses = Analyses::build_over(pattern, input, toks, Over::of(reading, &values));
+    Ok(scan_tokens(pattern, input, toks, &analyses))
+}
+
+/// Whether a scan over `reading` may take the single-pass engine.
+///
+/// That engine reads a token's own bytes; over an image the magnitude and
+/// spectral atoms read the pixel axes, and over code an instruction decodes
+/// under the section's layout, which only the set engine carries. A database
+/// member, an event stream, a JSON text, a table, an XML document and a YAML
+/// stream place a text's head over the words inside it, tokens the set engine
+/// walks one by one.
+fn single_pass_reads(reading: &crate::lens::Reading) -> bool {
+    reading.axes.is_none()
+        && reading.instructions().is_none()
+        && reading.rows().is_none()
+        && reading.events().is_none()
+        && reading.json().is_none()
+        && reading.table().is_none()
+        && reading.xml().is_none()
+        && reading.yaml().is_none()
+}
+
+/// The registers each of `spans`, matches of [`scan_reading`], bound, one
+/// [`Match`] per span in order.
+///
+/// # Errors
+///
+/// As [`scan_reading`].
+///
+/// # Panics
+///
+/// When a span is not a match of `pattern` over the reading.
+pub fn captures_reading(pattern: &Pattern, reading: &crate::lens::Reading, spans: &[Span]) -> Result<Vec<Match>, String> {
+    if let Some(atoms) = reading.atoms() {
+        return atoms.captures(pattern, spans);
+    }
+    layout_for(pattern, reading)?;
+    if !pattern.binds() {
+        return Ok(spans.iter().copied().map(Match::from).collect());
+    }
+    let (input, toks) = (reading.bytes.as_slice(), reading.flat_tokens());
+    let values = HeadValues::of(reading)?;
+    Ok(captures_routed_over(pattern, input, toks, spans, EmptyLoop::Thompson, pattern.has_list_registers(), Over::of(reading, &values)))
+}
+
+/// The refusal `pattern` meets over a reading with no layout, the tokens of
+/// text that no cut read: what it reads that such a reading lacks, and the cuts
+/// that read it. `None` where it needs no layout, as a pattern of words and
+/// kinds, or of the standard cut's own units, does.
+#[must_use]
+pub fn refusal_over_text(pattern: &Pattern) -> Option<String> {
+    if pattern.reads_mesh() {
+        return Some(
+            "the pattern reads a mesh (a body on vertex, face or element, a unit of one) and this reading is not a mesh; read an STL, a PLY or a GLB file through the mesh cut".to_string(),
+        );
+    }
+    let layout = pattern.reads_samples()
+        || pattern.reads_seconds()
+        || pattern.reads_pixels()
+        || pattern.reads_instructions()
+        || pattern.reads_rows()
+        || pattern.reads_events()
+        || pattern.reads_json()
+        || pattern.reads_atoms()
+        || pattern.reads_layout();
+    layout.then(|| {
+        "the pattern reads a stream's layout (@frame, @row, @edge, a body on a supertoken role, a unit atom, a sample's channel or time, a pixel's place, an instruction's fields, a cell's fields, an event's fields, a JSON value's fields, an atom's place) and this reading is not a sample stream, an image, code, a database member, an event stream, a JSON text, a table, an XML document, a YAML stream, a DICOM data set or a bit cut's atoms; read it through the samples, the pixels, the instructions, the rows, the events, the json, the csv, the xml, the yaml, the dicom or the bits cut"
+            .to_string()
     })
+}
+
+/// Whether `reading` carries what `pattern` reads of a sample stream, an
+/// image or a code section.
+fn layout_for(pattern: &Pattern, reading: &crate::lens::Reading) -> Result<(), String> {
+    use crate::lens::Layout;
+    let samples = pattern.reads_samples() || pattern.reads_seconds();
+    let pixels = pattern.reads_pixels();
+    let code = pattern.reads_instructions();
+    let rows = pattern.reads_rows();
+    let events = pattern.reads_events();
+    let json = pattern.reads_json();
+    let atoms = pattern.reads_atoms();
+    let mesh = pattern.reads_mesh();
+    let is = |layout: &Layout| match layout {
+        Layout::Samples(_) => "a sample stream",
+        Layout::Pixels(_) => "an image",
+        Layout::Bits(_) => "a bit cut's atoms",
+        Layout::Instructions(_) => "code",
+        Layout::Rows(_) => "a database member",
+        Layout::Events(_) => "a MIDI event stream",
+        Layout::Json(_) => "a JSON text",
+        Layout::Table(_) => "a table of separated values",
+        Layout::Xml(_) => "an XML document",
+        Layout::Yaml(_) => "a YAML stream",
+        Layout::Mesh(_) => "a mesh",
+        Layout::Dicom(_) => "a DICOM data set",
+    };
+    match reading.layout {
+        None => match refusal_over_text(pattern) {
+            Some(why) => Err(why),
+            None => Ok(()),
+        },
+        Some(layout @ (Layout::Pixels(_) | Layout::Bits(_) | Layout::Instructions(_) | Layout::Rows(_) | Layout::Events(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_))) if samples => Err(format!(
+            "the pattern reads a sample stream (@frame, a sample's channel or time, a body on silence, clip, steady, moving or wave) and this reading is {}, not a sample stream; read a sample stream through the samples cut",
+            is(&layout)
+        )),
+        Some(layout @ (Layout::Samples(_) | Layout::Instructions(_) | Layout::Rows(_) | Layout::Events(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_))) if pixels => Err(format!(
+            "the pattern reads an image (@row, @edge, a pixel's place, a body on blank, flat, textured, row or patch) and this reading is {}, not an image; read an image through the pixels cut",
+            is(&layout)
+        )),
+        Some(layout @ (Layout::Samples(_) | Layout::Pixels(_) | Layout::Bits(_) | Layout::Rows(_) | Layout::Events(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_))) if code => Err(format!(
+            "the pattern reads code (an instruction's fields, a body on entry, body, exit, pad, data, function or prologue) and this reading is {}, not code; read code through the instructions cut",
+            is(&layout)
+        )),
+        Some(layout @ (Layout::Samples(_) | Layout::Pixels(_) | Layout::Bits(_) | Layout::Instructions(_) | Layout::Events(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_))) if rows => Err(format!(
+            "the pattern reads a database member (a cell's or a rowid's fields, a body on cell, page, subtree, key, deleted or orphan, or on a row's rowid, cells, page or rank) and this reading is {}, not a database member; read a table through the rows cut",
+            is(&layout)
+        )),
+        Some(layout @ (Layout::Samples(_) | Layout::Pixels(_) | Layout::Bits(_) | Layout::Instructions(_) | Layout::Rows(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_))) if events => Err(format!(
+            "the pattern reads a MIDI event stream (an event's fields, a body on measure, beat, chord or note) and this reading is {}, not an event stream; read a MIDI file through the events cut",
+            is(&layout)
+        )),
+        Some(layout @ (Layout::Samples(_) | Layout::Pixels(_) | Layout::Bits(_) | Layout::Instructions(_) | Layout::Rows(_) | Layout::Events(_))) if json => Err(format!(
+            "the pattern reads structured data (a name's, a string's or a boolean's fields, a body on object, array, member or record) and this reading is {}, not a JSON text, a table, an XML document, a YAML stream or a DICOM data set; read a JSON text through the json cut, a JSON Lines file through the jsonl cut, a table through the csv cut, an XML document through the xml cut, a YAML stream through the yaml cut or a DICOM file through the dicom cut",
+            is(&layout)
+        )),
+        Some(layout @ (Layout::Samples(_) | Layout::Pixels(_) | Layout::Instructions(_) | Layout::Rows(_) | Layout::Events(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Mesh(_) | Layout::Dicom(_))) if atoms => Err(format!(
+            "the pattern reads a bit cut's atoms (an atom's place in its row, or its row) and this reading is {}, not a bit cut's atoms; read bit-packed bytes through the bits cut",
+            is(&layout)
+        )),
+        Some(layout @ (Layout::Samples(_) | Layout::Pixels(_) | Layout::Bits(_) | Layout::Instructions(_) | Layout::Rows(_) | Layout::Events(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_))) if mesh => Err(format!(
+            "the pattern reads a mesh (a body on vertex, face or element, a unit of one) and this reading is {}, not a mesh; read an STL, a PLY or a GLB file through the mesh cut",
+            is(&layout)
+        )),
+        Some(Layout::Mesh(_)) if samples || pixels || code || rows || events || json => {
+            let reads = if samples {
+                "a sample stream"
+            } else if pixels {
+                "an image"
+            } else if code {
+                "code"
+            } else if rows {
+                "a database member"
+            } else if events {
+                "a MIDI event stream"
+            } else {
+                "structured data"
+            };
+            Err(format!("the pattern reads {reads} and this reading is a mesh; read {reads} through its own cut"))
+        }
+        Some(Layout::Samples(layout)) if layout.rate.is_none() && pattern.reads_seconds() => Err(
+            "the pattern reads seconds and this reading has no sample rate; write frames (f), or give the rate with samples{rate=N}"
+                .to_string(),
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// Scan a pre-lexed token stream, beginning the leftmost,
@@ -2284,9 +4324,17 @@ pub fn scan_tokens_from(
     toks: &[Token],
     start: usize,
 ) -> Vec<Span> {
+    // A raw search resumes at the byte the token at `start` opens on.
+    let from = toks.get(start).map_or(input.len(), Token::start);
+    if let Some(spans) = raw_spans(pattern, input, from) {
+        return spans;
+    }
     let n = toks.len();
     let analyses = Analyses::build(pattern, input, toks);
-    let fields = analyses.fields();
+    if pattern.has_any_byte_span() {
+        return scan_by_bytes(pattern, input, toks, &analyses, start);
+    }
+    let fields = &analyses.fields();
     let results: Vec<StartMatch> = (0..n)
         .map(|i| {
             if i < start {
@@ -2308,13 +4356,14 @@ pub fn scan_tokens_from(
         .collect();
     let mut matches = Vec::new();
     let mut s = start;
+    let on_space = fields.opens_on_space();
     while s < n {
-        let s0 = skip_ws(toks, s, n);
+        let s0 = if on_space { s } else { skip_ws(toks, s, n) };
         if s0 >= n {
             break;
         }
         if let Some(best_pos) = results[s0] {
-            matches.push(Span { start: toks[s0].start, end: toks[best_pos - 1].end });
+            matches.push(Span { start: toks[s0].start, end: match_end(toks, s0, best_pos) });
             s = best_pos;
         } else {
             s = s0 + 1;
@@ -2323,14 +4372,145 @@ pub fn scan_tokens_from(
     matches
 }
 
+/// The matches from byte `from` on of `pattern`, for which
+/// [`Pattern::settles_by_its_attempts`] is true, that no later byte can change,
+/// with the byte they are final to. `input` is the part of a stream that has
+/// arrived and `toks` its tokens, each as it reads in the whole stream.
+///
+/// A reading is open where it asked for a byte or a token that `input` does
+/// not contain, so a later byte could change it. Its rank is a path that only
+/// ever grows, and a longer path compares later, so what it can become ranks
+/// no better than it does now: an attempt is final once its best reading
+/// ranks strictly above every open one, which is how a lazy span settles at
+/// its first end while its threads run on. The selection walks the anchors in
+/// order, as a whole scan does, so it stops at the first attempt that is not
+/// final: no anchor after that one is known to be reached. A pattern with a
+/// `(?bytes:...)` leaf has anchors inside tokens as well, which
+/// [`settled_by_bytes`] walks, and the byte it gives can be inside a token.
+#[must_use]
+pub(crate) fn settled_matches(pattern: &Pattern, input: &[u8], toks: &[Token], from: usize) -> (Vec<Span>, usize) {
+    let n = toks.len();
+    let mut analyses = Analyses::build(pattern, input, toks);
+    if let Some(spans) = &mut analyses.spans {
+        spans.open = true;
+    }
+    let fields = &analyses.fields();
+    let spans = analyses.spans.as_ref().expect("a pattern settled by its attempts has its span edges");
+    if let Some(cuts) = spans.cuts {
+        return settled_by_bytes(pattern, input, toks, &analyses, fields, spans, &cuts, from);
+    }
+    let opens = crate::kind_route::first_kinds(pattern);
+    let opening = crate::kind_route::opening_literal(pattern);
+    let leading = crate::kind_route::leading_literal(pattern);
+    let mut matches = Vec::new();
+    let mut s = toks.partition_point(|t| t.start() < from);
+    while s < n {
+        let s0 = if spans.opens_on_space { s } else { skip_ws(toks, s, n) };
+        if s0 >= n {
+            break;
+        }
+        let mut found = None;
+        if worth_attempting(opens, opening, leading, input, toks, s0, spans.opens_on_space) {
+            let on_space = toks[s0].kind == TokenKind::Whitespace;
+            let opening = if on_space { Some(s0 as u32) } else { None };
+            spans.start_attempt(on_space.then_some(s0));
+            let states = vec![State::start(s0)];
+            let results = advance(pattern, input, toks, n, states, &analyses.absent, &analyses.regs, &Fields { opening, ..*fields });
+            let best = results
+                .iter()
+                .filter(|r| opens_where_asked(r, s0, on_space))
+                .min_by(|a, b| cmp_rank(a.rank_slice(), b.rank_slice()).then(b.pos().cmp(&a.pos())));
+            if let Some(open) = spans.take_open()
+                && best.is_none_or(|b| cmp_rank(b.rank_slice(), &open) != std::cmp::Ordering::Less)
+            {
+                return (matches, toks[s0].start());
+            }
+            found = best.filter(|b| b.pos() > s0).map(|b| b.pos());
+        }
+        if let Some(best_pos) = found {
+            matches.push(Span { start: toks[s0].start, end: match_end(toks, s0, best_pos) });
+            s = best_pos;
+        } else {
+            s = s0 + 1;
+        }
+    }
+    (matches, input.len())
+}
+
+/// [`settled_matches`] for a pattern with a `(?bytes:...)` leaf, whose attempts
+/// begin at any byte of `cuts`, the bytes such a leaf can begin with. The
+/// anchors are walked from byte `from` as [`scan_by_bytes`] walks them: each
+/// token's first byte, then each cut inside the token, a match that ends inside
+/// a token followed by an attempt at that byte. The walk stops at the first
+/// attempt a later byte could change, and the byte it is anchored on is the one
+/// the matches are final to.
+#[allow(clippy::too_many_arguments)]
+fn settled_by_bytes(
+    pattern: &Pattern,
+    input: &[u8],
+    toks: &[Token],
+    analyses: &Analyses,
+    fields: &Fields<'_>,
+    spans: &SpanEdges,
+    cuts: &[u64; 4],
+    from: usize,
+) -> (Vec<Span>, usize) {
+    let n = toks.len();
+    let (mut i, mut k) = match byte_anchors(toks, from).first() {
+        Some(&anchor) => anchor,
+        None => (toks.partition_point(|t| t.start() < from), 0),
+    };
+    let mut matches = Vec::new();
+    while i < n {
+        let at = toks[i].start() + k as usize;
+        let on_space = k == 0 && toks[i].kind == TokenKind::Whitespace;
+        let attempted = if k == 0 { !on_space || fields.opens_on_space() } else { holds_byte(cuts, input[at]) };
+        let mut found = None;
+        if attempted {
+            spans.start_attempt(on_space.then_some(i));
+            let (state, opening) = match (k, on_space) {
+                (0, true) => (State::start(i), Some(i as u32)),
+                (0, false) => (State::start(i), fields.opening),
+                _ => (inside_anchor(i, k), fields.opening),
+            };
+            let results = advance(pattern, input, toks, n, vec![state], &analyses.absent, &analyses.regs, &Fields { opening, ..*fields });
+            let best = results
+                .iter()
+                .filter(|s| opens_where_asked(s, i, on_space) && s.inside & PENDING == 0)
+                .min_by(|a, b| cmp_rank(a.rank_slice(), b.rank_slice()).then((b.pos(), b.inside).cmp(&(a.pos(), a.inside))));
+            if let Some(open) = spans.take_open()
+                && best.is_none_or(|b| cmp_rank(b.rank_slice(), &open) != std::cmp::Ordering::Less)
+            {
+                return (matches, at);
+            }
+            found = best.map(|b| (b.pos(), b.inside)).filter(|&end| end > (i, k));
+        }
+        match found {
+            Some((pos, inside)) => {
+                matches.push(Span { start: toks[i].start + k, end: end_byte(toks, i, pos, inside) });
+                (i, k) = (pos, inside);
+            }
+            None if k + 1 < toks[i].end - toks[i].start => k += 1,
+            None => (i, k) = (i + 1, 0),
+        }
+    }
+    (matches, input.len())
+}
+
+/// Where a match taking `toks[from..to]` ends: the furthest end among those
+/// tokens, which is the last one's except where a token holds the ones after
+/// it, as a JSON string's head holds the words inside it and its closing
+/// quote.
+fn match_end(toks: &[Token], from: usize, to: usize) -> u32 {
+    toks[from..to].iter().fold(toks[to - 1].end, |end, t| end.max(t.end))
+}
+
 /// Token count below which the per-start scan runs on one thread while this
-/// process has not yet dispatched across cores.
+/// process's pool of workers has not started.
 ///
 /// The pool spawns on its first dispatch, and a scan that only happens once
-/// includes that spawn in its own time - about six and a half milliseconds of
-/// it, which is more than a narrow scan of anything under twenty thousand
-/// tokens costs in total. Over prefixes of real source, each reading the median
-/// of nine processes that scan once and exit:
+/// includes that spawn in its own time. Over prefixes of real source, each
+/// reading the median of nine processes that scan once and exit:
 ///
 ///    5890 tokens    1.0362 ms on one thread    7.0672 ms across cores
 ///   12425           2.2382                     7.3657
@@ -2342,15 +4522,20 @@ pub fn scan_tokens_from(
 ///   50005          18.3677                    13.1723
 ///  184329          39.4007                    17.3067
 ///
-/// One thread wins by three times at 15748 and is still ahead at 22496; the
-/// cores are ahead from 25473 on. The narrow reading climbs from 3.96 to 11.78
-/// ms between those two, three times the cost for an eighth more work, and that
-/// step is where the two curves cross. This bound is inside it.
-///
 /// Across cores the figure barely moves over the whole range - 7.07 to 10.11 ms
-/// from 5890 tokens to 28484 - because what a cold wide scan costs is mostly
-/// the spawn and hardly at all the scanning.
-const PARALLEL_SCAN_THRESHOLD_COLD: usize = 24_576;
+/// from 5890 tokens to 28484 - because what a cold wide scan cost was mostly the
+/// spawn and hardly at all the scanning.
+///
+/// Those readings were taken where the spawn took about six and a half
+/// milliseconds. A process's first dispatch costs at most 1.3 ms beyond the same
+/// work on one thread (`filled::tests::what_a_processs_first_dispatch_takes`: 0.85 to
+/// 1.08 ms while the stored host profile serves, 1.16 to 1.30 ms when the start
+/// draws it), which puts the across column 5.2 ms lower: 1.87 at 5890 tokens,
+/// 2.17 at 12425, 2.81 at 15748, 2.12 at 19025 and 2.35 at 22496. One thread
+/// stays ahead at 5890, the two are within a twentieth of each other from 12425
+/// to 15748, and the cores lead from 19025. This bound is inside the band where
+/// they are even.
+const PARALLEL_SCAN_THRESHOLD_COLD: usize = 16_384;
 
 /// The same bound once the pool is up, when the spawn has already happened.
 ///
@@ -2374,18 +4559,6 @@ const PARALLEL_SCAN_THRESHOLD_COLD: usize = 24_576;
 /// tokens up". At four hundred tokens it loses by thirty percent.
 const PARALLEL_SCAN_THRESHOLD_WARM: usize = 1024;
 
-/// Whether this process has already dispatched the sweep across cores.
-///
-/// The bound above depends on it, and nothing else can answer it: flynnel's
-/// `global_local_arena` builds the arena when it is asked for, so there is no
-/// way to read whether the pool is up without starting one. This records what
-/// TREX itself has done, which is the fact that decides whether the spawn is
-/// still to come.
-///
-/// A process where something else warmed the pool reads `false` here and stays
-/// on one thread, which forgoes the warm saving and never risks the cold cost.
-static POOL_WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Tokens this process has swept, until the pool is up.
 ///
 /// A scan under the cold bound never spawns the pool, so a process that only
@@ -2398,40 +4571,184 @@ static TOKENS_SWEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 /// Tokens a process must have swept before it spawns the pool for work that no
 /// single scan would justify.
 ///
-/// The spawn is about six and a half milliseconds. What warming gains is the
-/// gap between the two warm paths, which is 0.0306 ms over 1672 tokens and
-/// 0.1346 over 3337 - 18.3 and 40.3 nanoseconds a token. So the spawn is
-/// recovered somewhere between 160,000 and 355,000 tokens of sweeping, and this
-/// is at the far end of that: a process that stops short of it has lost
-/// nothing, and one that carries on past it recovers the spawn several times
-/// over.
-const TOKENS_BEFORE_WARMING: usize = 350_000;
+/// The spawn costs at most 1.3 ms beyond the same work on one thread (see
+/// [`PARALLEL_SCAN_THRESHOLD_COLD`]). What warming gains is the gap between the
+/// two warm paths, which is 0.0306 ms over 1672 tokens and 0.1346 over 3337 -
+/// 18.3 and 40.3 nanoseconds a token. So the spawn is recovered somewhere
+/// between 32,000 and 71,000 tokens of sweeping, and this is at the far end of
+/// that: a process that stops short of it has lost nothing, and one that carries
+/// on past it recovers the spawn several times over.
+const TOKENS_BEFORE_WARMING: usize = 70_000;
 
 /// The end position of the longest match anchored at one token index, or
 /// `None` when nothing matches there.
 type StartMatch = Option<usize>;
 
+/// The set engine's answers for each start that a thread holds between its
+/// sweeps, counted by the memory limit while held. A sweep over as many tokens
+/// writes them into pages already mapped, where answers made anew map sixteen
+/// bytes a token of fresh pages on every sweep. The limit gives them back as it
+/// gives back a reading when it needs room, by when a sweep last held them, and
+/// a sweep that finds them given back makes them anew.
+pub(crate) struct HeldStarts {
+    accountant: &'static crate::lattice::memory::Accountant,
+    /// The answers while no sweep has them out, with the bytes counted for them.
+    held: crate::lattice::kept::Held<HeldAnswers>,
+    /// When a sweep last held them, on the accountant's clock.
+    last_read: std::sync::atomic::AtomicU64,
+    /// Whether the accountant has noted them.
+    noted: std::sync::atomic::AtomicBool,
+}
+
+/// Answers held between sweeps and the bytes the memory limit counts for them,
+/// 0 while a sweep has them out.
+#[derive(Default)]
+struct HeldAnswers {
+    answers: Vec<StartMatch>,
+    counted: usize,
+}
+
+impl HeldStarts {
+    /// None held, under `accountant`'s limit.
+    pub(crate) fn new_in(accountant: &'static crate::lattice::memory::Accountant) -> HeldStarts {
+        HeldStarts {
+            accountant,
+            held: crate::lattice::kept::Held::new(),
+            last_read: std::sync::atomic::AtomicU64::new(0),
+            noted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The held answers taken out for a sweep, in the box they are held in, or
+    /// a new box with none where none are held. Their bytes go back to the
+    /// limit: a sweep's own answers count as no reading.
+    fn lend(&self) -> Box<HeldAnswers> {
+        match self.held.take() {
+            Some(mut taken) => {
+                self.accountant.give_back(std::mem::take(&mut taken.counted));
+                taken
+            }
+            None => Box::default(),
+        }
+    }
+
+    /// Hold the answers in `lent` after a sweep, counted by the limit, where
+    /// they fit it; free them where they do not.
+    fn keep(self: &std::sync::Arc<Self>, mut lent: Box<HeldAnswers>) {
+        let bytes = lent.answers.capacity() * std::mem::size_of::<StartMatch>();
+        if bytes == 0 || !self.accountant.admit(bytes) {
+            return;
+        }
+        self.last_read.store(self.accountant.tick(), std::sync::atomic::Ordering::SeqCst);
+        self.accountant.note(self, &self.noted);
+        lent.counted = bytes;
+        if let Some(before) = self.held.put(lent) {
+            self.accountant.give_back(before.counted);
+        }
+    }
+}
+
+impl crate::lattice::memory::Keeper for HeldStarts {
+    fn last_read(&self) -> u64 {
+        self.last_read.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Answers are held only once counted, so whatever is held counts.
+    fn keeps_any(&self) -> bool {
+        self.held.is_held()
+    }
+
+    fn drop_all(&self) -> bool {
+        match self.held.take() {
+            Some(taken) => {
+                self.accountant.give_back(taken.counted);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for HeldStarts {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.accountant.give_back(held.counted);
+        }
+    }
+}
+
+/// Answers lent out of a thread's [`HeldStarts`] for one sweep, held again when
+/// this drops: when the sweep returns, and when a stopped round's unwind passes
+/// it.
+struct LentStarts {
+    home: std::sync::Arc<HeldStarts>,
+    /// The answers out for the sweep, in the box they are held in, until this
+    /// drops.
+    lent: Option<Box<HeldAnswers>>,
+}
+
+impl LentStarts {
+    fn take(home: std::sync::Arc<HeldStarts>) -> LentStarts {
+        let lent = Some(home.lend());
+        LentStarts { home, lent }
+    }
+
+    /// The answers out for the sweep.
+    fn answers(&mut self) -> &mut Vec<StartMatch> {
+        &mut self.lent.as_mut().expect("the answers are out until this drops").answers
+    }
+}
+
+impl Drop for LentStarts {
+    fn drop(&mut self) {
+        if let Some(lent) = self.lent.take() {
+            self.home.keep(lent);
+        }
+    }
+}
+
+thread_local! {
+    /// This thread's held answers for each start, under the process's limit.
+    static HELD_STARTS: std::sync::Arc<HeldStarts> =
+        std::sync::Arc::new(HeldStarts::new_in(&crate::lattice::memory::PROCESS));
+}
+
+/// The set engine's leftmost, non-overlapping matches over `toks`, a run of the
+/// tokens a lex of the whole of `input` gives, as a scan of a stream that held
+/// only those tokens finds them.
+pub(crate) fn scan_set_engine_over(pattern: &Pattern, input: &[u8], toks: &[Token]) -> Vec<Span> {
+    let analyses = Analyses::build(pattern, input, toks);
+    scan_tokens(pattern, input, toks, &analyses)
+}
+
 fn scan_tokens(pattern: &Pattern, input: &[u8], toks: &[Token], analyses: &Analyses) -> Vec<Span> {
+    if pattern.has_any_byte_span() {
+        return scan_by_bytes(pattern, input, toks, analyses, 0);
+    }
     let n = toks.len();
-    // The two halves of the sweep, named apart. The attempts fan out across
+    // The two halves of the sweep, named separately. The attempts fan out across
     // cores and the selection is one serial walk, so a share that is the whole
     // sweep cannot say whether a change belongs in the anchor's work or in the
     // walk that reads it back. The phase wraps the fan-out rather than being
     // inside its leaf: a leaf takes a lock on the way out, and a lock per
     // anchor over millions of anchors would price the watch above the work.
-    let attempting = crate::trace::phase("its sweep: an attempt a start");
+    let attempting = crate::trace::phase("its sweep: one attempt per start");
     // `results[i]`: the longest match anchored at token `i`. Each attempt is
     // an independent, pure `advance` call, so they fan out across cores with
-    // no shared state.
-    let results = per_start_matches(
+    // no shared state. They are written into this thread's held answers, which
+    // are held again when this returns.
+    let mut lent = LentStarts::take(HELD_STARTS.with(std::sync::Arc::clone));
+    per_start_matches(
+        lent.answers(),
         pattern,
         input,
         toks,
         n,
         &analyses.absent,
         &analyses.regs,
-        analyses.fields(),
+        &analyses.fields(),
     );
+    let results: &[StartMatch] = lent.answers();
     drop(attempting);
 
     let _selecting = crate::trace::phase("its sweep: the leftmost selection");
@@ -2455,13 +4772,18 @@ fn scan_tokens(pattern: &Pattern, input: &[u8], toks: &[Token], analyses: &Analy
     // matches first costs a pass over `results` worth more than the growth.
     let mut matches = Vec::new();
     let mut start = 0;
+    let on_space = analyses.fields().opens_on_space();
     while start < n {
-        let s0 = skip_ws(toks, start, n);
+        let s0 = if on_space { start } else { skip_ws(toks, start, n) };
         if s0 >= n {
             break;
         }
-        if let Some(best_pos) = results[s0] {
-            matches.push(Span { start: toks[s0].start, end: toks[best_pos - 1].end });
+        let found = match results[s0] {
+            NOT_ATTEMPTED => attempt_at(pattern, input, toks, n, s0, &analyses.absent, &analyses.regs, &analyses.fields(), &mut 0),
+            answer => answer,
+        };
+        if let Some(best_pos) = found {
+            matches.push(Span { start: toks[s0].start, end: match_end(toks, s0, best_pos) });
             start = best_pos;
         } else if contiguous {
             break;
@@ -2472,45 +4794,88 @@ fn scan_tokens(pattern: &Pattern, input: &[u8], toks: &[Token], analyses: &Analy
     matches
 }
 
-/// For each token index, the longest match anchored there. Large
-/// streams split the work across the available cores; small streams
-/// stay on one thread.
+/// The answer in a slot for a start at which no attempt was made, because it is
+/// inside a match that an earlier start of the same run found: the leftmost
+/// selection resumes at that match's end, so it reads the slot only where a
+/// run began inside a match found before it, and attempts the start then.
+const NOT_ATTEMPTED: StartMatch = Some(usize::MAX);
+
+/// The longest match anchored at each start from `start` on, written into
+/// `slots`, the starts inside a match found here written [`NOT_ATTEMPTED`]
+/// rather than attempted.
 #[allow(clippy::too_many_arguments)]
-fn per_start_matches(
+fn attempt_run(
     pattern: &Pattern,
     input: &[u8],
     toks: &[Token],
     n: usize,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
-    fields: Fields<'_>,
-) -> Vec<StartMatch> {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    // Read once rather than once a leaf: it walks the pattern, and the pattern
+    fields: &Fields<'_>,
+    starts: (Option<crate::kind_route::OpeningKinds>, Option<&str>, Option<&str>, bool),
+    start: usize,
+    slots: &mut [StartMatch],
+    advanced: &mut u64,
+) {
+    let (opens, opening, leading, on_space) = starts;
+    let mut j = 0;
+    while j < slots.len() {
+        let i = start + j;
+        slots[j] = if worth_attempting(opens, opening, leading, input, toks, i, on_space) {
+            attempt_at(pattern, input, toks, n, i, absent, regs, fields, advanced)
+        } else {
+            None
+        };
+        match slots[j] {
+            Some(end) if end > i + 1 => {
+                let inside = (end - start).min(slots.len());
+                slots[j + 1..inside].fill(NOT_ATTEMPTED);
+                j = inside;
+            }
+            Some(_) | None => j += 1,
+        }
+    }
+}
+
+/// For each token index, the longest match anchored there, written into
+/// `results`, which has what an earlier sweep left there: every slot is
+/// written, so none of that is read. Large streams split the work across
+/// the available cores; small streams stay on one thread.
+#[allow(clippy::too_many_arguments)]
+fn per_start_matches(
+    results: &mut Vec<StartMatch>,
+    pattern: &Pattern,
+    input: &[u8],
+    toks: &[Token],
+    n: usize,
+    absent: &HashSet<Vec<u8>>,
+    regs: &[String],
+    fields: &Fields<'_>,
+) {
+    let cores = crate::cores::count();
+    // Read once rather than once per leaf: it walks the pattern, and the pattern
     // does not change under the sweep.
     let opens = crate::kind_route::first_kinds(pattern);
+    let opening = crate::kind_route::opening_literal(pattern);
+    let leading = crate::kind_route::leading_literal(pattern);
+    let on_space = fields.opens_on_space();
     // Which bound applies is a fact about this process rather than this scan:
     // the spawn happens once and every scan after it is warm. Until it has
     // happened, what this process has already swept stands in for it - enough small scans
     // earn the spawn between them that no one of them would earn alone.
-    let warm = POOL_WARM.load(std::sync::atomic::Ordering::Relaxed)
+    let warm = flynnel::sched::arena::global_local_arena_started()
         || TOKENS_SWEPT.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n
             >= TOKENS_BEFORE_WARMING;
     let threshold =
         if warm { PARALLEL_SCAN_THRESHOLD_WARM } else { PARALLEL_SCAN_THRESHOLD_COLD };
+    let starts = (opens, opening, leading, on_space);
     if n < threshold || cores <= 1 {
         let mut advanced = 0u64;
-        let got: Vec<StartMatch> = (0..n)
-            .map(|i| {
-                if worth_attempting(opens, toks[i].kind) {
-                    attempt_at(pattern, input, toks, n, i, absent, regs, fields, &mut advanced)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        count_starts(opens, toks, 0, &got, advanced);
-        return got;
+        results.clear();
+        results.resize(n, None);
+        attempt_run(pattern, input, toks, n, absent, regs, fields, starts, 0, &mut results[..], &mut advanced);
+        count_starts(opens, opening, leading, input, toks, 0, results, advanced, on_space);
+        return;
     }
     // Each position's attempt is independent, so they run across cores
     // through the work-stealing pool. The unanchored attempt has a
@@ -2518,38 +4883,34 @@ fn per_start_matches(
     // high index -- so the leaf is kept fine (several per core) and the
     // pool steals the expensive low-index leaves off the workers that drew
     // them, instead of one contiguous chunk piling them onto one worker.
-    // Set before the dispatch rather than after it: the pool is up from the
-    // moment this call asks for it, and a scan on another thread reading the
-    // flag while this one waits should see what it will find.
-    POOL_WARM.store(true, std::sync::atomic::Ordering::Relaxed);
-
     use flynnel::JobPlan;
     use flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf;
 
-    let mut results: Vec<StartMatch> = (0..n).map(|_| None).collect();
+    // A buffer too small for this sweep is emptied before it grows, so its old
+    // contents are not copied into the larger one. The slots it keeps have an
+    // earlier sweep's answers until the leaves write over them.
+    if results.capacity() < n {
+        results.clear();
+    }
+    results.truncate(n);
+    results.resize(n, None);
     let min_leaf = n.div_ceil(cores * 8).max(64);
     let plan = JobPlan::new(0, n as u32)
         .with_leaf_shape(flynnel::LeafShape::PortCompute);
-    for_each_chunk_indexed_min_leaf(&plan, &mut results, min_leaf, |start, slots| {
+    for_each_chunk_indexed_min_leaf(&plan, &mut results[..], min_leaf, |start, slots| {
         let mut advanced = 0u64;
-        for (j, slot) in slots.iter_mut().enumerate() {
-            // Every slot arrives holding `None`, which is what an anchor no
-            // attempt is made at answers, so one left alone is the same vector.
-            let i = start + j;
-            if worth_attempting(opens, toks[i].kind) {
-                *slot = attempt_at(pattern, input, toks, n, i, absent, regs, fields, &mut advanced);
-            }
-        }
-        count_starts(opens, toks, start, slots, advanced);
+        attempt_run(pattern, input, toks, n, absent, regs, fields, starts, start, slots, &mut advanced);
+        count_starts(opens, opening, leading, input, toks, start, slots, advanced, on_space);
     });
-    results
 }
 
-/// Whether an attempt anchored at a token of `kind` could match at all, given
-/// the kind `opens` says the pattern must begin with.
+/// Whether an attempt anchored at `toks[i]` could match at all, given the kind
+/// `opens` says the pattern must begin with, the literal `opening` it must
+/// begin with, and the literal `leading` that is its first node, where it has
+/// either.
 ///
-/// One place, because the serial path, the parallel path and the counter all
-/// ask it, and three spellings of one predicate come apart. `best_at` answers
+/// One function, because the serial path, the parallel path and the counter
+/// all ask it, and three spellings of one predicate diverge. `best_at` answers
 /// `None` at a whitespace anchor and the selection pass only queries
 /// significant positions, so an attempt there computes a value defined to be
 /// absent that nothing reads; `opens` refuses a significant anchor whose token
@@ -2557,36 +4918,80 @@ fn per_start_matches(
 ///
 /// `None` from `opens` is a pattern that does not force its first token, and it
 /// admits every significant anchor - which is the sweep exactly as it was.
-fn worth_attempting(opens: Option<crate::kind_route::OpeningKinds>, kind: TokenKind) -> bool {
-    kind != TokenKind::Whitespace && opens.is_none_or(|set| set.admits(kind))
+/// `on_space` is a pattern that can open on a `\{bytes:...}` atom, whose
+/// attempts include the whitespace tokens.
+///
+/// `opening` is read at a token of a structured reading alone. A name and a
+/// value's head open a literal's match only where their bytes are the literal,
+/// by the compare the atom makes, so an attempt is made at one only where it
+/// matches; any other token is left to the attempt.
+///
+/// `leading` is read at a word that spans the whole of a value's head, as the
+/// word of a one-word value does. Where that head is the leading literal it is
+/// attempted, and the two attempts take the same bytes and go on from the same
+/// token, so they give the same answer: where the head's matches, the walk
+/// takes it and steps past the word, and where it fails, so would the word's.
+/// The word's attempt is not made.
+fn worth_attempting(
+    opens: Option<crate::kind_route::OpeningKinds>,
+    opening: Option<&str>,
+    leading: Option<&str>,
+    input: &[u8],
+    toks: &[Token],
+    i: usize,
+    on_space: bool,
+) -> bool {
+    let token = &toks[i];
+    let kind = token.kind;
+    let spells = |t: &Token, lit: &str| register_eq_matches(lit.as_bytes(), text(input, t), crate::orbit::OrbitGroup::Identity);
+    (on_space || kind != TokenKind::Whitespace)
+        && opens.is_none_or(|set| set.admits(kind))
+        && if matches!(kind, TokenKind::Json(_)) {
+            opening.is_none_or(|lit| spells(token, lit))
+        } else {
+            !leading.is_some_and(|lit| {
+                i.checked_sub(1).map(|h| &toks[h]).is_some_and(|head| {
+                    matches!(head.kind, TokenKind::Json(_)) && head.span() == token.span() && spells(head, lit)
+                })
+            })
+        }
 }
 
 /// What a run of attempts reached, for the trace.
 ///
-/// Handed over once a run rather than once an attempt, and read in a pass of
-/// its own after the attempts rather than inside them: `counted` takes a lock,
-/// and a lock per anchor over millions of anchors would price the watch above
-/// the work it watches. Where rungs are not being kept this is one atomic load
-/// a leaf and nothing else, so the attempts themselves carry no counter.
+/// Handed over once per run rather than once per attempt, and read in a pass
+/// of its own after the attempts rather than inside them: `counted` takes a
+/// lock, and a lock per anchor over millions of anchors would price the watch
+/// above the work it watches. Where rungs are not being kept this is one
+/// atomic load per leaf and nothing else, so the attempts themselves carry no
+/// counter.
+#[allow(clippy::too_many_arguments)]
 fn count_starts(
     opens: Option<crate::kind_route::OpeningKinds>,
+    opening: Option<&str>,
+    leading: Option<&str>,
+    input: &[u8],
     toks: &[Token],
     start: usize,
     got: &[StartMatch],
     advanced: u64,
+    on_space: bool,
 ) {
     if !crate::trace::keeping() {
         return;
     }
-    let (mut skipped, mut refused, mut matched) = (0u64, 0u64, 0u64);
+    let (mut skipped, mut refused, mut matched, mut covered) = (0u64, 0u64, 0u64, 0u64);
     for (j, slot) in got.iter().enumerate() {
         // Both counts read `worth_attempting`, which is the predicate the
         // attempts themselves are made under, so a count is of what happened
         // rather than of what some other rule would have done.
-        let kind = toks[start + j].kind;
-        if kind == TokenKind::Whitespace {
+        if *slot == NOT_ATTEMPTED {
+            covered += 1;
+            continue;
+        }
+        if toks[start + j].kind == TokenKind::Whitespace && !on_space {
             skipped += 1;
-        } else if !worth_attempting(opens, kind) {
+        } else if !worth_attempting(opens, opening, leading, input, toks, start + j, on_space) {
             refused += 1;
         }
         matched += u64::from(slot.is_some());
@@ -2598,7 +5003,8 @@ fn count_starts(
     // sweep costs the same to enter an attempt that dies as one that matches,
     // so these are attempts whose whole cost is gone rather than shortened.
     crate::trace::counted("the sweep: starts the opening kind refuses", refused);
-    crate::trace::counted("the sweep: attempts made", walked - skipped - refused);
+    crate::trace::counted("the sweep: starts inside a match an earlier start of their run found", covered);
+    crate::trace::counted("the sweep: attempts made", walked - skipped - refused - covered);
     // The two ways an attempt fails, which a duration reads as one. An attempt
     // whose state set came back empty died on the way in and a cheaper
     // rejection would have caught it; one that came back with states and still
@@ -2620,16 +5026,148 @@ fn attempt_at(
     i: usize,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
     advanced: &mut u64,
 ) -> StartMatch {
-    best_at(pattern, input, toks, n, i, absent, regs, fields, advanced, |best| best.pos)
+    best_at(pattern, input, toks, n, i, absent, regs, fields, advanced, |best| best.pos())
+}
+
+/// The leftmost, non-overlapping matches from token `start` on of a pattern
+/// with a `(?bytes:...)` leaf, whose readings begin at any byte. Each
+/// token's first byte is tried as every scan tries it, then each byte inside
+/// the token that a leaf can begin a reading with, by a state that starts
+/// there, which only such a leaf takes; a match that ends inside a token is
+/// followed by an attempt at that byte. A pattern that is one such leaf, which
+/// takes a byte in every reading, is the raw search of its pattern.
+fn scan_by_bytes(pattern: &Pattern, input: &[u8], toks: &[Token], analyses: &Analyses, start: usize) -> Vec<Span> {
+    if let Pattern::ByteSpan(span) = pattern
+        && !span.can_be_empty()
+    {
+        return span.matches_from(input, toks.get(start).map_or(input.len(), Token::start));
+    }
+    let n = toks.len();
+    let fields = &analyses.fields();
+    let cuts = fields.cuts().expect("a pattern this scans has a (?bytes:...) leaf, whose first bytes are its cuts");
+    let mut matches = Vec::new();
+    let (mut i, mut k) = (start, 0u32);
+    while i < n {
+        let found = if k == 0 {
+            best_from(pattern, input, toks, n, i, 0, &analyses.absent, &analyses.regs, fields, |best| (best.pos(), best.inside))
+        } else if holds_byte(&cuts, input[(toks[i].start + k) as usize]) {
+            best_from(pattern, input, toks, n, i, k, &analyses.absent, &analyses.regs, fields, |best| (best.pos(), best.inside))
+        } else {
+            None
+        };
+        match found {
+            Some((pos, inside)) => {
+                matches.push(Span { start: toks[i].start + k, end: end_byte(toks, i, pos, inside) });
+                (i, k) = (pos, inside);
+            }
+            None if k + 1 < toks[i].end - toks[i].start => k += 1,
+            None => (i, k) = (i + 1, 0),
+        }
+    }
+    matches
+}
+
+/// The longest match anchored at byte `k` of token `i`, read through `read`
+/// from the state it ends in, or `None`: [`best_at`] where `k` is 0, the
+/// token's first byte. Inside the token only a `(?bytes:...)` leaf reads from
+/// the anchor; every other step refuses a state there.
+#[allow(clippy::too_many_arguments)]
+fn best_from<R>(
+    pattern: &Pattern,
+    input: &[u8],
+    toks: &[Token],
+    n: usize,
+    i: usize,
+    k: u32,
+    absent: &HashSet<Vec<u8>>,
+    regs: &[String],
+    fields: &Fields<'_>,
+    read: impl FnOnce(&State) -> R,
+) -> Option<R> {
+    if k == 0 {
+        return best_at(pattern, input, toks, n, i, absent, regs, fields, &mut 0, read);
+    }
+    let results = advance(pattern, input, toks, n, vec![inside_anchor(i, k)], absent, regs, fields);
+    results
+        .iter()
+        .filter(|s| s.inside & PENDING == 0)
+        .min_by(|a, b| cmp_rank(a.rank_slice(), b.rank_slice()).then((b.pos(), b.inside).cmp(&(a.pos(), a.inside))))
+        .filter(|best| (best.pos(), best.inside) > (i, k))
+        .map(read)
+}
+
+/// The state an attempt anchored at byte `k` inside token `i` starts from,
+/// marked as a cut only a leaf goes on from, so a match that begins inside a
+/// token begins with a leaf.
+fn inside_anchor(i: usize, k: u32) -> State {
+    State { at: token_index(i), inside: k | PENDING, env: empty_env(), rank: Rank::default(), hist: None }
+}
+
+/// The furthest byte any reading of `pattern` anchored at byte `k` of token
+/// `i` ends at past the anchor, or `None` where none does: what
+/// [`furthest_at`] answers for a pattern with a `(?bytes:...)` leaf.
+#[allow(clippy::too_many_arguments)]
+fn furthest_from(
+    pattern: &Pattern,
+    input: &[u8],
+    toks: &[Token],
+    n: usize,
+    i: usize,
+    k: u32,
+    absent: &HashSet<Vec<u8>>,
+    regs: &[String],
+    fields: &Fields<'_>,
+) -> Option<u32> {
+    let on_space = k == 0 && toks[i].kind == TokenKind::Whitespace;
+    if on_space && !fields.opens_on_space() {
+        return None;
+    }
+    let results = if k == 0 {
+        let opening = if on_space { Some(i as u32) } else { fields.opening };
+        advance(pattern, input, toks, n, vec![State::start(i)], absent, regs, &Fields { opening, ..*fields })
+    } else {
+        advance(pattern, input, toks, n, vec![inside_anchor(i, k)], absent, regs, fields)
+    };
+    results
+        .iter()
+        .filter(|s| opens_where_asked(s, i, on_space) && s.inside & PENDING == 0 && (s.pos(), s.inside) > (i, k))
+        .map(|s| end_byte(toks, i, s.pos(), s.inside))
+        .max()
+}
+
+/// The byte a match anchored at token `i` ends at, where it ends at token
+/// index `pos` and `inside` bytes into that token.
+fn end_byte(toks: &[Token], i: usize, pos: usize, inside: u32) -> u32 {
+    match inside {
+        0 => match_end(toks, i, pos),
+        inside => toks[pos].start + inside,
+    }
+}
+
+/// Where a scan of a pattern with a `(?bytes:...)` leaf attempts a match that
+/// starts at byte `start`, in the order it attempts them: each token starting
+/// there, from its first byte, or else the token the byte is inside, from that
+/// byte.
+fn byte_anchors(toks: &[Token], start: usize) -> Vec<(usize, u32)> {
+    let first = toks.partition_point(|t| t.start() < start);
+    let at: Vec<(usize, u32)> = (first..toks.len()).take_while(|&j| toks[j].start() == start).map(|j| (j, 0)).collect();
+    if !at.is_empty() {
+        return at;
+    }
+    match first.checked_sub(1) {
+        Some(i) if toks[i].end() > start => vec![(i, u32::try_from(start - toks[i].start()).expect("a token is under 4 GiB"))],
+        Some(_before_it) => Vec::new(),
+        None => Vec::new(),
+    }
 }
 
 /// The longest match anchored at token index `i`, read through `read` from
 /// the state it ends in, or `None` when nothing matches there. Whitespace
-/// anchors return `None`: the selection pass only queries significant
-/// positions (the output of `skip_ws`).
+/// anchors return `None`, the selection pass querying only significant
+/// positions, except for a pattern that can open on a `\{bytes:...}` atom.
 #[allow(clippy::too_many_arguments)]
 fn best_at<R>(
     pattern: &Pattern,
@@ -2639,11 +5177,12 @@ fn best_at<R>(
     i: usize,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
     advanced: &mut u64,
     read: impl FnOnce(&State) -> R,
 ) -> Option<R> {
-    if toks[i].kind == TokenKind::Whitespace {
+    let on_space = toks[i].kind == TokenKind::Whitespace;
+    if on_space && !fields.opens_on_space() {
         return None;
     }
     // The state vector, carried from the last attempt rather than built again.
@@ -2664,10 +5203,14 @@ fn best_at<R>(
     init.clear();
     let lent = init.capacity();
     init.push(State::start(i));
-    let mut results = advance(pattern, input, toks, n, init, absent, regs, fields);
+    let mut results = if on_space {
+        advance(pattern, input, toks, n, init, absent, regs, &Fields { opening: Some(i as u32), ..*fields })
+    } else {
+        advance(pattern, input, toks, n, init, absent, regs, fields)
+    };
     note_lent(lent, results.capacity());
     // Whether the state set survived at all, carried in a register the caller
-    // owns and handed to the trace once a leaf. An attempt that comes back with
+    // owns and handed to the trace once per leaf. An attempt that comes back with
     // nothing died on the way in; one that comes back with states and still
     // answers `None` did the work and was refused by the `pos > i` filter
     // below. The two are the same row in a duration and different questions.
@@ -2678,8 +5221,9 @@ fn best_at<R>(
     // breaks ties, which is the greedy reading every quantifier here takes.
     let answer = results
         .iter()
-        .min_by(|a, b| cmp_rank(a.rank_slice(), b.rank_slice()).then(b.pos.cmp(&a.pos)))
-        .filter(|best| best.pos > i)
+        .filter(|s| opens_where_asked(s, i, on_space) && s.inside & PENDING == 0)
+        .min_by(|a, b| cmp_rank(a.rank_slice(), b.rank_slice()).then((b.pos(), b.inside).cmp(&(a.pos(), a.inside))))
+        .filter(|best| best.pos() > i || best.inside > 0)
         .map(read);
     // Handed back emptied, so the next attempt on this thread pushes into a
     // buffer that is already there. Nothing read from it outlives this: `read`
@@ -2695,13 +5239,13 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 
     /// What the lent vector was worth, summed over the attempts this thread has
-    /// made and reported once a leaf by [`count_starts`].
+    /// made and reported once per leaf by [`count_starts`].
     ///
     /// Sampling the callers of a scan's allocations says the state vector
-    /// growing is what is left to remove, and that its count ROSE as the
+    /// growing is what is left to remove, and that its count rose as the
     /// attempts around it were made cheaper. Two capacities say why: the room
     /// the attempt was handed, and the room it gave back. A buffer that is
-    /// carrying the work comes back holding what the fan-out reached, so the
+    /// carrying the work comes back with what the fan-out reached, so the
     /// second runs far ahead of the first and settles after a few attempts; one
     /// that is only riding along comes back the size of a result set while the
     /// vectors doing the work were grown and dropped inside.
@@ -2715,7 +5259,7 @@ thread_local! {
     /// that resolves each span's registers, the thread keeps its tally between
     /// leaves, and the capture pass runs outside any leaf - so a borrow made
     /// there lands in whichever leaf reports next, possibly of a later scan.
-    /// What survives that is the RATIO of the two capacities, which is a
+    /// What survives that is the ratio of the two capacities, which is a
     /// property of each borrow and not of how they were grouped.
     static LENT: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 
@@ -2738,16 +5282,16 @@ thread_local! {
     /// `cmp_rank` compares two slices today and would walk two lists instead.
     ///
     /// So the trade is one count against the other, and it is not obvious which
-    /// way round it falls - a path is extended once a branch and read once a
+    /// way round it falls - a path is extended once per branch and read once per
     /// dedup, and nothing says which a scan does more of.
     ///
-    /// The lengths ride along because they decide a different question. Holding
+    /// The lengths ride along because they decide a different question. Keeping
     /// a short path inside the state rather than on the heap would remove this
     /// site's allocations outright, which a cons-list would not, and what makes
     /// that possible or not is how long a path actually gets.
     ///
     /// The tail is counted in buckets rather than carried as a maximum, because
-    /// the trace SUMS what it is handed: a maximum reported through it becomes
+    /// the trace sums what it is handed: a maximum reported through it becomes
     /// the sum of each leaf's maximum, which is a number about how the work was
     /// divided and not about any path. Counting the extensions that exceed a
     /// length is a sum and survives that, and three bounds give the shape of
@@ -2757,8 +5301,8 @@ thread_local! {
 }
 
 thread_local! {
-    /// How many entries a quantifier fixpoint's seen-map held when it
-    /// finished, and how often it held more than a few.
+    /// How many entries a quantifier fixpoint's seen-map had when it
+    /// finished, and how often it had more than a few.
     ///
     /// The map is built once per call to [`unroll`] and a call is an anchor,
     /// so its size is what decides whether a map is the right structure there
@@ -2766,7 +5310,7 @@ thread_local! {
     /// over a slice already in hand allocates nothing.
     ///
     /// Counted in buckets rather than as a maximum, for the reason the
-    /// preference paths are: the trace SUMS what it is handed, so a maximum
+    /// preference paths are: the trace sums what it is handed, so a maximum
     /// through it becomes the sum of every leaf's maximum, which describes how
     /// the work was divided and not any one call.
     static FIXPOINT_MAP: std::cell::Cell<(u64, u64, u64, u64, u64, u64, u64)> =
@@ -2851,7 +5395,7 @@ fn report_lent() {
         FIXPOINT_MAP.with(|m| m.replace((0, 0, 0, 0, 0, 0, 0)));
     if calls > 0 {
         crate::trace::counted("the fixpoint's seen-map: times one was built", calls);
-        crate::trace::counted("the fixpoint's seen-map: entries they held", entries);
+        crate::trace::counted("the fixpoint's seen-map: entries they had", entries);
         crate::trace::counted("the fixpoint's seen-map: those past four entries", over4);
         crate::trace::counted("the fixpoint's seen-map: those past sixteen entries", over16);
         crate::trace::counted("the fixpoint's seen-map: those past sixty-four entries", over64);
@@ -2892,14 +5436,29 @@ fn advance(
     states: Vec<State>,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> Vec<State> {
     match pat {
         Pattern::Empty => states,
-        Pattern::Atom(a) => states
-            .into_iter()
-            .filter_map(|s| match_atom(a, input, toks, end, &s, regs, fields))
-            .collect(),
+        // Every entry that takes a pattern answers a raw search with
+        // `byte_search` before any token engine runs, and only a whole pattern
+        // is one, so reaching it here is a routing fault.
+        Pattern::Raw(_) => unreachable!("a raw search is answered by byte_search before the set engine runs"),
+        // A pattern with a `(?bytes:...)` leaf reads the parts its edges cut
+        // tokens into as well as whole tokens.
+        Pattern::Atom(a) => match fields.cuts() {
+            Some(cuts) => {
+                let mut out = Vec::new();
+                for s in &states {
+                    match_atom_parts(a, input, toks, end, s, regs, fields, &cuts, &mut out);
+                }
+                dedup(out)
+            }
+            None => states
+                .into_iter()
+                .filter_map(|s| match_atom(a, input, toks, end, &s, regs, fields))
+                .collect(),
+        },
         Pattern::Concat(parts) => {
             // Every arm of this function maps the set it is given forward -
             // filtering it, walking it, or handing it on - so an empty set in
@@ -2946,15 +5505,15 @@ fn advance(
         // several starts at once here.
         Pattern::Atomic(p) => {
             // A single start is its own cut: with no second start to keep
-            // apart, cutting the set and cutting each start are one operation,
-            // so the set goes through unchanged. A scan anchors one state at
-            // a time, which is what makes this the usual arrival.
+            // separate, cutting the set and cutting each start are one
+            // operation, so the set goes through unchanged. A scan anchors one
+            // state at a time, which is what makes this the usual arrival.
             if states.len() == 1 {
                 let mut out = advance(p, input, toks, end, states, absent, regs, fields);
                 // The cut keeps one derivation, and that derivation is already
                 // in the vector the body returned: moving it to the front and
                 // dropping the rest answers with the allocation the body made
-                // rather than with a second one holding a copy of it.
+                // rather than with a second one with a copy of it.
                 match best_index(&out) {
                     Some(at) => {
                         out.swap(0, at);
@@ -2976,10 +5535,10 @@ fn advance(
             dedup(kept)
         }
         Pattern::Bind(name, _, p) => bind(name, p, input, toks, end, states, absent, regs, fields),
-        Pattern::Balanced(kind, p) => balanced(*kind, p, input, toks, end, states, absent, regs, fields),
+        Pattern::Balanced(kind, p) => balanced(*kind, p, input, toks, end, on_token_edges(states, fields), absent, regs, fields),
         Pattern::Guard(lit, neg) => guard(lit, *neg, input, toks, end, states, absent),
         Pattern::Assert(inner, neg, look) => {
-            assert_zero_width(inner, *neg, *look, input, toks, end, states, absent, regs, fields)
+            assert_zero_width(inner, *neg, look.clone(), input, toks, end, states, absent, regs, fields)
         }
         Pattern::Field(k, inner) => field_match(*k, inner, input, toks, end, states, absent, regs, fields),
         Pattern::Anchor(kind) => anchor(kind, input, toks, end, states, fields),
@@ -2989,7 +5548,7 @@ fn advance(
             // either this vector or one it builds from it.
             let mut out = Vec::new();
             let mut scratch = EDITS.with(|e| std::mem::take(&mut *e.borrow_mut()));
-            for s in states {
+            for s in on_token_edges(states, fields) {
                 within_edits_of(
                     atoms,
                     *k,
@@ -3006,6 +5565,103 @@ fn advance(
             EDITS.with(|e| *e.borrow_mut() = scratch);
             dedup(out)
         }
+        Pattern::ByteSpan(span) => {
+            let mut out = Vec::new();
+            for s in &states {
+                span_ends(span, input, toks, end, s, regs, fields, &mut |r, _taken| out.push(r));
+            }
+            dedup(out)
+        }
+    }
+}
+
+/// Hands `offered` a state for every token edge a `\{bytes:...}` atom reaches
+/// from `s`, with the bytes its reading took: first the readings that start on
+/// the whitespace token at the state's position, if one is there, then those
+/// that start on the next significant token, each start's in the order the
+/// pattern prefers them. That order is the states' rank, so what follows the
+/// atom chooses among them as it chooses among an alternation's branches.
+///
+/// An empty reading leaves the state where it was, taking no token. The span
+/// reads no further than the token bounds stop, and its assertions read the
+/// whole input.
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn span_ends(
+    span: &crate::byte_search::ByteSpan,
+    input: &[u8],
+    toks: &[Token],
+    end: usize,
+    s: &State,
+    regs: &[String],
+    fields: &Fields<'_>,
+    offered: &mut dyn FnMut(State, (usize, usize)),
+) {
+    // A `\{bytes:...}` reading starts at a token's first byte, so a state a
+    // `(?bytes:...)` leaf left inside a token goes on only through another one.
+    if s.inside != 0 && !span.any_byte() {
+        return;
+    }
+    let limit = toks.get(end).map_or(input.len(), Token::start);
+    let next = skip_ws(toks, s.pos(), end);
+    let edges = fields.spans.map_or(&[][..], |spans| spans.ends.as_slice());
+    let any_byte = span.any_byte();
+    let mut order = 0u32;
+    // A state a leaf left inside a token starts the next leaf at that byte,
+    // where no whitespace token can come first.
+    let firsts = if s.inside != 0 { [Some(s.pos()), None] } else { [Some(s.pos()), (next != s.pos()).then_some(next)] };
+    for first in firsts.into_iter().flatten() {
+        let from = match first < end {
+            true if first == s.pos() => toks[first].start() + (s.inside & !PENDING) as usize,
+            true => toks[first].start(),
+            false => limit,
+        };
+        // A `(?bytes:...)` reading stops at any byte, at a token's edge or
+        // inside a token; a `\{bytes:...}` reading at a token's edge.
+        let mut seen = edges.partition_point(|&e| (e as usize) < from);
+        let mut edge = |at: usize| {
+            if any_byte {
+                return true;
+            }
+            while seen < edges.len() && (edges[seen] as usize) < at {
+                seen += 1;
+            }
+            at == from || edges.get(seen).is_some_and(|&e| e as usize == at)
+        };
+        let ends = span.ends_from(input, from, limit, &mut edge);
+        if let (Some(spans), Some(above)) = (fields.spans, ends.open) {
+            let at = order + u32::try_from(above).expect("a span's ends are counted in a u32");
+            spans.mark_open(&s.rank.extended_by(&at.to_be_bytes()), s, Some(first));
+        }
+        for reading in ends.reached {
+            // A reading ends at the first byte of the first token starting at
+            // or past its end, or inside the token before that one.
+            // A leaf that starts at a cut a token atom left settles it, as an
+            // empty reading too: the token is cut at the leaf's edge.
+            let (pos, inside) = if reading.end == from {
+                (s.pos(), s.inside & !PENDING)
+            } else {
+                let past = first + toks[first..end].partition_point(|t| t.start() < reading.end);
+                match toks.get(past.wrapping_sub(1)) {
+                    Some(t) if past > first && t.end() > reading.end => {
+                        (past - 1, u32::try_from(reading.end - t.start()).expect("a token is under 4 GiB"))
+                    }
+                    Some(_at_its_edge) => (past, 0),
+                    None => (past, 0),
+                }
+            };
+            let rank = s.rank.extended_by(&order.to_be_bytes());
+            order += 1;
+            let mut state = State { at: token_index(pos), inside, env: s.env.clone(), rank, hist: s.hist.clone() };
+            for (name, taken) in span.bound_in(&reading) {
+                write_register(&mut state, name, taken, regs, fields);
+            }
+            if fields.opening.is_some_and(|token| token as usize == first) && reading.end > from {
+                Rc::make_mut(&mut state.env).insert(OPENED, (from, from));
+            }
+            offered(state, (from, reading.end));
+        }
     }
 }
 
@@ -3017,7 +5673,7 @@ fn advance(
 /// tokens along the other: a cell is one atom tested against one token, a
 /// step down is an atom the run lacks, a step right a token it has extra, and
 /// a step diagonal a match or a substitution. Only the band `k` wide either
-/// side of the diagonal can hold a cost at or under `k`, so the work is the
+/// side of the diagonal can have a cost at or under `k`, so the work is the
 /// atom count times `2k + 1` however long the input is.
 ///
 /// Every alignment the last row admits is offered rather than one, because a
@@ -3039,7 +5695,7 @@ fn within_edits_of(
     end: usize,
     s: &State,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
     scratch: &mut EditScratch,
     out: &mut Vec<State>,
 ) {
@@ -3051,15 +5707,18 @@ fn within_edits_of(
     // The significant tokens the run could reach, at most `m + k` of them.
     let run = &mut scratch.run;
     run.clear();
-    let mut p = skip_ws(toks, s.pos, end);
+    let mut p = skip_ws(toks, s.pos(), end);
     while run.len() < m + k && p < end {
         run.push(p);
         p = skip_ws(toks, p + 1, end);
     }
     let n = run.len();
+    if n < m + k {
+        ran_off(fields.spans, toks, end, s, None);
+    }
     // Cost, and the step that reached it, for every cell of the table. A cell
     // records where it came from rather than the alignment that reached it, so
-    // the walk writes two words a cell where carrying the alignment forward
+    // the walk writes two words per cell where carrying the alignment forward
     // copied a vector of every atom's token into each one.
     let past = k + 1;
     let w = n + 1;
@@ -3149,12 +5808,19 @@ fn within_edits_of(
         let mut rank = s.rank_slice().to_vec();
         rank.push(u8::try_from(cost).unwrap_or(u8::MAX));
         rank.push(u8::try_from(n - j).unwrap_or(u8::MAX));
-        out.push(State {
-            pos: run[j - 1] + 1,
+        let mut state = State {
+            at: token_index(run[j - 1] + 1),
+            inside: 0,
             env,
             rank: Rank::of(&rank),
             hist: s.hist.clone(),
-        });
+        };
+        for (e, at) in atoms.iter().zip(taken.iter()) {
+            if let (Atom::BoundBytes(bound), Some(at)) = (&e.atom, at) {
+                bind_parts(bound, input, toks, *at, regs, fields, &mut state);
+            }
+        }
+        out.push(state);
     }
 }
 
@@ -3177,7 +5843,7 @@ enum Step {
 
 /// The buffers the edit-distance walk runs in: the run of tokens it reads, its
 /// cost table, and the tokens one alignment took. The walk runs once per state,
-/// so each of these is an allocation a state otherwise.
+/// so each of these is an allocation per state otherwise.
 ///
 /// Each field is cleared where the walk reaches it, so a scratch carries no
 /// meaning between uses and one arriving full is the same as one arriving
@@ -3190,19 +5856,19 @@ struct EditScratch {
 }
 
 impl EditScratch {
-    /// An empty scratch, holding no capacity until a walk asks for some.
+    /// An empty scratch, with no capacity until a walk asks for some.
     const fn new() -> Self {
         Self { run: Vec::new(), table: Vec::new(), taken: Vec::new() }
     }
 }
 
 thread_local! {
-    /// The scratch an edit-distance walk runs in, held past the call that
+    /// The scratch an edit-distance walk runs in, kept past the call that
     /// filled it; see [`EditScratch`].
     ///
     /// A `Within` pattern builds one scratch per step, and a scan steps once
-    /// per anchor, so its three vectors reached the heap once an anchor each -
-    /// the largest single source of allocation a scan has. Held here they
+    /// per anchor, so its three vectors reached the heap once per anchor each -
+    /// the largest single source of allocation a scan has. Kept here they
     /// reach a capacity the corpus needs and stop asking for more.
     ///
     /// Taking it out leaves an empty scratch behind, so a `Within` reached
@@ -3214,7 +5880,7 @@ thread_local! {
 /// Filter the reachable set to states whose next significant token is at a
 /// boundary in a precomputed axis field. Zero-width: a surviving state keeps
 /// its position (the anchor consumes no token), so a following atom matches
-/// from the same place. `@seam` keeps a state whose token starts at a seam
+/// from the same position. `@seam` keeps a state whose token starts at a seam
 /// cut - the predictive-segmentation boundary the set engine built once.
 /// Is token `p` the first significant token of its line, or of the input?
 ///
@@ -3254,7 +5920,7 @@ fn ends_its_line(input: &[u8], end: usize) -> bool {
     true
 }
 
-/// Whether a positional anchor holds at token index `p`.
+/// Whether a positional anchor matches at token index `p`.
 ///
 /// These four read the input either side of a token, so they are functions of
 /// the tokens, the bytes and the position, with no precomputed field behind
@@ -3265,14 +5931,14 @@ fn ends_its_line(input: &[u8], end: usize) -> bool {
 ///
 /// The property anchors (`@seam` and the rest) are not here. Each reads a
 /// field built once per scan, which only the set engine carries.
-pub(crate) fn positional_anchor_holds(
+pub(crate) fn positional_anchor_matches(
     kind: &crate::ast::AnchorKind,
     input: &[u8],
     toks: &[Token],
     p: usize,
 ) -> bool {
     let t = &toks[p];
-    anchor_holds_at(
+    anchor_matches_at(
         kind,
         input,
         t.start(),
@@ -3282,10 +5948,10 @@ pub(crate) fn positional_anchor_holds(
     )
 }
 
-/// [`positional_anchor_holds`] of a token given by its byte span alone, with
+/// [`positional_anchor_matches`] of a token given by its byte span alone, with
 /// whether it is the first significant token of the input and whether it is
-/// the last: what a stream that holds only the significant tokens can say.
-pub(crate) fn anchor_holds_at(
+/// the last: what a stream that has only the significant tokens can say.
+pub(crate) fn anchor_matches_at(
     kind: &crate::ast::AnchorKind,
     input: &[u8],
     start: usize,
@@ -3313,11 +5979,11 @@ pub(crate) fn anchor_holds_at(
 }
 
 /// Whether the pair field's `reading` at the token starting at byte `start`
-/// satisfies `cmp` against `level`. Strain is read at the unit holding that byte;
-/// the binding of the cut before a unit is read only where a unit starts
-/// there. The first unit reads neither, so no reading holds there. A
+/// satisfies `cmp` against `level`. Strain is read at the unit containing that
+/// byte; the binding of the cut before a unit is read only where a unit starts
+/// there. The first unit reads neither, so no reading matches there. A
 /// percentile is of this input's readings at the grain.
-fn gravity_holds(
+fn gravity_matches(
     r: &crate::gravity::Readings,
     reading: crate::ast::GravityReading,
     cmp: crate::ast::Cmp,
@@ -3349,14 +6015,25 @@ fn anchor(
     toks: &[Token],
     end: usize,
     states: Vec<State>,
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> Vec<State> {
     use crate::ast::AnchorKind;
     states
         .into_iter()
         .filter(|s| {
-            let p = skip_ws(toks, s.pos, end);
+            // Inside a token, where a `(?bytes:...)` leaf cut it, a line's start
+            // or end is true only next to a line feed in the token.
+            if s.inside & !PENDING != 0 {
+                let at = toks[s.pos()].start() + (s.inside & !PENDING) as usize;
+                return match kind {
+                    AnchorKind::LineStart => input.get(at.wrapping_sub(1)) == Some(&b'\n'),
+                    AnchorKind::LineEnd => input.get(at) == Some(&b'\n'),
+                    _token_anchor => false,
+                };
+            }
+            let p = skip_ws(toks, s.pos(), end);
             if p >= end {
+                ran_off(fields.spans, toks, end, s, Some(s.pos()));
                 return false;
             }
             match kind {
@@ -3366,7 +6043,7 @@ fn anchor(
                 | AnchorKind::LineEnd
                 | AnchorKind::InputStart
                 | AnchorKind::InputEnd
-                | AnchorKind::Resume => positional_anchor_holds(kind, input, toks, p),
+                | AnchorKind::Resume => positional_anchor_matches(kind, input, toks, p),
                 // The cut offsets are ascending, so a binary search resolves
                 // membership in O(log n).
                 // Each grain and cut reads its own cut set, and only the grains
@@ -3376,10 +6053,10 @@ fn anchor(
                 AnchorKind::Seam(grain, cut) => cuts_for(fields.seams, *grain, *cut)
                     .is_some_and(|c| c.binary_search(&toks[p].start()).is_ok()),
                 // A reading of the pair field at the unit containing this
-                // token's start, held against the input's own percentile or
-                // bits.
+                // token's start, compared against the input's own percentile
+                // or bits.
                 AnchorKind::Gravity(reading, grain, cmp, level) => fields.gravity[grain_slot(*grain)]
-                    .is_some_and(|r| gravity_holds(r, *reading, *cmp, *level, toks[p].start())),
+                    .is_some_and(|r| gravity_matches(r, *reading, *cmp, *level, toks[p].start())),
                 // The unit's type is the example's, or shares its placed class.
                 AnchorKind::Kin(grain, example) => fields.gravity[grain_slot(*grain)].is_some_and(|r| {
                     let named = fields
@@ -3409,7 +6086,7 @@ fn anchor(
                     .is_some_and(|f| f.frames.get(p).is_some_and(crate::echo::EchoFrame::echoed)),
                 AnchorKind::Echo(pred, group) => echo_at(fields.echo, *group)
                     .and_then(|f| f.frames.get(p))
-                    .is_some_and(|fr| echo_pred_holds(pred, fr)),
+                    .is_some_and(|fr| echo_pred_matches(pred, fr)),
                 // How this timestamp compares with the one before it,
                 // read once per scan into a table the anchor indexes.
                 AnchorKind::Order(want) => fields
@@ -3424,7 +6101,7 @@ fn anchor(
                 }
                 // Whether this token's content occurs in the second input,
                 // from a table keyed once per scan at the anchor's rung; a
-                // token the echo axis does not key holds for neither reading.
+                // token the echo axis does not key is true for neither reading.
                 AnchorKind::Joined { other, recurs, group } => fields
                     .joins
                     .iter()
@@ -3437,13 +6114,38 @@ fn anchor(
                 // The upper-grain window: is this token where a construct
                 // begins, and what is the construct it is in. Both are O(1)
                 // lookups into a table built once for the scan.
-                AnchorKind::SuperStart => fields.supers.is_some_and(|s| s.starts_unit(p)),
-                AnchorKind::SuperRole(want) => {
-                    fields.supers.is_some_and(|s| s.unit_of(p).is_some_and(|u| u.role == *want))
+                AnchorKind::SuperStart => fields.supers.is_some_and(|s| s.starts_any(p)),
+                // The superpixel is a unit at every pixel; every other role
+                // belongs to a unit of the partition or of a layer.
+                AnchorKind::SuperRole(crate::supertoken::Role::Patch) => pixel_place(fields.layout, &toks[p]).is_some(),
+                AnchorKind::SuperRole(want) => fields.supers.is_some_and(|s| s.holding(p).any(|h| h.unit.role == *want)),
+                AnchorKind::SuperRun(crate::supertoken::Role::Patch, body) => {
+                    pixel_place(fields.layout, &toks[p]).is_some_and(|(layout, place)| {
+                        crate::pixels::patch(input, layout, place.x, place.y).is_some_and(|patch| patch_body_matches(body, &patch))
+                    })
                 }
+                AnchorKind::SuperRun(want, body) => fields.supers.is_some_and(|s| {
+                    s.holding(p).any(|h| h.unit.role == *want && unit_body_matches(body, h.unit, &h.fold, fields.layout, fields.rows))
+                }),
+                // The first sample of a frame of the stream's layout.
+                AnchorKind::FrameStart => {
+                    matches!(toks[p].kind, crate::token::TokenKind::Sample(_))
+                        && fields.layout.and_then(|l| l.samples()).is_some_and(|l| l.place(toks[p].start()).channel == 0)
+                }
+                // The first pixel of a row of the image's layout, or the
+                // first atom of a row of the bit cut's grid.
+                AnchorKind::RowStart => pixel_place(fields.layout, &toks[p]).is_some_and(|(_, place)| place.x == 0) || crate::bits::row_start(fields.layout, &toks[p]),
+                // The largest channel step from the pixel before this one in
+                // its row; a row's first pixel is not an edge.
+                AnchorKind::Edge(cmp, k) => pixel_place(fields.layout, &toks[p]).is_some_and(|(layout, place)| {
+                    place.x > 0
+                        && layout.pixel(input, place.x - 1, place.y).is_some_and(|before| {
+                            layout.form.step(before, &input[toks[p].span()]).is_some_and(|step| cmp.holds(step.cmp(k)))
+                        })
+                }),
                 // The token's phase of the dominant token-kind period, read
-                // from the related context; a stream with no period holds
-                // no phase.
+                // from the related context; a stream with no period has no
+                // phase.
                 AnchorKind::Phase(k) => {
                     fields.relation.is_some_and(|r| r.phase_of.get(p) == Some(k))
                 }
@@ -3461,26 +6163,138 @@ fn match_atom(
     end: usize,
     s: &State,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> Option<State> {
-    // Whitespace is insignificant between atoms, so it is skipped before
-    // matching - EXCEPT when the atom itself asks for whitespace (`\S`, or
-    // the `\s` byte class), which must see the token the skip would jump
-    // over.
-    let wants_ws = matches!(
-        a,
-        Atom::Kind(TokenKind::Whitespace) | Atom::Byte(crate::ast::ByteClass::Space)
-    );
-    let p = if wants_ws { s.pos } else { skip_ws(toks, s.pos, end) };
-    if p >= end {
+    // A token atom reads a token from its first byte, so a state a byte
+    // span left inside a token goes on only through another byte span.
+    if s.inside != 0 {
         return None;
+    }
+    let p = atom_token(a, toks, end, s);
+    if p >= end {
+        ran_off(fields.spans, toks, end, s, None);
+        return None;
+    }
+    // A unit atom takes the whole supertoken opening at this token, of the
+    // partition or of a layer, and lands on the first token past it. Where
+    // units of the role nest and open at one token, as an array whose first
+    // value is an array does, the outermost whose body matches is taken.
+    if let Atom::Unit(role, pred) = a {
+        let supers = fields.supers?;
+        let outer = supers
+            .holding(p)
+            .filter(|h| h.opens && h.unit.role == *role)
+            .filter(|h| pred.matches_unit(&h.fold, input, h.unit.start, h.unit.end, fields.rows, fields.layout))
+            .max_by_key(|h| h.unit.end - h.unit.start)?;
+        let next = toks.partition_point(|t| t.start() < outer.unit.end).max(p + 1).min(end);
+        return Some(State { at: token_index(next), inside: 0, env: s.env.clone(), rank: s.rank.clone(), hist: s.hist.clone() });
     }
     let ok = atom_test(a, input, toks, p, s, regs, fields);
     if ok {
-        Some(State { pos: p + 1, env: s.env.clone(), rank: s.rank.clone(), hist: s.hist.clone() })
+        // Over a reading whose heads hold the words inside them, an atom that
+        // takes a head takes the value whole, and the next atom reads the token
+        // after the value rather than the first word inside it.
+        let next = if fields.nests { past_contained(toks, p, end) } else { p + 1 };
+        let mut state = State { at: token_index(next), inside: 0, env: s.env.clone(), rank: s.rank.clone(), hist: s.hist.clone() };
+        if let Atom::BoundBytes(bound) = a {
+            bind_parts(bound, input, toks, p, regs, fields, &mut state);
+        }
+        Some(state)
     } else {
         None
     }
+}
+
+/// The bit of [`State::inside`] that marks a cut a token atom made by taking
+/// the first part of a token: only a `(?bytes:...)` leaf goes on from there,
+/// so a token is cut only at a leaf's edge.
+const PENDING: u32 = 1 << 31;
+
+/// Appends to `out` every state token atom `a` reaches from `s` in a pattern
+/// with a `(?bytes:...)` leaf, whose edges cut tokens into parts: the whole
+/// token, and each first part of it that ends before a byte in `cuts`, which
+/// only a leaf goes on from; at a cut a leaf made inside a token, the rest of
+/// the token, and each part of it up to a byte in `cuts`.
+///
+/// A part keeps its token's kind, so a part of a version is never a number,
+/// and the atom reads the part's own bytes for its text and value.
+#[allow(clippy::too_many_arguments)]
+fn match_atom_parts(
+    a: &Atom,
+    input: &[u8],
+    toks: &[Token],
+    end: usize,
+    s: &State,
+    regs: &[String],
+    fields: &Fields<'_>,
+    cuts: &[u64; 4],
+    out: &mut Vec<State>,
+) {
+    if s.inside & PENDING != 0 {
+        return;
+    }
+    let at = |pos: usize, inside: u32| State { at: token_index(pos), inside, env: s.env.clone(), rank: s.rank.clone(), hist: s.hist.clone() };
+    if s.inside == 0 {
+        if let Some(whole) = match_atom(a, input, toks, end, s, regs, fields) {
+            out.push(whole);
+        }
+        let p = atom_token(a, toks, end, s);
+        if p >= end || matches!(a, Atom::Unit(..)) {
+            return;
+        }
+        let t = &toks[p];
+        for k in 1..t.end - t.start {
+            if holds_byte(cuts, input[(t.start + k) as usize]) && part_matches(a, input, toks, p, t.start, t.start + k, s, regs, fields) {
+                out.push(at(p, k | PENDING));
+            }
+        }
+        return;
+    }
+    if s.pos() >= end || matches!(a, Atom::Unit(..)) {
+        return;
+    }
+    let t = &toks[s.pos()];
+    let from = t.start + s.inside;
+    if part_matches(a, input, toks, s.pos(), from, t.end, s, regs, fields) {
+        out.push(at(s.pos() + 1, 0));
+    }
+    for k in s.inside + 1..t.end - t.start {
+        if holds_byte(cuts, input[(t.start + k) as usize]) && part_matches(a, input, toks, s.pos(), from, t.start + k, s, regs, fields) {
+            out.push(at(s.pos(), k | PENDING));
+        }
+    }
+}
+
+/// Whether atom `a` takes the bytes from `start` to `stop` of the token at
+/// index `p`, read as a part of it: of the token's kind, with those bytes for
+/// its text.
+#[allow(clippy::too_many_arguments)]
+fn part_matches(a: &Atom, input: &[u8], toks: &[Token], p: usize, start: u32, stop: u32, s: &State, regs: &[String], fields: &Fields<'_>) -> bool {
+    let part = Token { kind: toks[p].kind, start, end: stop, mate_plus_one: None };
+    atom_test_on(a, input, toks, p, &part, s, regs, fields)
+}
+
+/// The index of the token atom `a` reads from state `s`. Whitespace is
+/// insignificant between atoms, so it is the first significant token at or
+/// after the state's position, except for an atom that asks for whitespace
+/// (`\S`, or the `\s` byte class), which must see the token the skip would
+/// jump over.
+fn atom_token(a: &Atom, toks: &[Token], end: usize, s: &State) -> usize {
+    let wants_ws = matches!(a, Atom::Kind(TokenKind::Whitespace) | Atom::Byte(crate::ast::ByteClass::Space));
+    if wants_ws { s.pos() } else { skip_ws(toks, s.pos(), end) }
+}
+
+/// The index of the first token at or after `toks[p]`'s end, bounded by `end`:
+/// the token after `toks[p]` and after every token inside it. A token contains
+/// the tokens that start inside it, as a string's head contains the words
+/// inside it, and a token that contains none is followed by the next.
+fn past_contained(toks: &[Token], p: usize, end: usize) -> usize {
+    let close = toks[p].end;
+    let mut next = p + 1;
+    while next < end && toks[next].start < close {
+        next += 1;
+    }
+    next
 }
 
 /// Whether the token at index `p` satisfies an atom, with no position
@@ -3496,9 +6310,26 @@ fn atom_test(
     p: usize,
     s: &State,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> bool {
-    let t = &toks[p];
+    atom_test_on(a, input, toks, p, &toks[p], s, regs, fields)
+}
+
+/// Whether `t`, the token at index `p` or a part of it a `(?bytes:...)` leaf
+/// cut, satisfies an atom: its kind is the token's, and its text and value
+/// are its own bytes, while what the atom reads around the token (a relative
+/// magnitude's window, a document's value for a whole head) is read at `p`.
+#[allow(clippy::too_many_arguments)]
+fn atom_test_on(
+    a: &Atom,
+    input: &[u8],
+    toks: &[Token],
+    p: usize,
+    t: &Token,
+    s: &State,
+    regs: &[String],
+    fields: &Fields<'_>,
+) -> bool {
     let txt = text(input, t);
     match a {
         Atom::Kind(k) => t.kind == *k,
@@ -3524,12 +6355,36 @@ fn atom_test(
             .is_some_and(|&(a, b)| within_edits(&input[a..b], txt, *k, *group)),
         Atom::Byte(bc) => byte_class_matches(*bc, txt),
         Atom::BytePattern(bp) => bp.matches_whole(txt),
-        Atom::Spectral(pred) => spectral_pred_matches(pred, fields.spectral, t.start(), t.end()),
+        Atom::BoundBytes(bound) => bound.matches_whole(txt),
+        Atom::Spectral(pred) => match fields.pixel_axes {
+            Some(axes) => pixel_spectral_matches(pred, axes, p),
+            None => spectral_pred_matches(pred, fields.spectral, t.start(), t.end()),
+        },
         Atom::Magnitude(pred) => magnitude_matches(pred, toks, p, txt, s, regs, fields),
         Atom::KindMag(k, pred) => {
             t.kind == *k && magnitude_matches(pred, toks, p, txt, s, regs, fields)
         }
-        Atom::KindPred(k, pred) => t.kind == *k && pred.matches_as(t.kind, txt, || fields.clock),
+        Atom::KindPred(k, pred) => {
+            t.kind == *k && {
+                // An XML or a YAML head's value is its document's: the
+                // references replaced, or the lines folded and the escapes
+                // undone, read back from the bytes.
+                let whole = t.start == toks[p].start && t.end == toks[p].end;
+                let value = match (fields.xml, fields.yaml) {
+                    (Some(values), _) if whole => values.get(p, input),
+                    (None, Some(values)) if whole => values.get(p, input),
+                    (Some(_), _) | (None, Some(_)) | (None, None) => None,
+                };
+                let at = match value.as_deref() {
+                    Some(value) => Some(crate::typed::TokenAt::Text(value)),
+                    None => token_at(fields.layout, t, input),
+                };
+                pred.matches_at(t.kind, txt, || fields.clock, at)
+            }
+        }
+        // A unit atom advances over its unit in `match_atom`; as a member
+        // of a class it names no token.
+        Atom::Unit(..) => false,
         Atom::Since(op, signed, name) => {
             t.kind == crate::token::TokenKind::Timestamp
                 && reg_id(regs, name).and_then(|id| s.env.get(&id)).is_some_and(|&(a, b)| {
@@ -3537,12 +6392,158 @@ fn atom_test(
                 })
         }
         Atom::Class(c) => {
-            let hit = c.any.iter().any(|m| atom_test(m, input, toks, p, s, regs, fields))
+            let hit = c.any.iter().any(|m| atom_test_on(m, input, toks, p, t, s, regs, fields))
                 && (c.all.is_empty()
-                    || c.all.iter().any(|m| atom_test(m, input, toks, p, s, regs, fields)))
-                && !c.none.iter().any(|m| atom_test(m, input, toks, p, s, regs, fields));
+                    || c.all.iter().any(|m| atom_test_on(m, input, toks, p, t, s, regs, fields)))
+                && !c.none.iter().any(|m| atom_test_on(m, input, toks, p, t, s, regs, fields));
             hit != c.negated
         }
+    }
+}
+
+/// The image's layout and the place of pixel token `t` in it; `None` for a
+/// token that is not a pixel or a reading that is not an image.
+fn pixel_place(layout: Option<&crate::lens::Layout>, t: &Token) -> Option<(crate::pixels::PixelLayout, crate::pixels::PixelPlace)> {
+    match (t.kind, layout) {
+        (crate::token::TokenKind::Pixel(_), Some(crate::lens::Layout::Pixels(l))) => Some((*l, l.place(t.start()))),
+        _ => None,
+    }
+}
+
+/// Whether every clause of `body` is true of `unit`, whose fold is `fold`,
+/// under `layout`: a length in frames or pixels of the layout, in time or
+/// frequency where the layout has a rate, and the fold's own fields.
+fn unit_body_matches(
+    body: &crate::ast::UnitPred,
+    unit: &crate::supertoken::SuperToken,
+    fold: &crate::supertoken::UnitFold<'_>,
+    layout: Option<&crate::lens::Layout>,
+    rows: Option<&crate::rows::Header>,
+) -> bool {
+    use crate::ast::{UnitField, UnitUnit};
+    use crate::lens::Layout;
+    use crate::supertoken::UnitFold;
+    let span = unit.end - unit.start;
+    // A length in the stream's own units: frames of a sample stream, pixels
+    // of an image.
+    let len = match layout {
+        Some(Layout::Samples(l)) => Some((span / l.frame_bytes()) as f64),
+        Some(Layout::Pixels(l)) => Some((span / l.form.bytes()) as f64),
+        Some(Layout::Mesh(_)) => None,
+        Some(Layout::Bits(_) | Layout::Instructions(_) | Layout::Rows(_) | Layout::Events(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_)) | None => None,
+    };
+    let indexes: &[String] = match rows {
+        Some(header) => &header.indexes,
+        None => &[],
+    };
+    let rate = match layout {
+        Some(Layout::Samples(l)) => l.rate.map(f64::from),
+        _ => None,
+    };
+    let samples = match layout {
+        Some(Layout::Samples(l)) => Some(*l),
+        _ => None,
+    };
+    // Frames as the unit's value asks: frames themselves, microseconds at
+    // the rate, or hertz of a period.
+    let frames_as = |frames: f64, unit: UnitUnit| -> Option<f64> {
+        match unit {
+            UnitUnit::None | UnitUnit::Frames | UnitUnit::Pixels => Some(frames),
+            UnitUnit::Micros => rate.map(|r| frames / r * 1e6),
+            UnitUnit::Hertz => rate.filter(|_| frames > 0.0).map(|r| r / frames),
+            UnitUnit::Decibels | UnitUnit::FullScale => None,
+        }
+    };
+    // An amplitude as the unit's value asks: raw, in decibels against full
+    // scale at the stream's stored depth, or as a fraction of it.
+    let level_as = |amplitude: f64, unit: UnitUnit| -> Option<f64> {
+        match unit {
+            UnitUnit::None => Some(amplitude),
+            UnitUnit::Decibels => samples.map(|l| l.decibels(amplitude).unwrap_or(f64::NEG_INFINITY)),
+            UnitUnit::FullScale => samples.map(|l| amplitude / l.full_scale()),
+            _ => None,
+        }
+    };
+    body.clauses.iter().all(|c| {
+        let read = match (&c.field, fold) {
+            // A code unit's fields are counts its fold carries, in no unit,
+            // and a database unit's the same.
+            (field, UnitFold::Code(code)) => code.field(field.clone()).filter(|_| c.unit == UnitUnit::None),
+            (field, UnitFold::Rows(f)) => f.field(field, indexes).filter(|_| c.unit == UnitUnit::None),
+            (field, UnitFold::Json(f)) => f.field(field).filter(|_| c.unit == UnitUnit::None),
+            (field, UnitFold::Xml(f)) => f.field(field).filter(|_| c.unit == UnitUnit::None),
+            (field, UnitFold::Yaml(f)) => match c.unit {
+                UnitUnit::None => f.field(field),
+                _ => None,
+            },
+            // A mesh unit's fields are the numbers its file writes, by their
+            // names, and its length in bytes, each in no unit.
+            (UnitField::Property(name), UnitFold::Mesh(f)) => f.named(name).filter(|_| c.unit == UnitUnit::None),
+            (UnitField::Bytes, UnitFold::Mesh(_)) => (c.unit == UnitUnit::None).then_some(span as f64),
+            // A DICOM unit's counts are its fold's, each in no unit.
+            (field, UnitFold::Dicom(f)) => f.field(field).filter(|_| c.unit == UnitUnit::None),
+            // A music unit's time fields are seconds, which a body may write
+            // in seconds or milliseconds; the rest are counts in no unit.
+            (field, UnitFold::Events(f)) => f.field(field).and_then(|v| match c.unit {
+                UnitUnit::None => Some(v),
+                UnitUnit::Micros if field.is_time() => Some(v * 1e6),
+                _ => None,
+            }),
+            (UnitField::Len, _) => len.and_then(|frames| frames_as(frames, c.unit)),
+            (UnitField::Period, UnitFold::Wave(w)) => frames_as(w.period as f64, c.unit),
+            (UnitField::Peak, UnitFold::Wave(w)) => level_as(w.peak, c.unit),
+            (UnitField::Rms, UnitFold::Wave(w)) => level_as(w.rms, c.unit),
+            (UnitField::Fit, UnitFold::Wave(w)) => Some(w.fit),
+            (UnitField::Flatness, UnitFold::Pixels(f)) => Some(f64::from(f.flatness())),
+            (UnitField::Activity, UnitFold::Pixels(f)) => Some(f64::from(f.activity())),
+            (UnitField::Current, UnitFold::Pixels(f)) => Some(f64::from(f.current())),
+            _ => None,
+        };
+        read.is_some_and(|r| c.cmp.holds(r.total_cmp(&c.value.get())))
+    })
+}
+
+/// Whether every clause of `body` is true of the superpixel `patch`.
+fn patch_body_matches(body: &crate::ast::UnitPred, patch: &crate::pixels::Patch) -> bool {
+    use crate::ast::UnitField;
+    body.clauses.iter().all(|c| {
+        let read = match c.field {
+            UnitField::Mean => Some(patch.mean),
+            UnitField::Min => Some(f64::from(patch.min)),
+            UnitField::Max => Some(f64::from(patch.max)),
+            UnitField::Range => Some(f64::from(patch.range)),
+            UnitField::Grad => Some(patch.grad),
+            UnitField::Dir => Some(f64::from(patch.dir)),
+            UnitField::Flat => Some(f64::from(patch.flat)),
+            _ => None,
+        };
+        read.is_some_and(|r| c.cmp.holds(r.total_cmp(&c.value.get())))
+    })
+}
+
+/// Where a sample, a pixel or an instruction token is in its stream, for the
+/// clauses that read a place and the values that need the layout: `None` for
+/// a token of another kind or a reading whose layout is not the token's.
+#[must_use]
+pub fn token_at<'a>(layout: Option<&crate::lens::Layout>, t: &Token, input: &'a [u8]) -> Option<crate::typed::TokenAt<'a>> {
+    use crate::lens::Layout;
+    use crate::token::TokenKind;
+    match (t.kind, layout) {
+        (TokenKind::Sample(_), Some(Layout::Samples(l))) => {
+            Some(crate::typed::TokenAt::Sample(crate::samples::SampleAt { layout: *l, place: l.place(t.start()) }))
+        }
+        (TokenKind::Pixel(_), Some(Layout::Pixels(l))) => {
+            Some(crate::typed::TokenAt::Pixel(crate::pixels::PixelAt { layout: *l, place: l.place(t.start()), bytes: input }))
+        }
+        (TokenKind::Atom(_), Some(Layout::Bits(l))) => Some(crate::typed::TokenAt::Atom(crate::bits::AtomAt { layout: *l, place: l.place(t.start()) })),
+        (TokenKind::Instruction(_), Some(Layout::Instructions(l))) => {
+            Some(crate::typed::TokenAt::Instruction(crate::instructions::InstrAt { layout: *l, at: t.start() }))
+        }
+        (TokenKind::Cell(_) | TokenKind::Rowid, Some(Layout::Rows(_))) => Some(crate::typed::TokenAt::Cell(crate::rows::CellPlace { bytes: input, at: t.start() })),
+        (TokenKind::Event(_), Some(Layout::Events(_))) => Some(crate::typed::TokenAt::Event(crate::events::EventPlace { bytes: input, at: t.start() })),
+        // A table's name or string is a field, its doubled quotes to undo.
+        (TokenKind::Json(_), Some(Layout::Table(_))) => Some(crate::typed::TokenAt::Field),
+        _ => None,
     }
 }
 
@@ -3555,16 +6556,26 @@ fn magnitude_matches(
     txt: &[u8],
     s: &State,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> bool {
-    let mag = crate::magnitude::token_magnitude(toks[p].kind, txt);
+    // Over an image a pixel's magnitude is the change around it, read from
+    // the pixel axes rather than from the pixel's own bytes.
+    let mag = match (fields.pixel_axes.and_then(|a| a.magnitude.get(p)), fields.layout) {
+        (Some(&m), _) if matches!(toks[p].kind, crate::token::TokenKind::Pixel(_)) => f32::from(m),
+        // An instruction's magnitude is its largest number, which its bytes
+        // read only under the section's layout.
+        (_, Some(crate::lens::Layout::Instructions(l))) if matches!(toks[p].kind, crate::token::TokenKind::Instruction(_)) => {
+            l.decode_token(txt, toks[p].start()).magnitude() as f32
+        }
+        _ => crate::magnitude::token_magnitude(toks[p].kind, txt),
+    };
     let context = pred.scope().and_then(|scope| magnitude_context(scope, toks, p, s, regs, fields));
     pred.matches(mag, context)
 }
 
 /// The magnitude fold a relative predicate at token `p` compares against:
 /// the rolling window before the token, one of its relation-admitted
-/// contexts, or the value history of the key a register holds. `None` when
+/// contexts, or the value history of the key a register binds. `None` when
 /// the field was not built or the token has no such context.
 fn magnitude_context<'a>(
     scope: &crate::ast::Scope,
@@ -3572,8 +6583,8 @@ fn magnitude_context<'a>(
     p: usize,
     s: &State,
     regs: &[String],
-    fields: Fields<'a>,
-) -> Option<&'a crate::profile::MagnitudeProfile> {
+    fields: &Fields<'a>,
+) -> Option<&'a crate::profile::MagnitudeReading> {
     use crate::ast::Scope;
     match scope {
         // The window before the token is the window's fold at the
@@ -3581,20 +6592,20 @@ fn magnitude_context<'a>(
         Scope::Window => {
             let field = fields.context?;
             let prev = (0..p).rev().find(|&j| toks[j].is_significant())?;
-            Some(&field.at_token.get(prev)?.magnitude)
+            field.at_token.get(prev)
         }
-        Scope::Phase => Some(&fields.relation?.at_token.get(p)?.phase.magnitude),
-        Scope::Regime => Some(&fields.relation?.at_token.get(p)?.regime.magnitude),
-        Scope::Echo => Some(&fields.relation?.at_token.get(p)?.echoing.magnitude),
-        Scope::Enclosing => Some(&fields.relation?.at_token.get(p)?.enclosing.magnitude),
-        // The register holds a span; the token starting there is the key
+        Scope::Phase => Some(&fields.relation?.at_token.get(p)?.phase),
+        Scope::Regime => Some(&fields.relation?.at_token.get(p)?.regime),
+        Scope::Echo => Some(&fields.relation?.at_token.get(p)?.echoing),
+        Scope::Enclosing => Some(&fields.relation?.at_token.get(p)?.enclosing),
+        // The register binds a span; the token starting there is the key
         // whose value history the predicate reads.
         Scope::Key(name) => {
             let field = fields.relation?;
             let id = reg_id(regs, name)?;
             let &(start, _) = s.env.get(&id)?;
             let key = toks.partition_point(|t| t.start() < start);
-            Some(&field.value_history.get(key)?.magnitude)
+            field.value_history.get(key)
         }
     }
 }
@@ -3603,7 +6614,7 @@ fn magnitude_context<'a>(
 /// token span `[start, end)`. A pattern carrying a spectral atom always
 /// builds the field (see `scan_set_reachability`); the `None` guard simply
 /// declines to match when no field was built.
-/// A second input a join anchor reads, keyed at one rung: per token of the
+/// A second input a join anchor reads, keyed at one grain: per token of the
 /// scanned input, whether its key occurs anywhere in the other input, and
 /// `None` for a token the echo axis does not key.
 pub(crate) struct Join {
@@ -3640,7 +6651,7 @@ impl Join {
 
 /// How each timestamp token compares with the timestamp before it:
 /// `Some(true)` at or after it, `Some(false)` before it, and `None` for a
-/// token that is no timestamp, one whose text does not read as an instant,
+/// token that is not a timestamp, one whose text does not read as an instant,
 /// one the clock cannot place, and the first timestamp of an input, which
 /// has nothing to compare with.
 pub(crate) fn timestamp_order(
@@ -3677,7 +6688,7 @@ fn echo_at(
 
 /// Whether one token's echo frame satisfies a reading of the axis. An
 /// unkeyed token carries no recurrence and satisfies none of them.
-fn echo_pred_holds(pred: &crate::ast::EchoPred, fr: &crate::echo::EchoFrame) -> bool {
+fn echo_pred_matches(pred: &crate::ast::EchoPred, fr: &crate::echo::EchoFrame) -> bool {
     use crate::ast::EchoPred;
     if !fr.keyed {
         return false;
@@ -3719,7 +6730,7 @@ fn spectral_pred_matches(
     let Some(f) = field else { return false };
     f.assert_carries(crate::spectral::Needs::of(pred), "a spectral atom");
     // Pooled inside the arms that read a frame rather than before the match.
-    // Pooling sums a band a frame across the token's span, and the onset reads
+    // Pooling sums a band per frame across the token's span, and the onset reads
     // the change-points instead, so taking it first hands one predicate a
     // frame it discards at every anchor it is asked about.
     match pred {
@@ -3738,16 +6749,37 @@ fn spectral_pred_matches(
     }
 }
 
+/// Whether a spectral predicate is true of the pixel at `p`, read from the
+/// pixel axes: the entropy is the leaky level of the prediction error along
+/// the scan as a share of its range, 22 being the level the largest error a
+/// pixel can feed reaches; an onset is a pixel an edge runs through; a
+/// period and a texture are readings of text and are true of no pixel.
+fn pixel_spectral_matches(pred: &crate::ast::SpectralPred, axes: &crate::pixels::PixelAxes, p: usize) -> bool {
+    use crate::ast::SpectralPred;
+    const LEAKY_LEVELS: f32 = 22.0;
+    let level = axes.leaky.get(p).map_or(0.0, |&l| (f32::from(l) / LEAKY_LEVELS).min(1.0));
+    match pred {
+        SpectralPred::EntropyGe(k) => level * 100.0 >= f32::from(*k),
+        SpectralPred::EntropyLe(k) => level * 100.0 <= f32::from(*k),
+        SpectralPred::Onset => axes.seam.get(p).is_some_and(|&c| c != 3),
+        SpectralPred::PeriodEq(_) | SpectralPred::PeriodAny | SpectralPred::Texture(_) => false,
+    }
+}
+
 /// Whether a token `txt` matches a register's bound span `bound` under an
 /// orbit `group`. The Identity orbit is a byte-for-byte compare (the exact-
 /// repeat backreference, kept bit-identical to the original behavior); any
 /// other group compares the two spans' canonical orbit representatives, so
 /// the reference matches every token in the bound token's orbit (a fuzzy
-/// backreference). Shared by both engines so the compare lives in one place.
+/// backreference). Under simple case folding, the case rung as `case` names
+/// it, the two spans are compared character by character as they fold, which
+/// is the comparison of their representatives with neither one built. Shared
+/// by both engines so the compare lives in one function.
 pub(crate) fn register_eq_matches(bound: &[u8], txt: &[u8], group: crate::orbit::OrbitGroup) -> bool {
-    use crate::orbit::{OrbitGroup, canonical};
+    use crate::orbit::{CaseFold, OrbitGroup, canonical};
     match group {
         OrbitGroup::Identity => bound == txt,
+        OrbitGroup::Case(CaseFold::Simple) => crate::casefold::simple_eq(bound, txt),
         g => canonical(bound, g) == canonical(txt, g),
     }
 }
@@ -3796,7 +6828,7 @@ fn alt(
     mut states: Vec<State>,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> Vec<State> {
     use crate::ast::AltMode;
     // The last branch to be tried takes the set rather than a copy of it: no
@@ -3852,7 +6884,7 @@ fn star(
     states: Vec<State>,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> Vec<State> {
     unroll(p, g, None, input, toks, end, states, absent, regs, fields)
 }
@@ -3861,7 +6893,7 @@ fn star(
 ///
 /// Adds states reachable by one more application of `p` until an iteration
 /// reaches nothing it has not already reached as well or better, or until
-/// `bound` iterations. Each state is held once, at its preferred derivation,
+/// `bound` iterations. Each state is kept once, at its preferred derivation,
 /// in a `HashMap` keyed on the state's identity, so the fixpoint is linear in
 /// the number of distinct states rather than quadratic.
 ///
@@ -3881,11 +6913,11 @@ fn star(
 /// iteration entries to line up against another derivation's, so each
 /// iteration writes a continue marker and stopping writes a stop marker; the
 /// two markers are ordered by `g`, which is the whole of what lazy means here.
-/// How many states a fixpoint's seen-set holds before it stops being a slice
-/// and becomes a map.
+/// How many states a fixpoint's seen-set keeps in a slice before it becomes a
+/// map.
 ///
 /// Measured over the crate's own source: of the five shapes that reach a
-/// fixpoint, four hold at most sixty-four states in every call they make - zero
+/// fixpoint, four have at most sixty-four states in every call they make - zero
 /// calls past it - and the fifth exceeds sixty-four in 5,352 of its 864,634
 /// calls, two hundred and fifty-six in 1,467 and a thousand in 333. So a slice
 /// answers almost every call and the map is there for the one shape that
@@ -3897,7 +6929,7 @@ const SEEN_LINEAR: usize = 16;
 ///
 /// A slice beats a map at these sizes twice over. The allocation is the first:
 /// a map asks the heap on its first insert and a fixpoint runs once per
-/// anchor, where the slice is held per thread and cleared. The comparison is
+/// anchor, where the slice is kept per thread and cleared. The comparison is
 /// the second: [`State`] rejects on `pos` before it reads the register map,
 /// and hashing must read both, so a short scan reads less of a state than one
 /// hash does.
@@ -3919,19 +6951,19 @@ impl Seen {
             None => self
                 .few
                 .iter()
-                .find(|(held, _, _)| held == s)
+                .find(|(state, _, _)| state == s)
                 .map(|(_, at, rank)| (*at, rank.clone())),
         }
     }
 
     /// Record that `s` is at `at` and arrived by `rank`, replacing whatever
-    /// the set held for it.
+    /// the set had for it.
     fn insert(&mut self, s: State, at: usize, rank: Rank) {
         if let Some(m) = &mut self.many {
             m.insert(s, (at, rank));
             return;
         }
-        if let Some(slot) = self.few.iter_mut().find(|(held, _, _)| *held == s) {
+        if let Some(slot) = self.few.iter_mut().find(|(state, _, _)| *state == s) {
             slot.1 = at;
             slot.2 = rank;
             return;
@@ -3949,8 +6981,8 @@ impl Seen {
         }
     }
 
-    /// How many states the set holds.
-    fn held(&self) -> usize {
+    /// How many states are in the set.
+    fn len(&self) -> usize {
         match &self.many {
             Some(m) => m.len(),
             None => self.few.len(),
@@ -3959,12 +6991,12 @@ impl Seen {
 }
 
 thread_local! {
-    /// The slice a fixpoint's seen-set scans, held past the call that filled
+    /// The slice a fixpoint's seen-set scans, kept past the call that filled
     /// it; see [`Seen`].
     ///
     /// A vector clears in its length where a map clears in its capacity, which
-    /// is what makes this one safe to hold where the map at [`dedup`] was
-    /// measured worse for being held.
+    /// is what makes this one safe to keep where the map at [`dedup`] was
+    /// measured worse for being kept.
     ///
     /// Taking it out leaves an empty vector behind, so a fixpoint reached from
     /// inside another gets its own rather than the outer one's states.
@@ -3983,7 +7015,7 @@ fn unroll(
     states: Vec<State>,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> Vec<State> {
     let choiceful = p.has_choice();
     let (cont, stop) = match g {
@@ -3994,8 +7026,8 @@ fn unroll(
     // `result`, so a preferred arrival replaces the entry rather than adding a
     // second one for the same state. Looked up once per state per iteration,
     // which is what makes the shape of [`Seen`] worth its lines: a slice while
-    // it is short and a map past that. `result` holds the entries in first-seen
-    // order, so neither how the set is held nor where a state is inside it
+    // it is short and a map past that. `result` has the entries in first-seen
+    // order, so neither how the set is kept nor where a state is inside it
     // can reach the answer.
     let mut best =
         Seen { few: SEEN.with(|s| std::mem::take(&mut *s.borrow_mut())), many: None };
@@ -4008,7 +7040,7 @@ fn unroll(
     // Measured over the crate's own source, this loop goes round 3.1 million
     // times for `(?>\W*) "="` and 4.5 million for `\W \B`, and its frontier
     // reaches four states each time - a vector of 160 bytes, which is the size
-    // bucket the sampled allocation sites kept naming. Building one an
+    // bucket the sampled allocation sites kept naming. Building one per
     // iteration was the largest remaining allocation in a scan.
     //
     // The recycling is the swap below: draining the frontier leaves a vector
@@ -4024,7 +7056,7 @@ fn unroll(
             } else {
                 s.with_branch(count_key(g, iters))
             };
-            let Some((i, held)) = best.get(&s) else {
+            let Some((i, arrived)) = best.get(&s) else {
                 best.insert(s.clone(), result.len(), s.rank.clone());
                 result.push(entry);
                 fresh.push(s);
@@ -4039,14 +7071,14 @@ fn unroll(
             // Whether to go round again is judged on the arrival instead, and
             // an extended path never beats the one it grew from. That is what
             // separates the one empty iteration from a second.
-            let held = held.as_slice();
-            if cmp_rank(s.rank_slice(), held) == std::cmp::Ordering::Less {
+            let arrived = arrived.as_slice();
+            if cmp_rank(s.rank_slice(), arrived) == std::cmp::Ordering::Less {
                 best.insert(s.clone(), i, s.rank.clone());
                 fresh.push(s);
             }
         }
         if fresh.is_empty() || bound.is_some_and(|nn| iters >= nn) {
-            note_fixpoint_map(best.held());
+            note_fixpoint_map(best.len());
             // The slice goes back whether or not the states moved into a map:
             // promotion drains it, so what returns is empty either way and
             // still holds the capacity the next call pushes into.
@@ -4086,7 +7118,7 @@ fn repeat(
     states: Vec<State>,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> Vec<State> {
     let (m, n) = bounds;
     // The first `m` copies are mandatory, so they carry no choice and write
@@ -4112,7 +7144,7 @@ fn bind(
     states: Vec<State>,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> Vec<State> {
     // The name is interned once here, not per produced state: every bound
     // register was collected into `regs` at scan setup.
@@ -4126,17 +7158,24 @@ fn bind(
         }
     };
 
-    // Fast path: binding a single atom. An atom consumes exactly the one
-    // significant token at `r.pos - 1`, so its bound span is that token and
-    // each input state maps to at most one result. This skips the general
-    // path's per-state one-element vector and `advance` dispatch, which the
-    // flame graph showed dominate a register-binding scan.
-    if let Pattern::Atom(atom) = p {
+    // Fast path: binding a single atom. An atom takes one significant token,
+    // so its bound span is that token and each input state maps to at most
+    // one result. This skips the general path's per-state one-element vector
+    // and `advance` dispatch, which the flame graph showed dominate a
+    // register-binding scan. The token taken is the one before where the
+    // state lands, except over a reading whose heads hold the words inside
+    // them: an atom that takes a head lands past the words inside the head,
+    // and the token it took is the head, whose span is the value whole. In a
+    // pattern with a `(?bytes:...)` leaf an atom can take a part of a token,
+    // which the general path below binds.
+    if let Pattern::Atom(atom) = p
+        && fields.cuts().is_none()
+    {
         let out: Vec<State> = states
             .into_iter()
             .filter_map(|s| {
                 let mut r = match_atom(atom, input, toks, end, &s, regs, fields)?;
-                let tok = r.pos - 1;
+                let tok = if fields.nests && !matches!(atom, Atom::Unit(..)) { atom_token(atom, toks, end, &s) } else { r.pos() - 1 };
                 let span = (toks[tok].start(), toks[tok].end());
                 Rc::make_mut(&mut r.env).insert(id, span);
                 record(&mut r, span);
@@ -4146,23 +7185,79 @@ fn bind(
         return dedup(out);
     }
 
+    // A span atom knows where it started, which may be whitespace the group
+    // would otherwise be read as stepping over.
+    if let Pattern::ByteSpan(span) = p {
+        let mut out = Vec::new();
+        for s in &states {
+            span_ends(span, input, toks, end, s, regs, fields, &mut |mut r, taken| {
+                let bound = if taken.1 > taken.0 { taken } else { (0, 0) };
+                Rc::make_mut(&mut r.env).insert(id, bound);
+                record(&mut r, bound);
+                out.push(r);
+            });
+        }
+        return dedup(out);
+    }
+
+    // Asked once, before the walk over the states, and only of a pattern
+    // with a span, so a binding in any other pattern does not look.
+    let spanned = fields.spans.is_some() && p.opens_with_byte_span();
     let mut out = Vec::new();
     for s in states {
-        let start_pos = skip_ws(toks, s.pos, end);
+        let start_pos = skip_ws(toks, s.pos(), end);
+        let from = s.pos();
+        // Where a leaf cut the token at the state, the bound part begins at the
+        // cut.
+        let s_inside = s.inside & !PENDING;
+        let cut_at = match s_inside {
+            0 => None,
+            inside => Some(toks[from].start() + inside as usize),
+        };
+        let watching = spanned && from < end && toks[from].kind == TokenKind::Whitespace;
+        let before = if watching { s.env.get(&OPENED).copied() } else { None };
         // The state moves into the call rather than being copied beside it. A
         // copy kept here holds a second reference to the register map
         // the results share, which is what makes the `make_mut` below copy that
         // map where it could have written it in place.
-        for mut r in advance(p, input, toks, end, vec![s], absent, regs, fields) {
-            let span = if r.pos > start_pos {
-                (toks[start_pos].start(), toks[r.pos - 1].end())
-            } else {
-                (0, 0)
+        let results = if watching {
+            advance(p, input, toks, end, vec![s], absent, regs, &Fields { opening: Some(from as u32), ..*fields })
+        } else {
+            advance(p, input, toks, end, vec![s], absent, regs, fields)
+        };
+        for mut r in results {
+            let opened = watching && r.env.contains_key(&OPENED);
+            // Where the bound part ends: at the last token it took, or over a
+            // reading whose heads hold the words inside them, at the furthest
+            // end among the tokens it took, since a head ends past the words
+            // inside it.
+            // A part a leaf's cut ends at that cut.
+            let ends_at = |first: usize| match r.inside & !PENDING {
+                0 if fields.nests => match_end(toks, first, r.pos()) as usize,
+                0 => toks[r.pos() - 1].end(),
+                inside => toks[r.pos()].start() + inside as usize,
+            };
+            let took = (r.pos(), r.inside & !PENDING) > (start_pos, 0);
+            let span = match cut_at {
+                Some(at) if (r.pos(), r.inside & !PENDING) > (from, s_inside) => (at, ends_at(from)),
+                Some(_nothing_taken) => (0, 0),
+                None if opened => (toks[from].start(), ends_at(from)),
+                None if took => (toks[start_pos].start(), ends_at(start_pos)),
+                None => (0, 0),
             };
             // Copy-on-write: clones the shared map only here, at the bind,
             // not on every carry-clone of a state. The value is the span,
             // resolved to text lazily, so no text is allocated here.
-            Rc::make_mut(&mut r.env).insert(id, span);
+            let env = Rc::make_mut(&mut r.env);
+            env.insert(id, span);
+            // The mark was this bind's to read, unless an attempt or a bind
+            // around it asked about the same token.
+            if watching && fields.opening != Some(from as u32) {
+                match before {
+                    Some(mark) => env.insert(OPENED, mark),
+                    None => env.remove(&OPENED),
+                };
+            }
             record(&mut r, span);
             out.push(r);
         }
@@ -4180,7 +7275,7 @@ fn balanced(
     states: Vec<State>,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> Vec<State> {
     // Registers bound with `::name` inside this group are scoped to it: their
     // values are restored to the pre-group state when the group closes, so a
@@ -4190,8 +7285,9 @@ fn balanced(
 
     let mut out = Vec::new();
     for s in states {
-        let p0 = skip_ws(toks, s.pos, end);
+        let p0 = skip_ws(toks, s.pos(), end);
         if p0 >= end {
+            ran_off(fields.spans, toks, end, &s, None);
             continue;
         }
         let TokenKind::Open(bk) = toks[p0].kind else {
@@ -4203,21 +7299,23 @@ fn balanced(
             continue;
         }
         let Some(m) = toks[p0].mate() else {
+            ran_off(fields.spans, toks, end, &s, None);
             continue;
         };
         if m >= end {
+            ran_off(fields.spans, toks, end, &s, None);
             continue;
         }
         // The interior must consume exactly the enclosed span.
         let pre_env = s.env.clone();
         let inner_start =
-            vec![State { pos: p0 + 1, env: s.env.clone(), rank: s.rank.clone(), hist: s.hist.clone() }];
+            vec![State { at: token_index(p0 + 1), inside: 0, env: s.env.clone(), rank: s.rank.clone(), hist: s.hist.clone() }];
         for ist in advance(p, input, toks, m, inner_start, absent, regs, fields) {
-            if skip_ws(toks, ist.pos, m) == m {
+            if skip_ws(toks, ist.pos(), m) == m {
                 let rank = ist.rank.clone();
                 let hist = ist.hist.clone();
                 let env = restore_scoped(ist.env, &pre_env, &scoped_ids);
-                out.push(State { pos: m + 1, env, rank, hist });
+                out.push(State { at: token_index(m + 1), inside: 0, env, rank, hist });
             }
         }
     }
@@ -4247,7 +7345,8 @@ fn collect_scoped_ids(pat: &Pattern, regs: &[String], out: &mut Vec<u16>) {
                 }
             }
         }
-        Pattern::Empty | Pattern::Atom(_) | Pattern::Guard(..) | Pattern::Anchor(_) => {}
+        // A group inside a byte-pattern takes no `::name`, so none is scoped.
+        Pattern::Empty | Pattern::Atom(_) | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Raw(_) | Pattern::ByteSpan(_) => {}
         Pattern::Assert(p, _, _) | Pattern::Atomic(p) => collect_scoped_ids(p, regs, out),
         Pattern::Star(p, _) | Pattern::Plus(p, _) | Pattern::Opt(p, _) => {
             collect_scoped_ids(p, regs, out);
@@ -4296,7 +7395,7 @@ thread_local! {
 ///
 /// An assertion asks this once per state it filters, and at each position in a
 /// window for the counting forms, so a scan runs it far more often than it runs
-/// the assertion itself. Each run needs a vector holding the one state it
+/// the assertion itself. Each run needs a vector with the one state it
 /// starts from, and building one at each was among the sites a sampled scan
 /// allocates from.
 ///
@@ -4315,11 +7414,11 @@ fn probe_matches(
     end: usize,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> bool {
     let mut probe = PROBE.with(|p| std::mem::take(&mut *p.borrow_mut()));
     probe.clear();
-    probe.push(State { pos: at, env: env.clone(), rank: Rank::default(), hist: None });
+    probe.push(State { at: token_index(at), inside: 0, env: env.clone(), rank: Rank::default(), hist: None });
     let mut out = advance(inner, input, toks, end, probe, absent, regs, fields);
     let hit = !out.is_empty();
     out.clear();
@@ -4351,16 +7450,17 @@ fn assert_zero_width(
     states: Vec<State>,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> Vec<State> {
     use crate::ast::Look;
     let window = crate::nfa::bounded_max_len(inner).unwrap_or(0);
     states
         .into_iter()
         .filter(|s| {
-            let p = skip_ws(toks, s.pos, end);
+            let p = skip_ws(toks, s.pos(), end);
             let hit = match look {
                 Look::Ahead => probe_matches(inner, p, &s.env, input, toks, end, absent, regs, fields),
+                Look::Time(ref time) => crate::timeline::time_matches(time, inner, input, toks, p),
                 Look::Within { window, at_least, at_most } => {
                     // The next `window` significant tokens, this one first.
                     // Each is a start position the sub-pattern is tried at, so
@@ -4389,7 +7489,7 @@ fn assert_zero_width(
                 Look::InGroup { at_least, at_most } => {
                     // The region is the group opening here, so the lexer's
                     // bracket pairing gives its extent and nothing in the
-                    // pattern does. A position opening no group holds an empty
+                    // pattern does. A position opening no group has an empty
                     // region, whose count is zero under either polarity.
                     let mut interior = p..p;
                     if p < end
@@ -4440,13 +7540,14 @@ fn assert_zero_width(
                         let mut probe = PROBE.with(|b| std::mem::take(&mut *b.borrow_mut()));
                         probe.clear();
                         probe.push(State {
-                            pos: j,
+                            at: token_index(j),
+                            inside: 0,
                             env: s.env.clone(),
                             rank: Rank::default(),
                             hist: None,
                         });
                         let mut out = advance(inner, input, toks, p, probe, absent, regs, fields);
-                        let hit = out.iter().any(|r| skip_ws(toks, r.pos, p) == p);
+                        let hit = out.iter().any(|r| skip_ws(toks, r.pos(), p) == p);
                         out.clear();
                         PROBE.with(|b| *b.borrow_mut() = out);
                         hit
@@ -4477,7 +7578,7 @@ fn guard(
     states
         .into_iter()
         .filter(|s| {
-            let p = skip_ws(toks, s.pos, end);
+            let p = skip_ws(toks, s.pos(), end);
             let from = if p < toks.len() { toks[p].start() } else { input.len() };
             // Positive guard keeps a state where the literal is present ahead;
             // negative guard keeps it where the literal is absent.
@@ -4509,7 +7610,7 @@ fn dedup(states: Vec<State>) -> Vec<State> {
     // index only - `out` holds the states in first-seen order - so which
     // bucket a state lands in cannot reach the answer.
     //
-    // The map is built here and sized to this call. Holding one per thread and
+    // The map is built here and sized to this call. Keeping one per thread and
     // clearing it instead was measurably worse: a hash map clears in the size
     // of its capacity rather than its length, so one pattern that briefly
     // reaches a wide set leaves every later two-state dedup clearing the whole
@@ -4549,13 +7650,13 @@ fn field_match(
     states: Vec<State>,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
-    fields: Fields<'_>,
+    fields: &Fields<'_>,
 ) -> Vec<State> {
     let mut out = Vec::new();
     for s in states {
-        let p = skip_ws(toks, s.pos, end);
+        let p = skip_ws(toks, s.pos(), end);
         if is_field_start(end, p, k, fields) {
-            let init = vec![State { pos: p, env: s.env, rank: s.rank, hist: s.hist }];
+            let init = vec![State { at: token_index(p), inside: s.inside, env: s.env, rank: s.rank, hist: s.hist }];
             out.extend(advance(inner, input, toks, end, init, absent, regs, fields));
         }
     }
@@ -4564,7 +7665,7 @@ fn field_match(
 
 /// Whether token position `p` begins the k-th comma-delimited field. `@0` and
 /// `@1` both name the first field.
-fn is_field_start(end: usize, p: usize, k: usize, fields: Fields<'_>) -> bool {
+fn is_field_start(end: usize, p: usize, k: usize, fields: &Fields<'_>) -> bool {
     if p >= end {
         return false;
     }
@@ -4576,13 +7677,263 @@ mod tests {
     use super::*;
     use crate::parser::parse;
 
-    /// Holding the registers inline must not widen a match, because every match
+    /// About `bytes` bytes of lines that contain `the` many times and two
+    /// strings each, the first 96 KB of them at a line's start and the rest
+    /// indented, so a cut across the cores cuts the rest after its indents;
+    /// `narwhal` once, past the middle.
+    fn dense_text(bytes: usize) -> Vec<u8> {
+        let mut s = String::new();
+        let mut i = 0usize;
+        let mut surfaced = false;
+        while s.len() < bytes {
+            let indent = if s.len() < 96 << 10 { "" } else { "  " };
+            s.push_str(&format!("{indent}the key_{i} = \"the value {i}\" and the \"x\" the end\n"));
+            if !surfaced && s.len() > bytes * 2 / 3 {
+                s.push_str("  a narwhal surfaced\n");
+                surfaced = true;
+            }
+            i += 1;
+        }
+        s.into_bytes()
+    }
+
+    /// Whether a scan of `pattern` through `input`, which finds `expected`,
+    /// took `rung` on the scan's ladder. The rungs are kept for the whole
+    /// process and another test may take them, so the scan runs again, up to
+    /// three times, until the rungs it kept are read.
+    fn takes_rung(pattern: &Pattern, input: &crate::lattice::Input<'_>, expected: &[Span], rung: &str) -> bool {
+        let _recording = crate::trace::Recording::start();
+        for _attempt in 0..3 {
+            assert_eq!(crate::scan_in(pattern, input), expected, "the scan through the lattice finds the bytes' matches");
+            if crate::trace::take_recorded().iter().any(|kept| kept.ladder == "scan" && kept.rung == rung) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// With the lex kept, a word on nearly every line costs the word-literal
+    /// route more than the walk of the kept lex: the route reads its first
+    /// stretch, stops, and the walk answers as the bytes do. A word the input
+    /// contains once costs the route less, and it goes on and answers.
+    #[test]
+    fn a_dense_word_route_stops_for_the_kept_walk_and_a_rare_one_goes_on() {
+        let bytes = dense_text(1 << 20);
+        let input = crate::lattice::Input::new(&bytes);
+        std::hint::black_box(crate::scan_in(&parse(r"\W").expect("parses"), &input));
+        assert!(input.read().kept_parts().is_some(), "the lex is kept");
+        let dense = parse("\"the\"").expect("parses");
+        let expected = crate::scan(&dense, &bytes);
+        assert!(expected.len() > 50_000, "the word is on nearly every line");
+        assert!(takes_rung(&dense, &input, &expected, "a word literal route, stopped after its first stretch"), "the dense word's route stopped");
+        let rare = parse("\"narwhal\"").expect("parses");
+        let expected = crate::scan(&rare, &bytes);
+        assert_eq!(expected.len(), 1, "the input contains the rare word once");
+        assert!(takes_rung(&rare, &input, &expected, "a word literal route, no lex"), "the rare word's route went on and answered");
+    }
+
+    /// With readings kept and no lex, the word-literal route is not priced: the
+    /// dense word's route, which the walk of a kept lex stops, reads the whole
+    /// input and answers as the bytes do.
+    #[test]
+    fn a_dense_word_route_goes_on_with_only_readings_kept() {
+        let bytes = dense_text(1 << 20);
+        let input = crate::lattice::Input::new(&bytes);
+        let read = input.read();
+        std::hint::black_box(read.present());
+        std::hint::black_box(read.restarts());
+        std::hint::black_box(read.scan_tokens());
+        drop(read);
+        assert!(input.read().kept_parts().is_none(), "no lex is kept");
+        let dense = parse("\"the\"").expect("parses");
+        let expected = crate::scan(&dense, &bytes);
+        assert!(takes_rung(&dense, &input, &expected, "a word literal route, no lex"), "the dense word's route went on and answered");
+    }
+
+    /// The answers a sweep keeps are counted by the memory limit, and readings
+    /// that need the room they take get it: the limit gives the held answers
+    /// back, as it gives back what was read least recently, and the next sweep
+    /// finds none held and makes them anew.
+    #[test]
+    fn held_answers_are_counted_and_given_back_when_the_limit_needs_room() {
+        use crate::lattice::memory::{Accountant, Keeper, Memory};
+        static HERE: Accountant = Accountant::new(false);
+        let line: &[u8] = b"alpha 12 beta, gamma 345 delta = epsilon 6.\n";
+        let bytes: Vec<u8> = line.iter().copied().cycle().take(1 << 16).collect();
+        let readings = crate::lattice::ByteCuts::of(&bytes).size() + std::mem::size_of::<crate::lattice::ContentKey>();
+        let held = std::sync::Arc::new(HeldStarts::new_in(&HERE));
+        let mut lent = held.lend();
+        assert!(lent.answers.is_empty(), "nothing is held before a sweep");
+        lent.answers.resize(readings / std::mem::size_of::<StartMatch>(), Some(7));
+        let counted = lent.answers.capacity() * std::mem::size_of::<StartMatch>();
+        HERE.set(Memory::Bytes((readings + counted / 2) as u64));
+        held.keep(lent);
+        assert!(held.keeps_any(), "the answers are held after the sweep");
+        assert_eq!(HERE.kept(), counted as u64, "and counted by the limit");
+        // The byte cuts and the key of an input need room the held answers take.
+        let input = crate::lattice::Input::with(&bytes, std::sync::Arc::new(crate::lattice::Lattice::new_in(&HERE)));
+        assert!(input.read().cuts().size() > 0);
+        assert_eq!(input.lattice().size(), readings, "the cuts and the key are kept");
+        assert!(!held.keeps_any(), "the held answers were given back to make room");
+        assert_eq!(HERE.kept(), readings as u64, "the limit counts the lattice's readings alone");
+        assert!(held.lend().answers.is_empty(), "the next sweep finds none held");
+    }
+
+    /// A thread lends out its answers and holds them again while another gives
+    /// them back to the limit over and over, as the limit does when it needs
+    /// room: each lend finds what the last keep left or nothing, and once both
+    /// threads end the limit counts exactly what is held.
+    #[test]
+    fn held_answers_given_back_from_another_thread_while_sweeps_hold_them_stay_counted() {
+        use crate::lattice::memory::{Accountant, Keeper, Memory};
+        static HERE: Accountant = Accountant::new(false);
+        HERE.set(Memory::Bytes(1 << 30));
+        let held = std::sync::Arc::new(HeldStarts::new_in(&HERE));
+        let sweeping = std::sync::atomic::AtomicBool::new(true);
+        let given_back = std::thread::scope(|scope| {
+            let giver = scope.spawn(|| {
+                let mut given = 0_usize;
+                while sweeping.load(std::sync::atomic::Ordering::SeqCst) {
+                    given += usize::from(held.drop_all());
+                }
+                given
+            });
+            for k in 0..20_000_usize {
+                let mut lent = held.lend();
+                assert!(lent.answers.iter().all(|answer| *answer == Some(k.wrapping_sub(1))), "a lend finds the last keep's answers or none");
+                lent.answers.clear();
+                lent.answers.resize(1 + (k & 63), Some(k));
+                held.keep(lent);
+            }
+            sweeping.store(false, std::sync::atomic::Ordering::SeqCst);
+            giver.join().expect("the thread giving answers back does not panic")
+        });
+        let still = held.lend();
+        assert_eq!(HERE.kept(), 0, "with the answers lent out the limit counts nothing: {given_back} given back");
+        held.keep(still);
+        let counted = if held.keeps_any() { HERE.kept() } else { 0 };
+        assert_eq!(held.drop_all(), counted > 0, "what is held is what is counted");
+        assert_eq!(HERE.kept(), 0, "and once given back nothing is counted");
+    }
+
+    /// A sweep writes every answer it reads, so what a longer sweep left held
+    /// is never read by a shorter one: on one thread, sweeps of a long input, a
+    /// shorter one across the cores, a short one on this thread and the long
+    /// one again each find what the same sweep finds on a thread of its own,
+    /// where nothing is held yet.
+    #[test]
+    fn a_sweep_over_held_answers_finds_what_a_sweep_made_anew_finds() {
+        let line: &[u8] = b"alpha 12 beta, gamma 345 delta = epsilon 6.\n";
+        let long: Vec<u8> = line.iter().copied().cycle().take(line.len() << 13).collect();
+        let other: &[u8] = b"one 7 two, 88 three\n";
+        let shorter: Vec<u8> = other.iter().copied().cycle().take(other.len() << 12).collect();
+        let short: Vec<u8> = line.iter().copied().cycle().take(line.len() << 2).collect();
+        let pattern = &parse(r"(\W \N \W)~1").expect("the pattern parses");
+        let inputs: [&[u8]; 4] = [&long, &shorter, &short, &long];
+        let made_anew: Vec<Vec<Span>> = std::thread::scope(|scope| {
+            inputs
+                .iter()
+                .map(|&bytes| scope.spawn(move || scan_set_reachability(pattern, bytes)).join().expect("a sweep on a thread of its own"))
+                .collect()
+        });
+        for (&bytes, want) in inputs.iter().zip(&made_anew) {
+            assert!(!want.is_empty(), "the pattern matches in every input");
+            assert_eq!(&scan_set_reachability(pattern, bytes), want, "{} bytes, swept over what the sweep before held", bytes.len());
+        }
+    }
+
+    /// A raw search of one word reads its input's first [`WORD_PREFIX`] bytes by
+    /// the raw search and goes on by the split's column where [`COLUMN_MATCHES`]
+    /// matches start there and by the raw search where fewer do, and either way
+    /// finds the spans the raw search finds: through an input with nothing
+    /// kept, its readings kept, its lex kept and its lex and column kept, and in
+    /// a scan of its bytes; at the cut and one match short of it, with a match
+    /// crossing the prefix's end, one starting at its last byte and one at the
+    /// byte past it; and over an input of the prefix's length, which the raw
+    /// search reads whole. A run of two words as dense keeps to the raw search,
+    /// and a word under `(?i)` to its column first.
+    #[test]
+    fn a_word_s_first_read_finds_the_spans_the_raw_search_finds() {
+        type Keep = fn(&crate::lattice::Input<'_>);
+        let kept: [(&str, Keep); 4] = [
+            ("nothing kept", |_input| {}),
+            ("the readings kept", |input| {
+                std::hint::black_box(input.read().scan_tokens());
+            }),
+            ("the lex kept", |input| {
+                std::hint::black_box(input.read().tokens());
+            }),
+            ("the lex and the column kept", |input| {
+                let read = input.read();
+                std::hint::black_box(read.tokens());
+                std::hint::black_box(read.column());
+            }),
+        ];
+        let parsed = |source: &str| match crate::parse_bytes(source) {
+            Ok(pattern) => pattern,
+            Err(why) => panic!("{source}: {}", why.msg),
+        };
+        let raw = |pattern: &Pattern, bytes: &[u8]| match raw_spans(pattern, bytes, 0) {
+            Some(spans) => spans,
+            None => panic!("a raw search"),
+        };
+        // `count` matches of the word at the start, then spaces to `len` bytes
+        // with the word put at each of `at`.
+        let built = |count: usize, len: usize, at: &[usize]| -> Vec<u8> {
+            let mut bytes = b"TRACE ".repeat(count);
+            bytes.resize(len, b' ');
+            for &place in at {
+                bytes[place..place + 5].copy_from_slice(b"TRACE");
+            }
+            bytes
+        };
+        let word = parsed(r"\bTRACE\b");
+        let edge = WORD_PREFIX;
+        // Each input and how its first read goes on: by the column, by the raw
+        // search, or with no first read.
+        let cases: [(&str, Vec<u8>, Option<bool>); 6] = [
+            ("a match crossing the prefix's end", built(10, edge + 1000, &[edge - 2, edge + 500]), Some(false)),
+            ("a match at the prefix's last byte", built(10, edge + 1000, &[edge - 1]), Some(false)),
+            ("a match at the byte past the prefix", built(10, edge + 1000, &[edge]), Some(false)),
+            ("the cut's matches", built(COLUMN_MATCHES, edge + 1000, &[edge - 2, edge + 500]), Some(true)),
+            ("one match short of the cut", built(COLUMN_MATCHES - 1, edge + 1000, &[edge + 500]), Some(false)),
+            ("an input of the prefix's length", built(COLUMN_MATCHES, edge, &[]), None),
+        ];
+        for (what, bytes, way) in &cases {
+            let want = raw(&word, bytes);
+            let went = match first_read(&word, bytes) {
+                Some(FirstRead::ByColumn) => Some(true),
+                Some(FirstRead::Spans(spans)) => {
+                    assert_eq!(spans, want, "{what}: the raw search on from the prefix");
+                    Some(false)
+                }
+                None => None,
+            };
+            assert_eq!(went, *way, "{what}: by the column, by the raw search, or no first read");
+            for (state, keep) in kept {
+                let input = crate::lattice::Input::new(bytes);
+                keep(&input);
+                assert_eq!(crate::scan_in(&word, &input), want, "{what}, {state}");
+            }
+            assert_eq!(crate::scan(&word, bytes), want, "{what}, a scan of the bytes");
+        }
+        let dense = b"TRACE x ".repeat((WORD_PREFIX >> 3) + 100);
+        for source in [r"\bTRACE\s+x\b", r"(?i)\btrace\b"] {
+            let pattern = parsed(source);
+            assert!(first_read(&pattern, &dense).is_none(), "{source} has no first read");
+            let want = raw(&pattern, &dense);
+            assert_eq!(crate::scan_in(&pattern, &crate::lattice::Input::new(&dense)), want, "{source}");
+            assert_eq!(crate::scan(&pattern, &dense), want, "{source}, a scan of the bytes");
+        }
+    }
+
+    /// Keeping the registers inline must not widen a match, because every match
     /// of every pattern carries them and most patterns bind none. Two spans are
     /// sixteen bytes and the shared form's fat pointer is sixteen, so the two
     /// variants are the same width and the enum is the width of the `Vec` it
     /// replaced.
     #[test]
-    fn holding_registers_inline_does_not_widen_a_match() {
+    fn keeping_registers_inline_does_not_widen_a_match() {
         assert_eq!(
             size_of::<Regs>(),
             size_of::<Vec<Span>>(),
@@ -4595,9 +7946,62 @@ mod tests {
         assert_eq!(size_of::<Match>(), 64, "a match is {} bytes", size_of::<Match>());
     }
 
-    /// The two ways of holding registers answer alike, at every count either
-    /// can hold, and a match compares by its registers and not by how it holds
-    /// them.
+    /// A match moved past 4 GiB keeps every offset through every accessor; the
+    /// same spans reached two ways, or given whole, compare equal; and moved
+    /// back under 4 GiB it is the match it was, its registers its own again.
+    #[test]
+    fn a_match_moved_past_four_gib_keeps_its_offsets() {
+        let names: std::sync::Arc<[String]> = std::sync::Arc::from(vec!["a".to_string(), "b".to_string()]);
+        let registers = |pairs: [(u32, u32); 2]| Regs::from_slice(&pairs.map(|(start, end)| Span { start, end }));
+        let near = Match::bound(3, 9, registers([(3, 5), (6, 9)]), std::sync::Arc::clone(&names));
+        let by = 4_500_000_000usize;
+        let far = near.clone().shifted(by);
+        let wide = |start: usize, end: usize| WideSpan { start: by + start, end: by + end };
+        assert_eq!(far.span(), wide(3, 9));
+        assert_eq!(far.captures(), vec![wide(3, 5), wide(6, 9)]);
+        assert_eq!(far.capture(1), Some(wide(6, 9)));
+        assert_eq!(far.capture_named("a"), Some(wide(3, 5)));
+        assert_eq!(far.group_span("b"), Some(wide(6, 9)));
+        let other = Match::bound(0, 6, registers([(0, 2), (3, 6)]), std::sync::Arc::clone(&names)).shifted(by + 3);
+        assert_eq!(other, far, "the same spans reached by another shift");
+        let given = Match::bound(by + 3, by + 9, registers([(7, 7), (1, 1)]), std::sync::Arc::clone(&names)).with_wide(far.captures());
+        assert_eq!(given, far, "the same spans given whole, whatever the match's own registers were");
+        assert_eq!(far.remapped(|start| start - by, |end| end - by), near, "moved back under 4 GiB");
+    }
+
+    /// A match whose registers end past 4 GiB has no narrow spans to write
+    /// through, so asking for them is refused rather than handing out spans
+    /// nothing reads.
+    #[test]
+    #[should_panic(expected = "past 4 GiB")]
+    fn the_narrow_registers_of_a_match_past_four_gib_are_refused() {
+        let names: std::sync::Arc<[String]> = std::sync::Arc::from(vec!["a".to_string()]);
+        let mut far = Match::bound(0, 2, Regs::from_slice(&[Span { start: 0, end: 2 }]), names).shifted(4_500_000_000);
+        far.captures_mut();
+    }
+
+    /// A register that took no part in a match keeps its span when the match
+    /// is moved, under 4 GiB and past it, so a match found over a window and
+    /// moved to the input's offsets equals the one found over the whole input.
+    #[test]
+    fn a_register_that_took_no_part_is_not_moved_with_its_match() {
+        let pattern = crate::parse("(\\W:a \"x\") | \\N:b").expect("the test's own pattern parses");
+        let input = b"pad 42";
+        let whole = captures(&pattern, input, &scan(&pattern, input));
+        assert_eq!(whole.len(), 1, "the number is the one match");
+        assert_eq!(whole[0].capture_named("a"), None, "the word's branch took no part");
+        let window = &input[4..];
+        let moved: Vec<Match> = captures(&pattern, window, &scan(&pattern, window)).into_iter().map(|m| m.shifted(4)).collect();
+        assert_eq!(moved, whole, "found over the window and moved");
+        let by = 4_500_000_000usize;
+        let far = whole[0].clone().shifted(by);
+        assert_eq!(far.captures()[0], whole[0].captures()[0], "moved past 4 GiB");
+        assert_eq!(far.remapped(|start| start - by, |end| end - by), whole[0], "moved back under 4 GiB");
+    }
+
+    /// The two ways of keeping registers give the same answers, at every count
+    /// either can keep, and a match compares by its registers and not by how
+    /// it keeps them.
     #[test]
     fn registers_read_the_same_inline_and_shared() {
         let spans: Vec<Span> =
@@ -4607,18 +8011,18 @@ mod tests {
             assert_eq!(regs.as_slice(), &spans[..n], "{n} registers read back");
             assert_eq!(regs.len(), n, "{n} registers counted");
             let shared = Regs::Shared(spans[..n].into());
-            assert_eq!(regs, shared, "{n} registers compare alike however held");
-            let held = match n {
+            assert_eq!(regs, shared, "{n} registers compare the same however kept");
+            let as_counted = match n {
                 0 => matches!(regs, Regs::None),
                 1..=INLINE_REGS => matches!(regs, Regs::Inline(..)),
                 _ => matches!(regs, Regs::Shared(_)),
             };
-            assert!(held, "{n} registers held the way its count calls for");
+            assert!(as_counted, "{n} registers kept the way its count calls for");
             // No registers is the commonest match in the crate and is built by
             // a path that does nothing else, so it must cost a discriminant
             // and not a zeroed array.
-            assert!(matches!(Regs::none(), Regs::None), "no registers holds nothing");
-            // Writing through the shared form must not reach another holder of
+            assert!(matches!(Regs::none(), Regs::None), "no registers carries nothing");
+            // Writing through the shared form must not reach another owner of
             // the same spans.
             let mut mine = shared.clone();
             let theirs = Regs::Shared(spans[..n].into());
@@ -4642,8 +8046,8 @@ mod tests {
     }
 
     /// A binding constrains nothing, so the anchored ladders answer a pattern
-    /// that binds exactly as they answer its unbound twin, and both agree with
-    /// the scan. The rung that makes them fast must not make them differ.
+    /// that binds exactly as they answer its unbound twin, and both match the
+    /// scan. The rung that makes them fast must not make them differ.
     #[test]
     fn the_anchored_ladders_answer_a_binding_pattern_as_they_answer_its_twin() {
         let mut text = String::new();
@@ -4651,8 +8055,8 @@ mod tests {
             text.push_str(&format!("let value_{i} = {} ; call_{i}(alpha, beta) ;\n", i * 37));
         }
         let input = text.as_bytes();
-        // The last pair matches nowhere - the corpus holds no `!` - so the
-        // ladders are held to a verdict of no match as well as to a span.
+        // The last pair matches nowhere - the corpus contains no `!` - so the
+        // ladders are checked for a verdict of no match as well as for a span.
         for (bound, bare) in [
             ("\\W:name \"=\"", "\\W \"=\""),
             ("\"let\" \\W:v \"=\"", "\"let\" \\W \"=\""),
@@ -4741,8 +8145,8 @@ mod tests {
         }
 
         // A pattern with no nullable loop names a reading and keeps the
-        // single-pass engine, because there is nothing for the readings to
-        // disagree about.
+        // single-pass engine, because there is nothing on which the readings
+        // could differ.
         let flat = parse(r"\W+ \N").expect("parses");
         assert!(!crate::nfa::empty_loop_needs_set_engine(&flat));
 
@@ -4757,6 +8161,219 @@ mod tests {
 
         let e = parse_with_empty_loop(r"(?empty:pcre)\W+").expect_err("names no reading");
         assert!(e.msg.contains("thompson"), "the error names the readings: {}", e.msg);
+    }
+
+    /// The matches of `src` over `input`, each with its longest end, as
+    /// `(start, end, longest end)`, the one-match form checked against the other.
+    fn with_longest_ends(src: &str, input: &[u8]) -> Vec<(usize, usize, usize)> {
+        let p = parse(src).expect(src);
+        let matches = captures(&p, input, &scan(&p, input));
+        let ends = longest_ends(&p, input, &matches);
+        for (m, &end) in matches.iter().zip(&ends) {
+            assert_eq!(longest_end(&p, input, m), end, "{src} at {}", m.start);
+        }
+        matches.iter().zip(ends).map(|(m, end)| (m.start, m.end, end)).collect()
+    }
+
+    /// A match's longest end is the furthest end among the readings of the
+    /// attempt that found it: past a shorter reading the pattern prefers, at
+    /// its own end where no reading goes further, and under `\K` among the
+    /// readings that report the match's start, however they meet a reading
+    /// that reports another.
+    #[test]
+    fn a_longest_end_is_the_furthest_reading_of_the_matchs_attempt() {
+        assert_eq!(with_longest_ends(r#""a" | "a" "b""#, b"a b"), [(0, 1, 3)]);
+        assert_eq!(with_longest_ends(r"\W+?", b"foo bar"), [(0, 3, 7), (4, 7, 7)]);
+        assert_eq!(with_longest_ends(r"\W \N??", b"foo 12 bar"), [(0, 3, 6), (7, 10, 10)]);
+        assert_eq!(with_longest_ends(r"\N", b"1 22"), [(0, 1, 1), (2, 4, 4)]);
+        assert_eq!(
+            with_longest_ends(r"\W:x (=x)*?", b"the the the cat"),
+            [(0, 3, 11), (4, 7, 11), (8, 11, 11), (12, 15, 15)],
+            "a reading that reads a register back"
+        );
+        assert_eq!(with_longest_ends(r"\B(\W) | \B(\W) \N", b"(a) 12"), [(0, 3, 6)], "the set engine's readings");
+        assert_eq!(with_longest_ends(r#""key" "=" \K \N+?"#, b"key = 42 43"), [(6, 8, 11)]);
+        assert_eq!(with_longest_ends(r#""a" \K "b" | "a" "b" \K "c""#, b"a b c"), [(2, 3, 3)], "another start's reading does not count");
+        assert_eq!(
+            with_longest_ends(r#""a" \K "b" | ("a" "b" \K | "a" \K "b") "c" "d""#, b"a b c d"),
+            [(2, 3, 7)],
+            "a reading reporting the start is kept where it meets one reporting another"
+        );
+    }
+
+    /// Some of a scan's matches, in the scan's order, read the ends they read
+    /// among all of them, as a report's are once a flag has dropped the rest.
+    #[test]
+    fn a_longest_end_takes_any_of_the_scans_matches_in_order() {
+        let input = b"k a b k c k d e f";
+        for src in [r"\W+?", r#""k" \K \W+?"#, r"\B(\W) | \W"] {
+            let p = parse(src).expect(src);
+            let matches = captures(&p, input, &scan(&p, input));
+            assert!(matches.len() > 2, "{src}");
+            let all = longest_ends(&p, input, &matches);
+            let some: Vec<Match> = matches.iter().skip(1).step_by(2).cloned().collect();
+            let want: Vec<usize> = all.iter().skip(1).step_by(2).copied().collect();
+            assert_eq!(longest_ends(&p, input, &some), want, "{src}");
+        }
+    }
+
+    /// Both engines read the same longest ends where both take the pattern.
+    #[test]
+    fn the_two_engines_give_the_same_longest_end() {
+        let input = b"foo 12 bar (x) 7 7 baz = 3 ; the the qux\n";
+        for src in [r"\W", r"\W+?", r"\W \N??", r#""foo" | "foo" \N"#, r"(\W | \N)+?", r"\W:x (=x)*?", r"\N{1,2}?", r"\W \N? \W??"] {
+            let p = parse(src).expect(src);
+            let matches = captures(&p, input, &scan(&p, input));
+            assert!(!matches.is_empty(), "{src}");
+            crate::parallel_lex::lex_parallel_held(input, |toks| {
+                let single_pass = crate::nfa::longest_ends_over(&p, input, toks, &matches).expect(src);
+                let set = longest_ends_over(&p, input, toks, EmptyLoop::Thompson, &matches, Over::default(), false);
+                assert_eq!(single_pass, set, "{src}");
+            });
+        }
+    }
+
+    /// A match found under the backtracking empty-loop reading gets its
+    /// longest end under that reading.
+    #[test]
+    fn a_longest_end_takes_the_empty_loop_reading_its_match_was_found_under() {
+        let input = b"42 baz bar ";
+        let p = parse(r"(\N? | \W)+ .").expect("parses");
+        let found = |empty: EmptyLoop| -> Vec<Match> { scan_with_empty_loop(&p, input, empty).into_iter().map(Match::from).collect() };
+        assert_eq!(longest_ends_with_empty_loop(&p, input, EmptyLoop::Thompson, &found(EmptyLoop::Thompson)), [10]);
+        let backtracking = found(EmptyLoop::Perl);
+        assert_eq!(longest_ends_with_empty_loop(&p, input, EmptyLoop::Perl, &backtracking), [10, 10]);
+        assert_eq!(longest_end_with_empty_loop(&p, input, EmptyLoop::Perl, &backtracking[0]), 10);
+    }
+
+    /// A longest end reads the lex its match was found on: under declared
+    /// shapes, under a library kind, and over a lens's reading, on the engine
+    /// that scan takes.
+    #[test]
+    fn a_longest_end_reads_the_lex_its_match_was_found_on() {
+        let mut shapes = crate::custom::ShapeSet::new();
+        shapes.declare("order = `[A-Z]{3}-[0-9]{4}`", crate::custom::Precedence::Before).expect("declare the shape");
+        let p = crate::parser::parse_with_shapes(r"\{order} | \{order} \W", &shapes).expect("parses");
+        let input = b"ABC-1234 x";
+        let matches = captures_with_shapes(&p, input, &shapes, &scan_with_shapes(&p, input, &shapes));
+        assert_eq!(matches.iter().map(|m| (m.start, m.end)).collect::<Vec<_>>(), [(0, 8)]);
+        assert_eq!(longest_ends_with_shapes(&p, input, &shapes, &matches), [10]);
+        assert_eq!(longest_end_with_shapes(&p, input, &shapes, &matches[0]), 10);
+        assert_eq!(with_longest_ends(r"\{iban} | \{iban} \W", b"DE89370400440532013000 x"), [(0, 22, 24)], "a library kind's lex");
+
+        let read = |lens: &str, bytes: &[u8]| crate::lens::read(bytes, &crate::lens::parse(lens).expect("a lens")).expect("reads");
+        let p = parse(r"\W | \W \W").expect("parses");
+        for (reading, want) in [(read("standard", b"foo bar"), [7, 7]), (read("json", br#"["foo bar"]"#), [9, 9])] {
+            let spans = scan_reading(&p, &reading).expect("scans");
+            let matches = captures_reading(&p, &reading, &spans).expect("resolves");
+            assert_eq!(longest_ends_reading(&p, &reading, &matches).expect("reads"), want);
+            assert_eq!(longest_end_reading(&p, &reading, &matches[0]).expect("reads"), want[0]);
+        }
+    }
+
+    /// The registers and the longest end of a match over a structured reading
+    /// are read at the token the scan took the match from, where an unquoted
+    /// value's head starts at the byte its first word starts at: a YAML
+    /// scalar, an XML element's text and a table's field, the smallest of each
+    /// first, with a JSON string, whose head starts at its quote, beside them.
+    #[test]
+    fn a_capture_over_a_reading_is_read_at_the_token_the_scan_took() {
+        let read = |lens: &str, bytes: &[u8]| crate::lens::read(bytes, &crate::lens::parse(lens).expect("a lens")).expect("reads");
+        let p = parse(r"\{word}:w").expect("parses");
+        // Each word of `bytes` read through `lens` is a match whose register is
+        // the word and whose longest end is its end.
+        let words_are_read = |lens: &str, bytes: &[u8], want: &[(usize, usize)]| {
+            let reading = read(lens, bytes);
+            let shown = String::from_utf8_lossy(bytes);
+            let spans = scan_reading(&p, &reading).expect("scans");
+            let matches = captures_reading(&p, &reading, &spans).expect("resolves");
+            assert_eq!(matches.iter().map(|m| (m.start, m.end)).collect::<Vec<_>>(), want, "{lens} over {shown:?}");
+            for m in &matches {
+                assert_eq!(m.capture_named("w").map(|w| (w.start(), w.end())), Some((m.start, m.end)), "{lens} over {shown:?}");
+            }
+            let ends: Vec<usize> = want.iter().map(|&(_, end)| end).collect();
+            assert_eq!(longest_ends_reading(&p, &reading, &matches).expect("reads"), ends, "{lens} over {shown:?}");
+        };
+        words_are_read("yaml", b"a: b", &[(3, 4)]);
+        words_are_read("yaml", b"name: alice smith\nage: 30\n", &[(6, 11), (12, 17)]);
+        words_are_read("xml", b"<a>b</a>", &[(3, 4)]);
+        words_are_read("xml", b"<r n=\"x y\">alice smith</r>", &[(6, 7), (8, 9), (11, 16), (17, 22)]);
+        words_are_read("csv", b"name,age\nbob,30\n", &[(9, 12)]);
+        words_are_read("csv", b"name,age\nalice smith,30\n", &[(9, 14), (15, 20)]);
+        words_are_read("json", br#"{"a": "b c"}"#, &[(7, 8), (9, 10)]);
+        // A match that takes a value's head goes on past the words inside the
+        // head, which the set engine the scan took reads and the single-pass
+        // engine does not: the string "x" and the name after it. A register
+        // over a head is the value whole, bound alone or with what comes
+        // before it, though the match goes on past the words inside it.
+        let bound = |m: &Match, name: &str| m.capture_named(name).map(|span| (span.start(), span.end()));
+        let json = read("json", br#"{"a": "x", "b": "y"}"#);
+        let p = parse(r"\{string}:s \{name}:n").expect("parses");
+        let matches = captures_reading(&p, &json, &scan_reading(&p, &json).expect("scans")).expect("resolves");
+        assert_eq!(
+            matches.iter().map(|m| (m.start, m.end, bound(m, "s"), bound(m, "n"))).collect::<Vec<_>>(),
+            [(6, 14, Some((6, 9)), Some((11, 14)))]
+        );
+        assert_eq!(longest_ends_reading(&p, &json, &matches).expect("reads"), [14]);
+        let p = parse(r"(\{name} \{string}):x").expect("parses");
+        let matches = captures_reading(&p, &json, &scan_reading(&p, &json).expect("scans")).expect("resolves");
+        assert_eq!(matches.iter().map(|m| (m.start, m.end, bound(m, "x"))).collect::<Vec<_>>(), [(1, 9, Some((1, 9))), (11, 19, Some((11, 19)))]);
+        let yaml = read("yaml", b"name: alice smith\nage: 30\n");
+        let p = parse(r"\{string}:s").expect("parses");
+        let matches = captures_reading(&p, &yaml, &scan_reading(&p, &yaml).expect("scans")).expect("resolves");
+        assert_eq!(matches.iter().map(|m| (m.start, m.end, bound(m, "s"))).collect::<Vec<_>>(), [(6, 17, Some((6, 17)))]);
+    }
+
+    /// One round of what the registers of a pattern's matches over a reading
+    /// cost, for a runner that calls it once per round: the file
+    /// `TREX_READ_FIXTURE` names, or its member `TREX_READ_MEMBER` names where
+    /// the file is a database, read through the lens `TREX_READ_LENS` names;
+    /// the scan of the pattern `TREX_READ_PATTERN` names over that reading; the
+    /// registers of its matches; and a copy of the bytes read as the control,
+    /// in an order the round `TREX_ROUND` names rotates. Each arm prints its
+    /// milliseconds.
+    #[test]
+    #[ignore = "a timing round over a fixture named by TREX_READ_FIXTURE, TREX_READ_LENS, TREX_READ_PATTERN and TREX_ROUND"]
+    fn what_the_registers_over_a_reading_cost() {
+        let setting = |name: &str| match std::env::var(name) {
+            Ok(value) => value,
+            Err(e) => panic!("{name}: {e}"),
+        };
+        let round: usize = setting("TREX_ROUND").parse().expect("TREX_ROUND is a count");
+        let file = std::fs::read(setting("TREX_READ_FIXTURE")).expect("the fixture reads");
+        let data = match std::env::var("TREX_READ_MEMBER") {
+            Ok(member) => {
+                let opened = crate::sqlite::members(&file).expect("the database opens");
+                opened.members.into_iter().find(|m| m.path == member).expect("TREX_READ_MEMBER names a member").bytes.to_vec()
+            }
+            Err(std::env::VarError::NotPresent) => file,
+            Err(e) => panic!("TREX_READ_MEMBER: {e}"),
+        };
+        let lens = crate::lens::parse(&setting("TREX_READ_LENS")).expect("the lens parses");
+        let pattern = parse(&setting("TREX_READ_PATTERN")).expect("the pattern parses");
+        let reading = crate::lens::read(&data, &lens).expect("reads");
+        let spans = scan_reading(&pattern, &reading).expect("scans");
+        assert!(!spans.is_empty(), "the pattern matches over the reading");
+        // An arm: its label, and what it runs.
+        type Arm<'a> = (&'static str, Box<dyn Fn() + 'a>);
+        let arms: [Arm<'_>; 3] = [
+            ("scan", Box::new(|| drop(std::hint::black_box(scan_reading(&pattern, &reading).expect("scans"))))),
+            ("registers", Box::new(|| drop(std::hint::black_box(captures_reading(&pattern, &reading, &spans).expect("captures"))))),
+            ("copy", Box::new(|| drop(std::hint::black_box(data.clone())))),
+        ];
+        for k in 0..arms.len() {
+            let (label, arm) = &arms[(round + k) % arms.len()];
+            let clock = std::time::Instant::now();
+            arm();
+            println!("arm\t{label}\t{:.3}", clock.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+
+    /// A span no match of the pattern opens at has no longest end.
+    #[test]
+    #[should_panic(expected = "a match of this pattern starts at a significant token of its lex")]
+    fn a_span_that_is_not_a_match_has_no_longest_end() {
+        assert!(longest_end(&parse(r"\W").expect("parses"), b"foo bar", &Match::plain(1, 2)) > 0);
     }
 
     /// Lines binding values to a few recurring keys: latencies near a
@@ -4818,12 +8435,12 @@ mod tests {
         // an outlier against it.
         let m = run("\"size\":k \"=\" \\N{>+0:k}", &log);
         assert!(m.iter().all(|m| !log[..m.start].is_empty()), "the first size never matches: {m:?}");
-        assert!(m.len() > 30, "later sizes are at the mean, so `>+0` holds where a value repeats: {}", m.len());
+        assert!(m.len() > 30, "later sizes are at the mean, so `>+0` is true where a value repeats: {}", m.len());
     }
 
     #[test]
     fn a_phase_anchor_selects_a_column_of_a_periodic_record() {
-        // Six significant tokens a row, no header: word, comma, number,
+        // Six significant tokens per row, no header: word, comma, number,
         // comma, word, semicolon.
         let mut rows = String::new();
         for i in 0..200 {
@@ -4857,7 +8474,7 @@ mod tests {
     }
 
     #[test]
-    fn both_engines_agree_on_custom_kinds() {
+    fn both_engines_read_custom_kinds_the_same() {
         use crate::custom::{Precedence, ShapeSet};
         let mut shapes = ShapeSet::new();
         shapes.declare("order = `[A-Z]{3}-[0-9]{4}`", Precedence::Before).expect("declares");
@@ -4893,7 +8510,7 @@ mod tests {
                 if let Some(nfa) = crate::nfa::scan_nfa_over(&pat, bytes, &toks) {
                     assert_eq!(nfa, set, "engines differ on {pat_src:?} over {inp:?}");
                 }
-                // The public entry must agree with the set engine too.
+                // The public entry must match the set engine too.
                 assert_eq!(
                     crate::engine::scan_with_shapes(&pat, bytes, &shapes),
                     set,
@@ -4909,8 +8526,8 @@ mod tests {
         let mut shapes = ShapeSet::new();
         shapes.declare("order = `[A-Z]{3}-[0-9]{4}`", Precedence::Before).expect("declares");
         let pat = crate::parser::parse_with_shapes("\\{order}", &shapes).expect("parses");
-        // The device lexes for itself with no shape set, so its stream holds
-        // no such token; the gate must refuse rather than return empty.
+        // The device lexes for itself with no shape set, so its stream has no
+        // such token; the gate must refuse rather than return empty.
         assert!(!crate::gpu::gpu_eligible(&pat));
         // A pattern of only built-in kinds is still eligible.
         assert!(crate::gpu::gpu_eligible(&parse("\\W \\N").expect("parses")));
@@ -4922,9 +8539,310 @@ mod tests {
         assert!(parse("\\{order}").is_err());
     }
 
+    /// The text of each span `pattern`, a token pattern, finds in `text`.
+    fn texts_found<'t>(pattern: &str, text: &'t str) -> Vec<&'t str> {
+        let p = parse(pattern).expect("the pattern parses");
+        scan(&p, text.as_bytes()).iter().map(|s| &text[s.start as usize..s.end as usize]).collect()
+    }
+
+    /// Texts with words, versions, numbers, quoted strings, joints and line
+    /// feeds, for the byte leaf's answers against the raw search's.
+    const LEAF_TEXTS: [&str; 5] = [
+        "walked jumped ed",
+        "v 10.0.1 and 3 . 4 12px re turn return",
+        "foo_bar(x) = \"quoted\" 0x1F foo.bar",
+        "ab\ncd\n\n-1 - 2 aaa",
+        "Thanks a lot, Mr. O'Neil: 15.0 items",
+    ];
+
+    #[test]
+    fn a_bytes_group_reads_at_any_byte_where_a_braced_span_reads_at_token_edges() {
+        assert_eq!(texts_found(r"(?bytes:ed\b)", "walked jumped ed"), ["ed", "ed", "ed"]);
+        assert_eq!(texts_found(r"\{bytes:ed\b}", "walked jumped ed"), ["ed"]);
+        // Two leaves meet inside one token.
+        assert_eq!(texts_found(r"(?bytes:walk)(?bytes:ed)", "walked"), ["walked"]);
+        // A match that ends inside a token is followed by one that begins there.
+        assert_eq!(texts_found(r"(?bytes:a)(?bytes:a)", "aaaa"), ["aa", "aa"]);
+    }
+
+    #[test]
+    fn a_lone_bytes_group_finds_what_its_raw_search_finds() {
+        for src in [r"ed\b", r"\d+", r"[a-z]+_[a-z]+", r"\.\d", r"\s+-", r"(?i)FOO", r"\w+\(", r"o\w*", r"\n\n", r"a+"] {
+            let leaf = parse(&format!("(?bytes:{src})")).expect("the leaf parses");
+            let raw = crate::parser::parse_bytes(src).expect("the raw search parses");
+            for text in LEAF_TEXTS {
+                assert_eq!(scan(&leaf, text.as_bytes()), scan(&raw, text.as_bytes()), "{src} over {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_bytes_groups_find_what_the_raw_search_of_both_patterns_finds_where_no_whitespace_parts_them() {
+        let pairs = [(r"wal", r"ked"), (r"\d+", r"px"), (r"[a-z]+", r"_[a-z]+"), (r"e", r"d\b"), (r"a|ab", r"c"), (r"\w", r"\."), (r"o", r"\w*")];
+        let texts = ["walked", "12px3px", "foo_bar(x)=\"quoted\"0x1F;foo.bar", "abcxabcx", "Mr.O'Neil:15.0items", "aaa-1-2"];
+        for (x, y) in pairs {
+            let two = parse(&format!("(?bytes:{x})(?bytes:{y})")).expect("the leaves parse");
+            let raw = crate::parser::parse_bytes(&format!("(?:{x})(?:{y})")).expect("the raw search parses");
+            for text in texts {
+                assert_eq!(scan(&two, text.as_bytes()), scan(&raw, text.as_bytes()), "{x} then {y} over {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn whitespace_between_two_items_is_skipped_at_a_token_edge_and_not_inside_a_token() {
+        // As between any two items of a token pattern, the second leaf can start
+        // past the whitespace token after the first, where the first ends at a
+        // token's edge.
+        assert_eq!(texts_found(r"(?bytes:a|ab)(?bytes:c)", "ab\nc"), ["ab\nc"]);
+        // A leaf that ends inside a token is followed at that byte.
+        assert!(texts_found(r"(?bytes:a\s)(?bytes:b)", "a  b").is_empty());
+        assert_eq!(texts_found(r"(?bytes:a\s)(?bytes:b)", "a b"), ["a b"]);
+    }
+
+    #[test]
+    fn a_token_atom_beside_a_bytes_group_takes_the_part_the_group_cuts_with_its_tokens_kind() {
+        assert_eq!(texts_found(r"\W (?bytes:ed\b)", "walked jumped ed"), ["walked", "jumped ed"]);
+        assert_eq!(texts_found(r"(?bytes:[A-Z]) \W", "Thanks a lot"), ["Thanks"]);
+        assert_eq!(texts_found(r"\W (?bytes:_) \W", "foo_bar x"), ["foo_bar"]);
+        assert_eq!(texts_found(r#""walk" (?bytes:ed)"#, "walked"), ["walked"]);
+        assert_eq!(texts_found(r"(?bytes:wal) \W", "walked"), ["walked"]);
+        // A part of the version 10.0.1 is part of a version, never a number,
+        // and a part of the number 15.0 is part of a number.
+        assert_eq!(texts_found(r"\N (?bytes:\.) \N", "v 10.0.1 and 3 . 4"), ["3 . 4"]);
+        assert_eq!(texts_found(r"\N (?bytes:\.) \N", "15.0"), ["15.0"]);
+        // A part's value is its own bytes.
+        assert_eq!(texts_found(r"(?bytes:1) \N{>50}", "123 160"), ["160"]);
+        // A leaf kept to word edges cuts no word, nor does a braced span.
+        assert_eq!(texts_found(r"\W (?bytes:\bed\b)", "walked jumped ed"), ["jumped ed"]);
+        assert_eq!(texts_found(r"\W \{bytes:ed\b}", "walked jumped ed"), ["jumped ed"]);
+        // A token atom cuts no token by itself.
+        assert!(texts_found(r"\W \W", "walked").is_empty());
+    }
+
+    #[test]
+    fn a_bound_part_is_the_parts_own_bytes() {
+        let p = parse(r"\W:stem (?bytes:ed\b)").expect("the pattern parses");
+        let text = b"walked";
+        let spans = scan(&p, text);
+        let found = captures(&p, text, &spans);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].capture_named("stem").map(|s| (s.start, s.end)), Some((0, 4)));
+    }
+
+    /// An item of a mixed pattern as the reference walk reads it.
+    enum RefItem<'p> {
+        /// A token kind or a literal.
+        Atom(&'p Atom),
+        /// A `(?bytes:...)` leaf.
+        Leaf(&'p crate::byte_search::ByteSpan),
+    }
+
+    /// The items of `pattern`, a sequence of kinds, literals and
+    /// `(?bytes:...)` leaves.
+    fn ref_items(pattern: &Pattern) -> Vec<RefItem<'_>> {
+        let parts: Vec<&Pattern> = match pattern {
+            Pattern::Concat(parts) => parts.iter().collect(),
+            one => vec![one],
+        };
+        parts
+            .into_iter()
+            .map(|p| match p {
+                Pattern::Atom(a @ (Atom::Kind(_) | Atom::Literal(..))) => RefItem::Atom(a),
+                Pattern::ByteSpan(s) if s.any_byte() => RefItem::Leaf(s),
+                other => panic!("the reference walk reads kinds, literals and (?bytes:...) leaves, not {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Whether the kind or literal `a` takes the bytes from `start` to `end` of
+    /// the token at index `t`: the token's kind, and those bytes for the text.
+    fn ref_takes(a: &Atom, input: &[u8], toks: &[Token], t: usize, start: usize, end: usize) -> bool {
+        match a {
+            Atom::Kind(k) => toks[t].kind == *k,
+            Atom::Literal(lit, _) => &input[start..end] == lit.as_bytes(),
+            other => panic!("the reference walk reads kinds and literals, not {other:?}"),
+        }
+    }
+
+    /// Every reading of `items` from byte `at`, each as its end and its rank,
+    /// the order of the reading each leaf took: the rules of a mixed pattern
+    /// stated plainly and walked by brute force. `pending` marks a cut a token
+    /// atom made, which only a leaf goes on from. The first item begins at
+    /// `at` itself; a later one at a token's edge skips the whitespace token
+    /// there, as between any two items.
+    #[allow(clippy::too_many_arguments)]
+    fn ref_readings(items: &[RefItem<'_>], input: &[u8], toks: &[Token], at: usize, pending: bool, first: bool, rank: &[u32], out: &mut Vec<(usize, Vec<u32>)>) {
+        let Some((item, rest)) = items.split_first() else {
+            if !pending {
+                out.push((at, rank.to_vec()));
+            }
+            return;
+        };
+        // The token the byte is in, and whether the byte is inside it.
+        let t = toks.partition_point(|t| t.start() <= at).checked_sub(1).filter(|&t| toks[t].end() > at);
+        let inside = t.is_some_and(|t| toks[t].start() < at);
+        match item {
+            RefItem::Atom(a) => {
+                // A match begins inside a token only with a leaf.
+                if pending || (first && inside) {
+                    return;
+                }
+                let Some(t) = t else { return };
+                if inside {
+                    // The rest of the token, or a part of it up to a cut.
+                    if ref_takes(a, input, toks, t, at, toks[t].end()) {
+                        ref_readings(rest, input, toks, toks[t].end(), false, false, rank, out);
+                    }
+                    for cut in at + 1..toks[t].end() {
+                        if ref_takes(a, input, toks, t, at, cut) {
+                            ref_readings(rest, input, toks, cut, true, false, rank, out);
+                        }
+                    }
+                    return;
+                }
+                let mut j = t;
+                while toks[j].kind == TokenKind::Whitespace {
+                    if first || j + 1 == toks.len() {
+                        return;
+                    }
+                    j += 1;
+                }
+                // The whole token, or a first part of it.
+                if ref_takes(a, input, toks, j, toks[j].start(), toks[j].end()) {
+                    ref_readings(rest, input, toks, toks[j].end(), false, false, rank, out);
+                }
+                for cut in toks[j].start() + 1..toks[j].end() {
+                    if ref_takes(a, input, toks, j, toks[j].start(), cut) {
+                        ref_readings(rest, input, toks, cut, true, false, rank, out);
+                    }
+                }
+            }
+            RefItem::Leaf(span) => {
+                let mut begins = vec![at];
+                if !inside && !pending && !first && let Some(t) = t {
+                    let mut j = t;
+                    while j < toks.len() && toks[j].kind == TokenKind::Whitespace {
+                        j += 1;
+                    }
+                    if j > t {
+                        begins.push(if j < toks.len() { toks[j].start() } else { input.len() });
+                    }
+                }
+                let mut order = 0u32;
+                for begin in begins {
+                    for reading in span.ends_from(input, begin, input.len(), &mut |_at| true).reached {
+                        let mut next = rank.to_vec();
+                        next.push(order);
+                        order += 1;
+                        ref_readings(rest, input, toks, reading.end, false, false, &next, out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The leftmost, non-overlapping matches of `pattern` over `text` by the
+    /// reference walk: at each byte the best reading, the least rank and then
+    /// the furthest end, a match where it takes a byte.
+    fn ref_scan(pattern: &Pattern, text: &str) -> Vec<(usize, usize)> {
+        let items = ref_items(pattern);
+        let input = text.as_bytes();
+        let toks = crate::lexer::lex(input);
+        let mut found = Vec::new();
+        let mut at = 0;
+        while at < input.len() {
+            let mut out = Vec::new();
+            ref_readings(&items, input, &toks, at, false, true, &[], &mut out);
+            match out.into_iter().min_by(|x, y| x.1.cmp(&y.1).then(y.0.cmp(&x.0))) {
+                Some((end, _)) if end > at => {
+                    found.push((at, end));
+                    at = end;
+                }
+                Some(_empty) => at += 1,
+                None => at += 1,
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_mixed_pattern_finds_what_the_reference_walk_finds_at_every_start() {
+        let patterns = [
+            r"\W (?bytes:ed\b)",
+            r"(?bytes:[A-Z]) \W",
+            r"\W (?bytes:_) \W",
+            r#""walk" (?bytes:ed)"#,
+            r"(?bytes:wal) \W",
+            r"\N (?bytes:\.) \N",
+            r"(?bytes:\d+) \W",
+            r"(?bytes:a|ab)(?bytes:c)",
+            r"\W (?bytes:\bed\b)",
+            r"(?bytes:o) \W (?bytes:e)",
+            r"\W (?bytes:\.) \W",
+            r"(?bytes:\s+-)",
+        ];
+        let texts = LEAF_TEXTS.into_iter().chain(["abc ab\nc xabcx", "walked jumped re turn return walk_ed", "foo.bar.baz 1.2.3 4.5 6 . 7"]);
+        for src in patterns {
+            let pattern = parse(src).expect("the pattern parses");
+            for text in texts.clone() {
+                let engine: Vec<(usize, usize)> = scan(&pattern, text.as_bytes()).iter().map(|s| (s.start as usize, s.end as usize)).collect();
+                assert_eq!(engine, ref_scan(&pattern, text), "{src} over {text:?}");
+            }
+        }
+    }
+
+    /// The reference walk and the lone leaf's raw search against a scan over
+    /// the first 64 KiB of lines of each `*_1mb_head.txt` in the folder
+    /// `TREX_HEADS` names, where a scan takes the routes a larger input takes.
+    #[test]
+    #[ignore = "reads the campaign heads from the folder TREX_HEADS names; run with --ignored"]
+    fn mixed_patterns_over_the_campaign_heads() {
+        let dir = match std::env::var("TREX_HEADS") {
+            Ok(dir) => dir,
+            Err(unset) => panic!("TREX_HEADS names the folder of the campaign heads: {unset}"),
+        };
+        let mut heads: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .expect("the heads folder reads")
+            .map(|entry| entry.expect("a folder entry reads").path())
+            .filter(|path| path.to_string_lossy().ends_with("_1mb_head.txt"))
+            .collect();
+        heads.sort();
+        assert!(!heads.is_empty(), "{dir} has no *_1mb_head.txt");
+        let mixed = [r"\W (?bytes:ed\b)", r"(?bytes:[A-Z]) \W", r"\W (?bytes:_) \W", r"\N (?bytes:\.) \N", r"(?bytes:\d+) \W", r"\W (?bytes:\bed\b)", r"(?bytes:a|ab)(?bytes:c)"];
+        let lone = [r"ed\b", r"\d+\.\d+", r"[A-Z][a-z]+", r"_\w"];
+        for head in heads {
+            let bytes = std::fs::read(&head).expect("a head reads");
+            let cut = &bytes[..bytes.len().min(64 << 10)];
+            let cut = &cut[..cut.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1)];
+            let text = String::from_utf8_lossy(cut).into_owned();
+            for src in mixed {
+                let pattern = parse(src).expect("the pattern parses");
+                let engine: Vec<(usize, usize)> = scan(&pattern, text.as_bytes()).iter().map(|s| (s.start as usize, s.end as usize)).collect();
+                assert_eq!(engine, ref_scan(&pattern, &text), "{src} over {}", head.display());
+            }
+            for src in lone {
+                let leaf = parse(&format!("(?bytes:{src})")).expect("the leaf parses");
+                let raw = crate::parser::parse_bytes(src).expect("the raw search parses");
+                assert_eq!(scan(&leaf, text.as_bytes()), scan(&raw, text.as_bytes()), "{src} over {}", head.display());
+            }
+        }
+    }
+
+    #[test]
+    fn a_bytes_group_ends_at_the_first_close_its_pattern_parses_up_to() {
+        // A ) that closes a group the pattern opened, or is in a class, is the
+        // pattern's own, and \) is a literal one.
+        assert_eq!(texts_found(r"(?bytes:(a)b)", "xab"), ["ab"]);
+        assert_eq!(texts_found(r"(?bytes:[)]x)", "a)x"), [")x"]);
+        assert_eq!(texts_found(r"(?bytes:\)x)", "a)x"), [")x"]);
+        assert!(parse("(?bytes:)").is_err());
+        assert!(parse("(?bytes:(a)").is_err());
+    }
+
     /// A state's width, pinned, because the sweep carries millions of them.
     ///
-    /// A scan holds states in vectors that a fan-out grows, so every byte here
+    /// A scan keeps states in vectors that a fan-out grows, so every byte here
     /// is multiplied by the state set and copied again at each growth. It is not
     /// a number to change without knowing: widening the rank from a thin
     /// pointer to a slice's fat one cost eight bytes and was worth it for
@@ -4938,14 +8856,14 @@ mod tests {
         use std::mem::size_of;
         // Sixteen, not twenty-four: the heap arm's pointer cannot be null, and
         // that niche carries the discriminant, so the inline arm's seven bytes
-        // and length fit in the room the fat pointer already took. Holding the
+        // and length fit in the room the fat pointer already took. Keeping the
         // path inline therefore costs no width at all, which two readings of
         // this layout in prose got wrong in both directions before the compiler
         // was asked.
         assert_eq!(size_of::<Rank>(), 16, "the preference path: seven bytes inline, or a slice");
         assert_eq!(size_of::<Env>(), 8, "the register map, a thin pointer behind an Rc");
         assert_eq!(size_of::<Hist>(), 8, "the binding list, a thin pointer behind an Rc");
-        assert_eq!(size_of::<State>(), 40, "a position and those three");
+        assert_eq!(size_of::<State>(), 40, "a token index and the offset into its token, four bytes each, and those three");
     }
 
     #[test]
@@ -4992,7 +8910,7 @@ mod tests {
     #[test]
     fn lookahead_is_zero_width_and_both_polarities_work() {
         // `~(P)` consumes nothing: the following atom matches from the same
-        // place, so the reported span is the word alone.
+        // position, so the reported span is the word alone.
         let m = run("~(\\W) \\W", "cat 12 dog");
         assert_eq!(m.len(), 2);
         assert_eq!(&"cat 12 dog"[m[0].start..m[0].end], "cat");
@@ -5057,8 +8975,8 @@ mod tests {
         // Distance in tokens, which is the unit a token stream has. The
         // window counts significant tokens from the position outward, the
         // one under test counted first.
-        // The window opens at the position the assertion holds at, which is
-        // the token after the word the pattern consumed. So a word matches
+        // The window opens at the position at which the assertion is tested,
+        // which is the token after the word the pattern consumed. So a word matches
         // when END is among the next k tokens, not counting itself.
         let hay = "alpha one two three END beta";
         let near: Vec<_> = run("\\W ~>2(\"END\")", hay)
@@ -5143,10 +9061,10 @@ mod tests {
             .iter()
             .map(|m| hay[m.start..m.end].to_string())
             .collect();
-        assert_eq!(full, vec!["f(1, 2, 3)", "h(6, 7, 8, 9)"], "g holds two");
+        assert_eq!(full, vec!["f(1, 2, 3)", "h(6, 7, 8, 9)"], "g has two");
 
         // The same count over a window instead of a region, on an input where
-        // the two disagree: the group holds two numbers and three more follow
+        // the two differ: the group has two numbers and three more follow
         // it. A window reaches past the bracket and a region does not, which is
         // the whole of the difference between the two forms.
         let spill = "f(1, 2) 3 4 5";
@@ -5174,7 +9092,7 @@ mod tests {
             .iter()
             .map(|m| hay[m.start..m.end].to_string())
             .collect();
-        assert_eq!(three, vec!["f(a(1, 2), 3)"], "only f's region holds three");
+        assert_eq!(three, vec!["f(a(1, 2), 3)"], "only f's region has three");
 
         // Nested tokens are inside the region, so the inner group's numbers
         // count toward the outer group's total.
@@ -5195,7 +9113,7 @@ mod tests {
         let inside = run("\\W ~#{1,}(\\N)", hay).len();
         let outside = run("\\W !~#{1,}(\\N)", hay).len();
         assert_eq!(inside + outside, all, "{inside} over a region and {outside} not, of {all}");
-        assert_eq!(inside, 2, "f and g open a group holding a number");
+        assert_eq!(inside, 2, "f and g open a group with a number");
         assert_eq!(outside, 2, "x and y open no group at all");
     }
 
@@ -5210,7 +9128,7 @@ mod tests {
             .iter()
             .map(|m| hay[m.start..m.end].to_string())
             .collect();
-        assert_eq!(found, vec!["f(alpha)", "g(beta)"], "every region holds at most one: none");
+        assert_eq!(found, vec!["f(alpha)", "g(beta)"], "every region has at most one: none");
         assert!(run("\\W ~#{1,}(\"zzzqqq\") \\B", hay).is_empty(), "a floor above zero needs it");
 
         let none = parse("\\W ~#{0,1}(\"zzzqqq\")").expect("parses");
@@ -5224,7 +9142,7 @@ mod tests {
         // A cut inside the group leaves the opening token with no mate, which
         // reads as an empty region and a count of zero - no match reported on
         // an input that has one. No token count describes the reach, so there
-        // is no reserve to hold and the pattern declines the prefix instead.
+        // is no reserve to keep and the pattern declines the prefix instead.
         let region = parse("\\W ~#{1,}(\\N)").expect("parses");
         assert!(region.has_assert(), "the reach is the input's, not the pattern's");
         assert_eq!(region.widest_forward_window(), 0, "no token count describes it");
@@ -5286,7 +9204,7 @@ mod tests {
 
     #[test]
     fn a_count_satisfied_by_absence_does_not_make_its_literal_required() {
-        // The prefilter refuses an input that cannot hold a literal every
+        // The prefilter refuses an input that cannot contain a literal every
         // match needs. A window asking for at most one of something is
         // satisfied by none of it, so its literal is not one of those - and
         // treating it as one would refuse an input that matches, which is the
@@ -5295,7 +9213,7 @@ mod tests {
         let found = run("\\W ~>4{0,1}(\"zzzqqq\")", hay);
         assert_eq!(found.len(), 4, "every word has at most one zzzqqq nearby: none");
 
-        // A floor above zero does require it, and the input does not hold it.
+        // A floor above zero does require it, and the input does not contain it.
         assert!(run("\\W ~>4{1,}(\"zzzqqq\")", hay).is_empty());
 
         // The same question put to the prefilter directly, since that is
@@ -5309,13 +9227,13 @@ mod tests {
     #[test]
     fn a_count_that_nothing_can_satisfy_is_refused() {
         assert!(parse("\\W ~>4{3,2}(\\N)").is_err(), "a top below its bottom");
-        assert!(parse("\\W ~>2{5,}(\\N)").is_err(), "more occurrences than the window holds");
+        assert!(parse("\\W ~>2{5,}(\\N)").is_err(), "more occurrences than the window has");
         assert!(parse("\\W ~>4{,2}(\\N)").is_err(), "the bottom is not optional");
     }
 
     #[test]
     fn a_window_of_zero_tokens_is_refused_rather_than_matched() {
-        // A window that can hold nothing is a pattern that can never be
+        // A window that can contain nothing is a pattern that can never be
         // satisfied, which is worth a parse error rather than silence.
         assert!(parse("\\W ~>0(\"END\")").is_err());
         assert!(parse("\\W ~>(\"END\")").is_err(), "the count is not optional");
@@ -5323,7 +9241,7 @@ mod tests {
 
     #[test]
     fn a_bounded_assertion_does_not_depend_on_the_whole_input() {
-        // The reach is part of the pattern, so a chunked scanner holding that
+        // The reach is part of the pattern, so a chunked scanner with that
         // many tokens past a match can finalize it. An unbounded one cannot.
         let bounded = parse("\\W ~>3(\"END\")").expect("parses");
         let unbounded = parse("\\W ~(\"END\")").expect("parses");
@@ -5363,6 +9281,26 @@ mod tests {
             .map(|m| "ABC def GHI jkl"[m.start..m.end].to_string())
             .collect();
         assert_eq!(lower, vec!["def", "jkl"]);
+    }
+
+    #[test]
+    fn chained_class_operators_apply_left_to_right() {
+        let texts = |pattern: &str, input: &str| -> Vec<String> {
+            run(pattern, input).iter().map(|m| input[m.start..m.end].to_string()).collect()
+        };
+        // Each `&&` intersects: a hex word containing an f.
+        let words = "deadbeef cafe dead fade xyz";
+        assert_eq!(texts("[\\W && \\h && `.*f.*`]", words), ["deadbeef", "cafe", "fade"]);
+        assert_eq!(texts("[[\\W && \\h] && `.*f.*`]", words), ["deadbeef", "cafe", "fade"]);
+        // Union applies before either operator.
+        assert_eq!(texts("[\\W && \\h `x.*`]", "cafe xyz dog"), ["cafe", "xyz"]);
+        // A subtraction between two intersections applies where it is written.
+        assert_eq!(
+            texts("[\\W && \\h -- \"dead\" && `.*e`]", "deadbeef dead cafe fade face"),
+            ["cafe", "fade", "face"]
+        );
+        // `^` complements the whole class.
+        assert_eq!(texts("[^\\W && \\h && `.*f.*`]", "deadbeef dead xyz"), ["dead", "xyz"]);
     }
 
     #[test]
@@ -5482,7 +9420,7 @@ mod tests {
     fn possessive_quantifiers_read_as_the_atomic_form() {
         let atomic = crate::parser::parse("(?>\\W*)").expect("parses");
         let possessive = crate::parser::parse("\\W*+").expect("parses");
-        assert_eq!(atomic, possessive, "the spellings agree");
+        assert_eq!(atomic, possessive, "the spellings match");
         for (poss, group) in
             [("\\N++", "(?>\\N+)"), ("\\N?+", "(?>\\N?)"), ("\\N{2,4}+", "(?>\\N{2,4})")]
         {
@@ -5504,9 +9442,9 @@ mod tests {
         // The same token kind means different things by where it is: a
         // number in an assignment is a value, a number in a call is an
         // argument, and nothing about the token itself separates them.
-        // x = 41  lexes to one assign unit holding the number; f(42) to a
+        // x = 41  lexes to one assign unit containing the number; f(42) to a
         // call unit for the name and a separate numeric unit, one bracket
-        // deeper, holding the argument.
+        // deeper, containing the argument.
         let input = "x = 41\nf(42)\ny = 43\n";
         assert_eq!(run("\\N", input).len(), 3, "three numbers, taken plainly");
 
@@ -5566,7 +9504,7 @@ mod tests {
         assert_ne!(
             by_byte.iter().map(|m| m.start).collect::<Vec<_>>(),
             by_token.iter().map(|m| m.start).collect::<Vec<_>>(),
-            "byte and token grain disagree about where the breaks are"
+            "byte and token grain differ on where the breaks are"
         );
         // A supertoken cut can only land where a construct begins.
         let units = crate::supertoken::supertokens_from(&crate::lexer::lex(input.as_bytes()), input.as_bytes());
@@ -5643,8 +9581,9 @@ mod tests {
     #[test]
     fn lazy_quantifiers_prefer_the_shorter_match() {
         // Laziness shows only where several lengths match from one start. In
-        // `\W*? \N` the start already fixes the length, so both leans agree;
-        // a repeated terminator is what gives the quantifier a real choice.
+        // `\W*? \N` the start already fixes the length, so both leans give the
+        // same match; a repeated terminator is what gives the quantifier a real
+        // choice.
         let input = "a q b q";
         let greedy = run(".* \"q\"", input);
         let lazy = run(".*? \"q\"", input);
@@ -5685,7 +9624,7 @@ mod tests {
             assert_eq!(
                 run("\\W* \\N", input).is_empty(),
                 run("\\W*? \\N", input).is_empty(),
-                "greedy and lazy must agree on acceptance for {input:?}"
+                "greedy and lazy must give the same acceptance for {input:?}"
             );
         }
     }
@@ -5713,10 +9652,10 @@ mod tests {
     }
 
     #[test]
-    fn both_engines_agree_on_positional_anchors() {
-        // Now that both run them, they can disagree, so this checks they do
+    fn both_engines_read_positional_anchors_the_same() {
+        // Now that both run them, they can differ, so this checks they do
         // not. One lex, both engines, over inputs where line and input
-        // readings come apart.
+        // readings differ.
         for src in ["\\A \\W", "\\z \\W", "^ \\W", "$ \\W", "^ $ \\W", "^ \\W | \\z \\N"] {
             let p = parse(src).expect("parses");
             for inp in [
@@ -5738,13 +9677,13 @@ mod tests {
 
     #[test]
     fn an_input_anchor_ignores_an_enclosing_group() {
-        // `\A` asks about the stream, so it holds at a group that opens the
+        // `\A` asks about the stream, so it matches at a group that opens the
         // input and not at one further in.
         assert_eq!(run("\\A \\B(\\W)", "(a) x").len(), 1);
         assert!(run("\\A \\B(\\W)", "x (a)").is_empty());
         // Inside the group it still asks about the input, where the open
         // bracket is a significant token preceding the interior, so it cannot
-        // hold there at all. A group-scoped reading would have matched.
+        // match there at all. A group-scoped reading would have matched.
         assert!(run("\\B(\\A \\W)", "(a) x").is_empty());
     }
 
@@ -5772,7 +9711,7 @@ mod tests {
     }
 
     #[test]
-    fn alternation_agrees_across_the_router_inside_a_balanced_group() {
+    fn alternation_reads_the_same_across_the_router_inside_a_balanced_group() {
         // A balanced group forces the set engine and requires the interior to
         // consume exactly to the close, so a committed short branch leaves a
         // token over and fails having never tried the branch that fits.
@@ -6035,13 +9974,13 @@ mod tests {
     }
 
     #[test]
-    fn the_gravity_anchors_hold_nowhere_at_the_first_unit() {
+    fn the_gravity_anchors_match_nowhere_at_the_first_unit() {
         // The first unit has nothing before it and no cut before it, so it
         // reads neither strain nor binding at any grain.
         let src = "let x = f(a) ; let y = g(b) ; print x";
         for pat in ["@bound<10 .", "@strain>90 .", "@bound:byte<10 .", "@strain:super>=0 .", "@bound<=100b ."] {
             let found = run(pat, src);
-            assert!(found.iter().all(|m| m.start > 0), "{pat} holds at the input's first unit: {found:?}");
+            assert!(found.iter().all(|m| m.start > 0), "{pat} matches at the input's first unit: {found:?}");
         }
         assert!(!run("@bound<=100b .", src).is_empty(), "every later cut is read");
     }
@@ -6052,7 +9991,7 @@ mod tests {
         let a_words = run("@kin:byte(\"a\") .", &src);
         let got: Vec<&str> = a_words.iter().map(|m| &src[m.start..m.end]).collect();
         assert!(got.contains(&"alpha"), "a token opening with the example's byte is kin to it: {got:?}");
-        assert!(run("@kin:byte(\"~\") .", &src).is_empty(), "an example the input never holds matches nothing");
+        assert!(run("@kin:byte(\"~\") .", &src).is_empty(), "an example the input never contains matches nothing");
     }
 
     #[test]
@@ -6084,8 +10023,8 @@ mod tests {
         assert!(crate::parse("@phase:40").is_err(), "no column is past the longest period");
         // Rows of two shapes, four tokens and six: both periods are live.
         let src = format!("{}{}", "k = 1 ;\n".repeat(150), "k = 1 , 2 ;\n".repeat(150));
-        assert!(!run("@phase:0/4 .", &src).is_empty(), "column 0 of the 4-token period holds");
-        assert!(!run("@phase:0/6 .", &src).is_empty(), "column 0 of the 6-token period holds");
+        assert!(!run("@phase:0/4 .", &src).is_empty(), "column 0 of the 4-token period matches");
+        assert!(!run("@phase:0/6 .", &src).is_empty(), "column 0 of the 6-token period matches");
         assert!(run("@phase:0/5 .", &src).is_empty(), "no 5-token period lives here");
         assert_eq!(
             run("@phase:0#1 .", &src).len(),
@@ -6255,7 +10194,7 @@ mod tests {
         let m = run("@3 \"ERROR\"", "a, b, ERROR");
         assert_eq!(m.len(), 1);
         assert_eq!(&"a, b, ERROR"[m[0].start..m[0].end], "ERROR");
-        // Field 3 holds OK, not ERROR, so nothing matches.
+        // Field 3 has OK, not ERROR, so nothing matches.
         assert!(run("@3 \"ERROR\"", "a, b, OK").is_empty());
         // @2 selects the second field's word.
         let m2 = run("@2 \\W", "a, hello, c");
@@ -6304,7 +10243,7 @@ mod tests {
         assert_eq!(run(pat, "echo the cat sat").len(), 0, "mid-line mention");
     }
 
-    /// Both anchors hold at once for a token that is alone on its line.
+    /// Both anchors match at once for a token that is alone on its line.
     #[test]
     fn a_token_alone_on_its_line_both_leads_and_ends_it() {
         assert_eq!(run(r#"^ $ "cat""#, "x\ncat\ny").len(), 1);
@@ -6328,7 +10267,7 @@ mod tests {
         let set = scan(&p, input.as_bytes());
         let single = crate::nfa::scan_nfa(&p, input.as_bytes())
             .expect("the single-pass engine takes this pattern");
-        assert_eq!(byte_spans(&set), byte_spans(&single), "the two engines rank this alike");
+        assert_eq!(byte_spans(&set), byte_spans(&single), "the two engines rank this the same");
         assert_eq!(set.len(), 1, "one match spanning the input, not one per token");
     }
 
@@ -6343,7 +10282,7 @@ mod tests {
         let set = scan(&p, input.as_bytes());
         let single = crate::nfa::scan_nfa(&p, input.as_bytes())
             .expect("the single-pass engine takes this pattern");
-        assert_eq!(byte_spans(&set), byte_spans(&single), "the two engines rank this alike");
+        assert_eq!(byte_spans(&set), byte_spans(&single), "the two engines rank this the same");
         assert_eq!(set.len(), 4, "one match per token, not one per two");
     }
 }

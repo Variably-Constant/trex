@@ -240,9 +240,20 @@ impl Mining {
         // two scale with different things and a single figure over both hides
         // which one a change reached.
         let splitting = crate::trace::phase("templates: splitting the input into records");
-        let records = crate::records::RecordUnit::Line.records(input);
+        let records = crate::records::lines(input);
         drop(splitting);
         Self::mine_records(toks, input, &records)
+    }
+
+    /// Mine `input` over its lines as `stream` holds its significant tokens;
+    /// the token indexes the result carries are indexes into `stream`.
+    ///
+    /// The templates are those [`Mining::mine_tokens`] mines from the same
+    /// lex, which groups the same significant tokens.
+    #[must_use]
+    pub fn mine_stream<S: crate::nfa::SigStream>(stream: &S, input: &[u8]) -> Mining {
+        let records = crate::records::lines(input);
+        Self::mine_over(&Stream(stream), input, &records)
     }
 
     /// Mine `input` as `toks` lexes it, grouping the byte spans `records`
@@ -254,6 +265,12 @@ impl Mining {
     /// between two records belongs to neither and is grouped by nothing.
     #[must_use]
     pub fn mine_records(toks: &[Token], input: &[u8], records: &[(usize, usize)]) -> Mining {
+        Self::mine_over(toks, input, records)
+    }
+
+    /// [`Mining::mine_records`] over the tokens `source` holds, the token
+    /// table indexed as `source` indexes them.
+    fn mine_over<M: Mined + ?Sized>(source: &M, input: &[u8], records: &[(usize, usize)]) -> Mining {
         // Each record's significant tokens: a token belongs to the record
         // whose span holds its start, and to none where no span does.
         // One array of token indexes and one of where each record's run begins,
@@ -263,20 +280,21 @@ impl Mining {
         // instead of collected into a vector of its own. A vector a record is
         // 200,000 allocations that then grow by push over 2,650,000 of them.
         let assigning = crate::trace::phase("templates: assigning tokens to records");
-        let mut flat: Vec<usize> = Vec::with_capacity(toks.len());
+        let mut flat: Vec<usize> = Vec::with_capacity(source.count());
         let mut starts: Vec<usize> = Vec::with_capacity(records.len() + 1);
         starts.push(0);
         let mut at = 0;
-        for (t, tok) in toks.iter().enumerate() {
-            if !tok.is_significant() || records.is_empty() {
+        for t in 0..source.count() {
+            if !source.significant(t) || records.is_empty() {
                 continue;
             }
-            while at + 1 < records.len() && tok.start() >= records[at + 1].0 {
+            let start = source.span(t).0;
+            while at + 1 < records.len() && start >= records[at + 1].0 {
                 at += 1;
                 starts.push(flat.len());
             }
             let (from, to) = records[at];
-            if tok.start() >= from && tok.start() < to {
+            if start >= from && start < to {
                 flat.push(t);
             }
         }
@@ -291,7 +309,10 @@ impl Mining {
         // texts, and a position becomes a slot when a later record differs
         // there.
         let grouping = crate::trace::phase("templates: grouping by silhouette");
-        let text = |t: usize| String::from_utf8_lossy(&input[toks[t].span()]);
+        let text = |t: usize| {
+            let (s, e) = source.span(t);
+            String::from_utf8_lossy(&input[s..e])
+        };
         let mut groups: HashMap<Vec<TokenKind>, usize> = HashMap::new();
         let mut templates: Vec<Template> = Vec::new();
         let mut record_template: Vec<Option<usize>> = vec![None; records.len()];
@@ -317,14 +338,14 @@ impl Mining {
                 continue;
             }
             key.clear();
-            key.extend(toks_of.iter().map(|&t| toks[t].kind));
+            key.extend(toks_of.iter().map(|&t| source.kind(t)));
             probed += u64::from(watching);
             let index = match groups.get(key.as_slice()) {
                 Some(&index) => {
                     for (cell, &t) in templates[index].cells.iter_mut().zip(toks_of) {
                         let differs = matches!(cell, Cell::Literal(s) if *s != text(t));
                         if differs {
-                            *cell = Cell::Slot(toks[t].kind);
+                            *cell = Cell::Slot(source.kind(t));
                         }
                     }
                     index
@@ -335,7 +356,7 @@ impl Mining {
                     let gaps = toks_of
                         .windows(2)
                         .map(|w| {
-                            String::from_utf8_lossy(&input[toks[w[0]].end()..toks[w[1]].start()])
+                            String::from_utf8_lossy(&input[source.span(w[0]).1..source.span(w[1]).0])
                                 .into_owned()
                         })
                         .collect();
@@ -395,7 +416,7 @@ impl Mining {
             .collect();
         let record_template: Vec<Option<usize>> =
             record_template.into_iter().map(|t| t.map(|old| rank[old])).collect();
-        let mut token_template: Vec<Option<std::num::NonZeroU32>> = vec![None; toks.len()];
+        let mut token_template: Vec<Option<std::num::NonZeroU32>> = vec![None; source.count()];
         for r in 0..records.len() {
             // Encoded once a record rather than once a token: every token of a
             // record carries its record's template.
@@ -458,6 +479,57 @@ impl Mining {
             .iter()
             .map(|mine| other.templates.iter().any(|theirs| theirs.admits(mine)))
             .collect()
+    }
+}
+
+/// The tokens a mining reads, by index: how many there are, whether one is
+/// significant, and its kind and byte span.
+trait Mined {
+    fn count(&self) -> usize;
+    fn significant(&self, t: usize) -> bool;
+    fn kind(&self, t: usize) -> TokenKind;
+    fn span(&self, t: usize) -> (usize, usize);
+}
+
+/// A lex's every token, whitespace included.
+impl Mined for [Token] {
+    #[inline]
+    fn count(&self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn significant(&self, t: usize) -> bool {
+        self[t].is_significant()
+    }
+    #[inline]
+    fn kind(&self, t: usize) -> TokenKind {
+        self[t].kind
+    }
+    #[inline]
+    fn span(&self, t: usize) -> (usize, usize) {
+        (self[t].start(), self[t].end())
+    }
+}
+
+/// A significant token stream, every token of which is significant.
+struct Stream<'a, S>(&'a S);
+
+impl<S: crate::nfa::SigStream> Mined for Stream<'_, S> {
+    #[inline]
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    #[inline]
+    fn significant(&self, _: usize) -> bool {
+        true
+    }
+    #[inline]
+    fn kind(&self, t: usize) -> TokenKind {
+        self.0.kind(t)
+    }
+    #[inline]
+    fn span(&self, t: usize) -> (usize, usize) {
+        self.0.span(t)
     }
 }
 
@@ -530,7 +602,7 @@ mod tests {
         let by_line = Mining::mine_tokens(&toks, input);
         assert_eq!(by_line.templates.len(), 1);
         assert_eq!(by_line.templates[0].readable(), "<word> <word>");
-        let paragraphs = crate::records::RecordUnit::Paragraph.records(input);
+        let paragraphs = crate::records::RecordUnit::Paragraph.records(input).expect("paragraphs read");
         let by_paragraph = Mining::mine_records(&toks, input, &paragraphs);
         assert_eq!(by_paragraph.templates.len(), 1);
         assert_eq!(by_paragraph.templates[0].count(), 2);
@@ -541,5 +613,30 @@ mod tests {
         let first_only = Mining::mine_records(&toks, input, &paragraphs[..1]);
         assert_eq!(first_only.covered(), 1);
         assert_eq!(first_only.templates[0].readable(), "job alpha\nstatus ok");
+    }
+
+    /// Mining the significant tokens of a lex as a stream, whether read from
+    /// the token vector or from the lexer's parts, groups what mining the lex
+    /// groups: the same templates and records, and each stream token carries
+    /// the template its token in the lex carries.
+    #[test]
+    fn mining_a_stream_groups_what_mining_the_lex_groups() {
+        let input = b"2015-10-17 15:38:12,522 INFO [main] task 1 started\n\tat x.y(Z.java:1)\n2015-10-17 15:38:13,000 WARN task 2 \"held\nacross\" done\n\n2015-10-17 15:38:14,000 INFO [main] task 3 started\n";
+        let toks = crate::lexer::lex(input);
+        let by_lex = Mining::mine_tokens(&toks, input);
+        let sig = crate::nfa::Stitched::significant_of(&toks);
+        let by_tokens = Mining::mine_stream(&crate::nfa::Stitched::new(&toks, &sig), input);
+        let by_parts = crate::parallel_lex::lex_significant_parts_held(input, |parts| {
+            let bases = crate::nfa::Parts::bases_of(parts);
+            Mining::mine_stream(&crate::nfa::Parts::new(parts, &bases), input)
+        });
+        for stream in [&by_tokens, &by_parts] {
+            assert_eq!(stream.templates, by_lex.templates);
+            assert_eq!(stream.record_template, by_lex.record_template);
+            assert_eq!(stream.covered(), by_lex.covered());
+            for (k, &t) in sig.iter().enumerate() {
+                assert_eq!(stream.token_template(k), by_lex.token_template(t), "significant token {k}");
+            }
+        }
     }
 }

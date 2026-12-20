@@ -14,6 +14,7 @@
 use std::num::NonZeroU32;
 
 /// The three bracket pairs the lexer balances.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BracketKind {
     /// `(` and `)`.
@@ -30,6 +31,7 @@ pub enum BracketKind {
 /// span to one of these classes is the lexer's job; once classed,
 /// a whole number or a whole quoted string is one atom, which is
 /// what lets a TREX pattern stay on one line.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TokenKind {
     /// Integer or floating-point literal. Surface atom: `\N`.
@@ -124,9 +126,56 @@ pub enum TokenKind {
     /// [`crate::custom::ShapeSet`] that lexed it. Surface atom: `\{name}`,
     /// the name that shape was declared under.
     Custom(u8),
+    /// One PCM sample, its bytes read under the form the samples cut gave
+    /// it: the width, the sign, the byte order and whether they are a float.
+    /// Surface atom: `\{sample}`, the class of every form.
+    Sample(crate::samples::SampleForm),
+    /// One pixel, its bytes read under the form the pixels cut gave it: the
+    /// channels, their depth and their byte order. Surface atom:
+    /// `\{pixel}`, the class of every form.
+    Pixel(crate::pixels::PixelForm),
+    /// One machine instruction, with the class the instructions cut gave it:
+    /// what it does, in one vocabulary over every architecture. Surface
+    /// atom: `\{instruction}`, every class; `\{call}`, `\{ret}`, `\{jump}`,
+    /// `\{branch}`, `\{syscall}` and `\{nop}` name one.
+    Instruction(crate::instructions::Class),
+    /// One cell of a database row, with the storage class the rows cut gave
+    /// it: a `NULL`, an integer, a real or a blob over its serial type and
+    /// body, or a text cell's head over its serial type alone, the text's own
+    /// tokens following. Surface atoms: `\{null}`, `\{integer}`, `\{real}`,
+    /// `\{text}` and `\{blob}`.
+    Cell(crate::rows::Storage),
+    /// The rowid that opens a row of a database table, or an index entry's
+    /// reference to its row. Surface atom: `\{rowid}`.
+    Rowid,
+    /// One event of a MIDI event stream, with the class the events cut gave
+    /// it: a note on, a controller, a tempo, a lyric and the rest, over the
+    /// event's record; a text-bearing meta event's head alone, the text's own
+    /// tokens following. Surface atom: `\{event}`, every class; `\{note_on}`,
+    /// `\{controller}`, `\{tempo}`, `\{lyric}` and the rest name one.
+    Event(crate::events::Class),
+    /// One value of a JSON text beside its numbers, which are number tokens:
+    /// a member's name or a string's head over the quoted literal, the
+    /// string's own text cut after it, `true`, `false` or `null` over the
+    /// literal. Surface atoms: `\{name}`, `\{string}`, `\{boolean}`, and
+    /// `\{null}`, which names a database `NULL` cell too.
+    Json(crate::json::ValueKind),
+    /// One atom of the bits cut, a field of one to thirty-two bits, with the
+    /// form a view holds its value in: the bytes and the sign. Surface atom:
+    /// `\{atom}`, the class of every form.
+    Atom(crate::bits::AtomForm),
+    /// One value a mesh file writes as a binary number, a coordinate, an
+    /// index, a normal's component or an attribute, its bytes read under the
+    /// form the mesh cut gave it: the width, the sign, the byte order and
+    /// whether they are a float.
+    Value(crate::samples::SampleForm),
     /// A token the lexer did not assign a more specific class.
     Other,
 }
+
+/// The last code of the JSON value kinds' block, which gives each kind of
+/// [`crate::json::ValueKind::ALL`] one code from 420.
+const JSON_LAST: u32 = 420 + crate::json::ValueKind::ALL.len() as u32 - 1;
 
 impl TokenKind {
     /// Whether this kind is skipped between atoms in token-mode.
@@ -203,6 +252,24 @@ impl TokenKind {
             // Custom codes start past the built-in block. `shape_class`
             // shifts a code left by 16, so the range stays inside a u32.
             TokenKind::Custom(id) => 34 + u32::from(id),
+            // Sample codes start past the custom block, one a form, pixel
+            // codes past the sample block, instruction codes, one a class,
+            // past the pixel block, and cell codes, one a storage class, past
+            // the instruction block, the rowid after them, and event codes,
+            // one a class, after the rowid.
+            TokenKind::Sample(form) => 290 + u32::from(form.code()),
+            // A pixel of eight or sixteen bits a channel has a code of the
+            // first block, one of thirty-two bits a code past the atom block.
+            TokenKind::Pixel(form) if form.code() < 16 => 354 + u32::from(form.code()),
+            TokenKind::Pixel(form) => 437 + u32::from(form.code() - 16),
+            TokenKind::Instruction(class) => 370 + u32::from(class.code()),
+            TokenKind::Cell(storage) => 385 + u32::from(storage.code()),
+            TokenKind::Rowid => 390,
+            TokenKind::Event(class) => 391 + u32::from(class.code()),
+            TokenKind::Json(kind) => 420 + u32::from(kind.code()),
+            TokenKind::Atom(form) => 453 + u32::from(form.code()),
+            // Value codes, one a form, start past every other kind's block.
+            TokenKind::Value(form) => 461 + u32::from(form.code()),
         }
     }
 
@@ -249,6 +316,43 @@ impl TokenKind {
             32 => TokenKind::Quantity,
             33 => TokenKind::Hex,
             34..=289 => TokenKind::Custom((code - 34) as u8),
+            290..=353 => match crate::samples::SampleForm::from_code((code - 290) as u8) {
+                Some(form) => TokenKind::Sample(form),
+                None => panic!("{code} is no sample form's code"),
+            },
+            354..=369 => match crate::pixels::PixelForm::from_code((code - 354) as u8) {
+                Some(form) => TokenKind::Pixel(form),
+                None => panic!("{code} is no pixel form's code"),
+            },
+            370..=384 => match crate::instructions::Class::from_code((code - 370) as u8) {
+                Some(class) => TokenKind::Instruction(class),
+                None => panic!("{code} is no instruction class's code"),
+            },
+            385..=389 => match crate::rows::Storage::from_code((code - 385) as u8) {
+                Some(storage) => TokenKind::Cell(storage),
+                None => panic!("{code} is no storage class's code"),
+            },
+            390 => TokenKind::Rowid,
+            391..=419 => match crate::events::Class::from_code((code - 391) as u8) {
+                Some(class) => TokenKind::Event(class),
+                None => panic!("{code} is no event class's code"),
+            },
+            420..=JSON_LAST => match crate::json::ValueKind::from_code((code - 420) as u8) {
+                Some(kind) => TokenKind::Json(kind),
+                None => panic!("{code} is no JSON value kind's code"),
+            },
+            453..=460 => match crate::bits::AtomForm::from_code((code - 453) as u8) {
+                Some(form) => TokenKind::Atom(form),
+                None => panic!("{code} is no atom form's code"),
+            },
+            437..=452 => match crate::pixels::PixelForm::from_code((code - 437 + 16) as u8) {
+                Some(form) => TokenKind::Pixel(form),
+                None => panic!("{code} is no pixel form's code"),
+            },
+            461..=524 => match crate::samples::SampleForm::from_code((code - 461) as u8) {
+                Some(form) => TokenKind::Value(form),
+                None => panic!("{code} is no value form's code"),
+            },
             _ => panic!("{code} is no token kind's code"),
         }
     }
@@ -302,6 +406,15 @@ impl TokenKind {
             TokenKind::Open(_) => "open",
             TokenKind::Close(_) => "close",
             TokenKind::Custom(_) => "custom",
+            TokenKind::Sample(_) => "sample",
+            TokenKind::Pixel(_) => "pixel",
+            TokenKind::Instruction(_) => "instruction",
+            TokenKind::Cell(storage) => storage.name(),
+            TokenKind::Rowid => "rowid",
+            TokenKind::Event(class) => class.name(),
+            TokenKind::Json(kind) => kind.name(),
+            TokenKind::Atom(_) => "atom",
+            TokenKind::Value(_) => "value",
             TokenKind::Other => "other",
         }
     }
@@ -311,9 +424,14 @@ impl TokenKind {
     ///
     /// A bracket is named by its side rather than its shape, since that is
     /// what [`Self::name`] reports; a declared kind has no name here, because
-    /// the name belongs to the declaration rather than to the enum.
+    /// the name belongs to the declaration rather than to the enum; a sample
+    /// has none either, because `sample` names every form at once. An event
+    /// class is named as a pattern names it.
     #[must_use]
     pub fn named(name: &str) -> Option<TokenKind> {
+        if let Some(class) = crate::events::Class::parse(name) {
+            return Some(TokenKind::Event(class));
+        }
         [
             TokenKind::Number,
             TokenKind::Word,
@@ -344,6 +462,21 @@ impl TokenKind {
             TokenKind::Punct,
             TokenKind::Open(BracketKind::Paren),
             TokenKind::Close(BracketKind::Paren),
+            TokenKind::Cell(crate::rows::Storage::Null),
+            TokenKind::Cell(crate::rows::Storage::Integer),
+            TokenKind::Cell(crate::rows::Storage::Real),
+            TokenKind::Cell(crate::rows::Storage::Text),
+            TokenKind::Cell(crate::rows::Storage::Blob),
+            TokenKind::Rowid,
+            TokenKind::Json(crate::json::ValueKind::Name),
+            TokenKind::Json(crate::json::ValueKind::Str),
+            TokenKind::Json(crate::json::ValueKind::Bool),
+            TokenKind::Json(crate::json::ValueKind::Comment),
+            TokenKind::Json(crate::json::ValueKind::Endtag),
+            TokenKind::Json(crate::json::ValueKind::Anchor),
+            TokenKind::Json(crate::json::ValueKind::Alias),
+            TokenKind::Json(crate::json::ValueKind::Tag),
+            TokenKind::Json(crate::json::ValueKind::Reference),
             TokenKind::Other,
         ]
         .into_iter()
@@ -385,11 +518,23 @@ impl TokenKind {
             | TokenKind::Open(_)
             | TokenKind::Close(_)
             | TokenKind::Custom(_)
+            | TokenKind::Sample(_)
+            | TokenKind::Pixel(_)
+            | TokenKind::Instruction(_)
+            | TokenKind::Cell(_)
+            | TokenKind::Rowid
+            | TokenKind::Event(_)
+            | TokenKind::Json(_)
+            | TokenKind::Atom(_)
+            | TokenKind::Value(_)
             | TokenKind::Other => return None,
         })
     }
 }
 
+/// A token as a plain record of 16 bytes, its kind first, so a reading's
+/// tokens spilled to a mapped file read back as a slice.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Token {
     /// The token's typed class.
@@ -462,15 +607,16 @@ impl Token {
         self.end = shifted(self.end);
     }
 
-    /// The index of this token's matching bracket, or `None` when it has
-    /// none.
+    /// The index of the token this one pairs with: a bracket's matching
+    /// bracket, an XML start tag's name and its end tag's name; `None` when
+    /// it has none.
     #[must_use]
     #[inline]
     pub fn mate(&self) -> Option<usize> {
         self.mate_plus_one.map(|m| m.get() as usize - 1)
     }
 
-    /// Record this token's matching bracket, or clear it.
+    /// Record the token this one pairs with, or clear it.
     ///
     /// # Panics
     /// When the index does not fit the stored width. A stream that long
@@ -549,8 +695,44 @@ pub fn code_class(t: &Token, code: &[u8]) -> String {
         TokenKind::Close(BracketKind::Square) => "]".into(),
         TokenKind::Close(BracketKind::Brace) => "}".into(),
         TokenKind::Custom(id) => format!("#shape{id}"),
+        TokenKind::Sample(_) | TokenKind::Value(_) => "#num".into(),
+        TokenKind::Pixel(_) => "#pixel".into(),
+        TokenKind::Instruction(class) => format!("#{}", class.name()),
+        TokenKind::Cell(storage) => format!("#{}", storage.name()),
+        TokenKind::Rowid => "#rowid".into(),
+        TokenKind::Event(class) => format!("#{}", class.name()),
+        TokenKind::Json(kind) => format!("#{}", kind.name()),
+        TokenKind::Atom(_) => "#num".into(),
         TokenKind::Other | TokenKind::Whitespace => "#other".into(),
     }
+}
+
+/// The index among `tokens`, ascending by start, of the token covering
+/// `byte`: the last one starting at or before it, the first where none does,
+/// and `None` where there are none. `tokens` are the ones a field of `n`
+/// frames was read from, each frame the reading of the token at its index,
+/// which is how a field of tokens answers for a byte without a copy of their
+/// spans.
+///
+/// # Panics
+///
+/// `tokens` are not `n`: the field was read from other tokens.
+pub(crate) fn covering(n: usize, tokens: &[Token], byte: usize) -> Option<usize> {
+    read_from(n, tokens);
+    if tokens.is_empty() {
+        return None;
+    }
+    Some(tokens.partition_point(|t| t.start() <= byte).saturating_sub(1))
+}
+
+/// Check that `tokens` are as many as the `n` frames of the field they are
+/// given to.
+///
+/// # Panics
+///
+/// They are not: the field was read from other tokens.
+pub(crate) fn read_from(n: usize, tokens: &[Token]) {
+    assert_eq!(tokens.len(), n, "a field of {n} frames takes the {n} tokens it was read from, not {}", tokens.len());
 }
 
 #[cfg(test)]
@@ -563,6 +745,83 @@ mod tests {
         assert_eq!(t.len(), 3);
         assert!(!t.is_empty());
         assert!(t.is_significant());
+    }
+
+    /// Every kind's code decodes back to that kind through `from_code`, and
+    /// no two kinds share a code, over every form of every family. The kinds
+    /// are listed here, not taken from the code table: the built-in kinds and
+    /// the JSON value kinds by name, since the table sizes the JSON block by
+    /// `ValueKind::ALL`, and each other family through its own list of forms.
+    #[test]
+    fn every_kind_code_decodes_to_its_kind_and_no_two_kinds_share_one() {
+        use crate::json::ValueKind;
+        let mut kinds = vec![
+            TokenKind::Number,
+            TokenKind::Word,
+            TokenKind::Quoted,
+            TokenKind::Ip,
+            TokenKind::Url,
+            TokenKind::Email,
+            TokenKind::Timestamp,
+            TokenKind::Whitespace,
+            TokenKind::Punct,
+            TokenKind::Other,
+            TokenKind::Open(BracketKind::Paren),
+            TokenKind::Open(BracketKind::Square),
+            TokenKind::Open(BracketKind::Brace),
+            TokenKind::Close(BracketKind::Paren),
+            TokenKind::Close(BracketKind::Square),
+            TokenKind::Close(BracketKind::Brace),
+            TokenKind::Version,
+            TokenKind::Uuid,
+            TokenKind::Mac,
+            TokenKind::HexColor,
+            TokenKind::Cidr,
+            TokenKind::Percent,
+            TokenKind::ByteSize,
+            TokenKind::Money,
+            TokenKind::HashDigest,
+            TokenKind::Duration,
+            TokenKind::Path,
+            TokenKind::Jwt,
+            TokenKind::CreditCard,
+            TokenKind::Base64,
+            TokenKind::Geo,
+            TokenKind::Phone,
+            TokenKind::Quantity,
+            TokenKind::Hex,
+            TokenKind::Rowid,
+        ];
+        kinds.extend((0..=u8::MAX).map(TokenKind::Custom));
+        let json = [
+            ValueKind::Name,
+            ValueKind::Str,
+            ValueKind::Bool,
+            ValueKind::Null,
+            ValueKind::Comment,
+            ValueKind::Endtag,
+            ValueKind::Anchor,
+            ValueKind::Alias,
+            ValueKind::Tag,
+            ValueKind::Reference,
+        ];
+        assert_eq!(json.len(), ValueKind::ALL.len(), "every JSON value kind is named here");
+        kinds.extend(json.map(TokenKind::Json));
+        kinds.extend(crate::samples::SampleForm::ALL.map(TokenKind::Sample));
+        kinds.extend(crate::pixels::PixelForm::ALL.map(TokenKind::Pixel));
+        kinds.extend(crate::instructions::Class::ALL.map(TokenKind::Instruction));
+        kinds.extend(crate::rows::Storage::ALL.map(TokenKind::Cell));
+        kinds.extend(crate::events::Class::ALL.map(TokenKind::Event));
+        kinds.extend(crate::bits::AtomForm::ALL.map(TokenKind::Atom));
+        kinds.extend(crate::samples::SampleForm::ALL.map(TokenKind::Value));
+        let mut seen = std::collections::HashMap::new();
+        for kind in kinds {
+            let code = kind.code();
+            assert_eq!(TokenKind::from_code(code), kind, "code {code}");
+            if let Some(other) = seen.insert(code, kind) {
+                panic!("{kind:?} and {other:?} share code {code}");
+            }
+        }
     }
 
     #[test]

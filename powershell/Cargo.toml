@@ -1,6 +1,6 @@
 [package]
 name = "trex-pwrs"
-version = "0.3.0"
+version = "0.4.0"
 authors = ["Mark Newton"]
 edition = "2024"
 rust-version = "1.98"
@@ -38,11 +38,14 @@ name = "trex_pwrs"
 crate-type = ["cdylib"]
 
 [dependencies]
-# The binding framework, published on crates.io as PoWerRuSt, since crates.io
-# carries an unrelated `pwrs`; the library it builds is still `pwrs`, which is
-# what the source writes. cargo-pwrs builds the module and takes the same
-# version.
-pwrs = { package = "PoWerRuSt", version = "0.3.1" }
+# The binding framework, whose package is PoWerRuSt, since crates.io carries
+# an unrelated `pwrs`; the library it builds is still `pwrs`, which is what
+# the source writes. PoWerRuSt 1.1.0 from crates.io: it holds a string
+# parameter as the caller's own string object, keeps a table's keys in order
+# on Windows PowerShell 5.1, and names the .NET exception an error reaches
+# PowerShell as. `cargo pwrs` of the same release builds the module, as
+# `cargo install cargo-pwrs --version 1.1.0` installs it.
+pwrs = { package = "PoWerRuSt", version = "=1.1.0" }
 # The engine with its default features, as every trex surface takes it.
 trex = { package = "trex-re", path = ".." }
 
@@ -58,7 +61,11 @@ all = "warn"
 
 # The module ships from the release profile. Unwinding stays on: PWRS turns a
 # panic at the boundary into a terminating error, where abort would end the
-# PowerShell process, and trex's own fallbacks catch panics as well.
+# PowerShell process, and trex's own fallbacks catch panics as well. Line
+# tables give the PDB a record of each function, which
+# tools/baseline_instructions.py reads to tell the kernels picked at run time
+# from the rest, so the module as it ships is the module it checks.
 [profile.release]
 lto = "thin"
 codegen-units = 1
+debug = "line-tables-only"

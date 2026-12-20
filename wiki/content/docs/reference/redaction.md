@@ -229,7 +229,7 @@ use trex::{Mask, redactions};
 let log = b"2026-09-27T09:00:04Z ERROR payment for bob@x.com failed: card 4111 1111 1111 1111 declined
 2026-09-27T09:00:05Z INFO GET /v2/users from 10.0.0.5 took 95ms
 ";
-let head = window_of(log, Select::Head(1), &RecordUnit::Line).bytes;
+let head = window_of(log, Select::Head(1), &RecordUnit::Line).expect("lines read").bytes;
 let pat = trex::parse(r"\E").expect("valid pattern");
 let mut mask = Mask::parse("*").expect("a mask");
 let matches = trex::captures(&pat, &head, &trex::scan(&pat, &head));

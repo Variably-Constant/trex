@@ -18,7 +18,6 @@
 //! and a pattern that never names `\{qty}` or a unit kind never runs the
 //! pass.
 
-use std::sync::OnceLock;
 
 use crate::ast::{AltMode, Atom, Pattern};
 use crate::custom::{LIBRARY_ID_BASE, PatternKind, Precedence, ShapeSet, TokenShape, UnitGuard};
@@ -683,8 +682,8 @@ fn context_kind_source(symbols: &[&str], cue: &str) -> String {
 /// The library as one declaration set: every shape and kind under its fixed
 /// id, every sub-pattern parsed against the entries before it.
 pub fn standard() -> &'static ShapeSet {
-    static STANDARD: OnceLock<ShapeSet> = OnceLock::new();
-    STANDARD.get_or_init(|| {
+    static STANDARD: crate::set_once::SetOnce<ShapeSet> = crate::set_once::SetOnce::new();
+    STANDARD.get_or_build(|| {
         let mut set = ShapeSet::without_library();
         let mut kinds = 0u8;
         for e in ENTRIES {

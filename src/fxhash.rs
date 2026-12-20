@@ -11,7 +11,6 @@
 //! collisions.
 
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::sync::OnceLock;
 
 /// FxHash's mixing constant: the odd multiplier its chain carries.
 const FX_MULT: u64 = 0x517c_c1b7_2722_0a95;
@@ -19,10 +18,12 @@ const FX_MULT: u64 = 0x517c_c1b7_2722_0a95;
 /// The offset the keyless chain starts from, FNV's 64-bit basis.
 const FX_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
-/// This process's key, drawn once from the standard library's random state.
+/// This process's key, drawn from the standard library's random state on
+/// first need: two first callers at once may each draw one, and the one kept
+/// is the key every caller reads from then on.
 fn process_key() -> u64 {
-    static KEY: OnceLock<u64> = OnceLock::new();
-    *KEY.get_or_init(|| RandomState::new().hash_one(FX_MULT))
+    static KEY: crate::set_once::SetOnce<u64> = crate::set_once::SetOnce::new();
+    *KEY.get_or_build(|| RandomState::new().hash_one(FX_MULT))
 }
 
 /// A hash state that mixes one word a step.

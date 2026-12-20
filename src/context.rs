@@ -1,5 +1,5 @@
 //! The rolling context: every axis folded over a window that slides one unit
-//! at a time, at the token rung and the unit rung, and the agreement of the
+//! at a time, at the token grain and the unit grain, and the agreement of the
 //! grains' own boundaries.
 //!
 //! [`crate::profile`] gives each axis a monoid and folds it up the tower; a
@@ -14,7 +14,7 @@
 //!
 //! The context at a token is the fold of the token window ending there; the
 //! context at a unit is the fold of the unit window ending there, where each
-//! unit's own reading is the fold of its tokens - the same fold, one rung up,
+//! unit's own reading is the fold of its tokens - the same fold, one grain up,
 //! which is what the tower promises.
 //!
 //! The grains also each place boundaries: the byte grain's spectral
@@ -23,10 +23,18 @@
 //! boundaries are at its start. It compares the same reading - a regime
 //! change - re-grounded at three grains, never two different axes, so it has
 //! units; a shuffled stream is the null it is tested against.
+//!
+//! A fold is held in exact sums only while it is being rolled, in a
+//! [`WindowProfile`]. What a field keeps for every token is its
+//! [`WindowReading`], finished: each sum rounded once, in 140 bytes where the
+//! profile takes 504. A scan, whose relative predicates read magnitude alone,
+//! folds [`MagnitudeProfile`] by the same walk and keeps a
+//! [`MagnitudeReading`], 20 bytes a token.
 
 use crate::profile::{
-    AxisCtx, AxisProfile, EchoProfile, FlowProfile, MagnitudeProfile, ObservationProfile,
-    SeamProfile, SpectralProfile, StressProfile,
+    AxisCtx, AxisProfile, EchoProfile, FlowProfile, FlowReading, MagnitudeProfile, MagnitudeReading,
+    ObservationProfile, ObservationReading, SeamProfile, SeamReading, SpectralProfile, SpectralReading,
+    StressProfile,
 };
 use crate::supertoken::{Role, SuperContext, SuperToken};
 use crate::token::Token;
@@ -128,6 +136,63 @@ pub struct WindowProfile {
     pub flow: FlowProfile,
 }
 
+impl WindowProfile {
+    /// This fold's readings, finished.
+    #[must_use]
+    pub fn finish(&self) -> WindowReading {
+        WindowReading {
+            magnitude: self.magnitude.finish(),
+            stress: self.stress,
+            spectral: self.spectral.finish(),
+            echo: self.echo,
+            observation: self.observation.finish(),
+            seam: self.seam.finish(),
+            flow: self.flow.finish(),
+        }
+    }
+
+    /// Take in one token's reading, as combining with that token's fold on the
+    /// right would.
+    fn take_in(&mut self, token: &WindowReading) {
+        self.magnitude.take_in(&token.magnitude);
+        self.stress = self.stress.combine(&token.stress);
+        self.spectral.take_in(&token.spectral);
+        self.echo = self.echo.combine(&token.echo);
+        self.observation.take_in(&token.observation);
+        self.seam.take_in(&token.seam);
+        self.flow.take_in(&token.flow);
+    }
+}
+
+/// A [`WindowProfile`] finished: every axis's readings as `f32`, each from its
+/// sums rounded once, with nothing left to join. A field keeps one of these
+/// for every token, so it is what the field's memory is made of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowReading {
+    /// Scale.
+    pub magnitude: MagnitudeReading,
+    /// Structural load.
+    pub stress: StressProfile,
+    /// Temporal texture.
+    pub spectral: SpectralReading,
+    /// Recurrence.
+    pub echo: EchoProfile,
+    /// Vantage: what the past, the future and a centered view each said.
+    pub observation: ObservationReading,
+    /// Segmentation, read in both directions.
+    pub seam: SeamReading,
+    /// Dynamics.
+    pub flow: FlowReading,
+}
+
+impl WindowReading {
+    /// The reading of a fold of no tokens.
+    #[must_use]
+    pub fn empty() -> WindowReading {
+        WindowProfile::identity().finish()
+    }
+}
+
 impl AxisProfile for WindowProfile {
     fn identity() -> Self {
         WindowProfile {
@@ -166,6 +231,59 @@ impl AxisProfile for WindowProfile {
     }
 }
 
+/// An axis profile the rolling context folds, with the reading a field keeps
+/// of each fold: [`WindowProfile`] for every axis, as `trex context` reads
+/// them, and [`MagnitudeProfile`] alone, as a scan's relative predicates read
+/// it. One walk folds either, so the two never read a window differently.
+pub(crate) trait ContextProfile: AxisProfile {
+    /// The fold, finished: what a field keeps for every token.
+    type Reading: Copy + std::fmt::Debug + PartialEq + Send + Sync;
+
+    /// About how many nanoseconds a token takes to read and fold, which only says
+    /// how the work is shared. None where it was not measured: the scheduler then
+    /// runs a chunk alone to find one.
+    const TOKEN_NS: Option<u32> = None;
+
+    /// This fold, finished: each sum rounded once.
+    fn finished(&self) -> Self::Reading;
+
+    /// Take in one token's reading, as combining with that token's fold on
+    /// the right would.
+    fn fold_in(&mut self, token: &Self::Reading);
+
+    /// The reading of a fold of no tokens.
+    fn empty() -> Self::Reading {
+        Self::identity().finished()
+    }
+}
+
+impl ContextProfile for WindowProfile {
+    type Reading = WindowReading;
+
+    // As `benches/context_window` measures the fold.
+    const TOKEN_NS: Option<u32> = Some(90);
+
+    fn finished(&self) -> WindowReading {
+        self.finish()
+    }
+
+    fn fold_in(&mut self, token: &WindowReading) {
+        self.take_in(token);
+    }
+}
+
+impl ContextProfile for MagnitudeProfile {
+    type Reading = MagnitudeReading;
+
+    fn finished(&self) -> MagnitudeReading {
+        self.finish()
+    }
+
+    fn fold_in(&mut self, token: &MagnitudeReading) {
+        self.take_in(token);
+    }
+}
+
 /// Window extents, in units of the rung each applies to.
 #[derive(Clone, Copy, Debug)]
 pub struct ContextConfig {
@@ -180,7 +298,7 @@ impl Default for ContextConfig {
     fn default() -> Self {
         // The token window is the observation reader's, so the two readings
         // of a position span the same tokens. The unit window covers the
-        // same stretch one rung up: the code corpus in `benches/axis_grain`
+        // same stretch one grain up: the code corpus in `benches/axis_grain`
         // lexes to 16500 significant tokens in 4000 units, four to a unit.
         let token_window = crate::observation::ObservationConfig::default().window;
         ContextConfig { token_window, unit_window: (token_window / 4).max(1) }
@@ -209,26 +327,34 @@ pub struct Agreement {
     pub seam: Option<i32>,
 }
 
-/// The rolling context of a stream.
-#[derive(Clone, Debug, Default)]
-pub struct ContextField {
-    /// The token-rung window's fold at each token index. A whitespace token
-    /// carries the reading of the significant token before it.
-    pub at_token: Vec<WindowProfile>,
-    /// Each unit's own reading: the fold of its tokens.
-    pub of_unit: Vec<WindowProfile>,
-    /// The unit-rung window's fold at each unit index.
-    pub at_unit: Vec<WindowProfile>,
+/// The rolling context of a stream, each fold kept as an `R`: a
+/// [`WindowReading`] of every axis, or a [`MagnitudeReading`] where a scan
+/// reads magnitude alone.
+#[derive(Clone, Debug)]
+pub struct ContextField<R = WindowReading> {
+    /// The reading of the token-rung window's fold at each token index. A
+    /// whitespace token carries the reading of the significant token before it.
+    pub at_token: Vec<R>,
+    /// Each unit's own reading: of the fold of its tokens.
+    pub of_unit: Vec<R>,
+    /// The reading of the unit-rung window's fold at each unit index.
+    pub at_unit: Vec<R>,
     /// Per unit, which lower grains place a boundary at its start.
     pub agreement: Vec<Agreement>,
 }
 
-impl ContextField {
+impl<R> Default for ContextField<R> {
+    fn default() -> Self {
+        ContextField { at_token: Vec::new(), of_unit: Vec::new(), at_unit: Vec::new(), agreement: Vec::new() }
+    }
+}
+
+impl<R> ContextField<R> {
     /// How consistently each lower grain's boundaries are at one offset from
     /// the starts of units of one role: the share of units whose nearest
     /// boundary of that grain is at the modal offset for their role, as
     /// `(regime, shape, seam)`, each in `[0, 1]`. A grain that reads the
-    /// same construct the unit rung reads lands at one place per role; on a
+    /// same construct the unit grain reads lands at one place per role; on a
     /// stream with no construct to read its offsets spread. Zeros for no
     /// units.
     #[must_use]
@@ -269,7 +395,7 @@ pub fn fold_windows(
     supers: &SuperContext,
     cfg: &ContextConfig,
 ) -> ContextField {
-    fold_range(toks, ctx, supers, cfg, 0..toks.len(), 0)
+    fold_range::<WindowProfile>(toks, ctx, supers, cfg, 0..toks.len(), 0..supers.units.len())
 }
 
 /// Significant tokens a leaf of the parallel fold covers, at the least. A
@@ -283,9 +409,8 @@ const FOLD_MIN_LEAF_TOKENS: usize = 1024;
 /// The stream is cut at unit starts into a few chunks per core, and each
 /// chunk seeds its token window from the tokens before it and its unit
 /// window from the units before it, so it reads what the one-thread walk
-/// reads there. The readings agree with the serial fold up to the
-/// association of a floating sum, which the seeded window brackets
-/// differently.
+/// reads there. The seeded window brackets its sums differently, and they are
+/// held in integers, so the readings are the serial fold's bit for bit.
 #[must_use]
 pub fn fold_windows_parallel(
     toks: &[Token],
@@ -293,10 +418,22 @@ pub fn fold_windows_parallel(
     supers: &SuperContext,
     cfg: &ContextConfig,
 ) -> ContextField {
+    fold_windows_parallel_of::<WindowProfile>(toks, ctx, supers, cfg)
+}
+
+/// The walk of [`fold_windows_parallel`] for the profile `P`, keeping `P`'s
+/// reading at every token and unit: every axis for `trex context`, magnitude
+/// alone for a scan.
+pub(crate) fn fold_windows_parallel_of<P: ContextProfile>(
+    toks: &[Token],
+    ctx: &AxisCtx<'_>,
+    supers: &SuperContext,
+    cfg: &ContextConfig,
+) -> ContextField<P::Reading> {
     use flynnel::JobPlan;
     use flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf;
 
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = crate::cores::count();
     let n_units = supers.units.len();
     let units_per_chunk = n_units.div_ceil(cores * 4).max(1);
     // Chunks as (first unit, first token) pairs; a chunk runs to the next
@@ -316,27 +453,29 @@ pub fn fold_windows_parallel(
         u = v;
     }
     if chunks.len() <= 1 || cores <= 1 {
-        return fold_windows(toks, ctx, supers, cfg);
+        return fold_range::<P>(toks, ctx, supers, cfg, 0..toks.len(), 0..n_units);
     }
-    let bounds: Vec<(usize, usize, usize)> = chunks
+    let bounds: Vec<(std::ops::Range<usize>, usize, usize)> = chunks
         .iter()
         .enumerate()
         .map(|(k, &(unit_lo, tok_lo))| {
-            let tok_hi = chunks.get(k + 1).map_or(toks.len(), |&(_, t)| t);
-            (unit_lo, tok_lo, tok_hi)
+            let (unit_hi, tok_hi) = chunks.get(k + 1).map_or((n_units, toks.len()), |&(u, t)| (u, t));
+            (unit_lo..unit_hi, tok_lo, tok_hi)
         })
         .collect();
-    let mut parts: Vec<ContextField> = bounds.iter().map(|_| ContextField::default()).collect();
+    let mut parts: Vec<ContextField<P::Reading>> = bounds.iter().map(|_| ContextField::default()).collect();
     // A leaf reads each token's bytes and axis frames once and writes a
-    // reading per token: streaming work, and the shape is what says so. No
-    // cost is named here because none was ever measured for it, and a named
-    // one replaces the scheduler's own probe rather than informing it.
-    let plan = JobPlan::new(0, bounds.len() as u32)
+    // reading per token: streaming work, and the shape is what says so.
+    let mut plan = JobPlan::new(0, bounds.len() as u32)
         .with_leaf_shape(flynnel::LeafShape::Streaming);
+    if let Some(ns) = P::TOKEN_NS {
+        let chunk_ns = (toks.len() / bounds.len()).saturating_mul(ns as usize);
+        plan = plan.with_estimated_per_item_ns(chunk_ns.min(u32::MAX as usize) as u32);
+    }
     for_each_chunk_indexed_min_leaf(&plan, &mut parts, 1, |start, slots| {
         for (i, slot) in slots.iter_mut().enumerate() {
-            let (unit_lo, tok_lo, tok_hi) = bounds[start + i];
-            *slot = fold_range(toks, ctx, supers, cfg, tok_lo..tok_hi, unit_lo);
+            let (units, tok_lo, tok_hi) = bounds[start + i].clone();
+            *slot = fold_range::<P>(toks, ctx, supers, cfg, tok_lo..tok_hi, units);
         }
     });
     // The first chunk starts at the first unit; tokens before it carry the
@@ -348,7 +487,7 @@ pub fn fold_windows_parallel(
         at_unit: Vec::with_capacity(n_units),
         agreement: Vec::new(),
     };
-    out.at_token.extend(std::iter::repeat_n(WindowProfile::identity(), lead));
+    out.at_token.extend(std::iter::repeat_n(P::empty(), lead));
     for part in parts {
         out.at_token.extend(part.at_token);
         out.of_unit.extend(part.of_unit);
@@ -363,18 +502,21 @@ fn first_token(toks: &[Token], supers: &SuperContext, u: usize) -> usize {
 }
 
 /// The fold over `tokens`, a range starting at a unit's first token (or at
-/// the stream's start), with `unit_lo` the unit that starts there. The
-/// windows are seeded from what precedes the range so the readings inside it
-/// are those of the whole-stream walk.
-fn fold_range(
+/// the stream's start), and over `units`, the units that start in it, the
+/// first starting there. The windows are seeded from what precedes the range
+/// so the readings inside it are those of the whole-stream walk. Each unit of
+/// `units` has one reading, a unit holding no token's start, as a span of a
+/// partition inside a quoted text is, the empty one.
+fn fold_range<P: ContextProfile>(
     toks: &[Token],
     ctx: &AxisCtx<'_>,
     supers: &SuperContext,
     cfg: &ContextConfig,
     tokens: std::ops::Range<usize>,
-    unit_lo: usize,
-) -> ContextField {
-    let mut window: Window<WindowProfile> = Window::new(cfg.token_window);
+    units: std::ops::Range<usize>,
+) -> ContextField<P::Reading> {
+    let unit_lo = units.start;
+    let mut window: Window<P> = Window::new(cfg.token_window);
     // The token window holds the significant tokens before the range, as
     // many as it can, oldest first.
     let seed: Vec<usize> = (0..tokens.start)
@@ -383,41 +525,50 @@ fn fold_range(
         .take(cfg.token_window)
         .collect();
     for &i in seed.iter().rev() {
-        window.push(WindowProfile::of_token(i, &toks[i], ctx));
+        window.push(P::of_token(i, &toks[i], ctx));
     }
-    let mut current = window.fold();
+    let mut current = window.fold().finished();
     // Each unit's tokens fold as the walk passes them, so a unit's reading is
     // ready when its last token is; the unit window takes it then. It is
     // seeded with the units before the range, each folded from its tokens.
-    let mut unit_window: Window<WindowProfile> = Window::new(cfg.unit_window);
+    let mut unit_window: Window<P> = Window::new(cfg.unit_window);
     for u in unit_lo.saturating_sub(cfg.unit_window)..unit_lo {
         let lo = first_token(toks, supers, u);
         let hi = first_token(toks, supers, u + 1);
-        let reading = (lo..hi)
+        let fold = (lo..hi)
             .filter(|&i| toks[i].is_significant() && supers.index_of(i) == Some(u))
-            .fold(WindowProfile::identity(), |acc, i| acc.combine(&WindowProfile::of_token(i, &toks[i], ctx)));
-        unit_window.push(reading);
+            .fold(P::identity(), |acc, i| acc.combine(&P::of_token(i, &toks[i], ctx)));
+        unit_window.push(fold);
     }
-    let mut at_token: Vec<WindowProfile> = Vec::with_capacity(tokens.len());
-    let mut of_unit: Vec<WindowProfile> = Vec::new();
-    let mut at_unit: Vec<WindowProfile> = Vec::new();
-    let mut unit_fold = WindowProfile::identity();
+    let mut at_token: Vec<P::Reading> = Vec::with_capacity(tokens.len());
+    let mut of_unit: Vec<P::Reading> = Vec::new();
+    let mut at_unit: Vec<P::Reading> = Vec::new();
+    let mut unit_fold = P::identity();
     let mut open_unit: Option<usize> = None;
-    let close_unit = |unit_fold: &mut WindowProfile,
-                      of_unit: &mut Vec<WindowProfile>,
-                      at_unit: &mut Vec<WindowProfile>,
-                      unit_window: &mut Window<WindowProfile>| {
-        let reading = std::mem::replace(unit_fold, WindowProfile::identity());
-        unit_window.push(reading.clone());
-        of_unit.push(reading);
-        at_unit.push(unit_window.fold());
+    let close_unit = |unit_fold: &mut P,
+                      of_unit: &mut Vec<P::Reading>,
+                      at_unit: &mut Vec<P::Reading>,
+                      unit_window: &mut Window<P>| {
+        let fold = std::mem::replace(unit_fold, P::identity());
+        of_unit.push(fold.finished());
+        unit_window.push(fold);
+        at_unit.push(unit_window.fold().finished());
     };
+    // A unit no token starts in reads the empty fold, which the unit window
+    // takes too, so every unit has its reading.
+    let empty_unit = |of_unit: &mut Vec<P::Reading>, at_unit: &mut Vec<P::Reading>, unit_window: &mut Window<P>| {
+        let fold = P::identity();
+        of_unit.push(fold.finished());
+        unit_window.push(fold);
+        at_unit.push(unit_window.fold().finished());
+    };
+    let mut next_unit = unit_lo;
     for i in tokens {
         let tok = &toks[i];
         if tok.is_significant() {
-            let reading = WindowProfile::of_token(i, tok, ctx);
+            let reading = P::of_token(i, tok, ctx);
             window.push(reading.clone());
-            current = window.fold();
+            current = window.fold().finished();
             match (supers.index_of(i), open_unit) {
                 (Some(u), Some(open)) if u == open => {
                     unit_fold = unit_fold.combine(&reading);
@@ -426,6 +577,11 @@ fn fold_range(
                     if open.is_some() {
                         close_unit(&mut unit_fold, &mut of_unit, &mut at_unit, &mut unit_window);
                     }
+                    while next_unit < u {
+                        empty_unit(&mut of_unit, &mut at_unit, &mut unit_window);
+                        next_unit += 1;
+                    }
+                    next_unit = u + 1;
                     open_unit = Some(u);
                     unit_fold = reading;
                 }
@@ -436,10 +592,14 @@ fn fold_range(
                 (None, None) => {}
             }
         }
-        at_token.push(current.clone());
+        at_token.push(current);
     }
     if open_unit.is_some() {
         close_unit(&mut unit_fold, &mut of_unit, &mut at_unit, &mut unit_window);
+    }
+    while next_unit < units.end {
+        empty_unit(&mut of_unit, &mut at_unit, &mut unit_window);
+        next_unit += 1;
     }
     ContextField { at_token, of_unit, at_unit, agreement: Vec::new() }
 }
@@ -502,53 +662,86 @@ pub fn agreement(
 /// A window admits by distance. These admit by relation, and because a
 /// reading is a monoid the context needs no members kept and none evicted:
 /// each is a running fold, exact and unbounded in range, that costs one
-/// combine when a token joins it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RelationReading {
+/// combine when a token joins it, and this holds what each read at the token.
+///
+/// Each fold is kept as an `R`: a [`WindowReading`] of every axis, or a
+/// [`MagnitudeReading`] where a scan reads magnitude alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RelationReading<R = WindowReading> {
     /// The heads of the brackets enclosing the token, outermost first: the
     /// path up the enclosure tree.
-    pub enclosing: WindowProfile,
+    pub enclosing: R,
     /// Every earlier occurrence of the token's key, the token itself left
-    /// out; identity for a first appearance or an unkeyed token.
-    pub echoing: WindowProfile,
+    /// out; empty for a first appearance or an unkeyed token.
+    pub echoing: R,
     /// The significant tokens since the byte grain's last regime change,
     /// the token itself left out.
-    pub regime: WindowProfile,
+    pub regime: R,
     /// Every earlier significant token at the same phase of the dominant
-    /// token-kind period, the token itself left out; identity when the stream
+    /// token-kind period, the token itself left out; empty when the stream
     /// has no period.
-    pub phase: WindowProfile,
+    pub phase: R,
 }
 
-/// The related context at every token.
-#[derive(Clone, Debug, Default)]
-pub struct RelationContext {
+/// A fold being rolled, and what it reads now, which each token takes a copy of.
+#[derive(Clone)]
+struct Rolling<P: ContextProfile> {
+    fold: P,
+    reading: P::Reading,
+}
+
+impl<P: ContextProfile> Rolling<P> {
+    fn new() -> Rolling<P> {
+        Rolling { fold: P::identity(), reading: P::empty() }
+    }
+
+    fn take_in(&mut self, token: &P::Reading) {
+        self.fold.fold_in(token);
+        self.reading = self.fold.finished();
+    }
+}
+
+/// The two folds one key rolls forward, from each occurrence to the next: over
+/// its earlier occurrences, and over the values they bound.
+struct KeyFolds<P: ContextProfile> {
+    earlier: Rolling<P>,
+    bound: Rolling<P>,
+}
+
+/// A token holding no key's folds.
+const NO_KEY: u32 = u32::MAX;
+
+/// The related context at every token, each fold kept as an `R`.
+#[derive(Clone, Debug)]
+pub struct RelationContext<R = WindowReading> {
     /// One reading per token index. A whitespace token carries the reading
     /// of the significant token before it.
-    pub at_token: Vec<RelationReading>,
+    pub at_token: Vec<RelationReading<R>>,
     /// Per token index, the token's phase of the dominant period - its index
     /// among the significant tokens modulo the period - or `u16::MAX` for an
     /// insignificant token or a stream with no period.
     pub phase_of: Vec<u16>,
-    /// Per token index, the fold over the values bound to earlier occurrences
-    /// of the token's key: for each earlier occurrence that is the left
-    /// operand of a binding punctuation (`=`, `:`), the reading of the right
-    /// operand. Identity for an unkeyed token, a first occurrence, or a key
-    /// never bound before.
-    pub value_history: Vec<WindowProfile>,
+    /// Per token index, the reading of the fold over the values bound to
+    /// earlier occurrences of the token's key: for each earlier occurrence that
+    /// is the left operand of a binding punctuation (`=`, `:`), the reading of
+    /// the right operand. Empty for an unkeyed token, a first occurrence, or a
+    /// key never bound before.
+    pub value_history: Vec<R>,
     /// The dominant token-kind period the phase fold is keyed on, when the
     /// stream has one.
     pub period: Option<u16>,
 }
 
+impl<R> Default for RelationContext<R> {
+    fn default() -> Self {
+        RelationContext { at_token: Vec::new(), phase_of: Vec::new(), value_history: Vec::new(), period: None }
+    }
+}
+
 impl Default for RelationReading {
     fn default() -> Self {
-        RelationReading {
-            enclosing: WindowProfile::identity(),
-            echoing: WindowProfile::identity(),
-            regime: WindowProfile::identity(),
-            phase: WindowProfile::identity(),
-        }
+        let empty = WindowReading::empty();
+        RelationReading { enclosing: empty, echoing: empty, regime: empty, phase: empty }
     }
 }
 
@@ -559,7 +752,9 @@ impl Default for RelationReading {
 /// occurrence; `period` is the record period over shape classes, from
 /// [`record_period`], which is what both call sites pass. The token readings
 /// are made across cores; the folds themselves are chains and run in one pass
-/// over them.
+/// over them. A fold's exact sums live only as long as it can still grow: a
+/// key's folds move from each occurrence to the next, and every token keeps
+/// finished readings.
 #[must_use]
 pub fn relate(
     toks: &[Token],
@@ -568,30 +763,44 @@ pub fn relate(
     echo: &crate::echo::EchoField,
     period: Option<u16>,
 ) -> RelationContext {
+    relate_of::<WindowProfile>(toks, ctx, regime_cuts, echo, period)
+}
+
+/// The walk of [`relate`] for the profile `P`, keeping `P`'s reading of each
+/// relation's fold: every axis for `trex context`, magnitude alone for a scan.
+pub(crate) fn relate_of<P: ContextProfile>(
+    toks: &[Token],
+    ctx: &AxisCtx<'_>,
+    regime_cuts: &[usize],
+    echo: &crate::echo::EchoField,
+    period: Option<u16>,
+) -> RelationContext<P::Reading> {
     use crate::token::TokenKind;
 
     let n = toks.len();
-    let readings = token_readings(toks, ctx);
-    let mut at_token: Vec<RelationReading> = Vec::with_capacity(n);
+    let readings = token_readings::<P>(toks, ctx);
+    let empty = P::empty();
+    let mut at_token: Vec<RelationReading<P::Reading>> = Vec::with_capacity(n);
     let mut phase_of: Vec<u16> = vec![u16::MAX; n];
-    let mut value_history: Vec<WindowProfile> = vec![WindowProfile::identity(); n];
+    let mut value_history: Vec<P::Reading> = vec![empty; n];
     // The enclosure path as a stack of prefix folds: an open bracket pushes
     // the fold so far combined with its head's reading, a close pops.
-    let mut enclosure: Vec<WindowProfile> = Vec::new();
+    let mut enclosure: Vec<Rolling<P>> = Vec::new();
     let mut heads: Vec<bool> = Vec::new();
-    // Each keyed token's fold over its earlier occurrences, by token index,
-    // so the next occurrence extends it in one step; likewise the right
+    // Which key's folds each keyed token's next occurrence extends, in one
+    // step; a key has folds from its second occurrence on. Likewise the right
     // operand each token binds, so a later occurrence of its key extends the
     // key's value history in one step.
-    let mut echo_fold: Vec<WindowProfile> = vec![WindowProfile::identity(); n];
+    let mut key_of: Vec<u32> = vec![NO_KEY; n];
+    let mut keys: Vec<KeyFolds<P>> = Vec::new();
     let mut operand_of: Vec<Option<usize>> = vec![None; n];
     let starts: Vec<usize> = toks.iter().map(Token::start).collect();
-    let mut regime = WindowProfile::identity();
+    let mut regime = Rolling::<P>::new();
     let mut next_cut = regime_cuts.partition_point(|&c| c == 0);
     let p = period.map_or(0, usize::from);
-    let mut phase_fold: Vec<WindowProfile> = vec![WindowProfile::identity(); p];
+    let mut phase_fold: Vec<Rolling<P>> = vec![Rolling::new(); p];
     let mut sig_index = 0usize;
-    let mut current = RelationReading::default();
+    let mut current = RelationReading { enclosing: empty, echoing: empty, regime: empty, phase: empty };
     let mut last_sig: Option<usize> = None;
     for (i, tok) in toks.iter().enumerate() {
         // The significant token before this one, which is what heads an
@@ -614,38 +823,42 @@ pub fn relate(
             // The regime fold resets at a change-point the token start has
             // passed; the reading is what came before the token.
             while next_cut < regime_cuts.len() && regime_cuts[next_cut] <= tok.start() {
-                regime = WindowProfile::identity();
+                regime = Rolling::new();
                 next_cut += 1;
             }
-            let regime_before = regime.clone();
-            regime = regime.combine(reading);
+            let regime_before = regime.reading;
+            regime.take_in(reading);
             let frame = echo.frames.get(i);
             let echoing = match frame.and_then(|f| f.back_lag) {
                 Some(lag) => {
                     let prev = starts.partition_point(|&s| s < tok.start() - lag.get() as usize);
-                    let fold = echo_fold[prev].combine(&readings[prev]);
-                    echo_fold[i] = fold.clone();
-                    let bound = &value_history[prev];
-                    value_history[i] = match operand_of[prev] {
-                        Some(r) => bound.combine(&readings[r]),
-                        None => bound.clone(),
-                    };
-                    fold
+                    if key_of[prev] == NO_KEY {
+                        key_of[prev] = keys.len() as u32;
+                        keys.push(KeyFolds { earlier: Rolling::new(), bound: Rolling::new() });
+                    }
+                    key_of[i] = key_of[prev];
+                    let key = &mut keys[key_of[i] as usize];
+                    key.earlier.take_in(&readings[prev]);
+                    if let Some(r) = operand_of[prev] {
+                        key.bound.take_in(&readings[r]);
+                    }
+                    value_history[i] = key.bound.reading;
+                    key.earlier.reading
                 }
-                None => WindowProfile::identity(),
+                None => empty,
             };
             let phase = if p > 0 {
                 let k = sig_index % p;
                 phase_of[i] = k as u16;
-                let before = phase_fold[k].clone();
-                phase_fold[k] = before.combine(reading);
+                let before = phase_fold[k].reading;
+                phase_fold[k].take_in(reading);
                 before
             } else {
-                WindowProfile::identity()
+                empty
             };
             sig_index += 1;
             current = RelationReading {
-                enclosing: enclosure.last().cloned().unwrap_or_else(WindowProfile::identity),
+                enclosing: enclosure.last().map_or(empty, |fold| fold.reading),
                 echoing,
                 regime: regime_before,
                 phase,
@@ -656,34 +869,38 @@ pub fn relate(
             // The head is the significant word just before the bracket, as
             // the relation tier reads it.
             let head = prev_sig.filter(|&j| matches!(toks[j].kind, TokenKind::Word));
-            let below = enclosure.last().cloned().unwrap_or_else(WindowProfile::identity);
-            enclosure.push(match head {
-                Some(h) => below.combine(&readings[h]),
-                None => below,
-            });
+            let mut below = enclosure.last().cloned().unwrap_or_else(Rolling::new);
+            if let Some(h) = head {
+                below.take_in(&readings[h]);
+            }
+            enclosure.push(below);
             heads.push(true);
         }
-        at_token.push(current.clone());
+        at_token.push(current);
     }
     RelationContext { at_token, phase_of, value_history, period }
 }
 
-/// Every token's reading, made across cores; an insignificant token's is the
-/// identity.
-fn token_readings(toks: &[Token], ctx: &AxisCtx<'_>) -> Vec<WindowProfile> {
+/// Every token's reading, made across cores; an insignificant token's is
+/// empty.
+fn token_readings<P: ContextProfile>(toks: &[Token], ctx: &AxisCtx<'_>) -> Vec<P::Reading> {
     use flynnel::JobPlan;
     use flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf;
 
-    let mut readings: Vec<WindowProfile> = vec![WindowProfile::identity(); toks.len()];
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let mut readings: Vec<P::Reading> = vec![P::empty(); toks.len()];
+    let cores = crate::cores::count();
     let min_leaf = toks.len().div_ceil(cores * 4).max(FOLD_MIN_LEAF_TOKENS);
-    let plan = JobPlan::new(0, toks.len() as u32)
+    let mut plan = JobPlan::new(0, toks.len() as u32)
         .with_leaf_shape(flynnel::LeafShape::Streaming);
+    if let Some(ns) = P::TOKEN_NS {
+        // A token's reading is about a third of what reading and folding it takes.
+        plan = plan.with_estimated_per_item_ns(ns / 3);
+    }
     for_each_chunk_indexed_min_leaf(&plan, &mut readings, min_leaf, |start, slots| {
         for (k, slot) in slots.iter_mut().enumerate() {
             let i = start + k;
             if toks[i].is_significant() {
-                *slot = WindowProfile::of_token(i, &toks[i], ctx);
+                *slot = P::of_token(i, &toks[i], ctx).finished();
             }
         }
     });
@@ -695,7 +912,7 @@ fn token_readings(toks: &[Token], ctx: &AxisCtx<'_>) -> Vec<WindowProfile> {
 pub fn relate_bytes(bytes: &[u8]) -> RelationContext {
     let toks = crate::lexer::lex(bytes);
     let fields = Fields::build(&toks, bytes);
-    relate(&toks, &fields.ctx(bytes), &fields.spectral.boundaries, &fields.echo, record_period(&toks, bytes))
+    relate(&toks, &fields.ctx(bytes, &toks), &fields.spectral.boundaries, &fields.echo, record_period(&toks, bytes))
 }
 
 /// Longest record period searched, in significant tokens: the bank the axis
@@ -963,7 +1180,7 @@ pub fn period_profile_of(symbols: &[u32]) -> (f32, Vec<(u16, f32)>) {
 }
 
 /// The rolling context of `bytes` with every field built: the axis fields the
-/// windows read, the unit rung, and the three boundary sets the agreement
+/// windows read, the unit grain, and the three boundary sets the agreement
 /// compares.
 #[must_use]
 pub fn analyze(bytes: &[u8]) -> ContextField {
@@ -976,7 +1193,7 @@ pub fn analyze_with(bytes: &[u8], cfg: &ContextConfig) -> ContextField {
     let toks = crate::lexer::lex(bytes);
     let fields = Fields::build(&toks, bytes);
     let supers = SuperContext::build(&toks, bytes);
-    let mut field = fold_windows_parallel(&toks, &fields.ctx(bytes), &supers, cfg);
+    let mut field = fold_windows_parallel(&toks, &fields.ctx(bytes, &toks), &supers, cfg);
     field.agreement = fields.agreement(&supers, &toks, bytes);
     field
 }
@@ -993,41 +1210,51 @@ struct Fields {
 
 impl Fields {
     fn build(toks: &[Token], bytes: &[u8]) -> Fields {
+        use crate::spectral::{Needs, SpectralConfig};
         Fields {
-            spectral: crate::spectral::analyze(bytes),
-            stress: crate::stress::analyze(toks, bytes),
-            echo: crate::echo::analyze(toks, bytes),
+            // No fold reads the novelty.
+            spectral: crate::spectral::analyze_needing(bytes, &SpectralConfig::default(), Needs { novelty: false, ..Needs::all() }),
+            stress: crate::stress::analyze_across_cores(toks, bytes),
+            echo: crate::echo::analyze_across_cores(toks, bytes),
             // The vantage and seam fields read ahead as well as behind, so a
             // fold without them carries only what the past said of a position.
-            observation: crate::observation::analyze(bytes),
-            seam: crate::seam::analyze(bytes),
+            observation: crate::observation::analyze_across_cores(bytes),
+            seam: crate::seam::analyze_across_cores(bytes),
             // Flow follows magnitude, the scale every fold carries, so the
             // dynamics beside a span's scale are that scale's.
-            flow: crate::flow::analyze(toks, bytes, crate::flow::Signal::Magnitude),
+            flow: crate::flow::analyze_across_cores(toks, bytes),
         }
     }
 
-    fn ctx<'a>(&'a self, bytes: &'a [u8]) -> AxisCtx<'a> {
+    /// The context the folds read, `toks` the lex the fields were built over.
+    fn ctx<'a>(&'a self, bytes: &'a [u8], toks: &'a [Token]) -> AxisCtx<'a> {
         AxisCtx {
             spectral: Some(&self.spectral),
-            stress: Some(&self.stress),
+            stress: Some((&self.stress, toks)),
             echo: Some(&self.echo),
             observation: Some(&self.observation),
             seam: Some(&self.seam),
-            flow: Some(&self.flow),
+            flow: Some((&self.flow, toks)),
             ..AxisCtx::new(bytes)
         }
     }
 
     /// Where each lower grain's boundaries are relative to the units' starts.
     fn agreement(&self, supers: &SuperContext, toks: &[Token], bytes: &[u8]) -> Vec<Agreement> {
-        let shape = crate::shape::analyze(toks, bytes);
-        let seam_cuts = crate::seam::analyze_tokens(toks, &crate::seam::SeamConfig::default());
-        agreement(&supers.units, toks, &self.spectral.boundaries, &shape.boundaries, &seam_cuts)
+        grains_agreement(supers, toks, bytes, &self.spectral.boundaries)
     }
 }
 
-/// The context `\N{>+1:F}` reads a token against, and the unit rung's two.
+/// Where each lower grain's boundaries are relative to the units' starts, the
+/// byte grain's given as its change-points `regime_cuts`, the shape and seam
+/// grains read here over `toks`.
+fn grains_agreement(supers: &SuperContext, toks: &[Token], bytes: &[u8], regime_cuts: &[usize]) -> Vec<Agreement> {
+    let shape = crate::shape::analyze_across_cores(toks, bytes);
+    let seam_cuts = crate::seam::analyze_tokens(toks, &crate::seam::SeamConfig::default());
+    agreement(&supers.units, toks, regime_cuts, &shape.boundaries, &seam_cuts)
+}
+
+/// The context `\N{>+1:F}` reads a token against, and the unit grain's two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fold {
     /// The window of significant tokens before the token: `\N{>+1}`.
@@ -1089,10 +1316,11 @@ impl Fold {
 }
 
 /// Every context of one input over one lex: the rolling folds at the token
-/// and unit rungs with the grains' agreement, the related folds with the
+/// and unit grains with the grains' agreement, the related folds with the
 /// record period, and the live periods, every axis field the folds read
 /// built. What [`Contexts::at`] returns is what a relative predicate compares
-/// a token with.
+/// a token with. [`Contexts::read_without_folds`] reads all of it but the
+/// folds, whose fields it leaves empty.
 pub struct Contexts {
     /// The rolling folds and the grains' agreement.
     pub field: ContextField,
@@ -1105,16 +1333,41 @@ pub struct Contexts {
     pub supers: SuperContext,
     /// Each token's significance, for the window before it.
     significant: Vec<bool>,
+    /// Whether the folds were read: false for contexts from
+    /// [`Contexts::read_without_folds`].
+    folds_read: bool,
 }
 
 impl Contexts {
+    /// Every context of `input` under `cfg`, read over its whole default lex:
+    /// through an [`Input`](crate::lattice::Input), the lex the input's lattice
+    /// keeps, made on the first ask, so a lex kept earlier is not made again;
+    /// over bytes, a lex of them made for this call.
+    #[must_use]
+    pub fn read_in(input: &(impl crate::lattice::AsInput + ?Sized), cfg: &ContextConfig) -> Contexts {
+        use crate::lattice::input::sealed::{Given, Token as Asked};
+        match crate::lattice::AsInput::given(input, Asked(())) {
+            Given::Bytes(bytes) => Contexts::read(&crate::lattice::whole_lex(bytes), bytes, cfg),
+            Given::Input(input) => {
+                let read = input.read();
+                Contexts::read(read.tokens(), read.bytes(), cfg)
+            }
+        }
+    }
+
     /// Every context of `bytes` lexed as `toks`, which may carry the
-    /// declarations a scan reads.
+    /// declarations a scan reads, the supertokens the role cut's units.
     #[must_use]
     pub fn read(toks: &[Token], bytes: &[u8], cfg: &ContextConfig) -> Contexts {
+        Contexts::read_layered(toks, bytes, cfg, &crate::supertoken::UnitLayer::Role)
+    }
+
+    /// [`Contexts::read`], the supertokens the units of `layer`.
+    #[must_use]
+    pub fn read_layered(toks: &[Token], bytes: &[u8], cfg: &ContextConfig, layer: &crate::supertoken::UnitLayer) -> Contexts {
         let fields = Fields::build(toks, bytes);
-        let ctx = fields.ctx(bytes);
-        let supers = SuperContext::build(toks, bytes);
+        let ctx = fields.ctx(bytes, toks);
+        let supers = SuperContext::from_units(layer.units(toks, bytes), toks);
         let mut field = fold_windows_parallel(toks, &ctx, &supers, cfg);
         field.agreement = fields.agreement(&supers, toks, bytes);
         let related = relate(toks, &ctx, &fields.spectral.boundaries, &fields.echo, record_period(toks, bytes));
@@ -1124,39 +1377,84 @@ impl Contexts {
             live_periods: live_periods(toks, bytes),
             supers,
             significant: toks.iter().map(Token::is_significant).collect(),
+            folds_read: true,
         }
     }
 
-    /// What `fold` holds at token `i`; the empty fold where it holds no token.
+    /// The contexts of `bytes` lexed as `toks` that no token's reading is taken
+    /// from: the supertokens, the grains' agreement, the record period and the
+    /// live periods, each the one [`Contexts::read`] gives, with no fold read.
+    /// `field.at_token`, `field.of_unit`, `field.at_unit`, `related.at_token`,
+    /// `related.phase_of` and `related.value_history` are empty, and
+    /// [`Contexts::at`] and [`Contexts::phase_of`] panic.
+    ///
+    /// The folds keep six readings of every axis at each token, 840 bytes a
+    /// token, which is most of what [`Contexts::read`] holds. Of the axis
+    /// fields only the spectral change-points are made, for the agreement.
     #[must_use]
-    pub fn at(&self, fold: Fold, i: usize) -> WindowProfile {
+    pub fn read_without_folds(toks: &[Token], bytes: &[u8]) -> Contexts {
+        Contexts::read_layered_without_folds(toks, bytes, &crate::supertoken::UnitLayer::Role)
+    }
+
+    /// [`Contexts::read_without_folds`], the supertokens the units of `layer`,
+    /// each reading the one [`Contexts::read_layered`] gives over `layer`.
+    #[must_use]
+    pub fn read_layered_without_folds(toks: &[Token], bytes: &[u8], layer: &crate::supertoken::UnitLayer) -> Contexts {
+        let regime_cuts = crate::spectral::analyze(bytes).boundaries;
+        let supers = SuperContext::from_units(layer.units(toks, bytes), toks);
+        let agreement = grains_agreement(&supers, toks, bytes, &regime_cuts);
+        Contexts {
+            field: ContextField { agreement, ..ContextField::default() },
+            related: RelationContext { period: record_period(toks, bytes), ..RelationContext::default() },
+            live_periods: live_periods(toks, bytes),
+            supers,
+            significant: Vec::new(),
+            folds_read: false,
+        }
+    }
+
+    /// What `fold` reads at token `i`; the empty reading where it holds no
+    /// token.
+    ///
+    /// # Panics
+    ///
+    /// On contexts from [`Contexts::read_without_folds`], which hold no fold.
+    #[must_use]
+    pub fn at(&self, fold: Fold, i: usize) -> WindowReading {
+        assert!(self.folds_read, "Contexts::at on contexts read without folds");
         match fold {
             // The window before the token is the window's fold at the
             // significant token before it, as `\N{>+1}` reads it.
             Fold::Window => match (0..i).rev().find(|&j| self.significant[j]) {
-                Some(j) => self.field.at_token[j].clone(),
-                None => WindowProfile::identity(),
+                Some(j) => self.field.at_token[j],
+                None => WindowReading::empty(),
             },
             Fold::Unit => match self.supers.index_of(i) {
-                Some(u) => self.field.of_unit[u].clone(),
-                None => WindowProfile::identity(),
+                Some(u) => self.field.of_unit[u],
+                None => WindowReading::empty(),
             },
             Fold::Units => match self.supers.index_of(i) {
-                Some(u) => self.field.at_unit[u].clone(),
-                None => WindowProfile::identity(),
+                Some(u) => self.field.at_unit[u],
+                None => WindowReading::empty(),
             },
-            Fold::Enclosing => self.related.at_token[i].enclosing.clone(),
-            Fold::Echo => self.related.at_token[i].echoing.clone(),
-            Fold::Regime => self.related.at_token[i].regime.clone(),
-            Fold::Phase => self.related.at_token[i].phase.clone(),
-            Fold::Key => self.related.value_history[i].clone(),
+            Fold::Enclosing => self.related.at_token[i].enclosing,
+            Fold::Echo => self.related.at_token[i].echoing,
+            Fold::Regime => self.related.at_token[i].regime,
+            Fold::Phase => self.related.at_token[i].phase,
+            Fold::Key => self.related.value_history[i],
         }
     }
 
     /// Token `i`'s column of the record period; `None` in a stream with no
     /// period, or at a token that is not significant.
+    ///
+    /// # Panics
+    ///
+    /// On contexts from [`Contexts::read_without_folds`], which hold no
+    /// token's column.
     #[must_use]
     pub fn phase_of(&self, i: usize) -> Option<u16> {
+        assert!(self.folds_read, "Contexts::phase_of on contexts read without folds");
         let p = self.related.phase_of[i];
         (p != u16::MAX).then_some(p)
     }
@@ -1179,28 +1477,6 @@ mod tests {
         assert_eq!(live_periods(&toks, prose.as_bytes()).first().copied(), record_period(&toks, prose.as_bytes()));
     }
 
-    fn close(a: f32, b: f32) -> bool {
-        (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1.0)
-    }
-
-    fn same_reading(a: &WindowProfile, b: &WindowProfile) -> bool {
-        close(a.magnitude.sum, b.magnitude.sum)
-            && close(a.magnitude.sumsq, b.magnitude.sumsq)
-            && a.magnitude.max == b.magnitude.max
-            && a.magnitude.count == b.magnitude.count
-            && a.stress == b.stress
-            && close(a.spectral.entropy_sum, b.spectral.entropy_sum)
-            && a.spectral.count == b.spectral.count
-            && a.spectral.period == b.spectral.period
-            && a.echo == b.echo
-            && close(a.observation.anticausal_sum, b.observation.anticausal_sum)
-            && a.observation.count == b.observation.count
-            && close(a.seam.fwd_sum, b.seam.fwd_sum)
-            && a.seam.cuts == b.seam.cuts
-            && a.flow.reversals == b.flow.reversals
-            && a.flow.count == b.flow.count
-    }
-
     /// A field the rolling context builds but its bundle cannot read folds to
     /// zeros, and every other test here still passes. So the check is that the
     /// readings which look ahead arrive non-empty through the production path,
@@ -1211,18 +1487,18 @@ mod tests {
         let field = analyze(&bytes);
         assert!(!field.at_token.is_empty(), "the corpus folds to something");
 
-        let any = |f: fn(&WindowProfile) -> bool| field.at_token.iter().any(f);
-        assert!(any(|w| w.observation.anticausal_sum > 0.0), "the future vantage arrived");
-        assert!(any(|w| w.observation.centered_sum > 0.0), "the centered vantage arrived");
-        assert!(any(|w| w.seam.fwd_sum > 0.0), "the boundary-after signal arrived");
+        let any = |f: fn(&WindowReading) -> bool| field.at_token.iter().any(f);
+        assert!(any(|w| w.observation.mean_anticausal() > 0.0), "the future vantage arrived");
+        assert!(any(|w| w.observation.mean_centered() > 0.0), "the centered vantage arrived");
+        assert!(any(|w| w.seam.mean_fwd() > 0.0), "the boundary-after signal arrived");
         assert!(any(|w| w.seam.cuts > 0), "the stream is cut somewhere");
         assert!(any(|w| w.flow.count > 0), "the dynamics reading arrived");
 
-        // And a rung up, which is the whole point of folding them.
+        // And a grain up, which is the whole point of folding them.
         assert!(!field.at_unit.is_empty(), "the corpus has units");
         assert!(
-            field.at_unit.iter().any(|u| u.observation.anticausal_sum > 0.0),
-            "the future vantage reaches the unit rung, not only the token one"
+            field.at_unit.iter().any(|u| u.observation.mean_anticausal() > 0.0),
+            "the future vantage reaches the unit grain, not only the token one"
         );
     }
 
@@ -1249,7 +1525,7 @@ mod tests {
         let ctx =
             AxisCtx {
                 spectral: Some(&spectral),
-                stress: Some(&stress),
+                stress: Some((&stress, &toks)),
                 echo: Some(&echo),
                 ..AxisCtx::new(&bytes)
             };
@@ -1264,12 +1540,7 @@ mod tests {
                 let direct = sig[lo..=k].iter().fold(WindowProfile::identity(), |acc, &j| {
                     acc.combine(&WindowProfile::of_token(j, &toks[j], &ctx))
                 });
-                assert!(
-                    same_reading(&field.at_token[i], &direct),
-                    "window {w} at token {i}: {:?} vs {:?}",
-                    field.at_token[i],
-                    direct
-                );
+                assert_eq!(field.at_token[i], direct.finish(), "window {w} at token {i}");
             }
         }
     }
@@ -1283,6 +1554,7 @@ mod tests {
         let cfg = ContextConfig { token_window: 8, unit_window: 3 };
         let field = fold_windows(&toks, &ctx, &supers, &cfg);
         assert_eq!(field.of_unit.len(), supers.units.len());
+        let mut folds: Vec<WindowProfile> = Vec::new();
         for (u, unit) in supers.units.iter().enumerate() {
             let members: Vec<Token> = toks
                 .iter()
@@ -1294,11 +1566,59 @@ mod tests {
             let direct: WindowProfile = fold_tokens(0, &members, &ctx);
             // Magnitude reads the token's bytes only, so the index offset the
             // direct fold lacks changes nothing here.
-            assert!(same_reading(&field.of_unit[u], &direct), "unit {u}");
+            assert_eq!(field.of_unit[u], direct.finish(), "unit {u}");
+            folds.push(direct);
             let lo = u + 1 - cfg.unit_window.min(u + 1);
-            let windowed = crate::profile::fold_profiles(&field.of_unit[lo..=u]);
-            assert!(same_reading(&field.at_unit[u], &windowed), "unit window at {u}");
+            let windowed: WindowProfile = crate::profile::fold_profiles(&folds[lo..=u]);
+            assert_eq!(field.at_unit[u], windowed.finish(), "unit window at {u}");
         }
+    }
+
+    /// A field keeps several of these for every token, so their size is what
+    /// the field's memory is made of.
+    #[test]
+    fn a_window_reading_takes_140_bytes() {
+        assert_eq!(std::mem::size_of::<WindowReading>(), 140);
+    }
+
+    /// A scan's folds of magnitude alone read what the full folds' magnitude
+    /// reads, bit for bit, at every token and unit and in every relation, so
+    /// `trex context` and a scan agree on every window.
+    #[test]
+    fn the_magnitude_folds_are_the_full_folds_magnitude() {
+        assert_eq!(std::mem::size_of::<MagnitudeReading>(), 20);
+        let text = "fn f(a, b) { let x = a * 1000 + b; g(x, 7) }\nlet y = f(3, 40000);\n".repeat(400);
+        let bytes = text.as_bytes();
+        let toks = crate::lexer::lex(bytes);
+        let fields = Fields::build(&toks, bytes);
+        let ctx = fields.ctx(bytes, &toks);
+        let supers = SuperContext::build(&toks, bytes);
+        let cfg = ContextConfig::default();
+        let magnitude = |readings: &[WindowReading]| readings.iter().map(|r| r.magnitude).collect::<Vec<MagnitudeReading>>();
+        let full = fold_windows_parallel(&toks, &ctx, &supers, &cfg);
+        let alone = fold_windows_parallel_of::<MagnitudeProfile>(&toks, &ctx, &supers, &cfg);
+        assert_eq!(alone.at_token, magnitude(&full.at_token));
+        assert_eq!(alone.of_unit, magnitude(&full.of_unit));
+        assert_eq!(alone.at_unit, magnitude(&full.at_unit));
+        assert!(alone.at_token.iter().any(|r| r.count > 1), "the windows fold more than one token");
+        let period = record_period(&toks, bytes);
+        let full = relate(&toks, &ctx, &fields.spectral.boundaries, &fields.echo, period);
+        let alone = relate_of::<MagnitudeProfile>(&toks, &ctx, &fields.spectral.boundaries, &fields.echo, period);
+        let related: Vec<RelationReading<MagnitudeReading>> = full
+            .at_token
+            .iter()
+            .map(|r| RelationReading {
+                enclosing: r.enclosing.magnitude,
+                echoing: r.echoing.magnitude,
+                regime: r.regime.magnitude,
+                phase: r.phase.magnitude,
+            })
+            .collect();
+        assert_eq!(alone.at_token, related);
+        assert_eq!(alone.value_history, magnitude(&full.value_history));
+        assert_eq!(alone.phase_of, full.phase_of);
+        assert!(alone.at_token.iter().any(|r| r.echoing.count > 0), "the keys echo");
+        assert!(alone.value_history.iter().any(|r| r.count > 0), "the keys bind values");
     }
 
     #[test]
@@ -1311,7 +1631,7 @@ mod tests {
         let c = WindowProfile::of_token(4, &toks[4], &ctx);
         assert_eq!(WindowProfile::identity().combine(&a), a);
         assert_eq!(a.combine(&WindowProfile::identity()), a);
-        assert!(same_reading(&a.combine(&b).combine(&c), &a.combine(&b.combine(&c))));
+        assert_eq!(a.combine(&b).combine(&c), a.combine(&b.combine(&c)));
     }
 
     #[test]
@@ -1363,7 +1683,7 @@ mod tests {
         let ctx =
             AxisCtx {
                 spectral: Some(&spectral),
-                stress: Some(&stress),
+                stress: Some((&stress, &toks)),
                 echo: Some(&echo),
                 ..AxisCtx::new(&bytes)
             };
@@ -1375,13 +1695,57 @@ mod tests {
         assert_eq!(parallel.of_unit.len(), serial.of_unit.len());
         assert_eq!(parallel.at_unit.len(), serial.at_unit.len());
         for (i, (p, s)) in parallel.at_token.iter().zip(&serial.at_token).enumerate() {
-            assert!(same_reading(p, s), "token {i}: {p:?} vs {s:?}");
+            assert_eq!(p, s, "token {i}");
         }
         for (u, (p, s)) in parallel.of_unit.iter().zip(&serial.of_unit).enumerate() {
-            assert!(same_reading(p, s), "unit {u}");
+            assert_eq!(p, s, "unit {u}");
         }
         for (u, (p, s)) in parallel.at_unit.iter().zip(&serial.at_unit).enumerate() {
-            assert!(same_reading(p, s), "unit window {u}");
+            assert_eq!(p, s, "unit window {u}");
+        }
+    }
+
+    #[test]
+    fn a_partition_whose_units_hold_no_token_reads_one_reading_a_unit() {
+        // The quoted speech lexes as one token, so the runs of words inside
+        // it start no token: a partition of runs of three words holds units
+        // that hold no token's start.
+        let one = "Room 1 is open. \"Would the guest of Room 1 kindly move to Room 2? Room 2, please move on.\" Then rest.\n";
+        let text = one.repeat(400);
+        let bytes = text.as_bytes();
+        let toks = crate::lexer::lex(bytes);
+        let quoted = toks.iter().find(|t| t.end() - t.start() > 40).expect("the speech is one token");
+        let mut words = Vec::new();
+        let mut start = None;
+        for (i, b) in bytes.iter().enumerate() {
+            match (b.is_ascii_whitespace(), start) {
+                (false, None) => start = Some(i),
+                (true, Some(s)) => {
+                    words.push((s, i));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        let spans: Vec<(usize, usize)> = words.chunks(3).map(|run| (run[0].0, run[run.len() - 1].1)).collect();
+        let layer = crate::supertoken::UnitLayer::partition(spans, bytes.len()).expect("in order");
+        let units = layer.units(&toks, bytes);
+        assert!(units.iter().any(|u| u.start > quoted.start() && u.end < quoted.end()), "a unit inside the speech");
+        let supers = SuperContext::from_units(units.clone(), &toks);
+        let fields = Fields::build(&toks, bytes);
+        let ctx = fields.ctx(bytes, &toks);
+        let cfg = ContextConfig::default();
+        let serial = fold_windows(&toks, &ctx, &supers, &cfg);
+        let parallel = fold_windows_parallel(&toks, &ctx, &supers, &cfg);
+        assert_eq!((serial.of_unit.len(), serial.at_unit.len()), (units.len(), units.len()), "a reading for every unit");
+        assert_eq!(parallel.of_unit, serial.of_unit, "the parallel fold's units are the serial fold's");
+        assert_eq!(parallel.at_unit, serial.at_unit, "the parallel fold's unit windows are the serial fold's");
+        let c = Contexts::read_layered(&toks, bytes, &cfg, &layer);
+        for i in 0..toks.len() {
+            let (unit, window) = (c.at(Fold::Unit, i), c.at(Fold::Units, i));
+            if let Some(u) = c.supers.index_of(i) {
+                assert_eq!((unit, window), (serial.of_unit[u], serial.at_unit[u]), "token {i} reads its unit {u}");
+            }
         }
     }
 
@@ -1395,7 +1759,7 @@ mod tests {
         let ctx =
             AxisCtx {
                 spectral: Some(&spectral),
-                stress: Some(&stress),
+                stress: Some((&stress, &toks)),
                 echo: Some(&echo),
                 ..AxisCtx::new(&bytes)
             };
@@ -1418,7 +1782,7 @@ mod tests {
             if !heads.is_empty() {
                 enclosed_seen += 1;
             }
-            assert!(same_reading(&r.enclosing, &fold(heads)), "enclosure at {i}");
+            assert_eq!(r.enclosing, fold(heads).finish(), "enclosure at {i}");
             // Echo: every earlier token with the same text.
             let text = &bytes[toks[i].span()];
             let earlier: Vec<usize> = sig[..k]
@@ -1430,15 +1794,15 @@ mod tests {
                 if !earlier.is_empty() {
                     echoes_seen += 1;
                 }
-                assert!(same_reading(&r.echoing, &fold(&earlier)), "echo at {i}");
+                assert_eq!(r.echoing, fold(&earlier).finish(), "echo at {i}");
             }
             // Regime: the earlier significant tokens since the last change-point.
             let cut = spectral.boundaries.partition_point(|&c| c <= toks[i].start());
             let since = cut.checked_sub(1).map_or(0, |c| spectral.boundaries[c]);
             let members: Vec<usize> =
                 sig[..k].iter().copied().filter(|&j| toks[j].start() >= since).collect();
-            assert!(same_reading(&r.regime, &fold(&members)), "regime at {i}");
-            assert_eq!(r.phase, WindowProfile::identity(), "no period, no phase fold at {i}");
+            assert_eq!(r.regime, fold(&members).finish(), "regime at {i}");
+            assert_eq!(r.phase, WindowReading::empty(), "no period, no phase fold at {i}");
             assert_eq!(rel.phase_of[i], u16::MAX, "no period, no phase at {i}");
         }
         assert!(echoes_seen > 100 && enclosed_seen > 100, "the relations were exercised");
@@ -1465,7 +1829,7 @@ mod tests {
                 WindowProfile::identity(),
                 |a, j| a.combine(&reading(j)),
             );
-            assert!(same_reading(&rel.at_token[i].phase, &same_phase), "phase fold at {i}");
+            assert_eq!(rel.at_token[i].phase, same_phase.finish(), "phase fold at {i}");
             assert_eq!(rel.phase_of[i], (k % 6) as u16, "phase at {i}");
         }
     }
@@ -1516,7 +1880,7 @@ mod tests {
                 histories_seen += 1;
             }
             let direct = values.iter().fold(WindowProfile::identity(), |a, &v| a.combine(&reading(v)));
-            assert!(same_reading(&rel.value_history[i], &direct), "value history at {i}");
+            assert_eq!(rel.value_history[i], direct.finish(), "value history at {i}");
         }
         assert!(histories_seen > 100, "keys were bound more than once: {histories_seen}");
     }
@@ -1544,6 +1908,37 @@ mod tests {
             assert_eq!(Fold::parse(name).map(Fold::name), Some(name));
         }
         assert_eq!(Fold::parse("windows"), None);
+    }
+
+    #[test]
+    fn the_contexts_read_without_folds_are_the_read_contexts_less_the_folds() {
+        let rows = format!("{}{}", "k = 1 ;\n".repeat(150), "k = 1 , 2 ;\n".repeat(150));
+        let mut repeating = 0;
+        for bytes in [corpus(120), rows.into_bytes()] {
+            let toks = crate::lexer::lex(&bytes);
+            let read = Contexts::read(&toks, &bytes, &ContextConfig::default());
+            let without = Contexts::read_without_folds(&toks, &bytes);
+            let spans = |c: &Contexts| c.supers.units.iter().map(|u| (u.start, u.end)).collect::<Vec<_>>();
+            assert!(!read.field.agreement.is_empty(), "the input has units");
+            assert_eq!(spans(&without), spans(&read), "the supertokens");
+            assert_eq!(without.field.agreement, read.field.agreement);
+            assert_eq!(without.field.alignment(), read.field.alignment());
+            assert_eq!((without.related.period, &without.live_periods), (read.related.period, &read.live_periods));
+            repeating += usize::from(read.related.period.is_some());
+            assert!(without.field.at_token.is_empty() && without.field.of_unit.is_empty() && without.field.at_unit.is_empty());
+            assert!(without.related.at_token.is_empty() && without.related.phase_of.is_empty());
+            assert!(without.related.value_history.is_empty());
+        }
+        assert!(repeating > 0, "the rows repeat");
+    }
+
+    #[test]
+    #[should_panic(expected = "read without folds")]
+    fn contexts_read_without_folds_refuse_a_fold() {
+        let text = b"latency = 100 ; latency = 120 ;";
+        let toks = crate::lexer::lex(text);
+        let c = Contexts::read_without_folds(&toks, text);
+        assert_eq!(c.at(Fold::Window, 2), WindowReading::empty());
     }
 
     #[test]

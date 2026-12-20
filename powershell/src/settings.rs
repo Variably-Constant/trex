@@ -55,7 +55,7 @@ fn clock_now() -> TrexClock {
 ///
 /// # Examples
 /// Get-TrexClock
-#[cmdlet(verb = "Get", noun = "TrexClock", alias = "Get-TxClock", output = ["Trex.Clock"])]
+#[cmdlet(verb = "Get", noun = "TrexClock", alias = "Get-TxClock", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/atoms/#get-trexclock", output = ["Trex.Clock"])]
 #[derive(Default)]
 pub struct GetTrexClock {}
 
@@ -77,7 +77,7 @@ impl Cmdlet for GetTrexClock {
 /// Set-TrexClock -Now '2026-09-27T00:00:00Z'
 /// Set-TrexClock -TimeZoneOffset '-04:00' -DateOrder MonthFirst
 /// Set-TrexClock -SystemClock
-#[cmdlet(verb = "Set", noun = "TrexClock", alias = "Set-TxClock", supports_should_process, output = ["Trex.Clock"])]
+#[cmdlet(verb = "Set", noun = "TrexClock", alias = "Set-TxClock", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/atoms/#set-trexclock", supports_should_process, output = ["Trex.Clock"])]
 #[derive(Default)]
 pub struct SetTrexClock {
     /// The instant `now` reads as from here on.
@@ -128,6 +128,49 @@ impl Cmdlet for SetTrexClock {
     }
 }
 
+/// Sets how much memory this PowerShell process may use for kept readings.
+///
+/// A reading is what TREX works out about an input, such as its lexed tokens.
+/// TREX keeps readings so a later scan of the same input can reuse them. -Bytes
+/// sets the limit in bytes; 0 keeps nothing once a scan ends. -Share sets it as
+/// a fraction of the memory the process may use, the computer's memory or a
+/// smaller limit set on the process: 16 means one sixteenth, the limit when
+/// nothing sets one, and 4 one quarter, the limit when nothing sets one and a
+/// smaller limit is set on the process. A reading that does not fit is made for
+/// its scan and then dropped. To make room, the readings of the inputs used
+/// least recently are dropped first.
+///
+/// # Examples
+/// Set-TrexLatticeMemory -Bytes 4GB
+/// Set-TrexLatticeMemory -Share 16
+#[cmdlet(verb = "Set", noun = "TrexLatticeMemory", alias = "Set-TxLatticeMemory", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/atoms/#set-trexlatticememory", supports_should_process)]
+#[derive(Default)]
+pub struct SetTrexLatticeMemory {
+    /// The limit in bytes.
+    #[param]
+    pub bytes: Option<u64>,
+    /// The limit as a fraction of the memory the process may use: 16 is one sixteenth.
+    #[param]
+    pub share: Option<u32>,
+}
+
+impl Cmdlet for SetTrexLatticeMemory {
+    fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let memory = match (self.bytes, self.share) {
+            (Some(bytes), None) => trex::lattice::Memory::Bytes(bytes),
+            (None, Some(0)) => return Err(arg_err("TrexLatticeMemory", "-Share takes one part or more")),
+            (None, Some(parts)) => trex::lattice::Memory::Share(parts),
+            (Some(_bytes), Some(_parts)) => return Err(arg_err("TrexLatticeMemory", "-Bytes and -Share each set the limit; give one of them")),
+            (None, None) => return Err(arg_err("TrexLatticeMemory", "give the limit as -Bytes or -Share")),
+        };
+        if !ps.should_process("the trex lattice memory", "Set")? {
+            return Ok(());
+        }
+        trex::lattice::set_memory(memory);
+        Ok(())
+    }
+}
+
 /// What this build of TREX is.
 #[psclass(name = "Trex.Info")]
 #[derive(Clone, Default)]
@@ -142,7 +185,7 @@ pub struct TrexInfo {
 ///
 /// # Examples
 /// Get-TrexInfo
-#[cmdlet(verb = "Get", noun = "TrexInfo", alias = "Get-TxInfo", output = ["Trex.Info"])]
+#[cmdlet(verb = "Get", noun = "TrexInfo", alias = "Get-TxInfo", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/atoms/#get-trexinfo", output = ["Trex.Info"])]
 #[derive(Default)]
 pub struct GetTrexInfo {}
 

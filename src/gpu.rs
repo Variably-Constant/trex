@@ -27,6 +27,10 @@ mod coder;
 #[cfg(feature = "compress")]
 pub use coder::*;
 
+// The search a resident runs over files it keeps on the device.
+#[cfg(feature = "gpu")]
+pub mod places;
+
 /// Whether `pattern` is in the device subset: typed-kind atoms, `.`, literals,
 /// byte classes other than whitespace, absolute magnitude tests, spectral
 /// tests, and one-token binds that every reference reads at one fixed
@@ -131,6 +135,8 @@ fn eligible_shape(pattern: &Pattern) -> bool {
         // group offers several lengths with a preference over them, which is
         // the same absence read the other way.
         Pattern::Atomic(_) | Pattern::Within(..) => false,
+        // A raw search reads bytes, and the device kernels read token kinds.
+        Pattern::Raw(_) | Pattern::ByteSpan(_) => false,
         Pattern::Concat(v) => v.iter().all(eligible_shape),
         Pattern::Bind(_, _, p) => eligible_shape(p),
         // Laziness changes which accepted length is reported, and the device
@@ -159,9 +165,15 @@ fn eligible_shape(pattern: &Pattern) -> bool {
 /// does not apply: the pattern is outside the device subset, the `gpu`
 /// feature is off, or no usable device is present. On `None` the caller
 /// runs the CPU engine, which returns identical matches.
+///
+/// # Panics
+///
+/// On an input longer than 4 GiB, past what a [`Span`] can address;
+/// [`crate::captures_iter`] gives usize offsets at any length.
 #[must_use]
 #[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
 pub fn scan_gpu(pattern: &Pattern, input: &[u8]) -> Option<Vec<Span>> {
+    crate::engine::within_span_reach(input.len(), "scan_gpu");
     if !gpu_eligible(pattern) {
         return None;
     }
@@ -277,7 +289,7 @@ impl GpuTokens {
                 .filter(|t| t.kind != TokenKind::Whitespace)
                 .map(|t| classes.id_of(&input[t.start()..t.end()]))
                 .collect();
-            let (entropy, packed) = significant_spectral(&toks, &crate::spectral::analyze(input));
+            let (entropy, packed) = significant_spectral(&toks, &spectral_without_novelty(input));
             let held = cuda::upload_properties(&kinds, &mags, &masks, &ids, Some((&entropy, &packed)))?;
             Some(Self { kinds: held, host_kinds: kinds, spans, text: Some(HeldText { classes }) })
         }
@@ -424,8 +436,8 @@ impl GpuTokens {
 }
 
 /// Which backend a caller wants for a scan. `Auto` places each call by what
-/// this process has measured at the input's size: the CPU engine alone, or,
-/// for a pattern that reads only token kinds when a device is present, the
+/// has been measured on this host at the input's size: the CPU engine alone,
+/// or, for a pattern that reads only token kinds when a device is present, the
 /// input's anchors split between the host's cores and the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -622,10 +634,11 @@ pub fn scan_gpu_split(pattern: &Pattern, input: &[u8]) -> Option<Vec<crate::engi
     }
 }
 
-/// Whether a usable CUDA device is present. Cheap and cached: the device
-/// context is initialized once, on the first call, and the result is
-/// reused on every later call. Always `false` without the `gpu` feature,
-/// so the auto router resolves to the CPU on a non-GPU build.
+/// Whether a usable CUDA device is present. Cheap and cached: the first call
+/// starts the device context and every later call reuses what it found. A
+/// call that comes while another is starting it answers `false` and does not
+/// wait, so what it routes runs on the CPU. Always `false` without the `gpu`
+/// feature, so the auto router resolves to the CPU on a non-GPU build.
 #[must_use]
 pub fn device_available() -> bool {
     #[cfg(feature = "gpu")]
@@ -639,39 +652,54 @@ pub fn device_available() -> bool {
 }
 
 /// Scan `input` for `pattern` on the backend chosen by `backend`, and
-/// report which one ran. `Auto` places a pattern [`gpu_auto_routes`] accepts,
-/// when a device is present, by what this process has measured at the
-/// input's size: the CPU engine alone, or the input's anchors split between
-/// the host's cores and the device; everything else runs on the CPU. `Gpu`
-/// forces the device and falls back to the CPU when it cannot run the
-/// pattern or no device is found; `Cpu` never touches the device. The
-/// matches are identical on every backend, so the choice is only speed.
+/// report which one ran. `Auto` places a pattern [`gpu_auto_routes`] accepts
+/// by what has been measured on this host at the input's size: the CPU engine
+/// alone, or, when a device is present, the input's anchors split between the
+/// host's cores and the device; everything else runs on the CPU, and a scan
+/// the CPU is measured to win never starts the device. `Gpu` forces the device
+/// and falls back to the CPU when it cannot run the pattern or no device is
+/// found; `Cpu` never touches the device. The matches are identical on every
+/// backend, so the choice is only speed.
+///
+/// # Panics
+///
+/// On an input longer than 4 GiB, past what a [`Span`] can address;
+/// [`crate::captures_iter`] gives usize offsets at any length.
 #[must_use]
 pub fn scan_with_backend(
     pattern: &Pattern,
     input: &[u8],
     backend: Backend,
 ) -> (Vec<Span>, BackendUsed) {
+    crate::engine::within_span_reach(input.len(), "scan_with_backend");
+    scan_with_backend_reading(pattern, input, backend, None)
+}
+
+/// [`scan_with_backend`], handing `read` the whole default lex of `input`
+/// where the CPU engine ran and the route that answered read one.
+fn scan_with_backend_reading(
+    pattern: &Pattern,
+    input: &[u8],
+    backend: Backend,
+    read: crate::engine::LexReader<'_, '_>,
+) -> (Vec<Span>, BackendUsed) {
     match backend {
-        Backend::Cpu => (crate::engine::scan(pattern, input), BackendUsed::Cpu),
+        Backend::Cpu => (crate::engine::scan_reading_lex(pattern, input, read), BackendUsed::Cpu),
         Backend::Gpu => match scan_gpu(pattern, input) {
             Some(m) => {
                 crate::trace::rung("scan", "the device kernel", input.len());
                 (m, BackendUsed::Gpu)
             }
-            None => (crate::engine::scan(pattern, input), BackendUsed::Cpu),
+            None => (crate::engine::scan_reading_lex(pattern, input, read), BackendUsed::Cpu),
         },
         Backend::Auto => {
             #[cfg(feature = "gpu")]
             {
-                if gpu_auto_routes(pattern)
-                    && device_available()
-                    && let Some(placed) = cuda::scan_placed(pattern, input)
-                {
-                    return placed;
+                if gpu_auto_routes(pattern) {
+                    return cuda::scan_placed(pattern, input, read);
                 }
             }
-            (crate::engine::scan(pattern, input), BackendUsed::Cpu)
+            (crate::engine::scan_reading_lex(pattern, input, read), BackendUsed::Cpu)
         }
     }
 }
@@ -732,11 +760,55 @@ pub enum Ran {
 ///
 /// # Panics
 ///
-/// A chunk size of zero, which names no chunk.
+/// A chunk size of zero, which names no chunk; and an input longer than 4 GiB,
+/// past what a [`Span`] can address, where [`crate::captures_iter`] gives
+/// usize offsets at any length.
 #[must_use]
 pub fn scan_engine(pattern: &Pattern, input: &[u8], engine: &Engine) -> (Vec<Span>, Ran) {
+    crate::engine::within_span_reach(input.len(), "scan_engine");
+    scan_engine_reading(pattern, input, engine, None)
+}
+
+/// [`scan_engine`], and the entries of `input` where it reads as a log whose
+/// entries run several lines, as [`crate::measured::log_entries`] cuts them:
+/// read where the scan found a match, or wherever `always` says, and `None`
+/// where the input's records stay its lines. The reading reads the whole
+/// default lex the CPU engine's answering route read, the kind route's and
+/// the single-pass engine's parts or the set engine's tokens, and lexes
+/// `input` for itself where the scan read none.
+///
+/// # Panics
+///
+/// A chunk size of zero, which names no chunk; and an input longer than 4 GiB,
+/// past what a [`Span`] can address, where [`crate::captures_iter`] gives
+/// usize offsets at any length.
+pub fn scan_engine_entries(
+    pattern: &Pattern,
+    input: &[u8],
+    engine: &Engine,
+    always: bool,
+) -> (Vec<Span>, Ran, Result<Option<crate::measured::LogEntries>, String>) {
+    crate::engine::within_span_reach(input.len(), "scan_engine_entries");
+    let mut entries = None;
+    let mut read = |spans: &[Span], lexed: crate::engine::Lexed<'_>| {
+        if always || !spans.is_empty() {
+            entries = Some(crate::measured::log_entries_lexed(input, lexed));
+        }
+    };
+    let (spans, ran) = scan_engine_reading(pattern, input, engine, Some(&mut read));
+    let entries = match entries {
+        Some(found) => found,
+        None if always || !spans.is_empty() => crate::measured::log_entries(input),
+        None => Ok(None),
+    };
+    (spans, ran, entries)
+}
+
+/// [`scan_engine`], handing `read` the whole default lex of `input` where the
+/// CPU engine ran and the route that answered read one.
+fn scan_engine_reading(pattern: &Pattern, input: &[u8], engine: &Engine, read: crate::engine::LexReader<'_, '_>) -> (Vec<Span>, Ran) {
     if engine.backend == Backend::Gpu {
-        let (spans, used) = scan_with_backend(pattern, input, Backend::Gpu);
+        let (spans, used) = scan_with_backend_reading(pattern, input, Backend::Gpu, read);
         (spans, if used == BackendUsed::Gpu { Ran::Device } else { Ran::DeviceDeclined })
     } else if engine.dual_grain {
         let (spans, timing) = crate::dual_grain::scan_dual_grain(pattern, input);
@@ -745,7 +817,7 @@ pub fn scan_engine(pattern: &Pattern, input: &[u8], engine: &Engine) -> (Vec<Spa
         assert!(size > 0, "a chunk size of zero names no chunk");
         (crate::streaming::scan_chunked(pattern, input.chunks(size)), Ran::Chunked)
     } else {
-        let (spans, used) = scan_with_backend(pattern, input, engine.backend);
+        let (spans, used) = scan_with_backend_reading(pattern, input, engine.backend, read);
         (spans, Ran::Routed(used))
     }
 }
@@ -855,11 +927,19 @@ pub fn significant_classes(
     (token_ids, literal_ids)
 }
 
+/// The spectral field of `input` with the readings [`significant_spectral`]
+/// takes, every one but the novelty.
+#[cfg(feature = "gpu")]
+fn spectral_without_novelty(input: &[u8]) -> crate::spectral::SpectralField {
+    use crate::spectral::{Needs, SpectralConfig};
+    crate::spectral::analyze_needing(input, &SpectralConfig::default(), Needs { novelty: false, ..Needs::all() })
+}
+
 /// The pooled spectral reading of every significant token of `toks`, in the
 /// order [`significant_stream`] writes them, from `field`, the spectral field
 /// of the input they were lexed from: the pooled entropy x100 as the set
 /// engine compares it, and one word packing the dominant period in its low
-/// sixteen bits, the [`crate::nfa::texture_id`] of the pooled texture in the
+/// sixteen bits, the `crate::nfa::texture_id` of the pooled texture in the
 /// next four, and whether a change-point is inside the token in bit 20.
 #[must_use]
 pub fn significant_spectral(toks: &[Token], field: &crate::spectral::SpectralField) -> (Vec<f32>, Vec<u32>) {
@@ -876,7 +956,7 @@ pub fn significant_spectral(toks: &[Token], field: &crate::spectral::SpectralFie
 }
 
 /// The byte-class mask of every significant token of `toks`, in the order
-/// [`significant_stream`] writes them: a [`crate::nfa::byte_class_bit`] bit for
+/// [`significant_stream`] writes them: a `crate::nfa::byte_class_bit` bit for
 /// each byte class every one of the token's bytes holds, tested as the CPU
 /// engine tests it.
 #[must_use]
@@ -903,7 +983,7 @@ pub fn significant_byte_masks(toks: &[Token], input: &[u8]) -> Vec<u32> {
 #[cfg(feature = "gpu")]
 #[allow(unsafe_code)]
 mod cuda {
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
 
     use cudarc::driver::{CudaContext, CudaFunction, LaunchConfig, PushKernelArg};
     use cudarc::nvrtc::Ptx;
@@ -925,7 +1005,8 @@ mod cuda {
     }
 
     /// Whether a usable device is present, without exposing the handle
-    /// type to the parent module. Cached through [`gpu`].
+    /// type to the parent module. Cached through [`gpu`], and `false` for a
+    /// call that comes while another is starting the device.
     pub(super) fn device_present() -> bool {
         gpu().is_some()
     }
@@ -944,7 +1025,7 @@ mod cuda {
     ///
     /// The hook is process-wide, so a panic on another thread during the
     /// probe is silenced with it. The window is one kernel load, once per
-    /// process, behind a `OnceLock`.
+    /// process, by the one call that takes the device's start.
     ///
     /// `kernel` names which kernel was loaded, since a host can hold a device
     /// that takes one and not the other. Visible to the rest of `gpu` for the
@@ -958,7 +1039,10 @@ mod cuda {
         let probed = std::panic::catch_unwind(load);
         std::panic::set_hook(prior);
         match probed {
-            Ok(Ok(loaded)) => Some(loaded),
+            Ok(Ok(loaded)) => {
+                crate::trace::rung("gpu", &format!("{kernel}: the device started"), 0);
+                Some(loaded)
+            }
             Ok(Err(driver)) => {
                 crate::trace::rung("gpu", &format!("{kernel}: no usable device ({driver:?})"), 0);
                 None
@@ -975,11 +1059,33 @@ mod cuda {
         }
     }
 
+    /// The process's device, once the call that took its start has tried it.
+    static G: crate::set_once::ClaimOnce<Option<Gpu>> = crate::set_once::ClaimOnce::new();
+
+    /// Device 0 with the scan kernel, or `None` where the host has no usable
+    /// device.
+    fn start() -> Option<Gpu> {
+        load_or_cpu("scan", load_scan_kernel)
+    }
+
+    /// The device's start as a call sees it: `None` while a call other than
+    /// this one is starting it, and after that the device, or no device, for
+    /// good. Unit tests start at once, and one that read a start under way as
+    /// no device would not run, so a test waits the start out.
+    fn started() -> Option<&'static Option<Gpu>> {
+        let mut seen = G.get_or_claim(start);
+        while cfg!(test) && seen.is_none() {
+            std::thread::yield_now();
+            seen = G.get_or_claim(start);
+        }
+        seen
+    }
+
     /// The process-wide GPU handle, or `None` when no device is usable, in
-    /// which case every scan runs on the CPU.
+    /// which case every scan runs on the CPU, as does a scan that comes while
+    /// another call is starting the device.
     fn gpu() -> Option<&'static Gpu> {
-        static G: OnceLock<Option<Gpu>> = OnceLock::new();
-        G.get_or_init(|| load_or_cpu("scan", load_scan_kernel)).as_ref()
+        started().and_then(Option::as_ref)
     }
 
     /// Device 0's context with the scan kernel loaded into it.
@@ -1018,9 +1124,9 @@ mod cuda {
             || nfa.reads_bytes
             || nfa.reads_spectral
         {
-            eprintln!(
+            crate::message::say(format_args!(
                 "trex gpu phase probe: phases are timed for kind-only patterns, and this one reads a per-token property"
-            );
+            ));
             return None;
         }
         let mut ph = super::GpuPhases::default();
@@ -1070,7 +1176,7 @@ mod cuda {
                 // Debug rather than Display: cudarc's DriverError implements
                 // only the former, and the CUDA status code it carries is
                 // what names the failure.
-                eprintln!("trex gpu phase probe: staging {n} tokens to the device failed: {e:?}");
+                crate::message::say(format_args!("trex gpu phase probe: staging {n} tokens to the device failed: {e:?}"));
                 return None;
             }
         };
@@ -1110,7 +1216,7 @@ mod cuda {
         let result = match ran {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("trex gpu phase probe: the kernel over {n} tokens failed: {e:?}");
+                crate::message::say(format_args!("trex gpu phase probe: the kernel over {n} tokens failed: {e:?}"));
                 return None;
             }
         };
@@ -1163,7 +1269,7 @@ mod cuda {
         let t = Instant::now();
         let blobs = crate::lexer::blob_runs_parallel(input);
         ph.blobs_us = t.elapsed().as_secs_f64() * 1e6;
-        let bounds = crate::parallel_lex::safe_boundaries(input, partitions.max(1));
+        let bounds = crate::parallel_lex::safe_boundaries_with(input, partitions.max(1), &blobs);
         ph.partitions = bounds.len().saturating_sub(1);
 
         // One lexed range waits for the device thread at most, so the lexer
@@ -1226,7 +1332,7 @@ mod cuda {
         let staged = match staged {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("trex gpu pipeline: a window on the device failed: {e:?}");
+                crate::message::say(format_args!("trex gpu pipeline: a window on the device failed: {e:?}"));
                 return None;
             }
         };
@@ -1476,7 +1582,7 @@ mod cuda {
         crate::parallel_lex::lex_significant_parallel_held(input, |kinds, spans| match scan_lexed(g, &nfa, kinds, spans) {
             Ok(found) => Some(found),
             Err(e) => {
-                eprintln!("trex gpu scan: a device call failed: {e:?}");
+                crate::message::say(format_args!("trex gpu scan: a device call failed: {e:?}"));
                 None
             }
         })
@@ -1539,7 +1645,7 @@ mod cuda {
         crate::parallel_lex::lex_significant_parts_held(input, |parts| match scan_lexed_parts(g, &nfa, parts) {
             Ok(spans) => Some(spans),
             Err(e) => {
-                eprintln!("trex gpu parts scan: a device call failed: {e:?}");
+                crate::message::say(format_args!("trex gpu parts scan: a device call failed: {e:?}"));
                 None
             }
         })
@@ -1689,7 +1795,7 @@ mod cuda {
                 spectral: false,
             }),
             Err(e) => {
-                eprintln!("trex gpu: holding {} tokens on the device failed: {e:?}", kinds.len());
+                crate::message::say(format_args!("trex gpu: holding {} tokens on the device failed: {e:?}", kinds.len()));
                 None
             }
         }
@@ -1750,34 +1856,43 @@ mod cuda {
                 spectral: spectral.is_some(),
             }),
             Err(e) => {
-                eprintln!("trex gpu: holding {} tokens and their properties on the device failed: {e:?}", kinds.len());
+                crate::message::say(format_args!("trex gpu: holding {} tokens and their properties on the device failed: {e:?}", kinds.len()));
                 None
             }
         }
     }
 
-    /// `trex_scan_props` from the scan module, loaded once. A failed load is
-    /// reported before it becomes `None`.
+    /// `trex_scan_props` from the scan module, loaded once, by the call that
+    /// takes the load where the device has started. A failed load is reported
+    /// before it becomes `None`, and a call that comes while another is
+    /// loading it goes on without it, as a unit test does not.
     fn scan_props_kernel() -> Option<&'static CudaFunction> {
-        static F: OnceLock<Option<CudaFunction>> = OnceLock::new();
-        F.get_or_init(|| {
-            let g = gpu()?;
-            let module = match g.ctx.load_module(Ptx::from_src(PTX)) {
-                Ok(m) => m,
-                Err(e) => {
-                    eprintln!("trex gpu: loading the scan module for trex_scan_props failed: {e:?}");
-                    return None;
-                }
-            };
-            match module.load_function("trex_scan_props") {
-                Ok(f) => Some(f),
-                Err(e) => {
-                    eprintln!("trex gpu: loading trex_scan_props failed: {e:?}");
-                    None
-                }
+        static F: crate::set_once::ClaimOnce<Option<CudaFunction>> = crate::set_once::ClaimOnce::new();
+        let g = gpu()?;
+        let mut seen = F.get_or_claim(|| load_scan_props(g));
+        while cfg!(test) && seen.is_none() {
+            std::thread::yield_now();
+            seen = F.get_or_claim(|| load_scan_props(g));
+        }
+        seen.and_then(Option::as_ref)
+    }
+
+    /// `trex_scan_props` loaded from the scan module into `g`'s context.
+    fn load_scan_props(g: &Gpu) -> Option<CudaFunction> {
+        let module = match g.ctx.load_module(Ptx::from_src(PTX)) {
+            Ok(m) => m,
+            Err(e) => {
+                crate::message::say(format_args!("trex gpu: loading the scan module for trex_scan_props failed: {e:?}"));
+                return None;
             }
-        })
-        .as_ref()
+        };
+        match module.load_function("trex_scan_props") {
+            Ok(f) => Some(f),
+            Err(e) => {
+                crate::message::say(format_args!("trex gpu: loading trex_scan_props failed: {e:?}"));
+                None
+            }
+        }
     }
 
     /// Launch the scan kernel over `n` device-held kinds and download each
@@ -1951,7 +2066,7 @@ mod cuda {
         match ran {
             Ok(result) => Some(result),
             Err(e) => {
-                eprintln!("trex gpu: a scan over {n} device-held tokens failed: {e:?}");
+                crate::message::say(format_args!("trex gpu: a scan over {n} device-held tokens failed: {e:?}"));
                 None
             }
         }
@@ -1971,7 +2086,7 @@ mod cuda {
         let masks = nfa.reads_bytes.then(|| super::significant_byte_masks(&toks, input));
         let spectral = nfa
             .reads_spectral
-            .then(|| super::significant_spectral(&toks, &crate::spectral::analyze(input)));
+            .then(|| super::significant_spectral(&toks, &super::spectral_without_novelty(input)));
         let (classes, lit_class) = match nfa.class_group {
             Some(group) => {
                 let texts: Vec<&[u8]> = nfa.literals.iter().flatten().map(Vec::as_slice).collect();
@@ -2011,7 +2126,7 @@ mod cuda {
         let (d_kind, d_mag, d_class, d_bytes, d_spectral) = match held {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("trex gpu: uploading {n} tokens and their properties failed: {e:?}");
+                crate::message::say(format_args!("trex gpu: uploading {n} tokens and their properties failed: {e:?}"));
                 return None;
             }
         };
@@ -2158,9 +2273,9 @@ mod cuda {
                         }
                     }
                     Err(e) => {
-                        eprintln!(
+                        crate::message::say(format_args!(
                             "trex gpu: the device's share of a resident split failed and the host scanned it: {e:?}"
-                        );
+                        ));
                         host_anchor_ends(&nfa, host_kinds, mid, device_part);
                     }
                 }
@@ -2252,49 +2367,53 @@ mod cuda {
         out
     }
 
-    /// The kind-only scan placed by what this call site has measured at the
+    /// The kind-only scan placed by what has been measured on this host at the
     /// input's log2 size: the CPU engine alone, or the anchors split between
     /// the host's cores and the device ([`scan_split`]). A size with either
-    /// side unmeasured, and every thirty-second call at a size, runs both one
-    /// after the other and returns the CPU engine's matches, which the split's
-    /// equal by construction. `None` for a pattern the split does not take.
+    /// side unmeasured, and every thirty-second call at a size in a process,
+    /// runs both one after the other and returns the CPU engine's matches,
+    /// which the split's equal by construction; a process with one scan to
+    /// run leaves its race for the next, and the second race finishes the
+    /// measurement. The device starts only where the placement reaches it,
+    /// so a scan the CPU is measured to win never starts it, and a process
+    /// that does start it counts the start in the split's time: [`STARTING`]
+    /// and [`RUNNING`] hold those two costs apart. A pattern the split does
+    /// not take, and a host with no device, run the CPU engine.
     pub(super) fn scan_placed(
         pattern: &Pattern,
         input: &[u8],
-    ) -> Option<(Vec<Span>, super::BackendUsed)> {
-        use flynnel::sched::call_site::Placement;
-        let nfa = crate::nfa::compile_for_gpu(pattern)?;
-        if nfa.reads_magnitude
-            || nfa.binds_registers
-            || nfa.class_group.is_some()
-            || nfa.reads_bytes
-            || nfa.reads_spectral
-        {
-            return None;
-        }
-        let g = gpu()?;
-        let site = flynnel::sched::call_site::caller_site().get();
-        let size = input.len().min(u32::MAX as usize) as u32;
-        let cpu = || {
+        read: crate::engine::LexReader<'_, '_>,
+    ) -> (Vec<Span>, super::BackendUsed) {
+        use flynnel::sched::call_site::{Placement, site_for_key};
+        let cpu = |read| {
             let t = std::time::Instant::now();
-            (crate::engine::scan(pattern, input), elapsed_ns(t))
+            (crate::engine::scan_reading_lex(pattern, input, read), elapsed_ns(t))
         };
+        let Some(nfa) = placed_program(pattern) else {
+            return (cpu(read).0, super::BackendUsed::Cpu);
+        };
+        let site = site_for_key(if G.get().is_some() { RUNNING } else { STARTING }).get();
+        let size = input.len().min(u32::MAX as usize) as u32;
+        // The clock starts before the device does, where this call starts it.
         let split = || {
             let t = std::time::Instant::now();
-            (scan_split(g, &nfa, input), elapsed_ns(t))
+            let g = gpu()?;
+            Some((scan_split(g, &nfa, input), elapsed_ns(t)))
         };
         match site.choose_placement(size) {
             Placement::Cpu => {
-                let (m, ns) = cpu();
+                let (m, ns) = cpu(read);
                 site.record_placement(size, Some(ns), None);
-                Some((m, super::BackendUsed::Cpu))
+                (m, super::BackendUsed::Cpu)
             }
-            Placement::Backend => {
-                let (m, ns) = split();
-                site.record_placement(size, None, Some(ns));
-                crate::trace::rung("scan", "split across the cores and the device", input.len());
-                Some((m, super::BackendUsed::Split))
-            }
+            Placement::Backend => match split() {
+                Some((m, ns)) => {
+                    site.record_placement(size, None, Some(ns));
+                    crate::trace::rung("scan", "split across the cores and the device", input.len());
+                    (m, super::BackendUsed::Split)
+                }
+                None => (cpu(read).0, super::BackendUsed::Cpu),
+            },
             Placement::Race => {
                 // One after the other, so neither clock carries the other's
                 // load, in an order that alternates so neither always runs on
@@ -2302,17 +2421,56 @@ mod cuda {
                 let cpu_first =
                     RACES.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(2);
                 let ((m, cpu_ns), split_ns) = if cpu_first {
-                    let c = cpu();
-                    (c, split().1)
+                    let c = cpu(read);
+                    (c, split().map(|(_, ns)| ns))
                 } else {
-                    let s = split().1;
-                    (cpu(), s)
+                    let s = split().map(|(_, ns)| ns);
+                    (cpu(read), s)
                 };
-                site.record_placement(size, Some(cpu_ns), Some(split_ns));
-                Some((m, super::BackendUsed::Cpu))
+                site.record_placement(size, Some(cpu_ns), split_ns);
+                (m, super::BackendUsed::Cpu)
             }
         }
     }
+
+    /// The device program [`scan_placed`] splits `pattern` with, or none where
+    /// the split does not take it: outside the device subset, or reading a
+    /// magnitude, a register, an orbit class, a byte or a spectral test. Each
+    /// thread holds the last pattern it placed beside its program, so a pattern
+    /// scanned again costs one comparison of the two patterns, not a compile.
+    fn placed_program(pattern: &Pattern) -> Option<std::rc::Rc<crate::nfa::GpuNfa>> {
+        type Held = Option<(Pattern, Option<std::rc::Rc<crate::nfa::GpuNfa>>)>;
+        thread_local! {
+            static LAST: std::cell::RefCell<Held> = const { std::cell::RefCell::new(None) };
+        }
+        LAST.with(|last| {
+            let mut last = last.borrow_mut();
+            if let Some((held, program)) = last.as_ref()
+                && held == pattern
+            {
+                return program.clone();
+            }
+            let program = crate::nfa::compile_for_gpu(pattern)
+                .filter(|nfa| {
+                    !(nfa.reads_magnitude
+                        || nfa.binds_registers
+                        || nfa.class_group.is_some()
+                        || nfa.reads_bytes
+                        || nfa.reads_spectral)
+                })
+                .map(std::rc::Rc::new);
+            *last = Some((pattern.clone(), program.clone()));
+            program
+        })
+    }
+
+    /// The site a scan's placement is learned at in a process that has not
+    /// started the device, where the split's time holds the start.
+    const STARTING: u64 = 0x7472_6578_5343_414E;
+
+    /// The site it is learned at once the device is running, where the split's
+    /// time is the work alone.
+    const RUNNING: u64 = STARTING + 1;
 
     /// Races run by [`scan_placed`], counted to alternate their order.
     static RACES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2346,9 +2504,9 @@ mod cuda {
                 let device = s.spawn(|| {
                     let t = std::time::Instant::now();
                     if let Err(e) = device_anchor_ends(g, nfa, &kinds[mid..], mid, device_part) {
-                        eprintln!(
+                        crate::message::say(format_args!(
                             "trex gpu: the device's share of a split scan failed and the host scanned it: {e:?}"
-                        );
+                        ));
                         host_anchor_ends(nfa, kinds, mid, device_part);
                     }
                     elapsed_ns(t)
@@ -2420,7 +2578,7 @@ mod cuda {
     pub(super) fn host_anchor_ends(nfa: &crate::nfa::GpuNfa, kinds: &[u32], first: usize, out: &mut [i32]) {
         use flynnel::JobPlan;
         use flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf;
-        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let cores = crate::cores::count();
         let min_leaf = out.len().div_ceil(cores * 4).max(64);
         let plan = JobPlan::new(0, out.len().min(u32::MAX as usize) as u32)
             .with_leaf_shape(flynnel::LeafShape::PortCompute);
@@ -2492,6 +2650,31 @@ mod cuda {
                 host_anchor_ends(&nfa, &kinds, 0, &mut ends);
                 assert_eq!(select(&spans, &ends), crate::engine::scan(&pat, &input), "{src}");
             }
+        }
+
+        /// A pattern placed again reads the program held for it, another
+        /// pattern compiles its own, a pattern the split does not take has
+        /// none, and each held program is the one a compile makes.
+        #[test]
+        fn a_pattern_placed_again_reads_the_program_held_for_it() {
+            let parse = |src| crate::parser::parse(src).expect("pattern parses");
+            let same = |held: &crate::nfa::GpuNfa, src| {
+                let made = crate::nfa::compile_for_gpu(&parse(src)).expect("a kind-only pattern compiles for the kernel");
+                held.atom_kind == made.atom_kind
+                    && held.next_closure == made.next_closure
+                    && held.is_atom == made.is_atom
+                    && held.match_mask == made.match_mask
+            };
+            let first = placed_program(&parse("\\W \\N")).expect("a kind-only pattern is split");
+            let again = placed_program(&parse("\\W \\N")).expect("an equal pattern is split");
+            assert!(std::rc::Rc::ptr_eq(&first, &again), "an equal pattern reads the program held for it");
+            assert!(same(&first, "\\W \\N"), "the held program is the one a compile makes");
+            let other = placed_program(&parse("\\N+")).expect("a kind-only pattern is split");
+            assert!(!std::rc::Rc::ptr_eq(&first, &other), "another pattern compiles its own");
+            assert!(same(&other, "\\N+"), "the other pattern's program is the one a compile makes");
+            assert!(placed_program(&parse("\\W:x =x")).is_none(), "a pattern that binds a register is not split");
+            let back = placed_program(&parse("\\W \\N")).expect("a kind-only pattern is split");
+            assert!(same(&back, "\\W \\N"), "a pattern placed again after others reads its own program");
         }
 
         /// A split at any share selects the CPU engine's spans, a match that
@@ -2604,6 +2787,49 @@ mod tests {
     use super::*;
 
     use crate::parser::parse;
+
+    /// A route that lexes the whole input hands the entry reading its lex,
+    /// and the entries read over it are those a lex of their own gives: the
+    /// kind route and the single-pass engine their parts, the set engine its
+    /// tokens, and a word literal route, which lexes no whole input, none.
+    #[test]
+    fn a_scan_hands_its_whole_lex_to_the_entry_reading() {
+        let mut log = String::new();
+        for i in 0..30 {
+            log.push_str(&format!("2015-10-17 16:52:{:02},{:03} INFO [main] Task {i} started\n", i / 3, (i % 3) * 300));
+            if i % 7 == 0 {
+                log.push_str("java.io.IOException: retry\n\tat org.example.Task.run(Task.java:42)\n");
+            }
+        }
+        let input = log.as_bytes();
+        let own = crate::measured::log_entries(input).expect("the table reading of the lead lines runs");
+        assert!(own.is_some(), "the log has entries of several lines");
+        let cpu = Engine { backend: Backend::Cpu, dual_grain: false, chunk_size: None };
+        for (src, handed) in [("\\T", Some("parts")), ("\\T (\\W | \\N)+", Some("parts")), ("\\B[\\W]", Some("tokens")), ("\"INFO\"", None)] {
+            let pattern = parse(src).expect("the pattern parses");
+            let mut lexed = None;
+            let mut read = |spans: &[Span], lex: crate::engine::Lexed<'_>| {
+                assert!(!spans.is_empty(), "{src} matches the log");
+                assert!(lexed.is_none(), "{src}: the reader is called once");
+                lexed = Some(match lex {
+                    crate::engine::Lexed::Parts(_) => "parts",
+                    crate::engine::Lexed::Tokens(_) => "tokens",
+                });
+            };
+            let spans = crate::engine::scan_reading_lex(&pattern, input, Some(&mut read));
+            assert_eq!(lexed, handed, "{src}");
+            assert_eq!(spans, crate::engine::scan(&pattern, input), "{src}");
+            let (found, _, entries) = scan_engine_entries(&pattern, input, &cpu, false);
+            assert_eq!(found, spans, "{src}");
+            assert_eq!(entries.expect("the table reading of the lead lines runs"), own, "{src}");
+        }
+        let absent = parse("\"WARN\"").expect("the pattern parses");
+        let (found, _, entries) = scan_engine_entries(&absent, input, &cpu, false);
+        assert!(found.is_empty());
+        assert_eq!(entries.expect("no reading runs"), None);
+        let (_, _, entries) = scan_engine_entries(&absent, input, &cpu, true);
+        assert_eq!(entries.expect("the table reading of the lead lines runs"), own);
+    }
 
     #[test]
     fn eligibility_matches_the_documented_subset() {
@@ -2767,7 +2993,7 @@ mod tests {
             assert_eq!(device, cpu, "{src}: device and cpu must agree on every span");
             let identity = GpuTokens::upload_with_properties(bytes, crate::orbit::OrbitGroup::Identity)
                 .expect("the device ran the scan");
-            let case = GpuTokens::upload_with_properties(bytes, crate::orbit::OrbitGroup::Case)
+            let case = GpuTokens::upload_with_properties(bytes, crate::orbit::OrbitGroup::Case(crate::orbit::CaseFold::Simple))
                 .expect("the device ran the scan");
             let held = identity.scan(&pat).or_else(|| case.scan(&pat));
             assert_eq!(held, Some(cpu), "{src}: tokens held with their properties agree with the cpu");
@@ -2811,10 +3037,61 @@ mod tests {
             assert_eq!(device, cpu, "{src}: device and cpu must agree on every span");
             let identity = GpuTokens::upload_with_properties(bytes, crate::orbit::OrbitGroup::Identity)
                 .expect("the device ran the scan");
-            let case = GpuTokens::upload_with_properties(bytes, crate::orbit::OrbitGroup::Case)
+            let case = GpuTokens::upload_with_properties(bytes, crate::orbit::OrbitGroup::Case(crate::orbit::CaseFold::Simple))
                 .expect("the device ran the scan");
             let held = identity.scan(&pat).or_else(|| case.scan(&pat));
             assert_eq!(held, Some(cpu), "{src}: tokens held with their properties agree with the cpu");
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn the_device_agrees_with_the_cpu_where_the_folds_differ() {
+        // Twelve spellings the widths of the case rung read differently, two
+        // to a line with a number after them, each ordered pair on 140 lines:
+        // the long s, which simple and full folding read as s; two small
+        // sigmas, two capitals, and a small one before a final one, which
+        // lowercase keeps from two small ones; the Kelvin sign, which every
+        // width but the ASCII one reads as k; and the sharp s, which full
+        // folding alone reads as ss. What each width reads as one is given by
+        // the lines of CaseFolding.txt for U+017F, U+03A3, U+03C2, U+212A and
+        // U+00DF, and for lowercase by Python, where
+        // python -c "print('ΣΣ'.lower() == 'σς', 'K'.lower() == 'k', 'iſ'.lower() == 'iſ')"
+        // prints True True True.
+        let spellings = ["is", "IS", "i\u{17f}", "\u{3c3}\u{3c3}", "\u{3a3}\u{3a3}", "\u{3c3}\u{3c2}", "k", "K", "\u{212a}", "strasse", "STRASSE", "stra\u{df}e"];
+        let mut input = String::new();
+        for i in 0..spellings.len() * spellings.len() * 140 {
+            input.push_str(spellings[i % spellings.len()]);
+            input.push(' ');
+            input.push_str(spellings[(i / spellings.len()) % spellings.len()]);
+            input.push(' ');
+            input.push_str(&(i % 97).to_string());
+            input.push('\n');
+        }
+        let bytes = input.as_bytes();
+        // For each width: how many spellings it reads as each literal, and how
+        // many ordered pairs of spellings it reads as one.
+        let literals = ["is", "\u{3c3}\u{3c3}", "k", "strasse"];
+        let widths = [("case", [3, 3, 3, 2], 32), ("case/ascii", [2, 1, 2, 2], 18), ("case/full", [3, 3, 3, 3], 36), ("case/lower", [2, 1, 3, 2], 24)];
+        for (width, read_as, pairs) in widths {
+            let group = crate::orbit::OrbitGroup::parse(width).expect("a width of the case rung");
+            let mut asked: Vec<(String, usize)> = vec![(format!("\\W:x ={width} x"), pairs * 140)];
+            for (literal, spelled) in literals.iter().zip(read_as) {
+                asked.push((format!("(?orbit:{width} \"{literal}\") \\N"), spelled * spellings.len() * 140));
+            }
+            for (src, expected) in asked {
+                let pat = parse(&src).expect("pattern parses");
+                assert!(gpu_eligible(&pat), "{src} is in the device subset");
+                let Some(device) = scan_gpu(&pat, bytes) else {
+                    eprintln!("no CUDA device present; the agreement test where the folds differ did not run");
+                    return;
+                };
+                let cpu = crate::engine::scan(&pat, bytes);
+                assert_eq!(cpu.len(), expected, "{src}: what the cores find");
+                assert_eq!(device, cpu, "{src}: device and cpu must agree on every span");
+                let held = GpuTokens::upload_with_properties(bytes, group).expect("the device ran the scan");
+                assert_eq!(held.scan(&pat), Some(cpu), "{src}: tokens held with their properties agree with the cpu");
+            }
         }
     }
 

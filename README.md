@@ -5,11 +5,11 @@
 **A regex-shaped pattern language over typed tokens.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](https://github.com/Variably-Constant/trex/blob/main/Cargo.toml)
-[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?style=flat-square)](https://variably-constant.github.io/trex/docs/reference/python/)
-[![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-5391FE.svg?style=flat-square)](https://variably-constant.github.io/trex/docs/reference/powershell/)
-[![CUDA](https://img.shields.io/badge/CUDA-optional-76B900.svg?style=flat-square)](https://variably-constant.github.io/trex/docs/how-to/choose-a-backend/)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?style=flat-square)](https://wiki.variablyconstant.com/trex/reference/python/)
+[![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-5391FE.svg?style=flat-square)](https://wiki.variablyconstant.com/trex/reference/powershell/)
+[![CUDA](https://img.shields.io/badge/CUDA-optional-76B900.svg?style=flat-square)](https://wiki.variablyconstant.com/trex/how-to/choose-a-backend/)
 
-**[Documentation](https://variably-constant.github.io/trex/)** | [Getting started](https://variably-constant.github.io/trex/docs/tutorial/getting-started/) | [Pattern syntax](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/) | [Command reference](https://variably-constant.github.io/trex/docs/reference/cli/)
+**[Documentation](https://wiki.variablyconstant.com/trex/)** | [Getting started](https://wiki.variablyconstant.com/trex/tutorial/getting-started/) | [Pattern syntax](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/) | [Command reference](https://wiki.variablyconstant.com/trex/reference/cli/)
 
 The lexer reads the input once into typed tokens and a pattern matches over them: `\N` is one whole number, `\E` one email address, `\B(...)` one balanced bracket group, and the whitespace between tokens is never written. A capture binds a named register that a later `=name` must equal. Matching does not backtrack. TREX is a command-line binary, a Rust library, a Python module and a PowerShell module.
 
@@ -45,16 +45,21 @@ The lexer reads the input once into typed tokens and a pattern matches over them
 <summary><b>What you get</b></summary>
 
 - 25 built-in token kinds, from numbers and words to IP addresses, URLs, timestamps and payment cards, each one atom.
-- [Value predicates](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#typed-value-predicates) in a kind's own units: `\N{500..599}`, `\I{in:10.0.0.0/8}`, `\T{age<24h}`.
+- [Value predicates](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#typed-value-predicates) in a kind's own units: `\N{500..599}`, `\I{in:10.0.0.0/8}`, `\T{age<24h}`.
 - Balanced groups and named registers, with back-references exact or up to case, shape, representation or a typed relation.
-- [Custom atoms](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#declared-names-and-the-library) declared in a file with `test` lines, beside a shipped library of 75 named kinds and patterns.
-- [Rewrites](https://variably-constant.github.io/trex/docs/how-to/rename-matches/) that slice a capture by its typed fields, and redaction that keeps named fields.
+- [Custom atoms](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#declared-names-and-the-library) declared in a file with `test` lines, beside a shipped library of 75 named kinds and patterns.
+- [Byte-patterns](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#byte-patterns) that match the characters of one token, with escapes such as `\d`, `\a` and `\h` and POSIX names such as `[:alnum:]` in classes: `` `npm_[\a\d]{36}` ``.
+- A [raw search](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#a-raw-search): a regular expression over the input's bytes, with lookaround, back-references and atomic groups, that never backtracks.
+- [`trex grep`](https://wiki.variablyconstant.com/trex/how-to/search-like-grep/), which takes grep's flags and prints the lines a pattern finds as GNU grep prints them.
+- [Rewrites](https://wiki.variablyconstant.com/trex/how-to/rename-matches/) that slice a capture by its typed fields, and redaction that keeps named fields.
 - Files, standard input and directories walked under `.gitignore` rules, with in-place rewriting behind a diff dry run.
-- [`head`, `tail` and `lines`](https://variably-constant.github.io/trex/docs/reference/cli/#head-tail-lines), and the same windows on a scan, a rewrite or a redaction, read from the end of a file nearest them; `--follow` reads on as the file grows.
-- [Twelve property axes](https://variably-constant.github.io/trex/docs/reference/axes/), each read by a command over the input and most also terms inside a pattern.
-- A [CUDA backend](https://variably-constant.github.io/trex/docs/how-to/choose-a-backend/) in the default build for patterns that read only token kinds.
-- A [Python module](https://variably-constant.github.io/trex/docs/reference/python/) with patterns, files, libraries of declared atoms and rules, every axis in `trex.axes`, and type stubs.
-- A [PowerShell module](https://variably-constant.github.io/trex/docs/reference/powershell/) of 51 cmdlets that write matches, findings and reports as objects, with each register's value as a .NET type.
+- [`head`, `tail` and `lines`](https://wiki.variablyconstant.com/trex/reference/cli/#head-tail-lines), and the same windows on a scan, a rewrite or a redaction, read from the end of a file nearest them; `--follow` reads on as the file grows.
+- [Seventeen property axes](https://wiki.variablyconstant.com/trex/reference/axes/), each read by a command over the input and most also terms inside a pattern.
+- [Time assertions](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#time) that join the input to a second one by when things happen: the caption words shown while a WAV is silent, `~during(@talk.wav: @super:silence \{sample}) \W`, or the log lines within a second of another log's, each read in its own zone.
+- [Detection](https://wiki.variablyconstant.com/trex/reference/detection/) of what an input is, with the evidence for each type: formats by their signatures and headers, encodings, JSON, tables and base64 by a full read, and the payloads, objects and embedded files inside it.
+- A [CUDA backend](https://wiki.variablyconstant.com/trex/how-to/choose-a-backend/) in the default build for patterns that read only token kinds.
+- A [Python module](https://wiki.variablyconstant.com/trex/reference/python/) with patterns, files, libraries of declared atoms and rules, every axis in `trex.axes`, and type stubs.
+- A [PowerShell module](https://wiki.variablyconstant.com/trex/reference/powershell/) of 61 cmdlets that write matches, findings and reports as objects, with each register's value as a .NET type.
 
 </details>
 
@@ -67,12 +72,11 @@ Download the `trex` binary for your system from the [latest release](https://git
 
 | System | Archive |
 |---|---|
-| Windows x64 | `trex-0.3.0-x86_64-pc-windows-msvc.zip` |
-| Linux x64 | `trex-0.3.0-x86_64-unknown-linux-gnu.tar.gz` |
-| macOS arm64 | `trex-0.3.0-aarch64-apple-darwin.tar.gz` |
-| FreeBSD x64 | `trex-0.3.0-x86_64-unknown-freebsd.tar.gz` |
+| Windows x64 | `trex-0.4.0-x86_64-pc-windows-msvc.zip` |
+| Linux x64 | `trex-0.4.0-x86_64-unknown-linux-gnu.tar.gz` |
+| macOS arm64 | `trex-0.4.0-aarch64-apple-darwin.tar.gz` |
 
-`SHA256SUMS` beside them lists each archive's digest. To build the command from source instead, `cargo install trex-re` installs it from crates.io.
+`SHA256SUMS` beside them lists each archive's digest. To build the command from source instead, `cargo install trex-re` installs it from crates.io. On Windows, a build with `RUSTFLAGS` set to `-C target-feature=+crt-static` (`RUSTFLAGS="-C target-feature=+crt-static" cargo install trex-re` in a POSIX shell) carries the C runtime inside the binary, so it starts faster and needs no Visual C++ runtime; a `RUSTFLAGS` given there replaces any rustflags of your own.
 
 A command reads files, directories, `-` for standard input, or `--text`:
 
@@ -105,7 +109,7 @@ As a library, the package is `trex-re` and the crate it names is `trex`:
 
 ```toml
 [dependencies]
-trex-re = "0.3.0"
+trex-re = "0.4.0"
 ```
 
 </details>
@@ -158,7 +162,18 @@ $ trex scan '<\W:t>.*</=t>' --text '<div>hi</div>'
 [0..13] "<div>hi</div>"  captures: t="div"
 ```
 
-`\W:t` binds the tag's word to the register `t`, and `=t` requires a later token equal to it. The engine keeps registers per thread instead of backtracking. With a bind one token wide, scan time grew at 0.91x to 1.06x of linear from 25,000 to 6,400,000 tokens. A bind of unbounded width, `\W+:x =x`, grew quadratically from 500 to 8,000 tokens. [`examples/backref_scaling.rs`](https://github.com/Variably-Constant/trex/blob/main/examples/backref_scaling.rs) runs both, and [what regex has and TREX spells differently](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#what-regex-has-and-trex-spells-differently) maps each regex construct.
+`\W:t` binds the tag's word to the register `t`, and `=t` requires a later token equal to it. The engine keeps registers per thread instead of backtracking. With a bind one token wide, scan time grew at 0.91x to 1.06x of linear from 25,000 to 6,400,000 tokens. A bind of unbounded width, `\W+:x =x`, grew quadratically from 500 to 8,000 tokens. [`examples/backref_scaling.rs`](https://github.com/Variably-Constant/trex/blob/main/examples/backref_scaling.rs) runs both, and [what regex has and TREX spells differently](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#what-regex-has-and-trex-spells-differently) maps each regex construct.
+
+The [TREX and regex](https://wiki.variablyconstant.com/trex/explanation/trex-and-regex/) page compares TREX with Python's `re` and PowerShell's .NET regex on four jobs, with examples for the command line, Rust, Python and PowerShell:
+
+| Job | With a regex | TREX |
+|---|---|---|
+| Error lines from a client in `10.0.0.0/8` that took over half a second | Each number's range written out, plus code to compare `1.2s` with `500ms` | `"ERROR" "from" \I{in:10.0.0.0/8} "took" \R{>500ms}` |
+| One IPv6 address written in short form and in full | Not practical: a backreference only matches identical text | `"from" \I:a .* "to" =ip a` |
+| A function call with nested calls | Recursion in PCRE and Perl, balancing groups in .NET; not possible in Python's `re`, JavaScript, Go or RE2 | `\W \B(.*)` |
+| `(a+)+b` on a run of `a` with no `b` | About four times slower for every two extra characters, in Python's `re` and in PowerShell | `("a"+)+ "b"` |
+
+TREX does not backtrack, so the last pattern takes time in proportion to the length of the input.
 
 ## What a pattern can say
 
@@ -169,46 +184,51 @@ The construct families, each with the section that defines it. [`examples/patter
 
 | Construct | Example | Reference |
 |---|---|---|
-| Token atoms | `\N` `\W` `\Q` `\I` `\E` `\T` `\{uuid}` `\{phone}` | [Token atoms](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#token-atoms) |
-| Byte classes and byte-patterns inside one token | `\d`, `` `[A-Z]{2,4}-\d{1,4}` `` | [Byte classes](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#byte-classes) |
-| Sequence, choice, repetition | `A B`, `A\|B`, `A*`, `A{2,4}` | [Sequence](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#sequence-choice-and-repetition) |
-| Value predicates | `\N{500..599}`, `\V{>=2.0,<3}`, `\Z{>1GiB}`, `\T{age<24h}` | [Typed value predicates](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#typed-value-predicates) |
-| Quantities in any unit | `\{qty}{>5kg}` | [Quantities](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#quantities) |
-| Decoded content | `\{jwt}{alg:none}`, `\{base64}{bits>7}` | [Decoded content](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#decoded-content) |
-| Balanced groups, registers and back-references | `\B(...)`, `\W:t ... =t`, `=case t`, `=subnet a` | [Binding](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#binding-back-reference-and-symmetry) |
-| Guards | `~"lit"`, `!~"lit"` | [Assertions and guards](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#assertions-and-guards) |
-| Line position | `^A`, `A$` | [Position anchors](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#position-anchors) |
-| Lenses | `@call`, `@block`, `@kv`, `@list` | [Lenses](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#lenses) |
-| Axis predicates and anchors | `\M{>6}`, `\F{entropy>0.8}`, `@seam`, `@echoed` | [Axis predicates](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#axis-predicates-and-anchors) |
-| Declared names and the library | `\{ticket}`, `\{iban}`; `let`, `kind`, `shape`, `rule` and `test` lines | [Declared names](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#declared-names-and-the-library) |
-| Rewrite accessors | `${ip:octet1-2}`, `${email:domain}`, `${t:upper}` | [Rewrite accessors](https://variably-constant.github.io/trex/docs/reference/pattern-syntax/#rewrite-accessors) |
+| Token atoms | `\N` `\W` `\Q` `\I` `\E` `\T` `\{uuid}` `\{phone}` | [Token atoms](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#token-atoms) |
+| Byte classes and byte-patterns inside one token | `\d`, `` `[A-Z]{2,4}-\d{1,4}` ``, `` `npm_[\a\d]{36}` `` | [Byte classes](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#byte-classes), [Byte-patterns](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#byte-patterns) |
+| Sequence, choice, repetition | `A B`, `A\|B`, `A*`, `A{2,4}` | [Sequence](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#sequence-choice-and-repetition) |
+| Value predicates | `\N{500..599}`, `\V{>=2.0,<3}`, `\Z{>1GiB}`, `\T{age<24h}` | [Typed value predicates](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#typed-value-predicates) |
+| Quantities in any unit | `\{qty}{>5kg}` | [Quantities](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#quantities) |
+| Decoded content | `\{jwt}{alg:none}`, `\{base64}{bits>7}` | [Decoded content](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#decoded-content) |
+| Balanced groups, registers and back-references | `\B(...)`, `\W:t ... =t`, `=case t`, `=subnet a` | [Binding](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#binding-back-reference-and-symmetry) |
+| Guards | `~"lit"`, `!~"lit"` | [Assertions and guards](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#assertions-and-guards) |
+| Time assertions | `~during(@talk.wav: P)`, `~within{1s}(@db.log{zone=+02:00}: P)`, `~before{<2s}(@job.log: P)` | [Time](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#time) |
+| Line position | `^A`, `A$` | [Position anchors](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#position-anchors) |
+| Lenses | `@call`, `@block`, `@kv`, `@list` | [Lenses](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#lenses) |
+| Axis predicates and anchors | `\M{>6}`, `\F{entropy>0.8}`, `@seam`, `@echoed` | [Axis predicates](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#axis-predicates-and-anchors) |
+| Declared names and the library | `\{ticket}`, `\{iban}`; `let`, `kind`, `shape`, `rule` and `test` lines | [Declared names](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#declared-names-and-the-library) |
+| Rewrite accessors | `${ip:octet1-2}`, `${email:domain}`, `${t:upper}` | [Rewrite accessors](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/#rewrite-accessors) |
 
 </details>
 
 ## Commands
 
-Eighteen pattern tools and ten analysis commands. Every flag is in the [command reference](https://variably-constant.github.io/trex/docs/reference/cli/).
+Twenty-two tools and sixteen axis commands. Every flag is in the [command reference](https://wiki.variablyconstant.com/trex/reference/cli/).
 
 <details>
-<summary><b>Twenty-eight commands</b></summary>
+<summary><b>Thirty-nine commands</b></summary>
 
-| Command | Does |
+| Command | What it does |
 |---|---|
-| `scan` | each match with its span and registers, as text, JSON, a template per match, or with context lines |
-| `head`, `tail`, `lines` | an input's first lines, its last, or a range, each at its own number; `tail -f` follows a growing file |
-| `rewrite` | replace each match with a rendered template; `--in-place` behind a `--dry-run` diff |
-| `redact` | mask each match, keeping the named fields |
-| `templates` | each distinct record shape once, with its count |
-| `infer` | the most specific pattern every example matches |
-| `top`, `count-by`, `uniq` | matches grouped by a rendered key |
-| `index` | index a tree so a later scan opens only the files that can match |
-| `tokens` | each token of an input with its kind, span and value |
-| `escape` | the pattern that matches a text literally |
-| `lib` | the shipped library; `--test` runs a pattern file's `test` lines |
-| `prefilter` | which literals might occur, through a Bloom, Cuckoo or Xor filter |
-| `grammar` | a parse against a token grammar, with semiring values |
-| `bpe` | train and apply a byte-pair-encoding subword tokenizer |
-| `magnitude`, `spectral`, `shape`, `orbit`, `seam`, `stress`, `flow`, `observe`, `echo`, `relation`, `gravity`, `context` | one [property axis](https://variably-constant.github.io/trex/docs/reference/axes/) each |
+| `scan` | Reports each match with its span and registers, as text, JSON, a template per match, or with context lines. |
+| `grep` | Prints the lines a pattern finds, as GNU grep prints them. `-P` reads a raw search. |
+| `resident` | Shows or stops the process a large `grep` leaves behind so the searches after it start warm, and turns it off or on for every run. |
+| `head`, `tail`, `lines` | Print an input's first N lines, its last N lines, or the lines from A to B. `tail -f` follows a growing file. |
+| `rewrite` | Replaces each match with a rendered template, in the files with `--in-place` or as a diff with `--dry-run`. |
+| `redact` | Masks each match, keeping the named fields. |
+| `templates` | Lists each distinct record shape once, with its count. |
+| `infer` | Finds the most specific pattern every example matches. |
+| `top`, `count-by`, `uniq` | Group matches by a rendered key. |
+| `index` | Indexes a tree so a later scan opens only the files that can match. |
+| `tokens` | Lists each token of an input with its kind, span and value. |
+| `detect` | Says what an input is: its types, strongest first, each with its evidence, and the regions inside it. |
+| `escape` | Writes the pattern that matches a text literally. |
+| `lib` | Shows the shipped library. `--test` runs a pattern file's `test` lines. |
+| `lenses` | Lists the lenses a lens expression can name, with what each reads. |
+| `prefilter` | Says which literals might occur, through a Bloom, Cuckoo or Xor filter. |
+| `grammar` | Parses an input against a token grammar, with semiring values. |
+| `bpe` | Trains and applies a byte-pair-encoding subword tokenizer. |
+| `magnitude`, `spectral`, `shape`, `orbit`, `seam`, `redundancy`, `stress`, `flow`, `observe`, `echo`, `relation`, `gravity`, `context`, `memory`, `siblings`, `clock`, `units` | Each reads one [property axis](https://wiki.variablyconstant.com/trex/reference/axes/). |
 
 </details>
 
@@ -251,7 +271,7 @@ flowchart LR
     style Out fill:#374151,stroke:#6b7280,color:#f9fafb
 ```
 
-[The architecture page](https://variably-constant.github.io/trex/docs/explanation/architecture/) maps every module and execution surface, and [the engine](https://variably-constant.github.io/trex/docs/explanation/the-engine/) explains the two matchers.
+[The architecture page](https://wiki.variablyconstant.com/trex/explanation/architecture/) maps every module and execution surface, and [the engine](https://wiki.variablyconstant.com/trex/explanation/the-engine/) explains the two matchers.
 
 <details>
 <summary><b>Rules that hold at every surface</b></summary>
@@ -267,7 +287,7 @@ flowchart LR
 
 TREX, the `regex` crate, Python's `re` and Perl over one generated corpus, each asked to compile, test, find, count, capture, replace and split with the same patterns. Windows 11 on a Ryzen 9 7900X, the default build with the GPU disabled, summed over the 68 rows every engine answered:
 
-| Statements | Corpus | TREX | regex | Python `re` | Perl |
+| Statements | Corpus | TREX | `regex` | Python `re` | Perl |
 |---|---|---|---|---|---|
 | 25,000 | 0.86 MB | 11.9 ms | 36.3 ms | 416.7 ms | 201.5 ms |
 | 400,000 | 14.97 MB | 176.0 ms | 633.5 ms | 7,169.2 ms | 3,298.3 ms |
@@ -278,62 +298,64 @@ Over the 149 operations both TREX and `regex` can express, `regex` is faster on 
 
 | Path | Role |
 |---|---|
-| `src/` | the library, and the `trex` binary in `src/main.rs` |
-| `kernels/` | CUDA kernels compiled to PTX at build time |
-| `examples/` | runnable examples; `patterns.rs` asserts every construct |
-| `tests/` | integration tests; `wiki_examples.rs` runs every console block in this file and the wiki against the built binary |
-| `tests/documented/` | the files those console blocks read |
-| `benches/` | the harnesses behind the performance figures above |
-| `wiki/` | the Hugo site |
-| `python/` | the crate behind the `trex-re` wheel, the `trex` package it builds into with its type stubs, and its pytest suites |
-| `powershell/` | the crate behind the `Trex` PowerShell module, and its Pester suites |
-| `_corpus/` | the English sample and the prior the `compress` feature compiles in |
+| `src/` | The library, and the `trex` binary in `src/main.rs`. |
+| `kernels/` | CUDA kernels compiled to PTX at build time. |
+| `examples/` | Runnable examples. `patterns.rs` asserts every construct. |
+| `tests/` | Integration tests. `wiki_examples.rs` runs every console block in this file and the wiki against the built binary. |
+| `tests/documented/` | The files those console blocks read. |
+| `benches/` | The harnesses that produce the performance figures above. |
+| `wiki/` | The Hugo site. |
+| `python/` | The crate behind the `trex-re` wheel, the `trex` package it builds into with its type stubs, and its pytest suites. |
+| `powershell/` | The crate behind the `Trex` PowerShell module, and its Pester suites. |
+| `_corpus/` | The English sample and the prior the `compress` feature compiles in. |
 
 ## Building and testing
 
 ```text
-cargo build --release                          # default features: gpu, tandem
+cargo build --release                          # default features: gpu, tandem, calibration
 cargo build --release --no-default-features    # CPU only, no CUDA dependency
 cargo build --release --features compress      # adds trex compress and its 21.6 MB prior
+python tools/fetch_corpus.py                   # the real-file corpus the detection test reads, once
 cargo test --profile release-test              # every test target, documented examples included
 cargo clippy --all-targets --all-features
 ```
 
-The Python module builds from `python/` into the active virtual environment with `pip install maturin` and then `maturin develop --release -m python/Cargo.toml`.
+The detection test reads a corpus of real files of every format, four public sources pinned by commit and checksum that `tools/fetch_corpus.py` downloads into `target/corpus` (`TREX_CORPUS` names another directory); without it, that one test fails naming the script. The Python module builds from `python/` into the active virtual environment with `pip install maturin` and then `maturin develop --release -m python/Cargo.toml`.
 
-The PowerShell module builds with [PWRS](https://github.com/Variably-Constant/PWRS) 0.3.1 from crates.io and `cargo pwrs` of the same release, `cargo install cargo-pwrs --version 0.3.1`. In `powershell/`, `cargo pwrs build --release` builds the module into `target/pwrs/Trex` and `cargo pwrs test --release` runs its Rust tests and then its Pester suites, the documented PowerShell examples among them, in PowerShell 7 and in Windows PowerShell 5.1. The report suites compare the module's output with the command's, so `TREX_CLI` names a `trex` binary built from the same tree.
+The PowerShell module builds with [PWRS](https://github.com/Variably-Constant/PWRS) 1.1.0 from crates.io and `cargo pwrs` of the same release, `cargo install cargo-pwrs --version 1.1.0`. In `powershell/`, `cargo pwrs build --release` builds the module into `target/pwrs/Trex` and `cargo pwrs test --release` runs its Rust tests and then its Pester suites, the documented PowerShell examples among them, in PowerShell 7 and in Windows PowerShell 5.1. The report suites compare the module's output with the command's, so `TREX_CLI` names a `trex` binary built from the same tree. A build of the module that names no flags is for the baseline CPU of its platform, so the module imports on any machine of that architecture; `tools/baseline_instructions.py path/to/trex_pwrs.dll` checks a built x86-64 library for that: no function but the kernels picked at run time, trex's and its crates', may hold an instruction past the baseline, read by function from the PDB, where the module's release profile writes line tables. On Windows such a build carries the C runtime inside. A `RUSTFLAGS` in the environment replaces the module's own flags, so a build that sets one names its CPU itself: `-C target-cpu=x86-64 -C target-feature=+crt-static` is the module as it ships for Windows.
 
 | Feature | Default | Adds |
 |---|---|---|
-| `gpu` | on | the CUDA scan backend through `cudarc`; without an `nvcc` of CUDA 12.0 or later at build time the binary runs on the CPU |
-| `tandem` | on | CPU and GPU batch dispatch through the scheduler's hybrid join; implies `gpu` |
-| `compress` | off | `trex compress`, the coder options of `trex seam`, and the 21.6 MB byte-ngram prior they read; it builds from a checkout, since the published crate leaves the prior out |
+| `gpu` | On | The CUDA scan backend, through `cudarc`. A build made without an `nvcc` of CUDA 12.0 or later runs on the CPU. |
+| `tandem` | On | CPU and GPU batch dispatch through the scheduler's hybrid join. It implies `gpu`. |
+| `calibration` | On | Flynnel's per-host calibration table. A process's first dispatch reads the table or stores one, and says on the standard error what it found unless `trex::notice` has a sink. Without it, each process measures its own profile, keeps nothing and prints nothing. |
+| `compress` | Off | `trex compress`, the coder options of `trex seam`, and the 21.6 MB byte-ngram prior they read. It builds only from a checkout, since the published crate leaves the prior out. |
 
 | Variable | Read by | Effect |
 |---|---|---|
-| `TREX_PARALLEL_LEX_THRESHOLD` | the lexer | the input size in bytes from which lexing runs across cores |
-| `TREX_TRACE` | every route | print to standard error which route answered each call |
-| `TREX_SEAM_CLUSTER_REPORT` | the seam field | with a clustering vigilance set in `SeamConfig`, print how many context classes it kept |
-| `TREX_KIND_COLOR` | `scan` | how much of a line the token kinds paint: `none`, `values` or `all`, as `--colors kind:*:LEVEL` sets for one run |
-| `NO_COLOR`, `TERM`, `COLORTERM` | `scan` | the color depth, as other terminal tools read them |
-| `VISUAL`, `EDITOR` | `-i` review | the editor the `e` answer opens |
-| `CUDA_VISIBLE_DEVICES` | the CUDA driver | `-1` hides the device, so the default build runs on the CPU |
-| `TREX_REQUIRE_CUDA` | the build | `1` fails a Windows or Linux build whose CUDA kernel did not compile, naming why |
+| `TREX_PARALLEL_LEX_THRESHOLD` | The lexer | The input size in bytes from which lexing runs across cores. |
+| `TREX_TRACE` | Every route | Prints to standard error which route answered each call. |
+| `TREX_SEAM_CLUSTER_REPORT` | The seam field | With a clustering vigilance set in `SeamConfig`, prints how many context classes it kept. |
+| `TREX_KIND_COLOR` | `scan` | How much of a line the token kinds paint: `none`, `values` or `all`, as `--colors kind:*:LEVEL` sets for one run. |
+| `NO_COLOR`, `TERM`, `COLORTERM` | `scan` | The color depth, as other terminal tools read them. |
+| `VISUAL`, `EDITOR` | `-i` review | The editor the `e` answer opens. |
+| `CUDA_VISIBLE_DEVICES` | The CUDA driver | `-1` hides the device, so the default build runs on the CPU. |
+| `TREX_REQUIRE_CUDA` | The build | `1` fails a Windows or Linux build whose CUDA kernel did not compile, naming why. |
 
 ## Platforms and MSRV
 
-- Rust 1.96 or later, edition 2024; the PowerShell module's crate needs 1.98.
+- Rust 1.98 or later, edition 2024.
 - The command and the library are built and tested on Windows 11 x64, and the published crate builds with or without a CUDA toolkit.
-- The CUDA backend is on Windows and Linux, the systems NVIDIA ships a CUDA toolkit for. Every Windows and Linux binary, wheel and module native of a release carries its kernel, built with CUDA 12.0, which loads on an NVIDIA driver of the 525 series or later; the macOS and FreeBSD ones run on the CPU.
+- The CUDA backend is on Windows and Linux, the systems NVIDIA ships a CUDA toolkit for. Every Windows and Linux binary, wheel and module native of a release carries its kernel, built with CUDA 12.0, which loads on an NVIDIA driver of the 525 series or later; the macOS ones run on the CPU.
 - The `gpu` feature compiles `kernels/scan.cu` at build time with an `nvcc` of CUDA 12.0 or later, the one on `PATH`, else in `$CUDA_PATH/bin`, else the newest installed toolkit, and loads it through the NVIDIA driver at run time. A build without one, or a machine without a device, runs on the CPU; `TREX_REQUIRE_CUDA=1` fails a Windows or Linux build that could not compile it.
 - Python 3.11 or later, from stable-ABI wheels for Windows x64, Linux x64 (`manylinux_2_28`) and macOS arm64, each tested when it is built, and from the source distribution elsewhere.
-- PowerShell 7 and Windows PowerShell 5.1, from one module carrying Windows x64, Linux x64, FreeBSD x64 and macOS arm64; its Pester suites pass on each.
+- PowerShell 7 and Windows PowerShell 5.1, from one module carrying Windows x64, Linux x64 and macOS arm64; its Pester suites pass on each.
 
 ## Wiki
 
-The documentation site is at **[variably-constant.github.io/trex](https://variably-constant.github.io/trex/)**, built from [`wiki/`](https://github.com/Variably-Constant/trex/tree/main/wiki) by `.github/workflows/wiki-deploy.yml` on every push to main that changes it.
+The wiki is at **[wiki.variablyconstant.com/trex](https://wiki.variablyconstant.com/trex/)**, built from [`wiki/`](https://github.com/Variably-Constant/trex/tree/main/wiki) by the Variably Constant website's build. `.github/workflows/wiki-deploy.yml` publishes `wiki/redirects` to the wiki's old address, variably-constant.github.io/trex, on every push to main, so each page there sends readers to the same page on the wiki host.
 
-It is a Hugo site using the Hextra theme, organized by the Diataxis framework: five tutorials, 37 how-to guides, five explanations, and reference pages for the commands, the pattern syntax, the library API, the Python module, the PowerShell module and each property axis.
+Its pages are written for Hugo and organized by the Diataxis framework: six tutorials, 40 how-to guides, six explanations, and reference pages for the commands, the pattern syntax, the library API, the Python module, the PowerShell module and each property axis.
 
 ## Credits and influences
 

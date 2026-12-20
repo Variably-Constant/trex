@@ -16,7 +16,7 @@
 //! information about where the seams are.
 
 use crate::lexer::lex;
-use crate::relation::{self, RelationKind};
+use crate::relation::{self, RelationField, RelationKind};
 use crate::token::Token;
 
 /// The entanglement reading of a token stream.
@@ -53,8 +53,13 @@ impl Entanglement {
 /// Read the entanglement of an already-lexed stream.
 #[must_use]
 pub fn analyze(toks: &[Token], bytes: &[u8]) -> Entanglement {
-    let field = relation::analyze(toks, bytes);
-    let n = toks.len();
+    of_field(&relation::analyze(toks, bytes))
+}
+
+/// [`analyze`] over `field`, the relation field of the stream.
+#[must_use]
+pub fn of_field(field: &RelationField) -> Entanglement {
+    let n = field.n_tokens;
 
     // Structural edges as ordered spans (lo, hi); the linear adjacency backbone
     // is excluded so the profile reflects long-range sharing only.

@@ -153,7 +153,7 @@ pub fn route_of(recorded: &[crate::trace::Rung]) -> String {
 fn guard_of(kind: TokenKind) -> Option<String> {
     let text = match kind {
         TokenKind::CreditCard => {
-            "creditcard: 13 to 19 digits in an issuer's grouping, passing the Luhn check"
+            "creditcard: 13 to 19 digits with a card network's prefix and length, passing the Luhn check"
         }
         TokenKind::Jwt => "jwt: three base64url segments opening with the encoded JSON header",
         TokenKind::Geo => {
@@ -208,7 +208,7 @@ impl Axes {
                 }
             }
             Pattern::Anchor(k) => Self::anchor(k, into),
-            Pattern::Empty | Pattern::Guard(..) => {}
+            Pattern::Empty | Pattern::Guard(..) | Pattern::Raw(_) | Pattern::ByteSpan(_) => {}
             Pattern::Field(_, p) => {
                 into.field = true;
                 Self::gather(p, into);
@@ -272,7 +272,7 @@ impl Axes {
                     into.gravity.push(*g);
                 }
             }
-            AnchorKind::SuperStart | AnchorKind::SuperRole(_) => into.supertoken = true,
+            AnchorKind::SuperStart | AnchorKind::SuperRole(_) | AnchorKind::SuperRun(..) => into.supertoken = true,
             AnchorKind::Phase(_) => into.phase = true,
             AnchorKind::PhaseIn(_, period) => {
                 if !into.periods.contains(period) {
@@ -289,7 +289,10 @@ impl Axes {
             | AnchorKind::InputStart
             | AnchorKind::InputEnd
             | AnchorKind::Resume
-            | AnchorKind::ResetStart => {}
+            | AnchorKind::ResetStart
+            | AnchorKind::FrameStart
+            | AnchorKind::RowStart
+            | AnchorKind::Edge(..) => {}
         }
     }
 
@@ -371,7 +374,7 @@ impl<'a> Explainer<'a> {
             .iter()
             .map(|&g| {
                 let cfg = crate::echo::EchoConfig { orbit: g, ..Default::default() };
-                (g, crate::echo::analyze_with(&toks, input, &cfg))
+                (g, crate::echo::analyze_across_cores_with(&toks, input, &cfg))
             })
             .collect();
         let order = axes.order.then(|| {
@@ -567,7 +570,7 @@ impl<'a> Explainer<'a> {
                 }
             }
             if let Some(field) = &self.stress {
-                let depth = field.depth_at(t.start());
+                let depth = field.depth_at(&self.toks, t.start());
                 read("nesting", i, format!("depth {depth}"), vec![("depth", depth.to_string())]);
             }
             for (g, cut, cuts) in &self.seam {
@@ -750,8 +753,7 @@ impl<'a> Explainer<'a> {
             Scope::Echo => &self.relation.as_ref()?.at_token.get(i)?.echoing.magnitude,
             Scope::Enclosing => &self.relation.as_ref()?.at_token.get(i)?.enclosing.magnitude,
             Scope::Key(name) => {
-                let k = m.names().iter().position(|n| n == name)?;
-                let span = m.captures().get(k)?;
+                let span = m.capture_named(name)?;
                 let key = self.toks.partition_point(|t| t.start() < span.start());
                 &self.relation.as_ref()?.value_history.get(key)?.magnitude
             }

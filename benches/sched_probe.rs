@@ -7,7 +7,7 @@
 //!   cargo run --release --example sched_probe
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use flynnel::JobPlan;
@@ -18,8 +18,10 @@ fn main() {
 
     for &m in &[2048usize, 65_536, 2_000_000] {
         let mut v = vec![0u64; m];
-        let threads: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
-        let busy_ns = Mutex::new(0u128);
+        // Each leaf sends the id of the thread it ran on, gathered after the
+        // dispatch, and adds the time it was busy.
+        let (ran_on, leaves) = std::sync::mpsc::channel::<String>();
+        let busy_ns = AtomicU64::new(0);
 
         // The exact plan shape the scan uses.
         let min_leaf = m.div_ceil(cores * 4).max(64);
@@ -40,12 +42,12 @@ fn main() {
                 }
                 *s = x;
             }
-            threads.lock().unwrap().insert(id);
-            *busy_ns.lock().unwrap() += t.elapsed().as_nanos();
+            ran_on.send(id).expect("the leaves' thread ids are gathered after the dispatch");
+            busy_ns.fetch_add(u64::try_from(t.elapsed().as_nanos()).expect("a leaf's nanoseconds fit in a u64"), Ordering::Relaxed);
         });
         let wall_ns = wall.elapsed().as_nanos();
-        let busy = *busy_ns.lock().unwrap();
-        let n = threads.lock().unwrap().len();
+        let busy = u128::from(busy_ns.load(Ordering::Relaxed));
+        let n = leaves.try_iter().collect::<HashSet<String>>().len();
 
         println!(
             "m={m:>8}  min_leaf={min_leaf:>6}  distinct worker threads={n:>2}  busy/wall={:.2}x  {}",

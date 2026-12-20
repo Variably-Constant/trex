@@ -3,11 +3,13 @@
 //! the tokens an input is read as under a library.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use pyo3::exceptions::{PyOSError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyOSError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use trex::declarations::{AtomDecl, DeclareError, Form, Kept};
+use trex::spill::{ReadError, ReadErrorKind};
 
 use crate::{Input, Match, units_of};
 
@@ -25,6 +27,23 @@ pub(crate) fn declare_error(e: &DeclareError) -> PyErr {
         | DeclareError::NoKeyword { .. }
         | DeclareError::NoPatternFile { .. }
         | DeclareError::Refused(_) => PyValueError::new_err(e.to_string()),
+    }
+}
+
+/// A reading stopped, as the Python error of its kind that says why: bytes
+/// that break the format, or a setting not taken, are a `ValueError`; memory
+/// the system refused is a `MemoryError`; a spill store it refused is an
+/// `OSError`.
+pub(crate) fn read_error(e: &ReadError) -> PyErr {
+    read_error_saying(e, e.to_string())
+}
+
+/// [`read_error`] that says `words` in place of the error's own.
+pub(crate) fn read_error_saying(e: &ReadError, words: String) -> PyErr {
+    match e.kind() {
+        ReadErrorKind::Invalid => PyValueError::new_err(words),
+        ReadErrorKind::Memory => PyMemoryError::new_err(words),
+        ReadErrorKind::Store => PyOSError::new_err(words),
     }
 }
 
@@ -125,6 +144,115 @@ impl AtomTest {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(format!("AtomTest(name={}, passed={})", repr_of(py, &self.name)?, if self.passed { "True" } else { "False" }))
     }
+}
+
+/// The outcome of one `test lens` line: a declared lens's expectations, run
+/// against what the library finally declares.
+#[pyclass(frozen, module = "trex")]
+pub(crate) struct LensTest {
+    /// The lens the line tests.
+    #[pyo3(get)]
+    name: String,
+    /// Whether every expectation on the line held.
+    #[pyo3(get)]
+    passed: bool,
+    accepts: Vec<Vec<u8>>,
+    rejects: Vec<Vec<u8>>,
+    /// What TREX reported for each expectation that failed.
+    #[pyo3(get)]
+    failures: Vec<String>,
+    /// The pattern file the line is in; `None` for one declared here.
+    #[pyo3(get)]
+    file: Option<String>,
+}
+
+#[pymethods]
+impl LensTest {
+    /// Inputs the lens must read.
+    #[getter]
+    fn accepts<'py>(&self, py: Python<'py>) -> Vec<Bound<'py, PyBytes>> {
+        self.accepts.iter().map(|input| PyBytes::new(py, input)).collect()
+    }
+
+    /// Inputs no way through the lens may read.
+    #[getter]
+    fn rejects<'py>(&self, py: Python<'py>) -> Vec<Bound<'py, PyBytes>> {
+        self.rejects.iter().map(|input| PyBytes::new(py, input)).collect()
+    }
+
+    /// The outcome as a plain dict of its fields.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("name", &self.name)?;
+        d.set_item("passed", self.passed)?;
+        d.set_item("accepts", self.accepts(py))?;
+        d.set_item("rejects", self.rejects(py))?;
+        d.set_item("failures", &self.failures)?;
+        d.set_item("file", &self.file)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(format!("LensTest(name={}, passed={})", repr_of(py, &self.name)?, if self.passed { "True" } else { "False" }))
+    }
+}
+
+/// A lens a lens expression can name, as `trex.lenses()` lists it.
+#[pyclass(frozen, module = "trex")]
+pub(crate) struct Lens {
+    /// The name an expression reads it by.
+    #[pyo3(get)]
+    name: String,
+    /// `"cut"`, `"unwrap"` or `"mixed"`: whether its ways through end in a
+    /// cut.
+    #[pyo3(get)]
+    kind: String,
+    /// Where it comes from: `"shipped"`, `"library"`, or the pattern file
+    /// declaring it.
+    #[pyo3(get)]
+    source: String,
+    /// What it reads: a shipped lens's description, or a declared lens's
+    /// expression as written.
+    #[pyo3(get)]
+    what: String,
+}
+
+#[pymethods]
+impl Lens {
+    /// The lens as a plain dict of its fields.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("name", &self.name)?;
+        d.set_item("kind", &self.kind)?;
+        d.set_item("source", &self.source)?;
+        d.set_item("what", &self.what)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(format!("Lens(name={}, kind={})", repr_of(py, &self.name)?, repr_of(py, &self.kind)?))
+    }
+}
+
+/// The lenses a lens expression can name: the ones TREX ships, then the
+/// ones `lib=` declares, each with its kind, its source and what it reads.
+#[pyfunction]
+#[pyo3(signature = (lib = None))]
+pub(crate) fn lenses(lib: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Lens>> {
+    let shapes = crate::shapes_of(lib)?;
+    Ok(trex::lens::listing(&shapes)
+        .into_iter()
+        .map(|l| Lens {
+            name: l.name.to_string(),
+            kind: l.kind.label().to_string(),
+            source: match l.origin {
+                trex::lens::Origin::Shipped => "shipped".to_string(),
+                trex::lens::Origin::Declared(Some(path)) => path.display().to_string(),
+                trex::lens::Origin::Declared(None) => "library".to_string(),
+            },
+            what: l.what.to_string(),
+        })
+        .collect())
 }
 
 /// How serious a rule's finding is, as Python names it.
@@ -228,12 +356,22 @@ pub(crate) struct Library {
     decls: trex::Declarations,
     /// Whether this is the read-only listing of the shipped atoms.
     shipped: bool,
+    /// How this library's rules read a file where they are raw searches,
+    /// `None` for token patterns.
+    raw_read: Option<trex::files::ReadAs>,
 }
 
 impl Library {
     /// The set a pattern given this library reads.
     pub(crate) fn shapes(&self) -> trex::ShapeSet {
         self.decls.set().clone()
+    }
+
+    /// A library whose every pattern reads as `bytes=` and `decode=` say.
+    fn reading(bytes: bool, decode: bool) -> PyResult<Library> {
+        let raw_read = crate::raw_read_of(bytes, decode, false)?;
+        let decls = if raw_read.is_some() { trex::Declarations::raw() } else { trex::Declarations::new() };
+        Ok(Library { decls, shipped: false, raw_read })
     }
 
     /// Refuses a change to the shipped listing.
@@ -286,19 +424,25 @@ impl Library {
 
 #[pymethods]
 impl Library {
-    /// An empty library.
+    /// An empty library. `bytes=True` reads every pattern declared here as a
+    /// raw search, as `Pattern(source, bytes=True)` does: a `let` line and a
+    /// rule's patterns alike, and a shape, a kind or a lens is refused naming
+    /// why. Its rules read a file as such a pattern does, and `decode=True`
+    /// reads the file decoded, as a scan does.
     #[new]
-    fn new() -> Self {
-        Library { decls: trex::Declarations::new(), shipped: false }
+    #[pyo3(signature = (*, bytes = false, decode = false))]
+    fn new(bytes: bool, decode: bool) -> PyResult<Self> {
+        Library::reading(bytes, decode)
     }
 
     /// A library declaring what the pattern files `paths` say, each a str
     /// or an `os.PathLike`, in order, a directory as every `.trex` file
-    /// under it in path order.
+    /// under it in path order. `bytes=` and `decode=` read as they do for
+    /// `Library()`.
     #[staticmethod]
-    #[pyo3(signature = (*paths))]
-    fn load(paths: Vec<PathBuf>) -> PyResult<Library> {
-        let mut lib = Library::new();
+    #[pyo3(signature = (*paths, bytes = false, decode = false))]
+    fn load(paths: Vec<PathBuf>, bytes: bool, decode: bool) -> PyResult<Library> {
+        let mut lib = Library::reading(bytes, decode)?;
         lib.include(paths)?;
         Ok(lib)
     }
@@ -308,12 +452,14 @@ impl Library {
     /// declarations.
     #[staticmethod]
     fn shipped() -> Library {
-        Library { decls: trex::Declarations::new(), shipped: true }
+        Library { decls: trex::Declarations::new(), shipped: true, raw_read: None }
     }
 
     /// Declares a shape: a bounded byte-pattern the lexer tries at each
     /// position before its built-in recognizers, or with `after=True` only
-    /// where none of them matched, as `[A-Z]{2,4}-\d{1,4}`. `accepts` and
+    /// where none of them matched, as `[A-Z]{2,4}-\d{1,4}`. The byte-pattern
+    /// takes escapes such as `\d`, `\a` and `\h`, and classes such as
+    /// `[\a\d]` and `[[:alnum:]]`. `accepts` and
     /// `rejects` are texts it must match whole and match nowhere, which
     /// `test()` checks. A name declared here already raises `ValueError`
     /// unless `replace=True`.
@@ -369,6 +515,16 @@ impl Library {
         self.writable()?;
         let here = std::env::current_dir().map_err(|e| PyOSError::new_err(format!("the working directory: {e}")))?;
         self.decls.declare(line, Some(here)).map_err(|e| declare_error(&e))
+    }
+
+    /// Declares a lens: a lens expression a later expression reads by
+    /// `name`, over the lenses TREX ships and the ones declared before it,
+    /// as a `lens NAME = EXPR` line does. A lens declared here under `name`
+    /// already raises `ValueError` unless `replace=True`.
+    #[pyo3(signature = (name, expr, *, replace = false))]
+    fn lens(&mut self, name: &str, expr: &str, replace: bool) -> PyResult<()> {
+        self.writable()?;
+        self.decls.add_lens(name, expr, replace).map_err(|e| declare_error(&e))
     }
 
     /// Declares what the pattern files `paths` say, in order, a directory as
@@ -438,8 +594,9 @@ impl Library {
     }
 
     /// Runs every `test` line, in declaration order, and gives one outcome
-    /// per line; the shipped listing runs the shipped atoms' own.
-    fn test(&self) -> PyResult<Vec<AtomTest>> {
+    /// per line: an AtomTest for an atom's line and a LensTest for a lens's;
+    /// the shipped listing runs the shipped atoms' own.
+    fn test(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
         let set = if self.shipped {
             let mut shipped = trex::ShapeSet::new();
             for (n, line) in trex::library::TESTS.iter().enumerate() {
@@ -450,25 +607,38 @@ impl Library {
             self.decls.set().clone()
         };
         let failures = set.run_tests();
-        Ok(set
-            .tests()
+        let failed = |file: &Option<PathBuf>, line: usize, name: &str| -> Vec<String> {
+            failures.iter().filter(|f| f.line == line && f.file == *file && f.name == name).map(|f| f.msg.clone()).collect()
+        };
+        set.test_lines()
             .iter()
-            .map(|test| {
-                let failed: Vec<String> = failures
-                    .iter()
-                    .filter(|f| f.line == test.line && f.file == test.file && f.name == test.name)
-                    .map(|f| f.msg.clone())
-                    .collect();
-                AtomTest {
-                    name: test.name.clone(),
-                    passed: failed.is_empty(),
-                    accepts: test.accepts.clone(),
-                    rejects: test.rejects.clone(),
-                    failures: failed,
-                    file: test.file.as_ref().map(|p| p.display().to_string()),
+            .map(|line| match line {
+                trex::TestLine::Atom(test) => {
+                    let failed = failed(&test.file, test.line, &test.name);
+                    let outcome = AtomTest {
+                        name: test.name.clone(),
+                        passed: failed.is_empty(),
+                        accepts: test.accepts.clone(),
+                        rejects: test.rejects.clone(),
+                        failures: failed,
+                        file: test.file.as_ref().map(|p| p.display().to_string()),
+                    };
+                    Ok(Py::new(py, outcome)?.into_any())
+                }
+                trex::TestLine::Lens(test) => {
+                    let failed = failed(&test.file, test.line, &format!("lens {}", test.name));
+                    let outcome = LensTest {
+                        name: test.name.clone(),
+                        passed: failed.is_empty(),
+                        accepts: test.accepts.iter().map(|(input, _)| input.clone()).collect(),
+                        rejects: test.rejects.clone(),
+                        failures: failed,
+                        file: test.file.as_ref().map(|p| p.display().to_string()),
+                    };
+                    Ok(Py::new(py, outcome)?.into_any())
                 }
             })
-            .collect())
+            .collect()
     }
 
     /// The rules declared, in declaration order.
@@ -484,10 +654,14 @@ impl Library {
     ///
     /// `max_count` keeps the first findings of each input. `head`, `tail`
     /// or `lines` scan only that part of each input, counted in records of
-    /// `unit`, each finding still placed at the input's own line and
+    /// `record`, each finding still placed at the input's own line and
     /// offset. A file holding a NUL byte is passed over unless
     /// `binary=True`; named alone, it raises `ValueError`.
-    #[pyo3(signature = (text = None, *, path = None, max_count = None, head = None, tail = None, lines = None, unit = "line", hidden = false, no_ignore = false, globs = None, binary = false))]
+    ///
+    /// `longest_end=True` fills each finding's `longest_end`, as
+    /// `Pattern.scan` fills a match's. A rule whose message or fix writes
+    /// `${longest_end}` or `${0:longest}` asks for its own findings' by itself.
+    #[pyo3(signature = (text = None, *, path = None, max_count = None, head = None, tail = None, lines = None, record = "line", hidden = false, no_ignore = false, no_open = false, globs = None, binary = false, longest_end = false))]
     // Each keyword is the call's own, read once here.
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn check(
@@ -499,14 +673,17 @@ impl Library {
         head: Option<usize>,
         tail: Option<usize>,
         lines: Option<&str>,
-        unit: &str,
+        record: &str,
         hidden: bool,
         no_ignore: bool,
+        no_open: bool,
         globs: Option<Vec<String>>,
         binary: bool,
+        longest_end: bool,
     ) -> PyResult<Vec<crate::rules::Finding>> {
-        let reading = crate::rules::Reading::of(head, tail, lines, unit, hidden, no_ignore, globs, binary)?;
-        crate::rules::check(py, self, text, path, max_count, &reading)
+        let reading =
+            crate::rules::Reading::of(head, tail, lines, record, hidden, no_ignore, no_open, globs, binary)?.under(self.raw_read);
+        crate::rules::check(py, self, text, path, max_count, longest_end, &reading)
     }
 
     /// Writes the fixes of the rules declared here into the files `path`
@@ -524,7 +701,7 @@ impl Library {
     /// for the last. How many fixes a template answer skipped is told as a
     /// `TrexWarning`, and with `show_skipped=True` the position of each.
     /// `head`, `tail` or `lines` fix only that part of each file.
-    #[pyo3(signature = (path, *, dry_run = false, context = 3, review = None, show_skipped = false, head = None, tail = None, lines = None, unit = "line", hidden = false, no_ignore = false, globs = None, binary = false))]
+    #[pyo3(signature = (path, *, dry_run = false, context = 3, review = None, show_skipped = false, head = None, tail = None, lines = None, record = "line", hidden = false, no_ignore = false, no_open = false, globs = None, binary = false))]
     // Each keyword is the call's own, read once here.
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn fix(
@@ -538,17 +715,19 @@ impl Library {
         head: Option<usize>,
         tail: Option<usize>,
         lines: Option<&str>,
-        unit: &str,
+        record: &str,
         hidden: bool,
         no_ignore: bool,
+        no_open: bool,
         globs: Option<Vec<String>>,
         binary: bool,
     ) -> PyResult<Py<PyAny>> {
-        let reading = crate::rules::Reading::of(head, tail, lines, unit, hidden, no_ignore, globs, binary)?;
+        let reading =
+            crate::rules::Reading::of(head, tail, lines, record, hidden, no_ignore, no_open, globs, binary)?.under(self.raw_read);
         // A rule's own message says what its finding means, so its review
         // explains nothing under a fix, as the command line's does not.
-        let fixing = crate::rules::Fixing { dry_run, context, review, show_skipped, explain: None };
-        crate::rules::fix(py, self, path, &fixing, &reading)
+        let fixing = crate::rules::Fixing { dry_run, context, review, show_skipped, explain: None, reading: &reading };
+        crate::rules::fix(py, self, path, &fixing)
     }
 
     /// Follows the files `path` names as they grow, after each one's
@@ -559,7 +738,7 @@ impl Library {
     /// truncated, replaced or removed is told as a `TrexWarning` and read
     /// again from its start, as a new input whose count starts again unless
     /// `keep_count=True` keeps it.
-    #[pyo3(signature = (path, *, max_count = None, keep_count = false, tail = None, lines = None, unit = "line", hidden = false, no_ignore = false, globs = None, binary = false))]
+    #[pyo3(signature = (path, *, max_count = None, keep_count = false, tail = None, lines = None, record = "line", hidden = false, no_ignore = false, no_open = false, globs = None, binary = false))]
     // Each keyword is the call's own, read once here.
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn follow(
@@ -570,13 +749,15 @@ impl Library {
         keep_count: bool,
         tail: Option<usize>,
         lines: Option<&str>,
-        unit: &str,
+        record: &str,
         hidden: bool,
         no_ignore: bool,
+        no_open: bool,
         globs: Option<Vec<String>>,
         binary: bool,
     ) -> PyResult<crate::rules::Follow> {
-        let reading = crate::rules::Reading::of(None, tail, lines, unit, hidden, no_ignore, globs, binary)?;
+        let reading =
+            crate::rules::Reading::of(None, tail, lines, record, hidden, no_ignore, no_open, globs, binary)?.under(self.raw_read);
         crate::rules::follow(py, self, path, max_count, keep_count, &reading)
     }
 
@@ -626,6 +807,13 @@ pub(crate) struct Token {
     /// Where it ends, exclusive, in the input's units.
     #[pyo3(get)]
     end: usize,
+    /// Where it starts in the input itself, past every lens that unwrapped
+    /// it: characters of a str, bytes of bytes and of a file.
+    #[pyo3(get)]
+    source_start: usize,
+    /// Where it ends in the input itself, exclusive, in the same units.
+    #[pyo3(get)]
+    source_end: usize,
     /// Its text, in the input's type.
     #[pyo3(get)]
     text: Py<PyAny>,
@@ -633,18 +821,72 @@ pub(crate) struct Token {
     /// `None` where the kind carries no value.
     #[pyo3(get)]
     value: Py<PyAny>,
+    /// The member of a container the token was read from, `.text` for the
+    /// code section of an executable, `dir/file` for a member of an archive;
+    /// `None` for a token of the input or the file itself.
+    #[pyo3(get)]
+    member: Option<String>,
+    /// The row the token is in, as a number written out when read.
+    row: Option<i64>,
+    /// The name of the column of the cell the token is in, one text shared
+    /// by the column's tokens.
+    column: Option<Arc<str>>,
+    /// The token's path, held as the reading's steps and written out when
+    /// read.
+    path: Option<trex::paths::Path>,
+    /// Over a MIDI event stream, the token's place and an event's own
+    /// fields: `track`, `tick` and `time` in seconds for every token, and
+    /// for an event its `channel`, `pitch`, `velocity`, `controller`,
+    /// `tempo`, `len` and the rest by its class; over the bits cut and the
+    /// pixels cut, an atom's or a pixel's place `x` and `y`, its first `bit`
+    /// and its `width`, with the `color` beside a palette index or inks;
+    /// empty elsewhere.
+    #[pyo3(get)]
+    fields: Py<PyDict>,
 }
 
 #[pymethods]
 impl Token {
+    /// Over a JSON text, the token's path as a JSON Pointer, a JSON Lines
+    /// record's led by its line; over a table, `/row/column`; over an XML
+    /// document, its XPath as lxml writes one; over a YAML stream, a JSON
+    /// Pointer whose first step is its document's number; over a DICOM data
+    /// set, its element's PS3.6 keywords and item numbers, a tag the registry
+    /// has no keyword for as its eight hex digits; `None` elsewhere.
+    #[getter]
+    fn path(&self) -> Option<String> {
+        self.path.as_ref().map(trex::paths::Path::text)
+    }
+
+    /// Over a database member, the row the token is in: its rowid, or its
+    /// number from 1 where the row has none; `None` elsewhere.
+    #[getter]
+    fn row(&self) -> Option<String> {
+        self.row.map(|row| row.to_string())
+    }
+
+    /// Over a database member, the column of the cell the token is in;
+    /// `None` for a rowid and elsewhere.
+    #[getter]
+    fn column(&self) -> Option<String> {
+        self.column.as_deref().map(str::to_string)
+    }
+
     /// The token as a plain dict of its fields.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("kind", &self.kind)?;
         d.set_item("start", self.start)?;
         d.set_item("end", self.end)?;
+        d.set_item("source_start", self.source_start)?;
+        d.set_item("source_end", self.source_end)?;
         d.set_item("text", self.text.bind(py))?;
         d.set_item("value", self.value.bind(py))?;
+        d.set_item("member", self.member.as_deref())?;
+        d.set_item("row", self.row())?;
+        d.set_item("column", self.column())?;
+        d.set_item("path", self.path.as_ref().map(trex::paths::Path::text))?;
+        d.set_item("fields", self.fields.bind(py))?;
         Ok(d)
     }
 
@@ -659,15 +901,252 @@ impl Token {
     }
 }
 
+/// One supertoken of a reading: a unit of the cut's partition or of one of
+/// its layers, with what its fold says.
+#[pyclass(module = "trex", frozen)]
+#[derive(Debug)]
+pub struct Unit {
+    /// The layer the unit is in: `supertokens` for the partition, else the
+    /// layer's name, `cells`, `text`, `pages`, `subtrees`, `keys`, `rows`,
+    /// `waves`, `functions`, `prologues`; with `layer=`, the layer it names,
+    /// `role`, `line`, `sentence`, `clause`, `paragraph` or `document`.
+    #[pyo3(get)]
+    layer: String,
+    /// The unit's role: `row`, `cell`, `page`, `wave`, `function` and the
+    /// rest.
+    #[pyo3(get)]
+    role: String,
+    /// Where it starts, in the input's units.
+    #[pyo3(get)]
+    start: usize,
+    /// Where it ends, exclusive, in the input's units.
+    #[pyo3(get)]
+    end: usize,
+    /// What its fold says, each value as its text: a cell's `column`, `type`
+    /// and `value`, a row's `rowid`, `cells`, `bytes`, `page`, `origin` and
+    /// each `rank.INDEX`, a page's and a subtree's counts; `tokens` for a
+    /// unit of another cut.
+    #[pyo3(get)]
+    fields: Py<PyDict>,
+    /// The member of a container the unit was read from; `None` for a unit
+    /// of the input or the file itself.
+    #[pyo3(get)]
+    member: Option<String>,
+}
+
+#[pymethods]
+impl Unit {
+    /// The unit as a plain dict of its fields.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("layer", &self.layer)?;
+        d.set_item("role", &self.role)?;
+        d.set_item("start", self.start)?;
+        d.set_item("end", self.end)?;
+        d.set_item("fields", self.fields.bind(py))?;
+        d.set_item("member", self.member.as_deref())?;
+        Ok(d)
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(format!("Unit(layer={}, role={}, start={}, end={})", repr_of(py, &self.layer)?, repr_of(py, &self.role)?, self.start, self.end))
+    }
+}
+
+/// A field a listing shows beside an event token, as a Python value: an int,
+/// a str, or seconds as a float.
+fn shown_py(py: Python<'_>, shown: &trex::events::Shown) -> PyResult<Py<PyAny>> {
+    Ok(match shown {
+        trex::events::Shown::Int(i) => i.into_pyobject(py)?.into_any().unbind(),
+        trex::events::Shown::Text(s) => s.into_pyobject(py)?.into_any().unbind(),
+        trex::events::Shown::Seconds(ns) => (*ns as f64 / 1e9).into_pyobject(py)?.into_any().unbind(),
+    })
+}
+
+/// The positions of a reading of atoms as tokens, one a position, `start`
+/// and `end` counting positions, with the keys `trex tokens` lists them by:
+/// the value, and in the fields the place `x` and `y`, the first `bit`, the
+/// `width` and, beside a palette index or inks, the `color`; the text is
+/// empty, in `view`'s type, and the source span is in `origin`'s units.
+fn atom_tokens(
+    py: Python<'_>,
+    atoms: &trex::bits::Atoms<'_>,
+    shapes: &trex::ShapeSet,
+    origin: &Input<'_>,
+    view: &Input<'_>,
+    member: Option<&str>,
+) -> PyResult<Vec<Token>> {
+    let mut source_units = units_of(origin);
+    let mut out = Vec::new();
+    for atom in atoms.listing() {
+        let fields = PyDict::new(py);
+        fields.set_item("x", atom.place.x)?;
+        fields.set_item("y", atom.place.y)?;
+        fields.set_item("bit", atom.bit)?;
+        fields.set_item("width", atom.width)?;
+        if let Some(color) = &atom.color {
+            fields.set_item("color", color)?;
+        }
+        let (from, to) = atom.input;
+        let index = atom.index as usize;
+        out.push(Token {
+            kind: shapes.kind_name(atom.kind),
+            start: index,
+            end: index + 1,
+            source_start: source_units.at(from),
+            source_end: source_units.at(to),
+            text: view.slice(py, 0, 0),
+            value: Match::py_value(py, atom.kind, &atom.value, trex::typed::DurationUnit::Nanoseconds)?,
+            member: member.map(str::to_string),
+            row: None,
+            column: None,
+            path: None,
+            fields: fields.unbind(),
+        });
+    }
+    Ok(out)
+}
+
+/// The units `layer` reads over `reading`'s bytes, as `Unit`s in `view`'s
+/// units, each with its length in tokens: cut and counted over the lex an
+/// axis reads, the declarations in `shapes` lexing them, so the units are
+/// the ones an axis at the supertoken grain reads.
+fn layer_units_of_reading(
+    py: Python<'_>,
+    reading: &trex::lens::Reading,
+    view: &Input<'_>,
+    member: Option<&str>,
+    layer: &trex::supertoken::UnitLayer,
+    shapes: &trex::ShapeSet,
+) -> PyResult<Vec<Unit>> {
+    let lexed = crate::axes::lexed(&reading.bytes, shapes, false);
+    let toks = lexed.as_slice();
+    let items = layer.units(toks, &reading.bytes);
+    let counter = trex::supertoken::TokenCounter::new(toks);
+    let mut counts = counter.counts(&items, &trex::spill::Placement::Measured).map_err(PyOSError::new_err)?;
+    let mut units = units_of(view);
+    let mut out = Vec::with_capacity(items.len());
+    for (k, unit) in items.iter().enumerate() {
+        let fields = PyDict::new(py);
+        fields.set_item("tokens", counts.count(k).to_string())?;
+        out.push(Unit {
+            layer: layer.name().to_string(),
+            role: unit.role.label().to_string(),
+            start: units.at(unit.start),
+            end: units.at(unit.end),
+            fields: fields.unbind(),
+            member: member.map(str::to_string),
+        });
+    }
+    Ok(out)
+}
+
+/// The supertokens of `reading`, the partition's then each layer's, as
+/// `Unit`s in `view`'s units.
+fn units_of_reading(py: Python<'_>, reading: &trex::lens::Reading, view: &Input<'_>, member: Option<&str>) -> PyResult<Vec<Unit>> {
+    let header = match reading.rows() {
+        Some(_) => Some(trex::rows::RowsLayout::header(&reading.bytes).map_err(|e| read_error(&e))?),
+        None => None,
+    };
+    let mut units = units_of(view);
+    let mut out = Vec::new();
+    let counter = trex::supertoken::TokenCounter::new(reading.flat_tokens());
+    let place = trex::spill::Placement::Measured;
+    let partition = ("supertokens", reading.supertokens.as_slice(), &reading.folds);
+    let layers = reading.layers.iter().map(|l| (l.name.as_ref(), l.units.as_slice(), &l.folds));
+    for (layer, items, folds) in std::iter::once(partition).chain(layers) {
+        // A layer's counts are made when the first of its units listed by
+        // its length in tokens is reached.
+        let mut counts = None;
+        for (k, unit) in items.iter().enumerate() {
+            let fields = PyDict::new(py);
+            match (folds.get(k, &reading.bytes), header.as_ref()) {
+                (Some(trex::supertoken::UnitFold::Rows(fold)), Some(header)) => {
+                    for (name, value) in trex::rows::fold_pairs(&fold, header, &reading.bytes, unit.start) {
+                        fields.set_item(name, value)?;
+                    }
+                }
+                (Some(trex::supertoken::UnitFold::Events(fold)), _) => {
+                    for (name, value) in trex::events::fold_pairs(&fold) {
+                        fields.set_item(name, value)?;
+                    }
+                }
+                (Some(trex::supertoken::UnitFold::Json(fold)), _) => {
+                    for (name, value) in trex::json::fold_pairs(&fold) {
+                        fields.set_item(name, value)?;
+                    }
+                }
+                (Some(trex::supertoken::UnitFold::Xml(fold)), _) => {
+                    for (name, value) in trex::xml::fold_pairs(&fold) {
+                        fields.set_item(name, value)?;
+                    }
+                }
+                (Some(trex::supertoken::UnitFold::Yaml(fold)), _) => {
+                    for (name, value) in trex::yaml::fold_pairs(&fold) {
+                        fields.set_item(name, value)?;
+                    }
+                }
+                (Some(trex::supertoken::UnitFold::Mesh(fold)), _) => {
+                    for (name, value) in trex::mesh::fold_pairs(&fold) {
+                        fields.set_item(name, value)?;
+                    }
+                }
+                (Some(trex::supertoken::UnitFold::Dicom(fold)), _) => {
+                    for (name, value) in trex::dicom::fold_pairs(&fold) {
+                        fields.set_item(name, value)?;
+                    }
+                }
+                _ => {
+                    if counts.is_none() {
+                        counts = Some(counter.counts(items, &place).map_err(PyOSError::new_err)?);
+                    }
+                    let tokens = counts.as_mut().expect("the layer's counts are made above").count(k);
+                    fields.set_item("tokens", tokens.to_string())?;
+                }
+            }
+            out.push(Unit {
+                layer: layer.to_string(),
+                role: unit.role.label().to_string(),
+                start: units.at(unit.start),
+                end: units.at(unit.end),
+                fields: fields.unbind(),
+                member: member.map(str::to_string),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// The tokens TREX reads `text`, a str or bytes, or the file at `path=` as,
 /// each with its kind, its span in the input's units, its text and the
-/// value it parses to. Whitespace is left out unless `whitespace=True`,
-/// since a pattern never matches it. `lib=` lexes under a library's
-/// declarations, a pattern file's path, a directory's, read as its `.trex`
-/// files, or a list of them. A file holding a NUL byte raises `ValueError`
-/// unless `binary=True`.
+/// value it parses to; with `super=True`, the supertokens in their place,
+/// each unit of the cut's partition and of its layers as a `Unit` with what
+/// its fold says, or with `layer=` each unit of the layer it names, `"role"`,
+/// `"line"`, `"sentence"`, `"clause"`, `"paragraph"` or `"document"`, read by
+/// the rules `sentence_marks=`, `line_ends=` and `clause_marks=` name, with
+/// its length in tokens. Over a database member each token names the row
+/// and the column it is in. The input's bytes are read through detection, or
+/// through the lens expression `lens=` gives, such as `"compress"` or
+/// `"base64? compress"`, and the spans are in the bytes the reading's cut
+/// read: characters where the input is text and those bytes are UTF-8,
+/// bytes otherwise. A lens that cannot read the input gives a
+/// `TrexWarning`, and the input is read through detection; an XML entity
+/// whose references the cut keeps as written gives one too. `verbose=True`
+/// writes a line to `sys.stderr` naming the lenses detection applied.
+/// Whitespace is left out unless `whitespace=True`, since a pattern never
+/// matches it. `lib=` lexes under a library's declarations, a pattern
+/// file's path, a directory's, read as its `.trex` files, or a list of
+/// them. A file whose bytes, as the cut reads them, hold a NUL byte raises
+/// `ValueError` unless `binary=True`. A reading the system refused memory
+/// raises `MemoryError`, one it refused a spill store raises `OSError`, and
+/// a `TREX_SPILL` value the reading does not take raises `ValueError`, each
+/// with the reading's words.
 #[pyfunction]
-#[pyo3(signature = (text = None, *, path = None, whitespace = false, lib = None, binary = false))]
+#[pyo3(
+    signature = (text = None, *, path = None, whitespace = false, lib = None, binary = false, lens = None, verbose = false, layer = None, sentence_marks = None, line_ends = None, clause_marks = None, **kwargs),
+    text_signature = "(text=None, *, path=None, whitespace=False, lib=None, binary=False, lens=None, verbose=False, super=False, layer=None, sentence_marks=None, line_ends=None, clause_marks=None)"
+)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn tokens(
     py: Python<'_>,
     text: Option<&Bound<'_, PyAny>>,
@@ -675,57 +1154,319 @@ pub(crate) fn tokens(
     whitespace: bool,
     lib: Option<&Bound<'_, PyAny>>,
     binary: bool,
-) -> PyResult<Vec<Token>> {
-    let shapes = crate::shapes_of(lib)?;
-    let read;
-    let held = match (text, &path) {
-        (Some(obj), None) => Input::of(obj)?,
-        (None, Some(p)) => {
-            let raw = py.detach(|| std::fs::read(p)).map_err(|e| PyOSError::new_err(format!("{}: {e}", p.display())))?;
-            if !binary && trex::files::is_binary(&raw) {
-                return Err(PyValueError::new_err(format!(
-                    "{} holds a NUL byte and is binary; binary=True reads it",
-                    p.display()
-                )));
+    lens: Option<&str>,
+    verbose: bool,
+    layer: Option<&str>,
+    sentence_marks: Option<&str>,
+    line_ends: Option<&str>,
+    clause_marks: Option<&str>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Py<PyAny>> {
+    // `super` is the one keyword the signature cannot spell, Rust keeping the
+    // word, so it is read here and every other name is refused as Python
+    // refuses one.
+    let mut supers = false;
+    if let Some(kwargs) = kwargs {
+        for (key, value) in kwargs.iter() {
+            let key: String = key.extract()?;
+            if key == "super" {
+                supers = value.extract::<bool>()?;
+            } else {
+                return Err(PyTypeError::new_err(format!("tokens() got an unexpected keyword argument '{key}'")));
             }
-            read = String::from_utf8_lossy(&trex::encoding::decode(raw)).into_owned();
-            Input::Text(&read)
+        }
+    }
+    let layered = if layer.is_some() || sentence_marks.is_some() || line_ends.is_some() || clause_marks.is_some() {
+        if !supers {
+            return Err(PyValueError::new_err("layer= and the layers' rules name the units super=True lists: give super=True"));
+        }
+        if layer == Some("record") {
+            return Err(PyValueError::new_err(
+                "super=True with no layer= lists the records of the reading's cut, its partition; layer= names a layer in their place",
+            ));
+        }
+        Some(trex::supertoken::UnitLayer::named(layer, sentence_marks, line_ends, clause_marks).map_err(PyValueError::new_err)?)
+    } else {
+        None
+    };
+    let shapes = crate::shapes_of(lib)?;
+    let given =
+        lens.map(|src| trex::lens::parse_with(src, &shapes).map(|expr| (src, expr))).transpose().map_err(PyValueError::new_err)?;
+    /// Where an input's bytes come from: given, or read from a source when
+    /// the input is listed.
+    enum Held {
+        Given(trex::spill::Bytes),
+        Read(trex::files::Source),
+    }
+    /// One input to list: where its bytes come from, whether they are text,
+    /// its name, the member of a container it is, and what the container's
+    /// header says of it.
+    struct Listed {
+        held: Held,
+        as_text: bool,
+        shown: String,
+        member: Option<String>,
+        fields: Vec<trex::detect::Field>,
+    }
+    /// Where the inputs to list come from: the one input given, or a walk
+    /// over the path. Each file and member is read when it is listed, and a
+    /// container's members are dropped before the next container is opened.
+    enum Inputs {
+        Given(Option<Listed>),
+        Walked(trex::files::Walk),
+    }
+    // A str is text, and so is a file; bytes are bytes. A file's own spans
+    // count its bytes. A path naming a container lists every member's
+    // tokens, each naming its member; `app.exe/.text` names one member.
+    let (mut inputs, several) = match (text, &path) {
+        (Some(obj), None) => {
+            let given = crate::input::Given::of(obj)?;
+            let one = Listed {
+                held: Held::Given(given.held(py).into_vec().into()),
+                as_text: given.is_text(),
+                shown: "the input".to_string(),
+                member: None,
+                fields: Vec::new(),
+            };
+            (Inputs::Given(Some(one)), false)
+        }
+        (None, Some(p)) => {
+            let named = p.display().to_string();
+            let mut walk =
+                py.detach(|| trex::files::Walk::new(std::slice::from_ref(&named), &trex::files::WalkOptions::default()));
+            if let Some(e) = walk.errors_found().into_iter().next() {
+                return Err(PyOSError::new_err(e));
+            }
+            let several = py.detach(|| walk.several());
+            (Inputs::Walked(walk), several)
         }
         (Some(_), Some(_)) | (None, None) => {
             return Err(PyTypeError::new_err("give the text, a str or bytes, or path=, a file's path; one of them"));
         }
     };
-    let bytes = held.bytes();
-    let toks = py.detach(|| {
-        if shapes.is_empty() {
-            trex::lexer::lex(bytes)
+    let mut out = Vec::new();
+    let mut listed_units: Vec<Unit> = Vec::new();
+    loop {
+        let listed = match &mut inputs {
+            Inputs::Given(one) => match one.take() {
+                Some(one) => one,
+                None => break,
+            },
+            Inputs::Walked(walk) => match py.detach(|| walk.next()) {
+                None => break,
+                // A container's own error, met when the walk opens it.
+                Some(Err(e)) => return Err(PyOSError::new_err(e)),
+                Some(Ok(source)) => {
+                    let (member, fields) = match &source {
+                        trex::files::Source::Member { path, fields, .. } => (Some(path.clone()), fields.clone()),
+                        trex::files::Source::File(_) | trex::files::Source::Stdin => (None, Vec::new()),
+                    };
+                    Listed { shown: source.name(), held: Held::Read(source), as_text: true, member, fields }
+                }
+            },
+        };
+        let Listed { held, as_text, shown, member, fields } = &listed;
+        let raw = match held {
+            Held::Given(bytes) => bytes.clone(),
+            Held::Read(source) => {
+                py.detach(|| trex::files::read_bytes(source)).map_err(|e| PyOSError::new_err(format!("{shown}: {e}")))?
+            }
+        };
+        // A str's spans count its characters; a file's and a member's count
+        // bytes.
+        let origin = if path.is_none() && *as_text {
+            match std::str::from_utf8(&raw) {
+                Ok(text) => Input::Text(text),
+                Err(_bytes_a_str_never_holds) => Input::Bytes(&raw),
+            }
         } else {
-            trex::lexer::lex_with_shapes(bytes, &trex::lexer::blob_runs(bytes), &shapes, 0)
+            Input::Bytes(&raw)
+        };
+        let read = |expr: &trex::lens::Expr| trex::lens::read_bytes(&raw, expr, &shapes, fields);
+        let reading = match &given {
+            Some((src, expr)) => match py.detach(|| read(expr)) {
+                Ok(reading) => Some(reading),
+                Err(e) => {
+                    crate::rules::warn(py, &format!("lens={src:?}: {e}, so {shown} is read through detection"))?;
+                    None
+                }
+            },
+            None => None,
+        };
+        let reading = match reading {
+            Some(reading) => reading,
+            None => {
+                let detect = trex::lens::parse("detect").map_err(PyValueError::new_err)?;
+                py.detach(|| read(&detect)).map_err(|e| read_error(&e))?
+            }
+        };
+        if verbose && !reading.detected.is_empty() {
+            let line = format!("trex.tokens: detection read {shown} through {}\n", reading.detected.join(", then "));
+            py.import("sys")?.getattr("stderr")?.call_method1("write", (line,))?;
         }
-    });
-    let mut units = units_of(&held);
-    let mut out = Vec::with_capacity(toks.len());
-    for t in &toks {
-        if !whitespace && !t.is_significant() {
+        // A file named outright that holds a NUL byte is refused aloud; a
+        // member a walk found is passed over, as a scan passes over one.
+        if path.is_some() && !binary && !reading.binary && trex::files::is_binary(&reading.bytes) {
+            if several {
+                continue;
+            }
+            let what = trex::detect::detect(&reading.bytes).types[0].what;
+            return Err(PyValueError::new_err(format!("{shown} reads as {what}, which holds a NUL byte; binary=True reads it")));
+        }
+        // What the cut read past without reading: an XML entity whose
+        // references are kept as written.
+        for note in &reading.notes {
+            crate::rules::warn(py, &format!("{shown}: {note}"))?;
+        }
+        let view = if *as_text {
+            match std::str::from_utf8(&reading.bytes) {
+                Ok(text) => Input::Text(text),
+                Err(_bytes_no_lens_left_as_text) => Input::Bytes(&reading.bytes),
+            }
+        } else {
+            Input::Bytes(&reading.bytes)
+        };
+        // A reading of atoms, the bits cut's or the pixels cut's, keeps no
+        // token: a position counts atoms or pixels, each listed with its
+        // value, and its units are those of the view a scan of every
+        // position reads, each spanning the positions it holds.
+        if let Some(atoms) = reading.atoms() {
+            if supers {
+                let whole = atoms.whole().map_err(PyValueError::new_err)?;
+                let per = atoms.per_atom();
+                let view = Input::Bytes(&whole.bytes);
+                let listed = match &layered {
+                    Some(layered) => layer_units_of_reading(py, whole, &view, member.as_deref(), layered, &shapes)?,
+                    None => units_of_reading(py, whole, &view, member.as_deref())?,
+                };
+                for mut unit in listed {
+                    (unit.start, unit.end) = (unit.start / per, unit.end.div_ceil(per));
+                    listed_units.push(unit);
+                }
+            } else {
+                out.extend(atom_tokens(py, &atoms, &shapes, &origin, &view, member.as_deref())?);
+            }
             continue;
         }
-        let (s, e) = (t.start(), t.end());
-        let piece = String::from_utf8_lossy(&bytes[s..e]);
-        let value = match t.kind {
-            trex::token::TokenKind::Custom(_) => None,
-            kind => trex::typed::value_of(kind, &piece),
+        if supers {
+            listed_units.extend(match &layered {
+                Some(layered) => layer_units_of_reading(py, &reading, &view, member.as_deref(), layered, &shapes)?,
+                None => units_of_reading(py, &reading, &view, member.as_deref())?,
+            });
+            continue;
+        }
+        let toks = reading.flat_tokens();
+        let bytes = view.bytes();
+        let mut units = units_of(&view);
+        let mut source_units = units_of(&origin);
+        // Over a database member, the row and the column each token is in,
+        // with the columns' names, each shared by its column's tokens.
+        let places = match reading.rows() {
+            Some(_) => {
+                let header = trex::rows::RowsLayout::header(bytes).map_err(|e| read_error(&e))?;
+                let names: Vec<Arc<str>> = header.columns.iter().map(|c| Arc::from(c.name.as_str())).collect();
+                Some((trex::rows::places(toks, &reading.supertokens, &reading.folds, &reading.layers, &reading.bytes, &header).map_err(|e| read_error(&e))?, names))
+            }
+            None => None,
         };
-        let value = match value {
-            Some(v) => Match::py_value(py, t.kind, &v, trex::typed::DurationUnit::Nanoseconds)?,
-            None => py.None(),
+        // Over an event stream, the track, tick and time each token is at.
+        let event_places = match reading.events() {
+            Some(_) => Some(trex::events::places(toks, bytes).map_err(|e| read_error(&e))?),
+            None => None,
         };
-        out.push(Token {
-            kind: shapes.kind_name(t.kind),
-            start: units.at(s),
-            end: units.at(e),
-            text: held.slice(py, s, e),
-            value,
-        });
+        // Over a JSON text, a table, an XML document, a YAML stream or a
+        // DICOM data set, the path each token is at.
+        let json_places = match (reading.json(), reading.table(), reading.xml(), reading.yaml(), reading.dicom()) {
+            (Some(layout), _, _, _, _) => Some(trex::json::places(toks, bytes, layout.lines).map_err(|e| read_error(&e))?),
+            (None, Some(layout), _, _, _) => Some(trex::csv::places(toks, bytes, layout).map_err(|e| read_error(&e))?),
+            (None, None, Some(_), _, _) => Some(trex::xml::places(toks, bytes).map_err(|e| read_error(&e))?),
+            (None, None, None, Some(_), _) => Some(trex::yaml::places(toks, bytes).map_err(|e| read_error(&e))?),
+            (None, None, None, None, Some(_)) => Some(trex::dicom::places(toks, bytes).map_err(|e| read_error(&e))?),
+            (None, None, None, None, None) => None,
+        };
+        // Over an XML document, the value its document gives each head, its
+        // references replaced.
+        let xml_values = match reading.xml() {
+            Some(_) => Some(trex::xml::values(toks, bytes).map_err(|e| read_error(&e))?),
+            None => None,
+        };
+        // Over a YAML stream, the value its stream gives each head, its lines
+        // folded and its escapes undone.
+        let yaml_values = match reading.yaml() {
+            Some(_) => Some(trex::yaml::values(toks, bytes).map_err(|e| read_error(&e))?),
+            None => None,
+        };
+        for (i, t) in toks.iter().enumerate() {
+            if !whitespace && !t.is_significant() {
+                continue;
+            }
+            let (s, e) = (t.start(), t.end());
+            let (from, to) = reading.source_span(s, e);
+            let value = match t.kind {
+                trex::token::TokenKind::Custom(_) => None,
+                kind => {
+                    let head = match (xml_values.as_ref(), yaml_values.as_ref()) {
+                        (Some(values), _) => values.get(i, bytes),
+                        (None, Some(values)) => values.get(i, bytes),
+                        (None, None) => None,
+                    };
+                    let at = match head.as_deref() {
+                        Some(text) => Some(trex::typed::TokenAt::Text(text)),
+                        None => trex::engine::token_at(reading.layout.as_ref(), t, bytes),
+                    };
+                    trex::typed::value_of_token(kind, &bytes[s..e], at)
+                }
+            };
+            let value = match value {
+                Some(v) => Match::py_value(py, t.kind, &v, trex::typed::DurationUnit::Nanoseconds)?,
+                None => py.None(),
+            };
+            let (row, column) = match places.as_ref().and_then(|(p, names)| p.get(i).map(|place| (place, names))) {
+                Some((place, names)) => (place.row, place.column.and_then(|c| names.get(c as usize)).cloned()),
+                None => (None, None),
+            };
+            let path = json_places.as_ref().and_then(|p| p.get(i)).map(|p| p.path);
+            let fields = PyDict::new(py);
+            match (t.kind, event_places.as_ref().and_then(|p| p.get(i))) {
+                (trex::token::TokenKind::Event(_), Some(_)) => {
+                    if let Some(event) = trex::events::event_at(bytes, s) {
+                        for (name, shown) in trex::events::token_pairs(&event, bytes) {
+                            fields.set_item(name, shown_py(py, &shown)?)?;
+                        }
+                    }
+                }
+                (_, Some(at)) => {
+                    fields.set_item("track", at.track)?;
+                    fields.set_item("tick", at.tick)?;
+                    fields.set_item("time", at.time_ns as f64 / 1e9)?;
+                }
+                (_, None) => {}
+            }
+            out.push(Token {
+                kind: shapes.kind_name(t.kind),
+                start: units.at(s),
+                end: units.at(e),
+                source_start: source_units.at(from),
+                source_end: source_units.at(to),
+                text: view.slice(py, s, e),
+                value,
+                member: member.clone(),
+                row,
+                column,
+                path,
+                fields: fields.unbind(),
+            });
+        }
     }
-    Ok(out)
+    let list = pyo3::types::PyList::empty(py);
+    if supers {
+        for unit in listed_units {
+            list.append(Py::new(py, unit)?)?;
+        }
+    } else {
+        for token in out {
+            list.append(Py::new(py, token)?)?;
+        }
+    }
+    Ok(list.into_any().unbind())
 }

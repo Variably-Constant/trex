@@ -134,7 +134,7 @@ impl Severity {
 
 /// One `rule` of a pattern file: a named pattern with what a finding of it
 /// says, how serious it is, the fix that replaces the match, the inputs it
-/// reads, the record it holds and the metadata a pipeline filters on. The
+/// reads, the record it fires on and the metadata a pipeline filters on. The
 /// rule is also a sub-pattern under its name, so `\{name}` reads it and a
 /// `test` line checks it.
 #[derive(Clone, Debug)]
@@ -158,10 +158,10 @@ pub struct Rule {
     /// The rewrite template a fix renders in the match's place, where the
     /// rule has one.
     pub fix: Option<String>,
-    /// The globs the inputs the rule reads are kept by (`*.py`) or dropped
-    /// by (`!test_*`), as `-g` takes them; every input where there are none.
+    /// The globs that keep (`*.py`) or drop (`!test_*`) the inputs the rule
+    /// reads, as `-g` takes them; every input where there are none.
     pub files: Vec<String>,
-    /// The patterns the record must not hold for the rule to fire.
+    /// The patterns the record must not contain for the rule to fire.
     pub unless: Vec<Pattern>,
     /// What a record is, for a rule that fires on a record holding the
     /// pattern and none of `unless`: a line where a rule names `unless` and
@@ -173,14 +173,14 @@ pub struct Rule {
 
 impl Rule {
     /// Whether the rule fires on a record rather than on each match: it
-    /// names a record or a pattern the record must not hold.
+    /// names a record or a pattern the record must not contain.
     #[must_use]
     pub fn on_records(&self) -> bool {
         self.record.is_some() || !self.unless.is_empty()
     }
 
     /// What a record is for this rule: what it names, or a line where it
-    /// names only what the record must not hold.
+    /// names only what the record must not contain.
     #[must_use]
     pub fn record_unit(&self) -> crate::records::RecordUnit {
         self.record.clone().unwrap_or(crate::records::RecordUnit::Line)
@@ -249,6 +249,75 @@ impl std::fmt::Display for TestFailure {
     }
 }
 
+/// One `test lens` line of a pattern file: the inputs a declared lens reads,
+/// each with the bytes its cut reads where an `as` gives them, and the
+/// inputs no way through it reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LensTest {
+    /// The pattern file the line is in, where the set was declared from one.
+    pub file: Option<std::path::PathBuf>,
+    /// The line's number in its text, from one.
+    pub line: usize,
+    /// The declared lens under test.
+    pub name: String,
+    /// The inputs the lens reads, each with the bytes its cut reads where
+    /// the line gives them.
+    pub accepts: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// The inputs no way through the lens reads.
+    pub rejects: Vec<Vec<u8>>,
+    /// How many atom `test` lines were declared before it.
+    after: usize,
+}
+
+/// A lens a `lens NAME = EXPR` line declares.
+#[derive(Clone, Debug)]
+pub struct DeclaredLens {
+    /// The name a lens expression reads it by.
+    pub name: String,
+    /// The expression as the line writes it.
+    pub source: String,
+    /// The expression, each declared lens it names written out as that
+    /// lens's own expression.
+    pub expr: crate::lens::Expr,
+    /// Whether the expression's ways through end in a cut.
+    pub kind: crate::lens::Kind,
+    /// The pattern file the line is in, where the set was declared from one.
+    pub file: Option<std::path::PathBuf>,
+}
+
+/// One `test` line, an atom's or a lens's, as [`ShapeSet::test_lines`]
+/// gives them.
+#[derive(Clone, Copy, Debug)]
+pub enum TestLine<'a> {
+    /// A line testing a shape, kind, sub-pattern or library entry.
+    Atom(&'a LibTest),
+    /// A `test lens` line.
+    Lens(&'a LensTest),
+}
+
+/// `bytes` as a test text writes them between its double quotes: `\"`, `\\`,
+/// `\n` and `\t`, and `\xNN` for a byte that is not printable ASCII.
+#[must_use]
+pub fn test_text(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7E => out.push(char::from(b)),
+            _ => out.push_str(&format!("\\x{b:02X}")),
+        }
+    }
+    out
+}
+
+/// `bytes` as a test text writes them, quotes included.
+fn quoted_bytes(bytes: &[u8]) -> String {
+    format!("\"{}\"", test_text(bytes))
+}
+
 /// The extent of the significant tokens of `input`, lexed under `shapes`: the
 /// start of the first and the end of the last, or none where every token is
 /// whitespace.
@@ -287,6 +356,41 @@ fn read_test_text(line: &str, open: usize) -> Result<(String, usize), String> {
     Err("unterminated test text; it closes with a double quote".to_string())
 }
 
+/// The double-quoted bytes opening at byte `open` of a `test lens` line, with
+/// `\"`, `\\`, `\n`, `\t` and `\xNN` read, and the byte after its closing
+/// quote.
+fn read_test_bytes(line: &str, open: usize) -> Result<(Vec<u8>, usize), String> {
+    let mut out = Vec::new();
+    let body = open + 1;
+    let mut chars = line[body..].char_indices();
+    while let Some((k, c)) = chars.next() {
+        match c {
+            '"' => return Ok((out, body + k + 1)),
+            '\\' => match chars.next() {
+                Some((_, '"')) => out.push(b'"'),
+                Some((_, '\\')) => out.push(b'\\'),
+                Some((_, 'n')) => out.push(b'\n'),
+                Some((_, 't')) => out.push(b'\t'),
+                Some((_, 'x')) => {
+                    let mut digit = || chars.next().and_then(|(_, h)| h.to_digit(16));
+                    let (Some(hi), Some(lo)) = (digit(), digit()) else {
+                        return Err("\\x in a test text takes two hex digits".to_string());
+                    };
+                    out.push(((hi << 4) | lo) as u8);
+                }
+                Some((_, other)) => {
+                    return Err(format!(
+                        "unknown escape \\{other} in a test text; it reads \\\", \\\\, \\n, \\t and \\xNN"
+                    ));
+                }
+                None => return Err("a backslash ends the test text".to_string()),
+            },
+            other => out.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    Err("unterminated test text; it closes with a double quote".to_string())
+}
+
 /// The declarations a lex and a parse share.
 #[derive(Clone, Debug, Default)]
 pub struct ShapeSet {
@@ -297,6 +401,10 @@ pub struct ShapeSet {
     lets: Vec<(String, Pattern)>,
     /// The `test` lines declared, in declaration order.
     tests: Vec<LibTest>,
+    /// The lenses declared, in declaration order.
+    lenses: Vec<DeclaredLens>,
+    /// The `test lens` lines declared, in declaration order.
+    lens_tests: Vec<LensTest>,
     /// The `rule` declarations, in declaration order.
     rules: Vec<Rule>,
     /// The fields a `fields` line gives a named sub-pattern, by its name:
@@ -315,6 +423,8 @@ pub struct ShapeSet {
     /// [`Self::set_base_dir`] gave, or none, which reads from the current
     /// directory.
     base: Option<std::path::PathBuf>,
+    /// Whether every pattern parsed against this set is a raw search.
+    raw: bool,
 }
 
 impl ShapeSet {
@@ -322,6 +432,34 @@ impl ShapeSet {
     #[must_use]
     pub fn new() -> Self {
         ShapeSet::default()
+    }
+
+    /// An empty set against which every pattern is a raw search, as
+    /// [`crate::parser::parse_bytes`] reads one: a pattern handed to a parse,
+    /// a `let` line, a rule's patterns and a pattern file's bare lines alike.
+    /// A shape, a kind or a lens declared here is refused, since a raw search
+    /// reads bytes, not tokens.
+    #[must_use]
+    pub fn raw() -> Self {
+        ShapeSet { raw: true, ..ShapeSet::default() }
+    }
+
+    /// Whether every pattern parsed against this set is a raw search.
+    #[must_use]
+    pub fn is_raw(&self) -> bool {
+        self.raw
+    }
+
+    /// Refuse `what`, a declaration only a token pattern reads, where this
+    /// set's patterns are raw searches.
+    fn takes_tokens(&self, decl: &str, what: &str) -> Result<(), ShapeError> {
+        if self.raw {
+            return Err(ShapeError {
+                decl: decl.to_string(),
+                msg: format!("a raw search reads bytes, not tokens, so {what} names nothing it reads"),
+            });
+        }
+        Ok(())
     }
 
     /// An empty set whose parses never consult the shipped library: the
@@ -373,11 +511,19 @@ impl ShapeSet {
         let before = self.base.take();
         self.base = path.parent().map(std::path::Path::to_path_buf);
         let tests_before = self.tests.len();
+        let lens_tests_before = self.lens_tests.len();
+        let lenses_before = self.lenses.len();
         let rules_before = self.rules.len();
         let declared = self.declare_text(&text);
         self.base = before;
         for test in &mut self.tests[tests_before..] {
             test.file = Some(path.to_path_buf());
+        }
+        for test in &mut self.lens_tests[lens_tests_before..] {
+            test.file = Some(path.to_path_buf());
+        }
+        for lens in &mut self.lenses[lenses_before..] {
+            lens.file = Some(path.to_path_buf());
         }
         for rule in &mut self.rules[rules_before..] {
             rule.file = Some(path.to_path_buf());
@@ -389,8 +535,8 @@ impl ShapeSet {
     }
 
     /// The pattern file at `path` declared as [`Self::declare_file`]
-    /// declares it, and the named patterns a set built from it holds, in
-    /// order: each `let` and `rule` under its name, and each line that is no
+    /// declares it, and the named patterns of a set built from it, in order:
+    /// each `let` and `rule` under its name, and each line that is not a
     /// declaration under its line number.
     ///
     /// # Errors
@@ -409,12 +555,20 @@ impl ShapeSet {
         let before = self.base.take();
         self.base = path.parent().map(std::path::Path::to_path_buf);
         let tests_before = self.tests.len();
+        let lens_tests_before = self.lens_tests.len();
+        let lenses_before = self.lenses.len();
         let rules_before = self.rules.len();
         let mut members = Vec::new();
         let declared = self.declare_lines(&text, Some(&mut members));
         self.base = before;
         for test in &mut self.tests[tests_before..] {
             test.file = Some(path.to_path_buf());
+        }
+        for test in &mut self.lens_tests[lens_tests_before..] {
+            test.file = Some(path.to_path_buf());
+        }
+        for lens in &mut self.lenses[lenses_before..] {
+            lens.file = Some(path.to_path_buf());
         }
         for rule in &mut self.rules[rules_before..] {
             rule.file = Some(path.to_path_buf());
@@ -459,6 +613,40 @@ impl ShapeSet {
         &self.tests
     }
 
+    /// The `test lens` lines declared, in declaration order.
+    #[must_use]
+    pub fn lens_tests(&self) -> &[LensTest] {
+        &self.lens_tests
+    }
+
+    /// Every `test` line declared, an atom's or a lens's, in declaration
+    /// order.
+    #[must_use]
+    pub fn test_lines(&self) -> Vec<TestLine<'_>> {
+        let mut lenses = self.lens_tests.iter().peekable();
+        let mut out = Vec::with_capacity(self.tests.len() + self.lens_tests.len());
+        for (i, test) in self.tests.iter().enumerate() {
+            while let Some(lens) = lenses.next_if(|l| l.after <= i) {
+                out.push(TestLine::Lens(lens));
+            }
+            out.push(TestLine::Atom(test));
+        }
+        out.extend(lenses.map(TestLine::Lens));
+        out
+    }
+
+    /// The lenses declared, in declaration order.
+    #[must_use]
+    pub fn lenses(&self) -> &[DeclaredLens] {
+        &self.lenses
+    }
+
+    /// The expression of the lens declared under `name`.
+    #[must_use]
+    pub fn lens_of(&self, name: &str) -> Option<&crate::lens::Expr> {
+        self.lenses.iter().find(|l| l.name == name).map(|l| &l.expr)
+    }
+
     /// The rules declared, in declaration order.
     #[must_use]
     pub fn rules(&self) -> &[Rule] {
@@ -498,12 +686,20 @@ impl ShapeSet {
     /// other kind by its own.
     #[must_use]
     pub fn kind_name(&self, kind: TokenKind) -> String {
+        self.kind_str(kind).to_string()
+    }
+
+    /// The name [`ShapeSet::kind_name`] gives `kind`, borrowed from this set,
+    /// the shipped library or the kind itself, with no string made: for a
+    /// caller that names every token of a long listing.
+    #[must_use]
+    pub fn kind_str(&self, kind: TokenKind) -> &str {
         match kind {
             TokenKind::Custom(id) => match self.name_of(id) {
-                Some(name) => name.to_string(),
-                None => kind.name().to_string(),
+                Some(name) => name,
+                None => kind.name(),
             },
-            other => other.name().to_string(),
+            other => other.name(),
         }
     }
 
@@ -608,8 +804,10 @@ impl ShapeSet {
     ///
     /// Rejects a malformed declaration, an unparseable byte-pattern, an
     /// unbounded one, a duplicate name, a name held by a built-in atom, or
-    /// more shapes and kinds than the ids below [`LIBRARY_ID_BASE`] hold.
+    /// more shapes and kinds than the ids below [`LIBRARY_ID_BASE`] hold; and
+    /// any shape in a [`Self::raw`] set.
     pub fn declare(&mut self, decl: &str, precedence: Precedence) -> Result<u8, ShapeError> {
+        self.takes_tokens(decl, "a shape")?;
         let err = |msg: &str| ShapeError { decl: decl.to_string(), msg: msg.to_string() };
         let (name, rest) = decl.split_once('=').ok_or_else(|| err("expected `name = `pattern`"))?;
         let name = name.trim();
@@ -620,6 +818,9 @@ impl ShapeSet {
             .and_then(|b| b.strip_suffix('`'))
             .ok_or_else(|| err("the pattern must be enclosed in backticks"))?;
         let pat = parse_bytepat(inner.as_bytes()).map_err(|m| err(&m))?;
+        if pat.binds() {
+            return Err(err("a shape names a kind of token and binds no part of one, so its byte-pattern takes no named group and no :name after a group; write \\: for a colon"));
+        }
         let window = pat.max_len().ok_or_else(|| {
             err("the pattern must be bounded; `*`, `+` and `{m,}` have no fixed length")
         })?;
@@ -644,8 +845,10 @@ impl ShapeSet {
     ///
     /// Rejects a malformed declaration, a pattern that does not parse, a
     /// duplicate name, a name held by a built-in atom, or more shapes and
-    /// kinds than the ids below [`LIBRARY_ID_BASE`] hold.
+    /// kinds than the ids below [`LIBRARY_ID_BASE`] hold; and any kind in a
+    /// [`Self::raw`] set.
     pub fn declare_kind(&mut self, decl: &str) -> Result<u8, ShapeError> {
+        self.takes_tokens(decl, "a kind")?;
         let err = |msg: &str| ShapeError { decl: decl.to_string(), msg: msg.to_string() };
         let (name, rest) = decl.split_once('=').ok_or_else(|| err("expected `name = pattern`"))?;
         let name = name.trim();
@@ -686,15 +889,24 @@ impl ShapeSet {
     /// "text"... rejects "text"...`: the name, then any number of clauses,
     /// `accepts` and `rejects` each followed by the double-quoted texts it
     /// covers and `reads` by one span and the one text it is read out of, at
-    /// least one text in all. A text reads `\"`, `\\`, `\n` and `\t`.
+    /// least one text in all. A text reads `\"`, `\\`, `\n` and `\t`. A line
+    /// opening `lens NAME` tests a declared lens, as `declare_lens_test`
+    /// reads it.
     ///
     /// # Errors
     ///
     /// Rejects a malformed line: a name that is not alphanumerics and
-    /// underscores, a word that is no keyword, a text before any keyword, a
+    /// underscores, a word that is not a keyword, a text before any keyword, a
     /// `reads` whose span has no `in` or no text after it,
     /// an unterminated text or an unknown escape, or no text at all.
     pub fn declare_test(&mut self, decl: &str, line: usize) -> Result<(), ShapeError> {
+        // `test lens accepts ...` tests an atom named `lens`, since no lens
+        // takes a clause's keyword as its name.
+        if let Some(("lens", rest)) = decl.split_once(char::is_whitespace)
+            && !matches!(rest.split_whitespace().next(), None | Some("accepts" | "rejects" | "reads"))
+        {
+            return self.declare_lens_test(rest.trim_start(), line);
+        }
         let err = |msg: &str| ShapeError { decl: decl.to_string(), msg: msg.to_string() };
         let (name, rest) = decl.split_once(char::is_whitespace).unwrap_or((decl, ""));
         if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
@@ -792,16 +1004,142 @@ impl ShapeSet {
         Ok(())
     }
 
+    /// Record a `test lens` line from `NAME accepts "input" as "bytes"...
+    /// rejects "input"...`: the lens's name, then `accepts` and `rejects`,
+    /// each followed by the double-quoted inputs it covers, an input
+    /// `accepts` covers followed by `as` and the bytes the lens's cut reads
+    /// where the line gives them, and at least one input in all. A text
+    /// reads `\"`, `\\`, `\n`, `\t` and `\xNN`.
+    fn declare_lens_test(&mut self, decl: &str, line: usize) -> Result<(), ShapeError> {
+        let err = |msg: &str| ShapeError { decl: format!("lens {decl}"), msg: msg.to_string() };
+        let (name, rest) = decl.split_once(char::is_whitespace).unwrap_or((decl, ""));
+        if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
+            return Err(err("expected `test lens NAME accepts \"input\" as \"bytes\"... rejects \"input\"...`"));
+        }
+        /// Which clause the texts that follow belong to.
+        #[derive(Clone, Copy)]
+        enum Side {
+            Accepts,
+            /// `as`, waiting on the bytes the last accepted input reads as.
+            As,
+            Rejects,
+        }
+        let mut accepts: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        let mut rejects = Vec::new();
+        let mut side: Option<Side> = None;
+        let mut i = 0;
+        while i < rest.len() {
+            let c = rest.as_bytes()[i];
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else if c == b'"' {
+                let (text, next) = read_test_bytes(rest, i).map_err(|m| err(&m))?;
+                match side {
+                    Some(Side::Accepts) => accepts.push((text, None)),
+                    Some(Side::As) => {
+                        let Some((_, read_as)) = accepts.last_mut() else {
+                            return Err(err("`as` follows an input that accepts covers"));
+                        };
+                        *read_as = Some(text);
+                        side = Some(Side::Accepts);
+                    }
+                    Some(Side::Rejects) => rejects.push(text),
+                    None => return Err(err("an input follows accepts or rejects")),
+                }
+                i = next;
+            } else {
+                let end = rest[i..].find(char::is_whitespace).map_or(rest.len(), |n| i + n);
+                side = Some(match (&rest[i..end], side) {
+                    ("accepts", _) => Side::Accepts,
+                    ("rejects", _) => Side::Rejects,
+                    ("as", Some(Side::Accepts)) if accepts.last().is_some_and(|(_, read_as)| read_as.is_none()) => {
+                        Side::As
+                    }
+                    ("as", _) => return Err(err("`as` follows an input that accepts covers, once for each")),
+                    (other, _) => {
+                        return Err(err(&format!("expected accepts, rejects, as or a quoted input, found `{other}`")));
+                    }
+                });
+                i = end;
+            }
+        }
+        if matches!(side, Some(Side::As)) {
+            return Err(err("`as` names no bytes"));
+        }
+        if accepts.is_empty() && rejects.is_empty() {
+            return Err(err("a test names at least one input it accepts or rejects"));
+        }
+        self.lens_tests.push(LensTest {
+            file: None,
+            line,
+            name: name.to_string(),
+            accepts,
+            rejects,
+            after: self.tests.len(),
+        });
+        Ok(())
+    }
+
+    /// Declare a lens from `NAME = EXPR`: a lens expression over the lenses
+    /// TREX ships and the ones declared before it, each declared one written
+    /// out as its own expression.
+    ///
+    /// # Errors
+    ///
+    /// A name that is not alphanumerics and underscores, that opens a test
+    /// line's clause, or that a lens TREX ships or a lens declared here has
+    /// already; an expression that does not parse; one no input can be read
+    /// through, since each way through it puts a lens after a cut; or any
+    /// lens in a [`Self::raw`] set.
+    pub fn declare_lens(&mut self, decl: &str) -> Result<(), ShapeError> {
+        self.takes_tokens(decl, "a lens")?;
+        let err = |msg: String| ShapeError { decl: decl.to_string(), msg };
+        let Some((name, expr)) = decl.split_once('=') else {
+            return Err(err("expected `lens NAME = EXPR`".to_string()));
+        };
+        let name = name.trim();
+        if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
+            return Err(err("a lens name is alphanumerics and underscores".to_string()));
+        }
+        if matches!(name, "accepts" | "rejects" | "reads") {
+            return Err(err(format!("{name} opens a test line's clause, so no lens takes it as its name")));
+        }
+        if crate::lens::lens(name).is_some() {
+            return Err(err(format!("TREX ships a lens named {name}; give this one another name")));
+        }
+        if self.lens_of(name).is_some() {
+            return Err(err(format!("a lens named {name} is declared here already")));
+        }
+        let source = expr.trim();
+        let expr = crate::lens::parse_with(source, self).map_err(err)?;
+        let Some(kind) = crate::lens::kind(&expr) else {
+            return Err(err(format!(
+                "no way through {source} reads an input: each way through it puts a lens after a cut"
+            )));
+        };
+        self.lenses.push(DeclaredLens { name: name.to_string(), source: source.to_string(), expr, kind, file: None });
+        Ok(())
+    }
+
     /// Run every `test` line declared here against what the set finally
     /// declares, so a test may be anywhere in its file. A name accepts a
     /// text when its match in the text is the whole of it, from the first
     /// significant token to the last, and rejects a text when it matches
-    /// nowhere in it. The expectations not met, in line order; a failing
+    /// nowhere in it. A lens accepts an input a way through it reads, as the
+    /// bytes an `as` gives where it gives them, and rejects one no way
+    /// through it reads. The expectations not met, in line order; a failing
     /// `accepts` carries the lex of its text on a second line of its message.
     #[must_use]
     pub fn run_tests(&self) -> Vec<TestFailure> {
         let mut failures = Vec::new();
-        for test in &self.tests {
+        for line in self.test_lines() {
+            let test = match line {
+                TestLine::Atom(test) => test,
+                TestLine::Lens(test) => {
+                    self.run_lens_test(test, &mut failures);
+                    continue;
+                }
+            };
             let fail = |msg: String| TestFailure {
                 file: test.file.clone(),
                 line: test.line,
@@ -883,6 +1221,55 @@ impl ShapeSet {
         failures
     }
 
+    /// Add to `failures` the expectations of the `test lens` line `test` that
+    /// are not met.
+    fn run_lens_test(&self, test: &LensTest, failures: &mut Vec<TestFailure>) {
+        let fail = |msg: String| TestFailure {
+            file: test.file.clone(),
+            line: test.line,
+            name: format!("lens {}", test.name),
+            msg,
+        };
+        let Some(expr) = self.lens_of(&test.name) else {
+            failures.push(fail(format!("cannot be tested: no lens named {} is declared here", test.name)));
+            return;
+        };
+        for (input, read_as) in &test.accepts {
+            let quoted = quoted_bytes(input);
+            match crate::lens::first_reading(input, expr, self) {
+                Err(why) => failures.push(fail(format!("accepts {quoted}: {why}"))),
+                Ok(reading) => {
+                    if let Some(want) = read_as
+                        && reading.bytes != *want
+                    {
+                        failures.push(fail(format!(
+                            "accepts {quoted} as {}: read through {} as {}",
+                            quoted_bytes(want),
+                            reading.path.join(" "),
+                            quoted_bytes(&reading.bytes)
+                        )));
+                    }
+                }
+            }
+        }
+        for input in &test.rejects {
+            match crate::lens::first_reading(input, expr, self) {
+                Ok(reading) => failures.push(fail(format!(
+                    "rejects {}: read through {} as {}",
+                    quoted_bytes(input),
+                    reading.path.join(" "),
+                    quoted_bytes(&reading.bytes)
+                ))),
+                // What the system refused says nothing of whether the lens
+                // rejects the input, so the line is not met.
+                Err(crate::spill::ReadError::Refused { words, .. }) => failures.push(fail(format!("rejects {}: cannot be told: {words}", quoted_bytes(input)))),
+                // The lens rejecting the input is what the line asks for, so
+                // its reason is not a failure to report.
+                Err(crate::spill::ReadError::Invalid(_rejected_as_the_line_asks)) => {}
+            }
+        }
+    }
+
     /// Declare everything a pattern file says: `let NAME = PATTERN`, `kind
     /// NAME = PATTERN`, `shape NAME = `BYTES``, `shape-after NAME = `BYTES``
     /// and `test NAME accepts "text"... rejects "text"...` one a line, and a
@@ -903,11 +1290,10 @@ impl ShapeSet {
     }
 
     /// [`Self::declare_text`], collecting into `members` the named patterns
-    /// a set built from the file holds, in order: each `let` and `rule`
-    /// under its name, and each line that is no declaration, parsed as a
-    /// pattern against the declarations so far, under its line number. A
-    /// line that is no declaration is refused where no members are
-    /// collected.
+    /// of a set built from the file, in order: each `let` and `rule` under
+    /// its name, and each line that is not a declaration, parsed as a pattern
+    /// against the declarations so far, under its line number. A line that is
+    /// not a declaration is refused where no members are collected.
     ///
     /// # Errors
     ///
@@ -954,6 +1340,7 @@ impl ShapeSet {
                 }
                 "test" => self.declare_test(rest, n).map_err(at)?,
                 "fields" => self.declare_fields(rest).map_err(at)?,
+                "lens" => self.declare_lens(rest).map_err(at)?,
                 "rule" => {
                     let is_block = !rest.is_empty() && rest.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
                     let rule = if is_block {
@@ -1002,7 +1389,7 @@ impl ShapeSet {
                         return Err(at(ShapeError {
                             decl: line.to_string(),
                             msg: format!(
-                                "unknown declaration `{other}`; a line opens with let, kind, shape, shape-after, test, fields or rule, or one of a rule's fix, meta, files, unless, record, record-start or record-span"
+                                "unknown declaration `{other}`; a line opens with let, kind, shape, shape-after, test, fields, rule or lens, or one of a rule's fix, meta, files, unless, record, record-start or record-span"
                             ),
                         }));
                     }
@@ -1325,6 +1712,19 @@ mod tests {
         assert_eq!(set.longest_at(input, 9, Precedence::Before), None);
     }
 
+    /// The name a kind is borrowed under is the name `kind_name` makes for
+    /// it: a declared shape's, that of an id this set does not declare, and
+    /// a built-in kind's.
+    #[test]
+    fn a_kinds_borrowed_name_is_the_name_kind_name_makes() {
+        let mut set = ShapeSet::new();
+        let id = set.declare("order = `[A-Z]{3}-[0-9]{4}`", Precedence::Before).expect("declares");
+        assert_eq!(set.kind_str(TokenKind::Custom(id)), "order");
+        for kind in [TokenKind::Custom(id), TokenKind::Custom(250), TokenKind::Word, TokenKind::Number] {
+            assert_eq!(set.kind_str(kind), set.kind_name(kind), "{kind:?}");
+        }
+    }
+
     #[test]
     fn an_unbounded_shape_is_rejected_at_declaration() {
         let mut set = ShapeSet::new();
@@ -1410,7 +1810,7 @@ mod tests {
             vec![
                 "line 2: rhs accepts \"\\\"bob\\\"\": no match\n  tokens: quoted \"\\\"bob\\\"\"".to_string(),
                 "line 2: rhs rejects \"4 2\": matched \"4\" at 0..1".to_string(),
-                "line 3: nosuch cannot be tested: unknown named atom \\{nosuch}; it is neither a built-in, a declared shape, kind or sub-pattern, nor a library entry".to_string(),
+                "line 3: nosuch cannot be tested: unknown named atom \\{nosuch}; it is neither a built-in, a declared shape, kind or sub-pattern, a library entry, nor a supertoken role".to_string(),
             ]
         );
 
@@ -1441,6 +1841,88 @@ mod tests {
         assert!(e.msg.contains("`in` goes between the span \"4\""), "{e}");
         let e = ShapeSet::new().declare_text("test rhs accepts \"4\" in \"a\"").expect_err("in alone");
         assert!(e.msg.contains("`in` follows the span a `reads` names"), "{e}");
+    }
+
+    #[test]
+    fn a_declared_lens_reads_through_its_expression_and_its_tests_say_what_it_reads_as() {
+        // "//5oAGkA" is base64 for "hi" in UTF-16 behind a byte order mark, and
+        // `either` names `b64text`, declared above it.
+        let mut set = ShapeSet::new();
+        set.declare_text(concat!(
+            "lens b64text = base64 text\n",
+            "test lens b64text accepts \"//5oAGkA\" as \"hi\" rejects \"a-b c\"\n",
+            "test rhs accepts \"42\"\n",
+            "let rhs = \\N\n",
+            "lens utf16 = text\n",
+            "test lens utf16 accepts \"\\xFF\\xFEh\\x00i\\x00\" as \"hi\"\n",
+            "lens either = (b64text | base64) compress\n",
+            "test lens either accepts \"aGk=\" as \"hi\"\n",
+        ))
+        .expect("declares");
+        assert_eq!(set.lenses().iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["b64text", "utf16", "either"]);
+        assert_eq!(set.lenses()[2].source, "(b64text | base64) compress");
+        assert_eq!(set.lens_tests()[0].accepts, [(b"//5oAGkA".to_vec(), Some(b"hi".to_vec()))]);
+        assert_eq!(set.lens_tests()[1].accepts[0].0, [0xFF, 0xFE, b'h', 0, b'i', 0]);
+        let lines: Vec<usize> = set
+            .test_lines()
+            .iter()
+            .map(|line| match line {
+                TestLine::Atom(test) => test.line,
+                TestLine::Lens(test) => test.line,
+            })
+            .collect();
+        assert_eq!(lines, [2, 3, 6, 8], "atom and lens tests in declaration order");
+        assert!(set.run_tests().is_empty(), "{:?}", set.run_tests());
+        let either = crate::lens::parse_with("either", &set).expect("a declared lens");
+        let reading = crate::lens::read_with(b"aGk=", &either, &set).expect("reads");
+        assert_eq!((reading.bytes.to_vec(), reading.path), (b"hi".to_vec(), vec!["base64", "compress"]));
+
+        let mut set = ShapeSet::new();
+        set.declare_text("lens b64 = base64\ntest lens b64 accepts \"aGk=\" as \"ho\" \"a-b c\" rejects \"aGk=\"\ntest lens nosuch accepts \"x\"\n")
+            .expect("declares");
+        let failures: Vec<String> = set.run_tests().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            failures,
+            [
+                "line 2: lens b64 accepts \"aGk=\" as \"ho\": read through base64 standard as \"hi\"",
+                "line 2: lens b64 accepts \"a-b c\": no way through the lens expression reads this input: base64: not a base64 payload: a character outside the alphabet, or a length no payload has",
+                "line 2: lens b64 rejects \"aGk=\": read through base64 standard as \"hi\"",
+                "line 3: lens nosuch cannot be tested: no lens named nosuch is declared here",
+            ]
+        );
+
+        for (text, says) in [
+            ("lens text = base64", "TREX ships a lens named text"),
+            ("lens b = base64\nlens b = text", "a lens named b is declared here already"),
+            ("lens c = gzipped", "there is no lens named gzipped"),
+            ("lens never = compress base64", "no way through compress base64 reads an input"),
+            ("lens later = sooner\nlens sooner = base64", "there is no lens named sooner"),
+            ("lens accepts = base64", "accepts opens a test line's clause"),
+            ("lens b-c = base64", "a lens name is alphanumerics and underscores"),
+            ("lens b64", "expected `lens NAME = EXPR`"),
+            ("test lens b64 accepts \"aGk=\" as", "`as` names no bytes"),
+            ("test lens b64 as \"x\"", "`as` follows an input that accepts covers"),
+            ("test lens b64 accepts \"a\" as \"b\" as \"c\"", "once for each"),
+            ("test lens b64 accepts \"\\x4\"", "\\x in a test text takes two hex digits"),
+            ("test lens b64 \"x\"", "an input follows accepts or rejects"),
+        ] {
+            let e = ShapeSet::new().declare_text(text).expect_err(text);
+            assert!(e.msg.contains(says), "{text:?}: {e}");
+        }
+
+        // `test lens accepts ...` tests an atom named `lens`.
+        let mut set = ShapeSet::new();
+        set.declare_text("let lens = \\W\ntest lens accepts \"word\"\n").expect("declares");
+        assert_eq!((set.tests().len(), set.lens_tests().len()), (1, 0));
+        assert!(set.run_tests().is_empty(), "{:?}", set.run_tests());
+
+        // A lens line and its test line declared one at a time, as a library
+        // declares them, and a lens is not an atom.
+        let mut decls = crate::declarations::Declarations::new();
+        decls.declare("lens b64 = base64", None).expect("a lens line");
+        decls.declare("test lens b64 accepts \"aGk=\" as \"hi\"", None).expect("a lens test line");
+        assert!(decls.set().run_tests().is_empty(), "{:?}", decls.set().run_tests());
+        assert!(decls.atoms().expect("atoms").is_empty());
     }
 
     #[test]

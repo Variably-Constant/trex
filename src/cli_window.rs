@@ -105,6 +105,8 @@ pub(crate) struct Part {
     pub(crate) input_len: usize,
     /// The encoding the input's opening declared.
     pub(crate) encoding: trex::encoding::Encoding,
+    /// Whether the input was read as the bytes it is, as `--bytes` reads it.
+    pub(crate) undecoded: bool,
 }
 
 impl Part {
@@ -126,9 +128,13 @@ impl Part {
     }
 
     /// `text`, an inline input, cut to what `select` names under `unit`.
-    pub(crate) fn of_text(text: Vec<u8>, select: Option<Select>, unit: &RecordUnit) -> Part {
+    ///
+    /// # Errors
+    ///
+    /// What the unit's records report: see [`RecordUnit::records`].
+    pub(crate) fn of_text(text: Vec<u8>, select: Option<Select>, unit: &RecordUnit) -> Result<Part, String> {
         let input_len = text.len();
-        match select {
+        Ok(match select {
             None => Part {
                 text,
                 byte_base: Some(0),
@@ -136,9 +142,10 @@ impl Part {
                 binary: false,
                 input_len,
                 encoding: trex::encoding::Encoding::Utf8,
+                undecoded: false,
             },
-            Some(s) => Part::from(trex::window::window_of(&text, s, unit)),
-        }
+            Some(s) => Part::from(trex::window::window_of(&text, s, unit)?),
+        })
     }
 }
 
@@ -151,32 +158,42 @@ impl From<trex::window::Window> for Part {
             binary: w.binary,
             input_len: w.input_len,
             encoding: w.encoding,
+            undecoded: false,
         }
     }
 }
 
 /// Read `src` as a command reads it: the part `select` names under `unit`,
-/// or the whole input where no window is asked for; decoded, and marked
-/// binary where it holds a NUL byte, its text read only where `asked.binary`
-/// asks for binary input as text.
+/// or the whole input where no window is asked for; decoded, or left as the
+/// bytes it is where `asked.undecoded` says so, and marked binary where it
+/// holds a NUL byte, its text read only where `asked.binary` asks for binary
+/// input as text.
 ///
 /// # Errors
 ///
 /// The input cannot be read.
 pub(crate) fn read_part(src: &Source, select: Option<Select>, unit: &RecordUnit, asked: Asked) -> std::io::Result<Part> {
+    use trex::encoding::Encoding;
+
+    let undecoded = asked.undecoded;
     let Some(select) = select else {
         let raw = read_source(src)?;
         let binary = is_binary(&raw);
         let input_len = raw.len();
-        let encoding = trex::encoding::Encoding::declared(&raw).0;
-        let text = if binary && !asked.binary { Vec::new() } else { trex::encoding::decode(raw) };
-        return Ok(Part { text, byte_base: Some(0), line_base: Some(0), binary, input_len, encoding });
+        let encoding = if undecoded { Encoding::Utf8 } else { Encoding::declared(&raw).0 };
+        let text = match (binary && !asked.binary, undecoded) {
+            (true, _) => Vec::new(),
+            (false, true) => raw,
+            (false, false) => trex::encoding::decode(raw),
+        };
+        return Ok(Part { text, byte_base: Some(0), line_base: Some(0), binary, input_len, encoding, undecoded });
     };
     let window = match src {
         Source::File(path) => trex::window::read_file(path, select, unit, asked)?,
         Source::Stdin => trex::window::read_stream(std::io::stdin().lock(), select, unit, asked)?,
+        Source::Member { bytes, .. } => trex::window::read_stream(&bytes[..], select, unit, asked)?,
     };
-    Ok(Part::from(window))
+    Ok(Part { undecoded, ..Part::from(window) })
 }
 
 /// The part of an input an edit is confined to: the window the flags name,
@@ -216,22 +233,27 @@ impl Piece<'_> {
 /// of the whole input: `edits` reads the part alone, placed as the input
 /// places it, and what it makes is moved to the part's offset. With no
 /// confinement the part is the whole input.
+///
+/// # Errors
+///
+/// What the confining unit's records report, see [`RecordUnit::records`],
+/// and what `edits` reports.
 pub(crate) fn edits_within(
     input: &[u8],
     restrict: Option<Restrict<'_>>,
-    edits: impl FnOnce(Piece<'_>) -> Vec<Edit>,
-) -> Vec<Edit> {
+    edits: impl FnOnce(Piece<'_>) -> Result<Vec<Edit>, String>,
+) -> Result<Vec<Edit>, String> {
     let Some(r) = restrict else {
         return edits(Piece { text: input, byte_base: 0, line_base: 0 });
     };
-    let range = trex::window::range_of(input, r.select, r.unit);
+    let range = trex::window::range_of(input, r.select, r.unit)?;
     let line_base = trex::byte_simd::count_byte(&input[..range.start], b'\n');
-    let mut made = edits(Piece { text: &input[range.clone()], byte_base: range.start, line_base });
+    let mut made = edits(Piece { text: &input[range.clone()], byte_base: range.start, line_base })?;
     for e in &mut made {
         e.start += range.start;
         e.end += range.start;
     }
-    made
+    Ok(made)
 }
 
 #[cfg(test)]
@@ -274,8 +296,8 @@ mod tests {
         let restrict = Some(Restrict { select: Select::Tail(2), unit: &unit });
         let edits = edits_within(input, restrict, |piece| {
             assert_eq!((piece.text, piece.byte_base, piece.line_base), (&b"c 3\nd 4\n"[..], 8, 2));
-            vec![Edit { start: 2, end: 3, replacement: b"X".to_vec() }]
+            Ok(vec![Edit { start: 2, end: 3, replacement: b"X".to_vec() }])
         });
-        assert_eq!(edits, vec![Edit { start: 10, end: 11, replacement: b"X".to_vec() }]);
+        assert_eq!(edits, Ok(vec![Edit { start: 10, end: 11, replacement: b"X".to_vec() }]));
     }
 }

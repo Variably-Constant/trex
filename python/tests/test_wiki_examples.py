@@ -82,12 +82,15 @@ def shown_files(path, body, first):
 def seed(items, root):
     """Copies into `root` each file under tests/documented that a quoted
     string of the examples names, by its path under that folder or by its
-    file name, or that is under a folder one names."""
+    file name, or that is under a folder one names. A name after `@` names a
+    file too, as `~during(@talk.wav: P)` names the stream a pattern reads."""
     words = set()
     for item in items:
         if item[0] == "example":
             for quoted in re.findall(r"""["']([^"'\n]+)["']""", item[2]):
                 words.add(quoted.removeprefix("./").rstrip("/"))
+            for named in re.findall(r"""@([^\s:{}()"']+)""", item[2]):
+                words.add(named)
     for source in sorted(p for p in SEEDS.rglob("*") if p.is_file()):
         named = source.relative_to(SEEDS).as_posix()
         if named in words or source.name in words or any(named.startswith(w + "/") for w in words):

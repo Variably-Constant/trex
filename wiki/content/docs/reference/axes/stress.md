@@ -34,14 +34,14 @@ call(a, f(g(h(x))), [1, {k: v}]) ; done
 
 | Reading | Definition |
 |---|---|
-| depth | the number of brackets enclosing the token |
-| strain | the tokens the innermost open bracket has been held open |
-| load | the sum of every open bracket's stretch, `sum(now - opened)` |
+| Depth | The number of brackets enclosing the token. |
+| Strain | The tokens the innermost open bracket has been held open. |
+| Load | The sum of every open bracket's stretch, `sum(now - opened)`. |
 
 | Event | Definition |
 |---|---|
-| peak | a token at least `peak_min_depth` deep, as deep as both neighbors and deeper than one of them |
-| fracture | the first token of a release, where the depth falls from a level at least `fracture_min_depth` deep |
+| Peak | A token at least `peak_min_depth` deep, as deep as both neighbors and deeper than one of them. |
+| Fracture | The first token of a release, where the depth falls from a level at least `fracture_min_depth` deep. |
 
 Both thresholds are 2 by default and both comparisons are inclusive. An opening bracket reads the
 depth outside it and a closing bracket the depth it returns to, so a token's depth is the count
@@ -133,10 +133,10 @@ trex stress: 39 bytes, 27 tokens, max depth 4, 6 peak(s), 2 fracture(s)
 {{< tab name="Rust" >}}
 ```rust
 let text = b"call(a, f(g(h(x))), [1, {k: v}]) ; done";
-let field = trex::stress::analyze_bytes(text);
+let tokens = trex::tokutil::lex_sig(text);
+let field = trex::stress::analyze(&tokens, text);
 let deepest = field.frames.iter().position(|f| f.depth == 4).expect("a token four deep");
-let (s, e) = field.spans[deepest];
-assert_eq!(&text[s..e], b"x");
+assert_eq!(&text[tokens[deepest].span()], b"x");
 assert_eq!((field.frames[deepest].strain, field.frames[deepest].load), (1.0, 18.0));
 ```
 {{< /tab >}}
@@ -251,6 +251,182 @@ Offset Text Depth
 ```
 {{< /tab >}}
 {{< /tabs >}}
+
+### Indentation
+
+Code and data nest by indentation too, which no bracket writes. A line's indentation is the
+spaces and tabs it starts with, in bytes, and a line with nothing after them is blank.
+`--indentation` reads the lines, how many are indented and with what, the step every indented
+line's width is a whole multiple of, the widest, and how far the indentation rises and falls
+from one line that is not blank to the next: a rise opens a level, and a fall closes one or more.
+Here two levels open and one closes, four spaces a level:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex stress --indentation --text $'def f(x):\n    if x:\n        return 1\n\n    return 2\n'
+... the depth readings ...
+  indentation: 5 lines, 1 blank, 3 indented, 0 with tabs, 0 mixed
+    step 4 bytes, widest 8 (2 steps), rise 8, fall 4
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::nesting::IndentProfile;
+
+let text = b"def f(x):\n    if x:\n        return 1\n\n    return 2\n";
+let p = IndentProfile::of_lines(text, 0, text.len());
+assert_eq!((p.lines, p.blank, p.indented, p.step, p.widest), (5, 1, 3, 4, 8));
+assert_eq!((p.depth_of(p.widest), p.rise, p.fall), (2, 8, 4));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> i = trex.axes.stress("def f(x):\n    if x:\n        return 1\n\n    return 2\n", indentation=True).indentation
+>>> i.lines, i.indented, i.step, i.deepest, i.rise, i.fall
+(5, 3, 4, 2, 8, 4)
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> $code = "def f(x):`n    if x:`n        return 1`n`n    return 2`n"
+PS> "$((Measure-TrexStress $code -Indentation).Indentation)"
+5 lines, 3 indented, step 4
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+### Unpaired brackets
+
+A bracket the lexer leaves unpaired opens no level, so the depth above does not see it. The lexer
+pairs a close only with the nearest open, and only where that open is of its kind.
+`--unpaired` reads each kind's opens and closes, how many of them the lexer left unpaired, and
+the closes and the opens each kind leaves unmet when it is read on its own, then lists the byte
+each unpaired bracket is at. A document cut short leaves its first brace and its square bracket
+open:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex stress --unpaired --text '{"a": [1, 2, {"b": 3}'
+... the depth readings ...
+  unpaired brackets: 2 of 4
+    kind  opens  closes  unpaired opens  unpaired closes  unmet closes  unmet opens
+    ()        0       0               0                0             0            0
+    []        1       0               1                0             0            1
+    {}        2       1               1                0             0            1
+    @     0  {"a": [1, 2, {"b": 3}
+    @     6  [1, 2, {"b": 3}
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::nesting::{BracketProfile, unpaired};
+use trex::profile::{AxisCtx, fold_tokens};
+
+let text = br#"{"a": [1, 2, {"b": 3}"#;
+let toks = trex::lexer::lex(text);
+let p: BracketProfile = fold_tokens(0, &toks, &AxisCtx::new(text));
+assert_eq!((p.unpaired(), p.unpaired_opens, p.balance[2].opens), (2, [0, 1, 1], 1));
+let at: Vec<usize> = unpaired(&toks).map(|i| toks[i].start()).collect();
+assert_eq!(at, [0, 6]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> u = trex.axes.stress('{"a": [1, 2, {"b": 3}', unpaired=True).unpaired
+>>> u.count, [(k.kind, k.unpaired_opens) for k in u.kinds], [(f.offset, f.text) for f in u.at]
+(2, [('()', 0), ('[]', 1), ('{}', 1)], [(0, '{'), (6, '[')])
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexStress '{"a": [1, 2, {"b": 3}' -Unpaired).Unpaired.Kinds | Format-Table Kind, Opens, Closes, UnpairedOpens, UnmetOpens
+
+Kind Opens Closes UnpairedOpens UnmetOpens
+---- ----- ------ ------------- ----------
+()       0      0             0          0
+[]       1      0             1          1
+{}       2      1             1          1
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+A kind read on its own can meet what the lexer leaves unpaired: in `( [ ) ]` the lexer pairs the
+square brackets and leaves both parentheses unpaired, since the `)` meets an open square bracket
+first, while each kind alone leaves nothing unmet. In PowerShell `-Indentation` and `-Unpaired`
+add the two readings, and in Python `indentation=True` and `unpaired=True` do; a `Trex.Input` or
+a `trex.Input` keeps both.
+
+### Each supertoken
+
+`--grain super` adds each [supertoken](../../explanation/architecture/#supertokens)'s reading,
+read over its tile: the supertoken and the bytes back to the one before it, the first tile from
+the input's start and the last to its end. A tile's tokens are its significant tokens, and its
+reading is their count, the deepest of them and their mean depth; with `--indentation`, the lines
+that start in it, and with `--unpaired`, the unpaired brackets in it. A bracket pair ends a
+supertoken, and a bracket's depth is the depth outside its pair: below, the tile of `1,` holds the
+`[` before it at depth 0 and `1` and `,` at depth 1, and the two closing brackets are in the tile
+of `end`. The whole input reads the same at every grain. The listing shows about 24 supertokens spread evenly, or the first
+`N` with `--limit N`.
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex stress --grain super --text 'call(x)
+list[1, [2, 3]]
+end'
+trex stress (super grain): 27 bytes, 15 tokens, 6 supertokens, max depth 2, 2 peak(s), 1 fracture(s)
+  peak load: 9 (depth 2, strain 3)
+  each supertoken over its tile (tokens, deepest and mean depth), every 1 of 6:
+    @     0  call           n=1    d=  0 mean= 0.00
+    @     5  x              n=2    d=  1 mean= 0.50
+    @     8  list           n=2    d=  0 mean= 0.00
+    @    13  1,             n=3    d=  1 mean= 0.67
+    @    17  2, 3           n=4    d=  2 mean= 1.75
+    @    24  end            n=3    d=  1 mean= 0.33
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::ast::Grain;
+use trex::lattice::Input;
+
+let input = Input::new(b"call(x)\nlist[1, [2, 3]]\nend");
+let read = input.read();
+let tiles = read.stress_profiles(Grain::Super);
+let deepest: Vec<u16> = (0..tiles.chunks()).map(|k| tiles.run(k, k + 1).max_depth).collect();
+assert_eq!(deepest, [0, 1, 0, 1, 2, 1]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [(s.text, s.max_depth, round(s.mean_depth, 2)) for s in trex.axes.stress("call(x)\nlist[1, [2, 3]]\nend", grain="super").supertokens]
+[('call', 0, 0.0), ('x', 1, 0.5), ('list', 0, 0.0), ('1,', 1, 0.67), ('2, 3', 2, 1.75), ('end', 1, 0.33)]
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexStress "call(x)`nlist[1, [2, 3]]`nend" -Grain Super).Supertokens | Format-Table Offset, Text, Tokens, MaxDepth, MeanDepth
+
+Offset Text Tokens MaxDepth MeanDepth
+------ ---- ------ -------- ---------
+     0 call      1        0      0.00
+     5 x         2        1      0.50
+     8 list      2        0      0.00
+    13 1,        3        1      0.67
+    17 2, 3      4        2      1.75
+    24 end       3        1      0.33
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+In PowerShell `-Grain Super` fills `Supertokens`, and in Python `grain="super"` fills
+`supertokens`: each supertoken's offset in the input's own units and its text, with its tile's
+tokens, deepest and mean depth, its lines, indented lines and widest indentation with
+indentation, and its unpaired brackets with unpaired. A `Trex.Input` or a `trex.Input` keeps the
+supertokens and their tiles' readings, `Read::stress_profiles(Grain::Super)`,
+`indent_profiles(Grain::Super)` and `bracket_profiles(Grain::Super)` in Rust.
 
 ## Choosing a threshold
 
@@ -441,23 +617,35 @@ v
 
 | Field | Type | Meaning |
 |---|---|---|
-| `depth` | `u16` | enclosing-bracket nesting depth |
-| `strain` | `f32` | stretch of the innermost open bracket |
-| `load` | `f32` | total outstanding tension, the sum of the open-bracket stretches |
+| `depth` | `u16` | The enclosing-bracket nesting depth. |
+| `strain` | `f32` | The stretch of the innermost open bracket. |
+| `load` | `f32` | The total outstanding tension, the sum of the open-bracket stretches. |
 
-`StressField`, keyed by byte offset:
+`StressField`, one frame for each token it was read from:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `n_tokens` | `usize` | token count |
-| `spans` | `Vec<(usize, usize)>` | byte span per token |
-| `frames` | `Vec<StressFrame>` | one per token |
-| `peaks` | `Vec<usize>` | stress-peak byte offsets |
-| `fractures` | `Vec<usize>` | fracture byte offsets |
-| `max_depth` | `u16` | deepest nesting reached |
+| `n_tokens` | `usize` | The token count. |
+| `frames` | `Vec<StressFrame>` | One per token, frame `i` the reading of token `i`. |
+| `peaks` | `Vec<usize>` | Stress-peak byte offsets. |
+| `fractures` | `Vec<usize>` | Fracture byte offsets. |
+| `max_depth` | `u16` | The deepest nesting reached. |
 
-Query API: `depth_at(byte)`, `load_at(byte)`. `StressConfig` holds `peak_min_depth` and
-`fracture_min_depth`, both 2; `analyze_with(tokens, bytes, &cfg)` reads under it.
+The field keeps no copy of the tokens' spans, so its queries by byte offset take the tokens it
+was read from: `depth_at(tokens, byte)`, `load_at(tokens, byte)`. `StressConfig` holds
+`peak_min_depth` and `fracture_min_depth`, both 2; `analyze_with(tokens, bytes, &cfg)` reads
+under it.
+
+The nesting the brackets do not write is in `trex::nesting`. `IndentProfile::of_lines(bytes,
+start, end)` reads the lines that start in a span: `lines`, `blank`, `indented`, `tabbed`,
+`mixed`, `width_sum`, `width_squares`, `widest`, `step` (the greatest common divisor of the
+indented widths), `rise` and `fall`, and `depth_of(width)` is a width's depth in steps.
+`BracketProfile` reads a span's brackets, its arrays in the order `()`, `[]`, `{}`: `opens`,
+`closes`, `unpaired_opens`, `unpaired_closes` and `balance`, each kind's closes and opens left
+unmet. Both are axis profiles: a span's reading joins exactly with the next's, so a fold cut at
+any line or token reads as the whole. `unpaired(tokens)` gives the indices of the brackets the
+lexer left unpaired, and an input's lattice keeps both readings for each 2 KB chunk
+([`Read::indentation`, `brackets`](../../rust/)).
 
 ## Algorithm
 
@@ -468,3 +656,11 @@ fracture is the first decreasing-depth token of a cascade whose prior depth reac
 `fracture_min_depth`. Peaks are a second linear pass over the depth sequence: a token at least
 `peak_min_depth` deep, at least as deep as both neighbors and deeper than one. One pass and one
 peak scan; O(depth) per token for load.
+
+`analyze_across_cores` reads the same field, bit for bit, in runs. A run's tokens change the stack
+the same way whatever is under them: they close some of the brackets open before the run, innermost
+first, and leave some of their own open. Each run's change is read across the cores, one walk over
+the runs gives the stack each run starts on, and each run reads its frames from that stack. It takes
+this path from 262,144 tokens, since the walk is cheap. At 16 MB, over a lex already made, it took
+0.54 to 0.64 of the walk's time. `trex stress` also waits for 1 MB of input, since a command's process
+starts the pool of workers at its first dispatch.

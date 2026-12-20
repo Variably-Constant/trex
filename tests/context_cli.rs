@@ -41,6 +41,14 @@ fn the_period_and_agreement_listings_read_each_unit() {
 }
 
 #[test]
+fn the_summary_and_agreement_read_without_the_folds_are_those_read_with_them() {
+    let without = stdout(&["context", "--agreement", "--text", LINE]);
+    let with = stdout(&["context", "--agreement", "--field", "--text", LINE]);
+    assert!(with.starts_with(&without) && with.len() > without.len(), "{without}\n{with}");
+    assert!(without.contains("    @     0  latency = 100  assign "), "{without}");
+}
+
+#[test]
 fn an_unknown_fold_or_an_empty_window_is_refused() {
     let out = trex(&["context", "--fold", "windows", "--text", LINE]);
     assert!(!out.status.success());

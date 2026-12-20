@@ -15,6 +15,7 @@ each can do it. New to TREX: start with the [tutorial](../tutorial/).
 - [Redact a log and follow it](redact-and-follow-logs/) - mask, keep what identifies a row, mask what the log gains.
 - [Scan, rewrite or mask part of a file](work-on-part-of-a-file/) - the first lines, the last, a range; the end read backward.
 - [Search a tree of files](search-a-tree-of-files/) - walk a directory, keep files by glob, list the matching files.
+- [Search like grep](search-like-grep/) - grep's output, flags and exit status, from a TREX pattern.
 - [Index a tree](index-a-tree/) - skip the files a pattern cannot match without reading them.
 - [Extract fields](extract-fields/) - typed values, key and value pairs, the columns of a table.
 - [Lint with rules and fix](lint-with-rules/) - findings, CI annotations and fixes.
@@ -29,6 +30,7 @@ each can do it. New to TREX: start with the [tutorial](../tutorial/).
 - [Rename or reshape matches](rename-matches/) - templates, typed slices, computed replacements, files.
 - [Declare your own atoms](declare-your-own-atoms/) - your identifiers as tokens: test, find, count, mask.
 - [Declare an atom for one command](declare-an-atom-for-one-command/) - a shape, kind or sub-pattern on the command that reads it.
+- [Custom atom recipes](custom-atom-recipes/) - codes, ids, secrets and log formats TREX does not ship, declared and tested.
 - [Find tables](find-tables/) - tables by their repeating token shape, in text and in a tree.
 - [Segment without delimiters](segment-without-delimiters/) - cut where the text stops predicting itself.
 - [Find outliers](find-outliers/) - values out of scale with their window, column or key.
@@ -42,6 +44,7 @@ each can do it. New to TREX: start with the [tutorial](../tutorial/).
 - [Find deep nesting](find-deep-nesting/) - tokens past a bracket depth.
 - [Find repeated or new content](find-repeated-or-new-content/) - first sightings, and what one log has that another lacks.
 - [Find rare lines and out-of-order times](find-rare-lines-and-out-of-order-times/) - rare line shapes, timestamps running backward.
+- [Join inputs in time](join-inputs-in-time/) - caption words over silence, two logs each in its zone, captions placed on a log.
 - [Find where text changes kind](find-where-text-changes-kind/) - code inside prose, data inside code.
 - [Pre-check a corpus for a literal](pre-check-a-corpus-for-a-literal/) - a presence filter answering without a scan.
 - [Measure how far text compresses](compress-text/) - the code length of a context-mixing model.

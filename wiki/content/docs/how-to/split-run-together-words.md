@@ -105,8 +105,8 @@ PS> Invoke-TrexGrammar 's := <s> ident @0.5 | ident @0.5' -Segment 'thecatsat' -
 
 Words           Probability Parses
 -----           ----------- ------
-{thecat, sat}   0.25        1
-{the, cat, sat} 0.125       1
+{thecat, sat}          0.25      1
+{the, cat, sat}       0.125      1
 
 PS> Invoke-TrexGrammar 's := <s> ident @0.5 | ident @0.5' -Segment 'thecatsat' -Dictionary (Get-Content ./words.txt) -Best
 0.25

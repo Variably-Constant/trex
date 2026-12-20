@@ -1,6 +1,6 @@
 //! The flow axis - TREX's dynamics substrate (direction + rate of change).
 //!
-//! The other axes read a STATE at each token: its scale (`magnitude`), its
+//! The other axes read a state at each token: its scale (`magnitude`), its
 //! structural load (`stress`), its texture (`spectral`), its form (`shape`).
 //! Flow reads the dynamics - which way the stream is heading and how fast. It
 //! is the directional generalization of `magnitude`'s `dm/dt`: where that is
@@ -18,8 +18,8 @@
 //! [`analytic_signal`] is the complex counterpart of the same meta-axis idea:
 //! for a real signal `s` it reads the instantaneous amplitude and phase, so
 //! where the flow reading gives the slope over a window, this gives the local
-//! envelope, the position inside the oscillation, and the rate the
-//! oscillation itself is running at. The envelope is the part a slope cannot
+//! envelope, the position inside the oscillation, and the rate at which the
+//! oscillation itself is running. The envelope is the part a slope cannot
 //! reach: a signal swinging with a growing amplitude has a slope that turns
 //! around at every peak while the envelope only climbs.
 //!
@@ -33,13 +33,14 @@
 //! It approximates. The kernel is truncated and shifted so it reads only
 //! backward, which costs a fixed delay of half the filter length and band
 //! limits the result, and in return gives a reading that a streaming scanner
-//! can emit as it goes. Appending input never changes a value already emitted with full
-//! support, which a test pins. The alternative that keeps the transform exact
+//! can emit as it goes. Appending input never changes a value already emitted
+//! with full support, which a test pins. The alternative that keeps the transform exact
 //! would have made this the only axis that cannot stream, and the delay is
 //! the cheaper price.
 //!
 //! Documented in `wiki/content/docs/reference/axes/flow.md`.
 
+use crate::supertoken::SuperToken;
 use crate::token::Token;
 
 /// Which scalar signal the flow is read over.
@@ -77,9 +78,9 @@ impl Signal {
 }
 
 /// Knobs for the flow reader.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FlowConfig {
-    /// Trailing token window the slope is averaged over.
+    /// Trailing token window over which the slope is averaged.
     pub window: usize,
     /// `|slope|` at or below this reads as steady (no trend).
     pub steady_band: f32,
@@ -101,56 +102,63 @@ pub struct FlowFrame {
     pub slope: f32,
     /// Trend direction: `-1` falling, `0` steady, `+1` rising.
     pub direction: i8,
-    /// Trend persistence: consecutive tokens holding the same non-steady
+    /// Trend persistence: consecutive tokens with the same non-steady
     /// direction.
     pub momentum: u16,
 }
 
-/// The dynamics side table, keyed by byte offset.
+/// The dynamics side table: one frame for each unit it was read over, a token
+/// or a supertoken. It keeps no copy of their spans: the queries by byte
+/// offset take the tokens a field of tokens was read from, and a field of
+/// other units is read by index, frame `i` the reading of unit `i`.
 #[derive(Clone, Debug, Default)]
 pub struct FlowField {
-    /// Token count.
+    /// Unit count.
     pub n_tokens: usize,
-    /// Byte span per token - the byte-offset key.
-    pub spans: Vec<(usize, usize)>,
-    /// One frame per token.
+    /// One frame per unit.
     pub frames: Vec<FlowFrame>,
     /// Reversal byte offsets: where the trend flips between rising and falling.
     pub reversals: Vec<usize>,
 }
 
 impl FlowField {
-    /// The token index covering `byte`, or `None` if the field is empty.
-    fn token_at(&self, byte: usize) -> Option<usize> {
-        if self.spans.is_empty() {
-            return None;
-        }
-        let i = self.spans.partition_point(|&(s, _)| s <= byte);
-        Some(i.saturating_sub(1))
-    }
-
-    /// The flow slope at `byte`.
+    /// The flow slope at `byte`. `tokens` are the ones the field was read
+    /// from.
+    ///
+    /// # Panics
+    ///
+    /// `tokens` are not as many as the field's frames.
     #[must_use]
-    pub fn slope_at(&self, byte: usize) -> f32 {
-        self.token_at(byte)
+    pub fn slope_at(&self, tokens: &[Token], byte: usize) -> f32 {
+        crate::token::covering(self.n_tokens, tokens, byte)
             .and_then(|i| self.frames.get(i))
             .map_or(0.0, |f| f.slope)
     }
 
-    /// The trend direction at `byte` (`-1` / `0` / `+1`).
+    /// The trend direction at `byte` (`-1` / `0` / `+1`). `tokens` are the
+    /// ones the field was read from.
+    ///
+    /// # Panics
+    ///
+    /// `tokens` are not as many as the field's frames.
     #[must_use]
-    pub fn direction_at(&self, byte: usize) -> i8 {
-        self.token_at(byte)
+    pub fn direction_at(&self, tokens: &[Token], byte: usize) -> i8 {
+        crate::token::covering(self.n_tokens, tokens, byte)
             .and_then(|i| self.frames.get(i))
             .map_or(0, |f| f.direction)
     }
 
-    /// The trend persistence at `byte`: consecutive tokens up to it holding the
+    /// The trend persistence at `byte`: consecutive tokens up to it with the
     /// same non-steady direction. Counts back past the caller's span, because
     /// it is a property of the position rather than of any window over it.
+    /// `tokens` are the ones the field was read from.
+    ///
+    /// # Panics
+    ///
+    /// `tokens` are not as many as the field's frames.
     #[must_use]
-    pub fn momentum_at(&self, byte: usize) -> u16 {
-        self.token_at(byte)
+    pub fn momentum_at(&self, tokens: &[Token], byte: usize) -> u16 {
+        crate::token::covering(self.n_tokens, tokens, byte)
             .and_then(|i| self.frames.get(i))
             .map_or(0, |f| f.momentum)
     }
@@ -160,16 +168,8 @@ impl FlowField {
 #[must_use]
 pub fn signal_values(tokens: &[Token], bytes: &[u8], signal: Signal) -> Vec<f32> {
     match signal {
-        Signal::Magnitude => crate::magnitude::analyze(tokens, bytes)
-            .frames
-            .iter()
-            .map(|f| f.magnitude)
-            .collect(),
-        Signal::StressDepth => crate::stress::analyze(tokens, bytes)
-            .frames
-            .iter()
-            .map(|f| f32::from(f.depth))
-            .collect(),
+        Signal::Magnitude => tokens.iter().map(|t| crate::magnitude::token_magnitude(t.kind, &bytes[t.span()])).collect(),
+        Signal::StressDepth => crate::stress::depths(tokens).into_iter().map(f32::from).collect(),
         Signal::Length => tokens
             .iter()
             .map(|t| (t.end - t.start) as f32)
@@ -203,30 +203,32 @@ pub fn analyze_bytes(bytes: &[u8], signal: Signal) -> FlowField {
 /// every other axis exposes a signal this composes over.
 #[must_use]
 pub fn analyze_signal(tokens: &[Token], signal: &[f32], cfg: &FlowConfig) -> FlowField {
-    let spans: Vec<(usize, usize)> = tokens.iter().map(|t| (t.start(), t.end())).collect();
-    analyze_spans(&spans, signal, cfg)
+    read_units(tokens.len(), |i| tokens[i].start(), signal, cfg)
 }
 
 /// The same reading over units of any size, given their byte spans.
 ///
-/// The spans are all this needs of the layer it is running over, so one
-/// implementation serves tokens and supertokens rather than each grain
+/// Where each unit starts is all this needs of the layer it is running over,
+/// so one implementation serves tokens and supertokens rather than each grain
 /// carrying a copy. What changes with the grain is what a step means: over
 /// tokens the slope is per token, over supertokens it is per construct, and
 /// the second is not derivable from the first.
 #[must_use]
 pub fn analyze_spans(spans: &[(usize, usize)], signal: &[f32], cfg: &FlowConfig) -> FlowField {
-    let n = spans.len();
+    read_units(spans.len(), |i| spans[i].0, signal, cfg)
+}
+
+/// The reading of `signal` over `n` units, unit `i` starting at byte
+/// `start(i)`: the one walk every grain's entry point makes.
+fn read_units(n: usize, start: impl Fn(usize) -> usize, signal: &[f32], cfg: &FlowConfig) -> FlowField {
     let mut field = FlowField {
         n_tokens: n,
-        spans: Vec::with_capacity(n),
         frames: Vec::with_capacity(n),
         reversals: Vec::new(),
     };
     if n == 0 {
         return field;
     }
-    field.spans.extend_from_slice(spans);
 
     let mut frames: Vec<FlowFrame> = Vec::with_capacity(n);
     let mut momentum: u16 = 0;
@@ -254,7 +256,7 @@ pub fn analyze_spans(spans: &[(usize, usize)], signal: &[f32], cfg: &FlowConfig)
 
         // reversal: a flip between rising and falling (steady does not count).
         if direction != 0 && prev_dir != 0 && direction != prev_dir {
-            field.reversals.push(spans[i].0);
+            field.reversals.push(start(i));
         }
         if direction != 0 {
             prev_dir = direction;
@@ -274,12 +276,116 @@ pub fn analyze_spans(spans: &[(usize, usize)], signal: &[f32], cfg: &FlowConfig)
     field
 }
 
+/// The flow of `signal` over `input`'s significant tokens under `cfg`, the flow
+/// of magnitude read across the cores from the size at which that is faster,
+/// handed back to keep as long as the caller likes. Through an
+/// [`Input`](crate::lattice::Input), the flow of magnitude under the default
+/// settings is the field the input's lattice keeps, made on the first ask; any
+/// other is made for this call over the kept lex. A kept field the memory limit
+/// drops stops counting against the limit, and a caller that still has it keeps
+/// its memory until letting it go.
+#[must_use]
+pub fn analyze_in(input: &(impl crate::lattice::AsInput + ?Sized), signal: Signal, cfg: &FlowConfig) -> std::sync::Arc<FlowField> {
+    use crate::lattice::input::sealed::{Given, Token as Asked};
+    let read_over = |tokens: &[Token], bytes: &[u8]| match signal {
+        Signal::Magnitude => analyze_across_cores_with(tokens, bytes, cfg),
+        Signal::StressDepth | Signal::Length => analyze_with(tokens, bytes, signal, cfg),
+    };
+    match crate::lattice::AsInput::given(input, Asked(())) {
+        Given::Bytes(bytes) => std::sync::Arc::new(read_over(&crate::lattice::input::significant_lex(bytes), bytes)),
+        Given::Input(input) => {
+            let read = input.read();
+            if signal == Signal::Magnitude && *cfg == FlowConfig::default() {
+                std::sync::Arc::clone(read.flow_field())
+            } else {
+                std::sync::Arc::new(read_over(read.significant_tokens().as_slice(), read.bytes()))
+            }
+        }
+    }
+}
+
+/// Below this many tokens [`analyze_across_cores`] reads the field in one
+/// walk. Timed with the arms taking turns in one process, the runs took 1.0 of
+/// the walk's time at 6,000 and 12,000 tokens, 0.56 at 48,000 and 0.25 to 0.54
+/// from 190,000 up.
+const ACROSS_FROM: usize = 1 << 14;
+
+/// The tokens each run of [`analyze_across_cores`] reads.
+const RUN: usize = 1 << 12;
+
+/// About how many nanoseconds a token's slope takes to read, which only says how the
+/// runs are shared.
+const TOKEN_NS: usize = 15;
+
+/// The flow of magnitude over `tokens` under the default settings, as
+/// [`analyze`] reads it with [`Signal::Magnitude`], read in runs across the
+/// cores: the same field, bit for bit.
+#[must_use]
+pub fn analyze_across_cores(tokens: &[Token], bytes: &[u8]) -> FlowField {
+    analyze_across_cores_with(tokens, bytes, &FlowConfig::default())
+}
+
+/// The flow of magnitude over `tokens` under `cfg`, as [`analyze_with`] reads
+/// it with [`Signal::Magnitude`], read in runs across the cores: the same
+/// field, bit for bit.
+///
+/// A token's magnitude is read from its own bytes, and its slope and
+/// direction from the magnitudes of the `window` tokens before it, so a run
+/// reads them from its own tokens and those just before them. The momentum and
+/// the reversals carry the last direction that was not steady from one token
+/// to the next, and are read in one walk over the directions.
+#[must_use]
+pub fn analyze_across_cores_with(tokens: &[Token], bytes: &[u8], cfg: &FlowConfig) -> FlowField {
+    if tokens.len() < ACROSS_FROM {
+        return analyze_with(tokens, bytes, Signal::Magnitude, cfg);
+    }
+    analyze_in_runs(tokens, bytes, cfg, RUN)
+}
+
+/// [`analyze_across_cores_with`] in runs of `run_len` tokens.
+fn analyze_in_runs(tokens: &[Token], bytes: &[u8], cfg: &FlowConfig, run_len: usize) -> FlowField {
+    let n = tokens.len();
+    let reading = crate::trace::phase("the flow field: the slopes, in runs across the cores");
+    let (mut frames, _) = crate::filled::filled_in_runs_taking(n, run_len, TOKEN_NS, |from, slots| {
+        let first = from.saturating_sub(cfg.window);
+        let signal: Vec<f32> = tokens[first..from + slots.len()].iter().map(|t| crate::magnitude::token_magnitude(t.kind, &bytes[t.span()])).collect();
+        for i in from..from + slots.len() {
+            let lo = i.saturating_sub(cfg.window);
+            let slope = (signal[i - first] - signal[lo - first]) / (i - lo).max(1) as f32;
+            let direction = if slope > cfg.steady_band {
+                1
+            } else if slope < -cfg.steady_band {
+                -1
+            } else {
+                0
+            };
+            slots.push(FlowFrame { slope, direction, momentum: 0 });
+        }
+    });
+    drop(reading);
+    let _reading = crate::trace::phase("the flow field: the momentum and reversals, in one walk");
+    let mut reversals = Vec::new();
+    let (mut momentum, mut prev_dir) = (0u16, 0i8);
+    for (frame, t) in frames.iter_mut().zip(tokens) {
+        let direction = frame.direction;
+        momentum = if direction != 0 && direction == prev_dir { momentum.saturating_add(1) } else { u16::from(direction != 0) };
+        if direction != 0 && prev_dir != 0 && direction != prev_dir {
+            reversals.push(t.start());
+        }
+        if direction != 0 {
+            prev_dir = direction;
+        }
+        frame.momentum = momentum;
+    }
+    FlowField { n_tokens: n, frames, reversals }
+}
+
 /// Knobs for the analytic reader.
 #[derive(Clone, Copy, Debug)]
 pub struct AnalyticConfig {
     /// Filter length in tokens. Odd; the group delay is half of it.
     pub taps: usize,
-    /// Trailing window the running mean is taken over before the transform.
+    /// Trailing window over which the running mean is taken before the transform.
     pub detrend: usize,
 }
 
@@ -439,7 +545,7 @@ pub fn analytic(tokens: &[Token], bytes: &[u8], signal: Signal) -> AnalyticField
     analytic_signal(&sig, &AnalyticConfig::default())
 }
 
-/// One value per supertoken, and the spans they occupy.
+/// One value per supertoken of `units`, the supertokens of `toks`.
 ///
 /// The value is a fold: a unit's scalar is its tokens' combined, through the
 /// [`crate::profile`] monoid, so it is determined by the layer below. What is
@@ -448,16 +554,15 @@ pub fn analytic(tokens: &[Token], bytes: &[u8], signal: Signal) -> AnalyticField
 /// different sequence, not a coarser view of the same one.
 fn supertoken_signal(
     toks: &[Token],
+    units: &[SuperToken],
     bytes: &[u8],
     signal: Signal,
-) -> (Vec<(usize, usize)>, Vec<f32>) {
+) -> Vec<f32> {
     let stress = crate::stress::analyze(toks, bytes);
-    let units = crate::supertoken::supertokens_from(toks, bytes);
 
-    let mut spans = Vec::with_capacity(units.len());
     let mut values = Vec::with_capacity(units.len());
     let mut cursor = 0usize;
-    for u in &units {
+    for u in units {
         // Unit starts are non-decreasing, so one cursor walks the left ends.
         // The right end is found by search rather than by scanning from the
         // left one: a nested unit ends before its parent, so a span walk costs
@@ -467,7 +572,6 @@ fn supertoken_signal(
         }
         let lo = cursor;
         let hi = lo + toks[lo..].partition_point(|t| t.end() <= u.end);
-        spans.push((u.start, u.end));
         // Only the one scalar the signal reads is taken over the span. Folding
         // a whole `Profile` here would build the free monoid in `shape` for
         // every unit, and its combine returns a fresh sequence, so a span of
@@ -480,13 +584,15 @@ fn supertoken_signal(
         // tokens and their starts strictly increase, so the byte-offset lookup
         // resolves to frame `i`.
         values.push(match signal {
+            // The mean is the magnitude profile's: the exact sum over the
+            // count, so it is the same in any grouping of the unit's tokens.
             Signal::Magnitude => {
                 if hi > lo {
-                    let sum: f32 = toks[lo..hi]
-                        .iter()
-                        .map(|t| crate::magnitude::token_magnitude(t.kind, &bytes[t.span()]))
-                        .sum();
-                    sum / (hi - lo) as f32
+                    let sum = toks[lo..hi].iter().fold(crate::exact::ExactSum::default(), |mut sum, t| {
+                        sum.add(crate::magnitude::token_magnitude(t.kind, &bytes[t.span()]));
+                        sum
+                    });
+                    (sum.value() / (hi - lo) as f64) as f32
                 } else {
                     0.0
                 }
@@ -497,32 +603,35 @@ fn supertoken_signal(
             Signal::Length => (u.end - u.start) as f32,
         });
     }
-    (spans, values)
+    values
 }
 
-/// Read the flow of a `Signal` over the supertoken stream.
+/// Read the flow of a `Signal` over the supertoken stream: `units` are the
+/// supertokens of `toks`, as [`crate::supertoken::supertokens_from`] reads
+/// them, and frame `i` is the reading of `units[i]`, which says where it is.
 ///
 /// A step here is one construct, so this reads how a document moves from
 /// construct to construct rather than from token to token. The two are
 /// different readings of the same input and neither follows from the other.
 #[must_use]
-pub fn analyze_supertokens(toks: &[Token], bytes: &[u8], signal: Signal) -> FlowField {
-    analyze_supertokens_with(toks, bytes, signal, &FlowConfig::default())
+pub fn analyze_supertokens(toks: &[Token], units: &[SuperToken], bytes: &[u8], signal: Signal) -> FlowField {
+    analyze_supertokens_with(toks, units, bytes, signal, &FlowConfig::default())
 }
 
 /// Read the flow of a `Signal` over the supertoken stream with `cfg`'s
-/// window and steady band, counted in constructs.
+/// window and steady band, counted in constructs. `units` are as
+/// [`analyze_supertokens`] takes them.
 #[must_use]
-pub fn analyze_supertokens_with(toks: &[Token], bytes: &[u8], signal: Signal, cfg: &FlowConfig) -> FlowField {
-    let (spans, values) = supertoken_signal(toks, bytes, signal);
-    analyze_spans(&spans, &values, cfg)
+pub fn analyze_supertokens_with(toks: &[Token], units: &[SuperToken], bytes: &[u8], signal: Signal, cfg: &FlowConfig) -> FlowField {
+    let values = supertoken_signal(toks, units, bytes, signal);
+    read_units(units.len(), |i| units[i].start, &values, cfg)
 }
 
-/// Read the analytic signal over the supertoken stream.
+/// Read the analytic signal over the supertoken stream. `units` are as
+/// [`analyze_supertokens`] takes them.
 #[must_use]
-pub fn analytic_supertokens(toks: &[Token], bytes: &[u8], signal: Signal) -> AnalyticField {
-    let (_, values) = supertoken_signal(toks, bytes, signal);
-    analytic_signal(&values, &AnalyticConfig::default())
+pub fn analytic_supertokens(toks: &[Token], units: &[SuperToken], bytes: &[u8], signal: Signal) -> AnalyticField {
+    analytic_signal(&supertoken_signal(toks, units, bytes, signal), &AnalyticConfig::default())
 }
 
 #[cfg(test)]
@@ -543,12 +652,12 @@ mod grain_tests {
         ] {
             let toks = crate::lexer::lex(src);
             let stress = crate::stress::analyze(&toks, src);
-            let ctx = AxisCtx { stress: Some(&stress), ..AxisCtx::new(src) };
+            let ctx = AxisCtx { stress: Some((&stress, &toks)), ..AxisCtx::new(src) };
             let units = crate::supertoken::supertokens_from(&toks, src);
 
             for signal in [Signal::Magnitude, Signal::StressDepth, Signal::Length] {
-                let (spans, values) = supertoken_signal(&toks, src, signal);
-                assert_eq!(spans.len(), units.len(), "one span per unit, {signal:?} {src:?}");
+                let values = supertoken_signal(&toks, &units, src, signal);
+                assert_eq!(values.len(), units.len(), "one value per unit, {signal:?} {src:?}");
 
                 let mut cursor = 0usize;
                 for (k, u) in units.iter().enumerate() {
@@ -585,10 +694,17 @@ mod grain_tests {
         // trend, because a step there is a whole unit.
         let src = b"a = 1;\nb = 22;\nc = 333;\nd = 4444;\ne = 55555;\nf = 666666;\n";
         let toks = crate::lexer::lex(src);
+        let units = crate::supertoken::supertokens_from(&toks, src);
         let by_token = analyze(&toks, src, Signal::Magnitude);
-        let by_unit = analyze_supertokens(&toks, src, Signal::Magnitude);
+        let by_unit = analyze_supertokens(&toks, &units, src, Signal::Magnitude);
         assert!(!by_unit.frames.is_empty(), "there are constructs to read");
         assert!(by_unit.frames.len() < by_token.frames.len(), "fewer units than tokens");
+        assert_eq!(by_unit.frames.len(), units.len(), "a frame a unit");
+        assert!(
+            by_unit.reversals.iter().all(|r| units.iter().any(|u| u.start == *r)),
+            "a reversal is where a unit starts: {:?}",
+            by_unit.reversals
+        );
 
         // The unit reading rises, because each construct carries a larger
         // number than the one before.
@@ -601,8 +717,10 @@ mod grain_tests {
     fn the_analytic_reading_lifts_the_same_way() {
         let src = b"a = 1;\nb = 22;\nc = 333;\nd = 4444;\ne = 55555;\nf = 666666;\n";
         let toks = crate::lexer::lex(src);
-        let a = analytic_supertokens(&toks, src, Signal::Length);
+        let units = crate::supertoken::supertokens_from(&toks, src);
+        let a = analytic_supertokens(&toks, &units, src, Signal::Length);
         assert!(!a.amplitude.is_empty(), "an envelope over constructs");
+        assert_eq!(a.amplitude.len(), units.len(), "a reading a unit");
     }
 
     #[test]
@@ -614,10 +732,9 @@ mod grain_tests {
         let sig: Vec<f32> = toks.iter().map(|t| t.len() as f32).collect();
         let spans: Vec<(usize, usize)> = toks.iter().map(|t| (t.start(), t.end())).collect();
         let cfg = FlowConfig::default();
-        assert_eq!(
-            analyze_signal(&toks, &sig, &cfg).frames.len(),
-            analyze_spans(&spans, &sig, &cfg).frames.len()
-        );
+        let (by_token, by_span) = (analyze_signal(&toks, &sig, &cfg), analyze_spans(&spans, &sig, &cfg));
+        assert_eq!(by_token.frames.len(), by_span.frames.len());
+        assert_eq!(by_token.reversals, by_span.reversals);
     }
 }
 
@@ -771,6 +888,49 @@ mod analytic_tests {
 mod tests {
     use super::*;
 
+    /// The field read in runs is the field read in one walk, bit for bit, at
+    /// runs that cut it anywhere, over a stream whose magnitude climbs, falls
+    /// and holds: every frame and every reversal.
+    #[test]
+    fn the_field_read_in_runs_is_the_field_read_in_one_walk() {
+        let mut text = String::new();
+        let mut i = 0u64;
+        while text.len() < 300_000 {
+            i += 1;
+            let order = (i % 23) as u32;
+            match i % 4 {
+                0 => text.push_str(&format!("{} ", 10u64.pow(order.min(18)))),
+                1 => text.push_str(&format!("{} {} ", 10u64.pow((18 - order.min(18)).min(18)), i % 7)),
+                2 => text.push_str("hold hold hold "),
+                _ => text.push_str(&format!("x_{i} = {}e{} ;\n", i % 9 + 1, i % 300)),
+            }
+        }
+        let bytes = text.as_bytes();
+        let toks = crate::lexer::lex(bytes);
+        let sig: Vec<Token> = toks.iter().copied().filter(Token::is_significant).collect();
+        let bits = |f: &FlowField| -> Vec<(u32, i8, u16)> { f.frames.iter().map(|fr| (fr.slope.to_bits(), fr.direction, fr.momentum)).collect() };
+        for stream in [&toks, &sig] {
+            let walk = analyze(stream, bytes, Signal::Magnitude);
+            assert!(walk.reversals.len() > 100 && walk.frames.iter().any(|f| f.momentum > 3), "the text exercises the axis");
+            for run_len in [1, 3, 5, 64, RUN] {
+                let runs = analyze_in_runs(stream, bytes, &FlowConfig::default(), run_len);
+                assert_eq!(bits(&runs), bits(&walk), "frames, runs of {run_len}");
+                assert_eq!(runs.n_tokens, walk.n_tokens, "tokens, runs of {run_len}");
+                assert_eq!(runs.reversals, walk.reversals, "reversals, runs of {run_len}");
+            }
+            assert_eq!(bits(&analyze_across_cores(stream, bytes)), bits(&walk));
+            let small = &stream[..100];
+            assert_eq!(bits(&analyze_across_cores(small, bytes)), bits(&analyze(small, bytes, Signal::Magnitude)), "a short stream is read in one walk");
+            // Settings a command's flags give.
+            for cfg in [FlowConfig { window: 1, steady_band: 0.0 }, FlowConfig { window: 0, steady_band: 0.05 }, FlowConfig { window: 40, steady_band: 0.5 }] {
+                let walk = analyze_with(stream, bytes, Signal::Magnitude, &cfg);
+                let runs = analyze_in_runs(stream, bytes, &cfg, 64);
+                assert_eq!(bits(&runs), bits(&walk), "frames under {cfg:?}");
+                assert_eq!(runs.reversals, walk.reversals, "reversals under {cfg:?}");
+            }
+        }
+    }
+
     #[test]
     fn ramp_flows_upward_with_momentum() {
         // Orders of magnitude climbing: flow direction is +1 and momentum builds.
@@ -793,7 +953,7 @@ mod tests {
 
     #[test]
     fn flow_composes_over_stress_depth() {
-        // Flow over the STRESS signal: nesting deepens (rising) then releases.
+        // Flow over the stress signal: nesting deepens (rising) then releases.
         let f = analyze_bytes(b"a(b(c(d(e))))", Signal::StressDepth);
         assert!(f.frames.iter().any(|fr| fr.direction == 1), "deepening rises");
         assert!(
@@ -816,6 +976,20 @@ mod tests {
         assert_eq!(f.n_tokens, 0);
         assert!(f.frames.is_empty());
         assert!(f.reversals.is_empty());
-        assert_eq!(f.direction_at(0), 0);
+        assert_eq!(f.direction_at(&[], 0), 0);
+    }
+
+    /// A byte reads the frame of the token covering it.
+    #[test]
+    fn a_byte_reads_the_frame_of_the_token_covering_it() {
+        let text = b"1 10 100 1000 10000 100000";
+        let toks = crate::tokutil::lex_sig(text);
+        let f = analyze(&toks, text, Signal::Magnitude);
+        for (i, t) in toks.iter().enumerate() {
+            for byte in t.span() {
+                let at = (f.slope_at(&toks, byte).to_bits(), f.direction_at(&toks, byte), f.momentum_at(&toks, byte));
+                assert_eq!(at, (f.frames[i].slope.to_bits(), f.frames[i].direction, f.frames[i].momentum), "byte {byte}");
+            }
+        }
     }
 }

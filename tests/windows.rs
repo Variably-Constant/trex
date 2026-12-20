@@ -5,7 +5,7 @@
 //! a file grows, through truncation and rotation.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
@@ -124,6 +124,7 @@ struct Following {
 }
 
 impl Following {
+    #[track_caller]
     fn line(&self) -> String {
         self.out.recv_timeout(WAIT).expect("a line the follow must print")
     }
@@ -197,6 +198,61 @@ fn several_inputs_are_headed_and_the_standard_input_is_read() {
     assert_eq!(stdout(&out), "1:s1\n");
 }
 
+/// A run writing to a file holds every line it printed there, many blocks of
+/// output and what it still held as it ended: a numbered listing, a listing as
+/// the file holds it, and a scan's report.
+#[test]
+fn a_run_into_a_file_holds_every_line_it_printed() {
+    let dir = Dir::new("into-a-file");
+    let text: String = (1..=30_000).map(|n| format!("line {n}\n")).collect();
+    dir.write("many.txt", &text);
+    let numbered: String = (1..=30_000).map(|n| format!("{n}:line {n}\n")).collect();
+    let into_a_file = |args: &[&str]| -> String {
+        let file = std::fs::File::create(dir.0.join("out.txt")).expect("the output file can be made");
+        let done = Command::new(env!("CARGO_BIN_EXE_trex"))
+            .args(args)
+            .current_dir(&dir.0)
+            .env_remove("NO_COLOR")
+            .stdin(Stdio::null())
+            .stdout(file)
+            .output()
+            .expect("run trex");
+        assert!(done.status.success(), "{args:?}: {}", stderr(&done));
+        dir.read("out.txt")
+    };
+    assert_eq!(into_a_file(&["lines", "1..", "-n", "many.txt", "--color", "never"]), numbered);
+    assert_eq!(into_a_file(&["head", "30000", "many.txt"]), text);
+    let report = into_a_file(&["scan", "\"line\"", "many.txt", "--color", "never"]);
+    assert_eq!(report.lines().count(), 30_000);
+    assert!(report.lines().all(|line| line.ends_with("] \"line\"")), "each line reports one match");
+    assert_eq!(report, stdout(&dir.trex(&["scan", "\"line\"", "many.txt", "--color", "never"])));
+}
+
+/// A listing that refuses a file between two it prints, its standard output
+/// and its standard error going to one file, holds the refusal where the run
+/// came to it: after the lines printed before it and before those after it.
+#[test]
+fn a_refusal_in_one_file_with_the_listing_comes_where_the_run_came_to_it() {
+    let dir = Dir::new("one-file");
+    dir.write("a.txt", "a1\na2\n").write("bin.dat", b"x\0y\n").write("c.txt", "c1\nc2\n");
+    let file = std::fs::File::create(dir.0.join("both.txt")).expect("the output file can be made");
+    let errors = file.try_clone().expect("the file's handle can be shared");
+    let done = Command::new(env!("CARGO_BIN_EXE_trex"))
+        .args(["head", "1", "-n", "a.txt", "bin.dat", "c.txt", "--color", "never"])
+        .current_dir(&dir.0)
+        .env_remove("NO_COLOR")
+        .stdin(Stdio::null())
+        .stdout(file)
+        .stderr(errors)
+        .status()
+        .expect("run trex");
+    assert_eq!(done.code(), Some(1), "a refused input fails the run");
+    assert_eq!(
+        dir.read("both.txt"),
+        "==> a.txt <==\n1:a1\ntrex: bin.dat holds a NUL byte and is binary; --binary prints it\n\n==> c.txt <==\n1:c1\n"
+    );
+}
+
 #[test]
 fn a_record_unit_selects_whole_records() {
     let dir = Dir::new("records");
@@ -205,6 +261,32 @@ fn a_record_unit_selects_whole_records() {
     assert_eq!(stdout(&dir.trex(&["tail", "1", "p.txt", "--record", "paragraph"])), "c one\nc two\n");
     let out = dir.trex(&["tail", "1", "-n", "p.txt", "--record", "paragraph", "--color", "never"]);
     assert_eq!(stdout(&out), "6:c one\n7:c two\n");
+}
+
+#[test]
+fn the_entry_unit_selects_a_logs_entries_and_the_lines_of_other_text() {
+    let dir = Dir::new("entries");
+    let mut log = String::from("=== container log ===\n");
+    for i in 0..30 {
+        log.push_str(&format!("2015-10-17 16:52:{:02},{:03} INFO [main] Task {i} started\n", i / 3, (i % 3) * 300));
+        if i % 7 == 0 {
+            log.push_str("java.io.IOException: retry\n\tat org.example.Task.run(Task.java:42)\n");
+        }
+    }
+    dir.write("container.log", &log).write("f.txt", FIVE);
+    // The banner line is a record of its own, and an entry runs over the
+    // trace below its stamped line.
+    let first = "=== container log ===\n2015-10-17 16:52:00,000 INFO [main] Task 0 started\njava.io.IOException: retry\n\tat org.example.Task.run(Task.java:42)\n";
+    assert_eq!(stdout(&dir.trex(&["head", "2", "container.log", "--record", "entry"])), first);
+    let last = "2015-10-17 16:52:09,300 INFO [main] Task 28 started\njava.io.IOException: retry\n\tat org.example.Task.run(Task.java:42)\n2015-10-17 16:52:09,600 INFO [main] Task 29 started\n";
+    assert_eq!(stdout(&dir.trex(&["tail", "2", "container.log", "--record", "entry"])), last);
+    // A window counts lines where no unit is named, and other text keeps
+    // its lines under the entry unit.
+    assert_eq!(
+        stdout(&dir.trex(&["head", "2", "container.log"])),
+        "=== container log ===\n2015-10-17 16:52:00,000 INFO [main] Task 0 started\n"
+    );
+    assert_eq!(stdout(&dir.trex(&["head", "2", "f.txt", "--record", "entry"])), "one 1\ntwo 2\n");
 }
 
 #[test]
@@ -386,6 +468,143 @@ fn rules_and_tables_read_the_window_at_the_input_s_own_lines() {
     assert!(stdout(&out).contains("\"count\":2"), "{}", stdout(&out));
 }
 
+/// A table of more matches than are counted in order is counted across the cores,
+/// and each key still reads its own match's place: its line under a window, its
+/// member's name in a set of patterns, and the end of its longest reading.
+#[test]
+fn a_table_counted_across_the_cores_keys_each_match_by_its_own_place() {
+    let dir = Dir::new("table across the cores");
+    let lines = 60_000;
+    let text: String = (1..=lines).map(|n| if n % 2 == 0 { format!("a b {n}\n") } else { format!("a c {n}\n") }).collect();
+    dir.write("f.txt", &text);
+    dir.write("rules.trex", "let even = \"a\" \"b\" \\N\nlet odd = \"a\" \"c\" \\N\n");
+    let in_order = |mut keys: Vec<String>| {
+        keys.sort();
+        keys.iter().map(|key| format!("{key}\n")).collect::<String>()
+    };
+    let out = dir.trex(&["uniq", "\\W \\W \\N", "${line}", "f.txt", "--lines", "3.."]);
+    assert_eq!(stdout(&out), in_order((3..=lines).map(|n| n.to_string()).collect()), "the window's own line numbers: {}", stderr(&out));
+    let out = dir.trex(&["uniq", "--patterns", "rules.trex", "${pattern}:${line}", "f.txt"]);
+    let members = (1..=lines).map(|n| format!("{}:{n}", if n % 2 == 0 { "even" } else { "odd" })).collect();
+    assert_eq!(stdout(&out), in_order(members), "each match's member: {}", stderr(&out));
+    let out = dir.trex(&["uniq", "\"a\" | \"a\" \"b\"", "${line}:${0:longest}", "f.txt"]);
+    let longest = (1..=lines).map(|n| format!("{n}:{}", if n % 2 == 0 { "a b" } else { "a" })).collect();
+    assert_eq!(stdout(&out), in_order(longest), "each match's longest reading: {}", stderr(&out));
+}
+
+/// The corpus TREX_CORPUS names, else the one under target/corpus, where
+/// tools/fetch_corpus.py fetches it.
+fn corpus() -> PathBuf {
+    std::env::var_os("TREX_CORPUS").map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("corpus"), PathBuf::from)
+}
+
+/// Every file under `dir`, in the order of their paths.
+fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .map(|entry| entry.unwrap_or_else(|e| panic!("read an entry of {}: {e}", dir.display())).path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            files_under(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+/// The parts of a window two ways of reading it must agree on: its bytes, where
+/// they begin in the input, and how many lines come before them where both
+/// ways counted those.
+fn same_window(a: &trex::window::Window, b: &trex::window::Window) -> bool {
+    a.bytes == b.bytes && a.byte_base == b.byte_base && (a.line_base.is_none() || b.line_base.is_none() || a.line_base == b.line_base)
+}
+
+/// The readings the line commands make agree over the corpus's files, as
+/// examples/what_the_line_commands_save.rs checks them before it times them.
+/// Over each file of up to 16 MB whose opening declares no mark, a head, a tail,
+/// a numbered tail and ten lines from the middle read from the disk are the
+/// windows cut from the file's bytes and read through its lattice. Over each such
+/// file that holds no NUL byte, a count-by table counted through `tally_in` is
+/// the table counted match by match, and the line feeds place every match of a
+/// pattern where the line index places it. The corpus's oracle tables and its
+/// tools are not among the files.
+#[test]
+fn the_readings_the_line_commands_make_agree_over_the_corpus() {
+    use trex::window::{Asked, Select};
+    let corpus = corpus();
+    assert!(corpus.is_dir(), "{} holds no corpus; run `python tools/fetch_corpus.py`", corpus.display());
+    let mut files = Vec::new();
+    files_under(&corpus, &mut files);
+    let line = trex::records::RecordUnit::Line;
+    let counted = trex::parse(r"\W:k \N:n").expect("the count-by's pattern parses");
+    let columns = trex::aggregate::columns(&[(trex::typed::Agg::Sum, "n".to_string())], &counted.capture_kinds(), trex::typed::Percentile::Nearest)
+        .expect("n sums");
+    let keyed = trex::parse(r"\W:k \W:v").expect("the placed pattern parses");
+    let (mut windows, mut binary, mut tables, mut placed) = (0usize, 0usize, 0usize, 0usize);
+    for path in files {
+        let rel = path.strip_prefix(&corpus).expect("a file under the corpus");
+        if rel.starts_with("oracle") || rel.starts_with("tools") {
+            continue;
+        }
+        let len = std::fs::metadata(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).len();
+        if len > 16 << 20 {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        if trex::encoding::Encoding::declared(&bytes).1 != 0 {
+            continue;
+        }
+        let held = trex::lattice::Input::new(&bytes);
+        let lines = trex::byte_simd::count_byte(&bytes, b'\n');
+        let middle = Select::Range { from: Some(lines / 2 + 1), to: Some(lines / 2 + 10) };
+        for (name, select, numbers) in [
+            ("head 10", Select::Head(10), false),
+            ("tail 10", Select::Tail(10), false),
+            ("tail 10, numbered", Select::Tail(10), true),
+            ("10 lines in the middle", middle, false),
+        ] {
+            let disk = trex::window::read_file(&path, select, &line, Asked { numbers, ..Asked::default() })
+                .unwrap_or_else(|e| panic!("{}: {name}: {e}", path.display()));
+            let place = |w: &trex::window::Window| (w.bytes.len(), w.byte_base, w.line_base);
+            let cut = trex::window::window_of(&bytes, select, &line).unwrap_or_else(|e| panic!("{}: {name}: {e}", path.display()));
+            assert!(same_window(&cut, &disk), "{}: {name}: the bytes' window {:?} is not the disk's {:?}", path.display(), place(&cut), place(&disk));
+            let through = trex::window::window_in(&held, select, &line).unwrap_or_else(|e| panic!("{}: {name}: {e}", path.display()));
+            assert!(same_window(&through, &disk), "{}: {name}: the lattice's window {:?} is not the disk's {:?}", path.display(), place(&through), place(&disk));
+            windows += 1;
+        }
+        if bytes.contains(&0) {
+            binary += 1;
+            continue;
+        }
+        let matches = trex::captures(&counted, &bytes, &trex::scan(&counted, &bytes));
+        let key = |m: &trex::Match| m.group("k", &bytes).expect("every match of the pattern binds k").to_vec();
+        let mut in_order = trex::aggregate::Table::new(columns.clone());
+        for m in &matches {
+            in_order.add(key(m), m, &bytes);
+        }
+        let mut in_runs = trex::aggregate::Table::new(columns.clone());
+        in_runs.tally_in(&held, &matches, |_k, m| key(m));
+        assert_eq!(
+            format!("{:?}", in_runs.rows(trex::aggregate::Order::Key)),
+            format!("{:?}", in_order.rows(trex::aggregate::Order::Key)),
+            "{}: the table of {} matches counted through tally_in",
+            path.display(),
+            matches.len()
+        );
+        tables += 1;
+        let index = trex::files::LineIndex::new(&bytes);
+        let pyramid = trex::lattice::Pyramid::<trex::lattice::Feeds>::of(&bytes);
+        let feeds = trex::lattice::Lines::new(&bytes, &pyramid);
+        for m in trex::captures(&keyed, &bytes, &trex::scan(&keyed, &bytes)) {
+            assert_eq!(feeds.line_col(m.start), index.line_col(&bytes, m.start), "{}: the place of the match at byte {}", path.display(), m.start);
+            placed += 1;
+        }
+    }
+    assert!(windows >= 4 * 5_000 && binary >= 100 && tables >= 5_000 && placed >= 100_000, "{windows} windows, {binary} files with a NUL byte, {tables} tables, {placed} matches placed");
+}
+
 #[test]
 fn what_cannot_be_followed_is_refused_with_the_reason() {
     let dir = Dir::new("refused");
@@ -450,6 +669,77 @@ fn a_followed_scan_prints_each_match_at_the_file_s_own_place() {
     let g = dir.follow(&["scan", "\\N", "app.log", "--follow", "--json"]);
     assert_eq!(g.line(), "{\"start\":2,\"end\":3,\"text\":\"1\",\"captures\":{}}");
     assert_eq!(g.line(), "{\"start\":6,\"end\":8,\"text\":\"22\",\"captures\":{}}");
+}
+
+#[test]
+fn a_followed_raw_search_reads_the_file_s_own_bytes() {
+    let at = |start: usize| format!("{{\"start\":{start},\"end\":{},\"text\":\"rror\",\"captures\":{{}}}}", start + 4);
+    let dir = Dir::new("bytes-f");
+    dir.write("app.log", "\u{feff}a rror\n");
+    let f = dir.follow(&["scan", "--bytes", "rror", "app.log", "--follow", "--json"]);
+    assert_eq!(f.line(), at(5));
+    dir.append("app.log", "b rror\n");
+    assert_eq!(f.line(), at(12));
+    // The file under the name is read from its first byte, its mark among
+    // the bytes.
+    dir.write("app.log", "\u{feff}rror\n");
+    assert!(f.note().contains("app.log: truncated"));
+    assert_eq!(f.line(), at(3));
+}
+
+#[test]
+fn a_followed_raw_search_reports_each_line_as_it_ends() {
+    let dir = Dir::new("bytes-lines-f");
+    dir.write("app.log", "x\n");
+    let f = dir.follow(&["scan", "--bytes", "\\bb\\b", "app.log", "--follow", "--format", "${start}"]);
+    let g = dir.follow(&["scan", "--bytes", "(?=b)b$", "app.log", "--follow", "--format", "${start}"]);
+    let h = dir.follow(&["rewrite", "b", "#", "--bytes", "app.log", "--follow"]);
+    assert_eq!(h.line(), "x");
+    dir.append("app.log", "b\n");
+    assert_eq!(f.line(), "2");
+    assert_eq!(g.line(), "2");
+    assert_eq!(h.line(), "#");
+    dir.append("app.log", "c\n");
+    assert_eq!(h.line(), "c");
+}
+
+/// A span's match is reported once no later byte can change it: at the next
+/// line where the span keeps to a line, and at its first end where it is lazy.
+#[test]
+fn a_followed_span_reports_a_match_once_it_is_final() {
+    let dir = Dir::new("span-f");
+    dir.write("app.log", "x\n");
+    let f = dir.follow(&["scan", "\\{bytes:(?-s)a.*}", "app.log", "--follow", "--format", "${start}"]);
+    let g = dir.follow(&["scan", "\"a\" \\{bytes:.*?} \"z\"", "app.log", "--follow", "--format", "${start}"]);
+    let h = dir.follow(&["rewrite", "\\{bytes:(?-s)a.*}", "#", "app.log", "--follow"]);
+    dir.append("app.log", "a 1\nb 2\n");
+    assert_eq!(f.line(), "2");
+    assert_eq!(h.line(), "x");
+    assert_eq!(h.line(), "#");
+    dir.append("app.log", "z\nc\n");
+    assert_eq!(g.line(), "2");
+}
+
+/// A rule file of raw searches and a set beside a span follow as one pattern does.
+#[test]
+fn a_followed_set_holds_a_raw_search_or_a_span() {
+    let dir = Dir::new("set-f");
+    dir.write("app.log", "a 1\n").write("r.trex", "rule stray note \"m\" = rr\n");
+    let f = dir.follow(&["scan", "--bytes", "--rules", "r.trex", "app.log", "--follow", "--format", "${start}"]);
+    let g = dir.follow(&["scan", "-e", "\\{bytes:\\d}", "-e", "\\W", "app.log", "--follow", "--format", "${start}"]);
+    dir.append("app.log", "err\nb\n");
+    assert_eq!(f.line(), "5");
+    assert_eq!(g.line(), "0");
+    assert_eq!(g.line(), "2");
+    assert_eq!(g.line(), "4");
+}
+
+#[test]
+fn a_span_beside_a_token_assertion_refuses_to_follow() {
+    let dir = Dir::new("span-refused");
+    dir.write("app.log", "a 1\n");
+    let out = dir.trex(&["scan", "\\{bytes:a} ~>2(\\N)", "app.log", "--follow"]);
+    assert!(stderr(&out).contains("a token assertion"), "{}", stderr(&out));
 }
 
 #[test]

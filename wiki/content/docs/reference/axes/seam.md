@@ -27,11 +27,14 @@ recovery](#boundary-recovery)).
 
 | Reading | Definition | Reads |
 |---|---|---|
-| forward entropy | the entropy, in bits, of the byte that follows the longest context before the byte the input holds at least twice | how freely the input goes on from here |
-| backward entropy | the same read from the right: of the byte that precedes the longest context after the byte | how freely the input could have led here |
-| strength | for a cut before byte `t`, the forward entropy at `t-1` plus the backward entropy at `t` | how sharply the past stops predicting the future |
-| cut | a local maximum of the strength above the input's mean by `--cut-threshold` standard deviations, 0.6 by default, and every token start | where one unit ends and the next begins |
-| segment | the bytes between two cuts | one unit |
+| Forward entropy | The entropy, in bits, of the byte that follows the longest context before the byte that the input contains at least twice. | How freely the input goes on from here. |
+| Backward entropy | The same read from the right: of the byte that precedes the longest context after the byte. | How freely the input could have led here. |
+| Strength | For a cut before byte `t`, the forward entropy at `t-1` plus the backward entropy at `t`. | How sharply the past stops predicting the future. |
+| Cut | A local maximum of the strength above the input's mean by `--cut-threshold` standard deviations, 0.6 by default, and every token start. | Where one unit ends and the next begins. |
+| Segment | The bytes between two cuts. | One unit. |
+| Lean | At a unit, ahead where its forward entropy is above its backward entropy, behind where it is below, even where they are equal; at the byte rung every byte, at the token rung every significant token at its first byte. | Which side of the unit is the harder to predict. |
+| Turns | The adjacent units whose leans differ. | How often that side changes. |
+| Persistence | The turns over what leans drawn on their own with the same shares would give. | Under 1 the lean persists for runs; over 1 it alternates. |
 
 With a model the two readings are the surprisal of each byte under the model's counts, in bits,
 and the strength of a cut before `t` is the surprisal of byte `t` after the bytes before it plus
@@ -48,6 +51,8 @@ letters:
 ```console
 $ trex seam --english --text 'thebirdsflyoverthehouses'
 trex seam: 24 bytes, order 3, 6 segments (bidirectional branching entropy)
+  lean over bytes: 24 units, ahead 29.2%, behind 70.8%, even 0.0%; 12 turns, persistence 1.263
+  lean over tokens: 1 units, ahead 0.0%, behind 100.0%, even 0.0%; 0 turns, persistence none
   segments:
     [     0..3     ] "the"
     [     3..8     ] "birds"
@@ -80,12 +85,12 @@ PS> (Measure-TrexSeam 'thebirdsflyoverthehouses' -English).Segments | Format-Tab
 
 Offset Length Text
 ------ ------ ----
-0      3      the
-3      5      birds
-8      3      fly
-11     4      over
-15     3      the
-18     6      houses
+     0      3 the
+     3      5 birds
+     8      3 fly
+    11      4 over
+    15      3 the
+    18      6 houses
 ```
 {{< /tab >}}
 {{< /tabs >}}
@@ -95,6 +100,8 @@ A cluster the paragraph does not hold can be cut inside a word:
 ```console
 $ trex seam --english --text 'opentheshopdoorearly'
 trex seam: 20 bytes, order 3, 7 segments (bidirectional branching entropy)
+  lean over bytes: 20 units, ahead 40.0%, behind 55.0%, even 5.0%; 9 turns, persistence 0.885
+  lean over tokens: 1 units, ahead 100.0%, behind 0.0%, even 0.0%; 0 turns, persistence none
   segments:
     [     0..4     ] "open"
     [     4..7     ] "the"
@@ -112,6 +119,8 @@ few repeats for its own counts to place the cuts:
 ```console
 $ trex seam --text 'the cat sat'
 trex seam: 11 bytes, order 3, 5 segments (bidirectional branching entropy)
+  lean over bytes: 11 units, ahead 27.3%, behind 18.2%, even 54.5%; 6 turns, persistence 1.008
+  lean over tokens: 3 units, ahead 33.3%, behind 0.0%, even 66.7%; 1 turns, persistence 1.125
   segments:
     [     0..3     ] "the"
     [     3..4     ] " "
@@ -121,6 +130,8 @@ trex seam: 11 bytes, order 3, 5 segments (bidirectional branching entropy)
 
 $ trex seam --text 'thebirdsflyoverthehouses'
 trex seam: 24 bytes, order 3, 5 segments (bidirectional branching entropy)
+  lean over bytes: 24 units, ahead 8.3%, behind 20.8%, even 70.8%; 11 turns, persistence 1.068
+  lean over tokens: 1 units, ahead 0.0%, behind 0.0%, even 100.0%; 0 turns, persistence none
   segments:
     [     0..14    ] "thebirdsflyove"
     [    14..18    ] "rthe"
@@ -131,16 +142,16 @@ trex seam: 24 bytes, order 3, 5 segments (bidirectional branching entropy)
 
 | Flag | Effect |
 |---|---|
-| `--english` | score seams against the built-in English letter model |
-| `--order K` | the longest context, in bytes; 3 by default |
-| `--passes N` | confidence passes; one by default |
-| `--cut-threshold K` | a cut's strength is at least `K` standard deviations above the input's mean strength; 0.6 by default |
-| `--segment` | the segments, which are printed by default |
-| `--field` | the forward and backward branching entropy at every byte, and the strength of a cut before it |
-| `--limit N` | at most `N` rows of `--field` and of the segments |
-| `--json` | the cuts, both entropies and the strengths as JSON |
-| `--recover [FILE]` | score the cuts against known word boundaries; see [below](#boundary-recovery) |
-| `--grain-separation` | the [grain-separation](../orbit/#grain-separation) scores on a synthetic instruction stream |
+| `--english` | Scores seams against the built-in English letter model. |
+| `--order K` | The longest context, in bytes, 3 by default. |
+| `--passes N` | Confidence passes, one by default. |
+| `--cut-threshold K` | A cut's strength is at least `K` standard deviations above the input's mean strength, 0.6 by default. |
+| `--segment` | The segments, which are printed by default. |
+| `--field` | The forward and backward branching entropy at every byte, and the strength of a cut before it. |
+| `--limit N` | At most `N` rows of `--field` and of the segments. |
+| `--json` | The cuts, both entropies and the strengths as JSON. |
+| `--recover [FILE]` | Scores the cuts against known word boundaries; see [below](#boundary-recovery). |
+| `--grain-separation` | The [grain-separation](../orbit/#grain-separation) scores on a synthetic instruction stream. |
 
 `--compress` and the model-building flags need a build with the `compress` feature. In
 PowerShell `-English`, `-Order`, `-Passes` and `-CutThreshold` match the flags, and `-Detail` adds
@@ -159,6 +170,8 @@ before `b` is the strongest of the four:
 ```console
 $ trex seam --english --field --limit 4 --text 'thebirdsflyoverthehouses'
 trex seam: 24 bytes, order 3, 6 segments (bidirectional branching entropy)
+  lean over bytes: 24 units, ahead 29.2%, behind 70.8%, even 0.0%; 12 turns, persistence 1.263
+  lean over tokens: 1 units, ahead 0.0%, behind 100.0%, even 0.0%; 0 turns, persistence none
   per-byte branching entropy, and the strength of a cut before the byte:
          0 t  fwd=8.00 bwd=8.10 str=0.00
          1 h  fwd=2.47 bwd=8.01 str=10.57
@@ -198,6 +211,130 @@ Offset Text Forward Backward Boundary
 
 `--json` gives the cuts, both readings and the strengths of the whole input as arrays.
 
+### Each supertoken
+
+`--grain super` adds each [supertoken](../../explanation/architecture/#supertokens)'s reading,
+read over its tile: the supertoken and the bytes back to the one before it, the first tile from
+the input's start and the last to its end. A tile's reading is its significant tokens, their
+mean forward and backward entropy where each starts, how many of them start a segment, and the
+strongest seam before one of them, all from the seams this call reads. Below, the strongest seam
+rises from 2.00 in the first line's tile to 4.69 in the third's. The three lines read as prose
+with no mark to end a sentence, so with no layer named they would be one sentence; the example
+names the role cut, whose units here are the lines. `--limit 3` cuts the segment listing too.
+The whole input reads the same at every grain.
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex seam --grain super --layer role --limit 3 --text 'the cat sat on the mat
+the dog sat on the log
+a bird flew over it all'
+trex seam (super grain): 69 bytes, 3 supertokens, order 3, 35 segments (bidirectional branching entropy)
+  lean over bytes: 69 units, ahead 21.7%, behind 27.5%, even 50.7%; 46 turns, persistence 1.092
+  lean over tokens: 18 units, ahead 11.1%, behind 33.3%, even 55.6%; 10 turns, persistence 1.036
+  segments:
+    [     0..3     ] "the"
+    [     3..4     ] " "
+    [     4..7     ] "cat"
+    ... (+32 more segments; raise --limit)
+  each supertoken over its tile (tokens, mean forward and backward entropy, cuts, strongest seam), the first 3 of 3:
+    @     0  the cat sat on n=6    fwd=0.23 bwd=0.31 cuts=6   strongest=2.00
+    @    23  the dog sat on n=6    fwd=0.66 bwd=0.81 cuts=6   strongest=4.00
+    @    46  a bird flew ov n=6    fwd=0.74 bwd=1.15 cuts=6   strongest=4.69
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::ast::Grain;
+use trex::lattice::Input;
+
+let input = Input::new(b"the cat sat on the mat\nthe dog sat on the log\na bird flew over it all");
+let read = input.read();
+let tiles = read.seam_profiles(Grain::Super);
+let strongest: Vec<f32> = (0..tiles.chunks()).map(|k| (tiles.run(k, k + 1).strength_max * 100.0).round() / 100.0).collect();
+assert_eq!(strongest, [2.0, 4.0, 4.69]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [(s.offset, s.cuts, round(s.strongest, 2)) for s in trex.axes.seam("the cat sat on the mat\nthe dog sat on the log\na bird flew over it all", grain="super", layer="role").supertokens]
+[(0, 6, 2.0), (23, 6, 4.0), (46, 6, 4.69)]
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexSeam "the cat sat on the mat`nthe dog sat on the log`na bird flew over it all" -Grain Super -Layer Role).Supertokens | Format-Table Offset, Tokens, Cuts, Strongest
+
+Offset Tokens Cuts Strongest
+------ ------ ---- ---------
+     0      6    6      2.00
+    23      6    6      4.00
+    46      6    6      4.69
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+In PowerShell `-Grain Super` fills `Supertokens`, and in Python `grain="super"` fills
+`supertokens`: each supertoken's offset in the input's own units and its text, with its tile's
+tokens, mean forward and backward entropy, cuts and strongest seam, read from the seams that call
+reads, so `-English`, `english=True`, the order and the cut threshold all count. A `Trex.Input`
+or a `trex.Input` keeps the supertokens, and `Read::seam_profiles(Grain::Super)` keeps their
+tiles' readings under the default seams in Rust.
+
+### The lean
+
+`trex seam` prints the lean over the bytes and over the significant tokens, and `lean=True` and
+`-Lean` add it to the Python and PowerShell reports, whose `lean` is `None` and `$null` without
+them: the lean is two more passes, over the bytes and over the tokens, so a report reads it only
+when it is asked for. A unit leans ahead
+where what follows it is the harder to predict, its forward entropy above its backward one,
+behind where what precedes it is, and neither way where the two are equal. The turns count the
+adjacent units whose leans differ, and the persistence sets them against the turns leans drawn
+on their own with the same shares would make: under 1 the lean holds for runs, over 1 it
+alternates. Over the bytes of this log line the lean holds, 0.850; over its tokens it
+alternates, 1.367.
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex seam --limit 0 --text 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
+trex seam: 79 bytes, order 3, 33 segments (bidirectional branching entropy)
+  lean over bytes: 79 units, ahead 16.5%, behind 15.2%, even 68.4%; 32 turns, persistence 0.850
+  lean over tokens: 19 units, ahead 26.3%, behind 21.1%, even 52.6%; 15 turns, persistence 1.367
+  segments:
+    ... (+33 more segments; raise --limit)
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let text = b"ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net";
+let field = trex::seam::analyze(text);
+let bytes = trex::profile::LeanProfile::of_field(&field, 0, text.len());
+let tokens = trex::profile::LeanProfile::of_tokens(text, &trex::lexer::lex(text), &field);
+assert_eq!((bytes.units(), bytes.ahead, bytes.behind, bytes.even, bytes.turns), (79, 13, 12, 54, 32));
+assert_eq!((tokens.units(), tokens.ahead, tokens.behind, tokens.even, tokens.turns), (19, 5, 4, 10, 15));
+assert!(tokens.persistence().is_some_and(|p| (p - 1.367).abs() < 0.001));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> lean = trex.axes.seam("ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net", lean=True).lean
+>>> [(r.units, r.ahead, r.behind, r.even, r.turns, round(r.persistence, 3)) for r in (lean.bytes, lean.tokens)]
+[(79, 13, 12, 54, 32, 0.85), (19, 5, 4, 10, 15, 1.367)]
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> $lean = (Measure-TrexSeam 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net' -Lean).Lean
+PS> $lean.Bytes.Turns, $lean.Tokens.Turns
+32
+15
+PS> [math]::Round($lean.Tokens.Persistence, 3)
+1.367
+```
+{{< /tab >}}
+{{< /tabs >}}
+
 ## Choosing a threshold
 
 A cut is a local maximum of the strength at least `--cut-threshold` standard deviations above
@@ -210,6 +347,8 @@ weaker local maximum; at 1.5 no maximum clears the bar and the string stays whol
 ```console
 $ trex seam --english --cut-threshold 0.2 --text 'thebirdsflyoverthehouses'
 trex seam: 24 bytes, order 3, 8 segments (bidirectional branching entropy)
+  lean over bytes: 24 units, ahead 29.2%, behind 70.8%, even 0.0%; 12 turns, persistence 1.263
+  lean over tokens: 1 units, ahead 0.0%, behind 100.0%, even 0.0%; 0 turns, persistence none
   segments:
     [     0..3     ] "the"
     [     3..6     ] "bir"
@@ -222,6 +361,8 @@ trex seam: 24 bytes, order 3, 8 segments (bidirectional branching entropy)
 
 $ trex seam --english --cut-threshold 1.5 --text 'thebirdsflyoverthehouses'
 trex seam: 24 bytes, order 3, 1 segments (bidirectional branching entropy)
+  lean over bytes: 24 units, ahead 29.2%, behind 70.8%, even 0.0%; 12 turns, persistence 1.263
+  lean over tokens: 1 units, ahead 0.0%, behind 100.0%, even 0.0%; 0 turns, persistence none
   segments:
     [     0..24    ] "thebirdsflyoverthehouses"
 ```
@@ -381,7 +522,7 @@ aaaa bbbb
 ```rust
 use trex::records::RecordUnit;
 
-let records = RecordUnit::Seam.records(b"aaaa bbbb aaaa bbbb cccc aaaa bbbb");
+let records = RecordUnit::Seam.records(b"aaaa bbbb aaaa bbbb cccc aaaa bbbb").expect("the seam's records read");
 assert_eq!(records[..5], [(0, 4), (4, 5), (5, 9), (9, 10), (10, 14)]);
 ```
 {{< /tab >}}
@@ -393,7 +534,7 @@ assert_eq!(records[..5], [(0, 4), (4, 5), (5, 9), (9, 10), (10, 14)]);
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Get-TrexRecord 'aaaa bbbb aaaa bbbb cccc aaaa bbbb' -Unit seam | Select-Object -First 5 | Format-Table Start, Length
+PS> Get-TrexRecord 'aaaa bbbb aaaa bbbb cccc aaaa bbbb' -Record seam | Select-Object -First 5 | Format-Table Start, Length
 
 Start Length
 ----- ------
@@ -442,19 +583,19 @@ of the input.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `len` | `usize` | input length in bytes |
-| `fwd_entropy` | `Vec<f32>` | forward branching entropy at each byte |
-| `bwd_entropy` | `Vec<f32>` | backward branching entropy at each byte |
-| `boundary` | `Vec<f32>` | the seam strength of a cut before each byte |
-| `cuts` | `Vec<usize>` | the byte offsets that start a segment, ascending, from `0` |
+| `len` | `usize` | The input length in bytes. |
+| `fwd_entropy` | `Vec<f32>` | The forward branching entropy at each byte. |
+| `bwd_entropy` | `Vec<f32>` | The backward branching entropy at each byte. |
+| `boundary` | `Vec<f32>` | The seam strength of a cut before each byte. |
+| `cuts` | `Vec<usize>` | The byte offsets that start a segment, ascending, from `0`. |
 
 | Method | Returns |
 |---|---|
-| `fwd_at(byte)` / `bwd_at(byte)` / `strength_at(byte)` | one reading, `0.0` past the input |
-| `starts_segment(byte)` | whether a segment starts at `byte` |
-| `segments()` | the segments as `[start, end)` spans |
-| `internal_cuts()` | the cuts other than `0` |
-| `strong_cuts()` | the cuts whose strength is at least one standard deviation above the mean |
+| `fwd_at(byte)` / `bwd_at(byte)` / `strength_at(byte)` | One reading, `0.0` past the input. |
+| `starts_segment(byte)` | Whether a segment starts at `byte`. |
+| `segments()` | The segments as `[start, end)` spans. |
+| `internal_cuts()` | The cuts other than `0`. |
+| `strong_cuts()` | The cuts whose strength is at least one standard deviation above the mean. |
 
 `analyze(input)` reads with the default configuration and `analyze_with(input, cfg)` with a
 `SeamConfig`. `analyze_with_model(input, &model, cfg)` scores against a `SeamModel`, which
@@ -464,14 +605,14 @@ sequences, and `analyze_symbols` reads any `u32` symbol stream.
 
 | `SeamConfig` field | Default | Meaning |
 |---|---|---|
-| `order` | 3 | the longest context, in bytes, at most 8 |
-| `cut_threshold` | 0.6 | a cut needs `boundary > mean + cut_threshold * std` |
-| `min_seg` | 1 | minimum bytes between two cuts |
-| `spectral_fusion` | `false` | add the [spectral](../spectral/) change-points as a bonus |
-| `lexer_fusion` | `true` | make every lexer token start a cut |
-| `min_count` | 2 | observations a context needs before it is used over a shorter one |
-| `passes` | 0 | confidence passes; `0` runs one |
-| `vigilance` | `None` | merge contexts whose follower distributions agree to at least this fraction |
+| `order` | 3 | The longest context, in bytes, at most 8. |
+| `cut_threshold` | 0.6 | A cut needs `boundary > mean + cut_threshold * std`. |
+| `min_seg` | 1 | The fewest bytes between two cuts. |
+| `spectral_fusion` | `false` | Adds the [spectral](../spectral/) change-points as a bonus. |
+| `lexer_fusion` | `true` | Makes every lexer token start a cut. |
+| `min_count` | 2 | The observations a context needs before it is used over a shorter one. |
+| `passes` | 0 | Confidence passes. `0` runs one. |
+| `vigilance` | `None` | Merges contexts whose follower distributions agree to at least this fraction. |
 
 ## Algorithm
 
@@ -497,6 +638,16 @@ Over the token kinds and the supertoken roles (`analyze_tokens`, `analyze_supert
 `@seam` and `@seam:super` grains) the reader counts symbols in place of bytes, and the strength of
 a cut before `t` is the fall of the forward entropy from `t-1` to `t` plus the rise of the
 backward entropy, each where it is positive; every local maximum above zero is a cut.
+
+`analyze_across_cores` reads the same field, bit for bit, under a context of up to three bytes. The
+forward and the backward counts are counts of the same runs of bytes: `a b c d` counts once for the
+context `a b c` and once for `b c d`. Each such run holds a pair of bytes in its middle, so all that
+the contexts around a pair read is how the bytes on either side of it fall together. The bytes around
+each pair are gathered in runs of the input across the cores, each pair then reads its contexts'
+entropies, and each byte reads its own from those, each step across the cores. It takes this path from
+64 KB. At 16 MB, its lex included, it took 0.09 to 0.16 of the walk's time. Longer contexts and
+`vigilance` are read in one walk. `trex seam` reads this way from 256 KB of input, since a command's
+process starts the pool of workers at its first dispatch.
 
 ## Cost
 

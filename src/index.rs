@@ -46,7 +46,7 @@ pub const INDEX_FILE: &str = ".trex-index";
 
 /// What the file begins with, so a file that is not an index, or is one an
 /// older TREX wrote, is refused rather than read as one.
-const MAGIC: &[u8; 8] = b"trexidx\x02";
+const MAGIC: &[u8; 8] = b"trexidx\x03";
 
 /// The number of 64-bit words in a kind mask: enough for every built-in
 /// kind's code and the library and declared codes above them, which run to
@@ -423,7 +423,13 @@ impl Index {
         }
         let count = u64::from_le_bytes(bytes[MAGIC.len()..MAGIC.len() + 8].try_into().ok()?);
         let mut at = MAGIC.len() + 8;
-        let mut entries = HashMap::with_capacity(usize::try_from(count).unwrap_or(0));
+        // An entry takes its path's length, its size, its modified time and
+        // its summary, so a count the bytes left cannot hold is no index,
+        // refused before a store is made for the entries.
+        if count > ((bytes.len() - at) / (20 + SUMMARY_BYTES)) as u64 {
+            return None;
+        }
+        let mut entries = HashMap::with_capacity(count as usize);
         for _ in 0..count {
             if at + 4 > bytes.len() {
                 return None;
@@ -651,5 +657,20 @@ mod tests {
         assert!(!read.refuses(&ip, &b));
         assert!(Index::from_bytes(b"not an index at all").is_none());
         std::fs::remove_dir_all(&dir).expect("remove the temp dir");
+    }
+
+    /// An entry count the bytes left cannot hold is no index, refused before
+    /// a store is made for the entries: 2^64 - 1 of them stated in sixteen
+    /// bytes, and two in the bytes of one.
+    #[test]
+    fn an_entry_count_the_bytes_left_cannot_hold_is_no_index() {
+        let stated = [&MAGIC[..], &u64::MAX.to_le_bytes()].concat();
+        assert!(Index::from_bytes(&stated).is_none());
+        let mut one = Index { root: PathBuf::new(), entries: HashMap::new() };
+        one.entries.insert(PathBuf::from("a.txt"), Entry { size: 5, modified: 7, summary: summary("alpha") });
+        let mut bytes = one.to_bytes();
+        assert_eq!(Index::from_bytes(&bytes).map(|read| read.len()), Some(1));
+        bytes[MAGIC.len()] = 2;
+        assert!(Index::from_bytes(&bytes).is_none());
     }
 }

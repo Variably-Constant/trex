@@ -36,16 +36,16 @@ quantifier when the inner expression carries no capture.
 
 A pattern the single-pass engine cannot compile goes to a set-reachability fold, the operational
 form of the Antimirov partial derivative. It advances a deduplicated set of reachable states, each
-a token position with a register environment, and never backtracks. It takes a pattern holding
+a token position with a register environment, and never backtracks. It takes a pattern that has
 any of:
 
-- a balanced group `\B(...)`, a field anchor, or a token edit-distance group `(A B C)~k`
-- an assertion `~(P)`, `!~(P)` or `~<(P)`, an atomic group `(?>P)`, or a possessive quantifier
-- the choices `||` and `|>`
-- a property anchor such as `@seam`, `@phase` or `@super`
-- an atom that reads a field built once per scan: a spectral test `\F{...}`, a relative
-  magnitude such as `\N{>+1}`, a timestamp against a register such as `\T{>+1h:t}`, or `=kin`
-- an explicit whitespace atom, `\S` or `\s`
+- A balanced group `\B(...)`, a field anchor, or a token edit-distance group `(A B C)~k`.
+- An assertion `~(P)`, `!~(P)` or `~<(P)`, an atomic group `(?>P)`, or a possessive quantifier.
+- The choices `||` and `|>`.
+- A property anchor such as `@seam`, `@phase` or `@super`.
+- An atom that reads a field built once per scan: a spectral test `\F{...}`, a relative
+  magnitude such as `\N{>+1}`, a timestamp against a register such as `\T{>+1h:t}`, or `=kin`.
+- An explicit whitespace atom, `\S` or `\s`.
 
 It recomputes a nested quantifier's closure once per start position, so its worst case is
 polynomial rather than linear. The attempt at each start position is independent, so on a large
@@ -75,14 +75,14 @@ Measured: the textbook backtracker grows about 4x per two added characters, from
 4.26 s at 28, while TREX's `(.*)* \N` over words with no number stays between 32.7 and 38.5 ns per
 token from 50,000 to 800,000 tokens.
 
-| Property | TREX | backtracking regex |
+| Property | TREX | Backtracking regex |
 |---|---|---|
-| number atom | `\N` | `0[xX][\da-fA-F]+(?:_[\da-fA-F]+)*\b\|\d+(?:_\d{3})*(?:\.\d+)?(?:[eE][-+]?\d+)?\b\|\d+(?:\.\d+)?`, with a branch each for `0b` and `0o` |
-| balanced, nested group | `\B(...)` | not expressible |
-| matched open/close pair | `<\W:t>.*</=t>` | backreference, exponential risk |
-| repeated token | `\W:x =x` | backreference, exponential risk |
-| worst-case match time | linear with no register or a fixed-width bind; quadratic with a free-width bind; polynomial on the set-reachability engine | exponential on adversarial input |
-| whitespace handling | implicit | explicit `\s*` |
+| Number atom | `\N` | `0[xX][\da-fA-F]+(?:_[\da-fA-F]+)*\b\|\d+(?:_\d{3})*(?:\.\d+)?(?:[eE][-+]?\d+)?\b\|\d+(?:\.\d+)?`, with a branch each for `0b` and `0o`. |
+| Balanced, nested group | `\B(...)` | Not expressible |
+| Matched open/close pair | `<\W:t>.*</=t>` | A backreference, exponential risk. |
+| Repeated token | `\W:x =x` | A backreference, exponential risk. |
+| Worst-case match time | Linear with no register or a fixed-width bind; quadratic with a free-width bind; polynomial on the set-reachability engine. | Exponential on adversarial input. |
+| Whitespace handling | Implicit | Explicit `\s*` |
 
 ## Precedence
 

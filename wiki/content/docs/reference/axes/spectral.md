@@ -74,12 +74,12 @@ Timeline     : {Prose at 0, 43 long}
 
 | Flag | Effect |
 |---|---|
-| `--segment` | the change-point byte offsets |
-| `--bands` | one row a frame: the medium-clock class mix, entropy, period, novelty and texture |
-| `--timeline` | the texture timeline alongside `--segment` or `--bands`; it is printed by default otherwise |
-| `--classify` | the regions read by texture and token [shape](../shape/#region-fusion) together: `table`, `code`, `prose`, `blob`, `numeric` or `mixed` |
-| `--json` | the field's frames and boundaries as JSON |
-| `--limit N` | at most `N` rows of `--segment` and `--bands` |
+| `--segment` | The change-point byte offsets. |
+| `--bands` | One row a frame: the medium-clock class mix, entropy, period, novelty and texture. |
+| `--timeline` | The texture timeline alongside `--segment` or `--bands`. It is printed by default otherwise. |
+| `--classify` | The regions read by texture and token [shape](../shape/#region-fusion) together: `table`, `code`, `prose`, `blob`, `numeric` or `mixed`. |
+| `--json` | The field's frames and boundaries as JSON. |
+| `--limit N` | At most `N` rows of `--segment` and `--bands`. |
 
 In PowerShell `-Classify` adds the regions `--classify` prints, and `-Detail` adds every
 frame; in Python `classify=True` and `detail=True` do the same.
@@ -185,6 +185,68 @@ The texture readings read the bytes as UTF-8, so prose in any script reads as pr
 outside ASCII is a letter on every byte, and a typographic quote, dash or full stop counts once,
 as its ASCII counterpart does. Bytes not part of a well-formed character read as data.
 
+### Each supertoken
+
+`--grain super` adds each [supertoken](../../explanation/architecture/#supertokens)'s reading,
+read over its tile: the supertoken and the bytes back to the one before it, the first tile from
+the input's start and the last to its end. A tile's reading is its significant tokens, their
+mean byte entropy from the field above, and the byte period of the token with the strongest one.
+Below, the line of one repeated letter reads low, the prose higher and the random characters
+highest. The lines read as prose with no mark to end a sentence, so with no layer named they would
+be one sentence; the example names the role cut, whose units here are the lines. The whole input
+reads the same at every grain. The listing shows about 24 supertokens
+spread evenly, or the first `N` with `--limit N`.
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex spectral --grain super --layer role --text 'aaaa aaaa aaaa
+the quick brown fox
+x7Qz Lp3v Kd9w'
+trex spectral (super grain): 49 bytes, 3 supertokens, 4 frames (hop 16), 0 change-points
+  entropy   min 0.20  mean 0.53  max 0.70  (normalized bits/byte)
+  period    none detected (no strong byte-periodicity)
+  texture timeline (merged regions, cut at change-points):
+    [       0..49      ] prose  H=0.53 per=0 nov=1.00
+  each supertoken over its tile (tokens, mean entropy, strongest period), every 1 of 3:
+    @     0  aaaa aaaa aaaa n=3    H=0.20 per=  0 strength=0.00
+    @    15  the quick brow n=4    H=0.52 per=  0 strength=0.00
+    @    35  x7Qz Lp3v Kd9w n=3    H=0.69 per=  0 strength=0.00
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::ast::Grain;
+use trex::lattice::Input;
+
+let input = Input::new(b"aaaa aaaa aaaa\nthe quick brown fox\nx7Qz Lp3v Kd9w");
+let read = input.read();
+let tiles = read.spectral_profiles(Grain::Super);
+let entropy: Vec<f32> = (0..tiles.chunks()).map(|k| (tiles.run(k, k + 1).mean_entropy() * 100.0).round() / 100.0).collect();
+assert_eq!(entropy, [0.2, 0.52, 0.69]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [(s.text, round(s.mean_entropy, 2)) for s in trex.axes.spectral("aaaa aaaa aaaa\nthe quick brown fox\nx7Qz Lp3v Kd9w", grain="super", layer="role").supertokens]
+[('aaaa aaaa aaaa', 0.2), ('the quick brown fox', 0.52), ('x7Qz Lp3v Kd9w', 0.69)]
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexSpectral "aaaa aaaa aaaa`nthe quick brown fox`nx7Qz Lp3v Kd9w" -Grain Super -Layer Role).Supertokens | ForEach-Object { '{0}: {1:N2}' -f $_.Text, $_.MeanEntropy }
+aaaa aaaa aaaa: 0.20
+the quick brown fox: 0.52
+x7Qz Lp3v Kd9w: 0.69
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+In PowerShell `-Grain Super` fills `Supertokens`, and in Python `grain="super"` fills
+`supertokens`: each supertoken's offset in the input's own units and its text, with its tile's
+tokens, mean entropy, period and period strength. A `Trex.Input` or a `trex.Input` keeps the
+supertokens and their tiles' readings, `Read::spectral_profiles(Grain::Super)` in Rust.
+
 ## Choosing a threshold
 
 **The change-point threshold.** A change point needs the divergence between a frame and the
@@ -259,11 +321,11 @@ its span.
 
 | Atom | Holds when |
 |---|---|
-| `\F{entropy>0.8}` / `\F{entropy<0.3}` | the pooled entropy is above or below the threshold, read to the hundredth |
-| `\F{period=4}` | the dominant byte period is 4 |
-| `\F{period}` / `\F{period:any}` / `\F{period:line}` | any strong period is detected; the three are one predicate |
-| `\F{texture:prose}` / `:code` / `:math` / `:data` | the pooled texture is that class; `texture=` is the same |
-| `\F{onset}` | a change-point is inside the token's span |
+| `\F{entropy>0.8}` / `\F{entropy<0.3}` | The pooled entropy is above or below the threshold, read to the hundredth. |
+| `\F{period=4}` | The dominant byte period is 4. |
+| `\F{period}` / `\F{period:any}` / `\F{period:line}` | Any strong period is detected. The three are one predicate. |
+| `\F{texture:prose}` / `:code` / `:math` / `:data` | The pooled texture is that class. `texture=` is the same. |
+| `\F{onset}` | A change-point is inside the token's span. |
 
 A pattern naming the axis runs on the set engine, which builds the field once a scan with only
 the readings its atoms take: `entropy` the entropy, `period` the period, `texture` the class mix
@@ -327,28 +389,29 @@ collapse into one token. `spectral::high_entropy_runs` returns the runs.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `bands` | `[f32; 25]` | the filterbank: `bands[d*5 + c]` is decay `d` by byte class `c`, each in `[0,1]` |
-| `entropy` | `f32` | rolling Shannon entropy of the local window, normalized to `[0,1]` |
-| `period` | `u16` | the dominant byte period of the neighborhood, `0` for none |
-| `period_strength` | `f32` | the normalized autocorrelation peak, `[0,1]` |
-| `novelty` | `f32` | k-gram surprise, `[0,1]`, `1` for a first sighting |
+| `bands` | `[f32; 25]` | The filterbank: `bands[d*5 + c]` is decay `d` by byte class `c`, each in `[0,1]`. |
+| `entropy` | `f32` | The rolling Shannon entropy of the local window, normalized to `[0,1]`. |
+| `period` | `u16` | The dominant byte period of the neighborhood, `0` for none. |
+| `period_strength` | `f32` | The normalized autocorrelation peak, `[0,1]`. |
+| `novelty` | `f32` | The k-gram surprise, `[0,1]`, `1` for a first sighting. |
 
 `SpectralField`, keyed by byte offset:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `len` | `usize` | input length in bytes |
-| `hop` | `usize` | sampling stride: `frames[j]` reads the bytes up to `(j+1)*hop - 1` |
-| `frames` | `Vec<SpectralFrame>` | the sampled frames |
-| `boundaries` | `Vec<usize>` | change-point byte offsets, ascending |
-| `needs` | `Needs` | the readings the field carries; one it does not carry reads as zero |
+| `len` | `usize` | The input length in bytes. |
+| `hop` | `usize` | The sampling stride: `frames[j]` reads the bytes up to `(j+1)*hop - 1`. |
+| `frames` | `Vec<SpectralFrame>` | The sampled frames. |
+| `boundaries` | `Vec<usize>` | Change-point byte offsets, ascending. |
+| `needs` | `Needs` | The readings the field carries. One it does not carry reads as zero. |
 
 | Method | Returns |
 |---|---|
-| `frame_at(byte)` | the sampled frame covering `byte` |
-| `signature(start, end)` | the mean of the frames covering `[start, end)`, with the period of the strongest one |
-| `boundary_near(byte, tol)` | whether a change-point is within `tol` bytes |
-| `boundary_in(start, end)` | whether a change-point is inside the span |
+| `frame_at(byte)` | The sampled frame covering `byte`. |
+| `signature(start, end)` | The mean of the frames covering `[start, end)`, with the period of the strongest one. The entropy and novelty are summed in integers, so their means are the same however the frames are grouped. |
+| `entropy_and_period(start, end)` | The signature's mean entropy, period and strength, without pooling the bands. |
+| `boundary_near(byte, tol)` | Whether a change-point is within `tol` bytes. |
+| `boundary_in(start, end)` | Whether a change-point is inside the span. |
 
 `analyze(input)` computes every reading with the default configuration, `analyze_with(input,
 cfg)` with a `SpectralConfig`, and `analyze_needing(input, cfg, needs)` only the readings
@@ -359,11 +422,11 @@ from a fresh pass over that span's bytes.
 
 | Index | Byte class | Bytes |
 |---|---|---|
-| 0 | digit | `0-9`, and every numeral outside ASCII |
-| 1 | alpha | `_`, `A-Z`, `a-z`, and every letter or combining mark outside ASCII |
-| 2 | space | ASCII whitespace, and every space outside ASCII |
-| 3 | punct | other printable ASCII, and every other character outside ASCII |
-| 4 | other | non-space control bytes, and every byte that is not part of a well-formed UTF-8 character |
+| 0 | Digit | `0-9`, and every numeral outside ASCII. |
+| 1 | Alpha | `_`, `A-Z`, `a-z`, and every letter or combining mark outside ASCII. |
+| 2 | Space | ASCII whitespace, and every space outside ASCII. |
+| 3 | Punct | Other printable ASCII, and every other character outside ASCII. |
+| 4 | Other | Non-space control bytes, and every byte that is not part of a well-formed UTF-8 character. |
 
 The reader takes its input as UTF-8. A letter outside ASCII is alpha on each of its bytes, so a
 word in Cyrillic or Chinese weighs by its bytes as an ASCII word does. Any other character
@@ -377,16 +440,16 @@ one with the share of its recent bytes inside well-formed multi-byte characters.
 
 | `SpectralConfig` field | Default | Meaning |
 |---|---|---|
-| `hop` | 16 | frame sampling stride in bytes |
-| `entropy_window` | 64 | rolling entropy window in bytes |
-| `period_window` | 512 | autocorrelation window in bytes |
-| `max_lag` | 128 | the largest period searched |
-| `period_hop` | 64 | baseline stride between autocorrelation evaluations |
-| `ngram` | 4 | k-gram size for novelty |
-| `novelty_window` | 4096 | novelty window in k-grams |
-| `cp_threshold` | 4.0 | change-point sensitivity `k` |
-| `cp_floor` | 0.05 | change-point floor `f`, a fraction of the mean |
-| `cp_min_gap` | 4 | minimum bytes between two change-points |
+| `hop` | 16 | The frame sampling stride in bytes. |
+| `entropy_window` | 64 | The rolling entropy window in bytes. |
+| `period_window` | 512 | The autocorrelation window in bytes. |
+| `max_lag` | 128 | The largest period searched. |
+| `period_hop` | 64 | The baseline stride between autocorrelation evaluations. |
+| `ngram` | 4 | The k-gram size for novelty. |
+| `novelty_window` | 4096 | The novelty window in k-grams. |
+| `cp_threshold` | 4.0 | The change-point sensitivity `k`. |
+| `cp_floor` | 0.05 | The change-point floor `f`, a fraction of the mean. |
+| `cp_min_gap` | 4 | The fewest bytes between two change-points. |
 
 ## Algorithms
 
@@ -400,13 +463,13 @@ reading at a byte never depends on a byte after it. A character other than a let
 unit and then scales the rest of the band to the total its bytes bring, keeping the mix's
 proportions. The decays `a_d = exp(-1/tau_d)` follow a power-of-two ladder of time constants:
 
-| `d` | `tau_d` (bytes) | `a_d` | reach |
+| `d` | `tau_d` (bytes) | `a_d` | Reach |
 |---|---|---|---|
-| 0 | 2 | 0.6065 | byte-local |
-| 1 | 8 | 0.8825 | sub-word |
-| 2 | 32 | 0.9692 | word and line |
-| 3 | 128 | 0.9922 | line and record |
-| 4 | 512 | 0.9980 | block and section |
+| 0 | 2 | 0.6065 | Byte-local |
+| 1 | 8 | 0.8825 | Sub-word |
+| 2 | 32 | 0.9692 | Word and line |
+| 3 | 128 | 0.9922 | Line and record |
+| 4 | 512 | 0.9980 | Block and section |
 
 Each band is a leaky average in `[0,1]`. The texture is read from the medium clock, `d = 2`.
 
@@ -457,7 +520,7 @@ hysteresis then holds through the run's real end, so that boundary is lost too. 
 | File | Bytes | Leading run | Floor 0.00 | Floor 0.04 and up |
 |---|---|---|---|---|
 | `arm32.idx_t32_sub.bin` | 16,384 | 14,864 | `[2218]` | `[14864]` |
-| `ppc.form_idx.bin` | 6,654 | 6,654 (all) | `[2218]` | none |
+| `ppc.form_idx.bin` | 6,654 | 6,654 (all) | `[2218]` | None |
 | `ppc.prefix_bits.bin` | 13,312 | 3,735 | `[2218, ...]` | `[3735, ...]` |
 
 Each boundary the floor gains is the leading run's length, where the zeros stop. The knee is 0.04
@@ -467,8 +530,14 @@ on all three files and on a synthetic constant run; the default is 0.05.
 
 | Kernel | Per-byte cost | Bounded by |
 |---|---|---|
-| filterbank | 25 multiply-adds, and one more pass over the 25 bands when a multi-byte character completes | fixed |
-| entropy | O(1) incremental | fixed |
-| novelty | O(1) amortized | `novelty_window` |
-| period | O(1) amortized | the adaptive `period_hop` under a fixed operation budget |
-| change-point | O(1) | fixed |
+| Filterbank | 25 multiply-adds, and one more pass over the 25 bands when a multi-byte character completes. | Fixed |
+| Entropy | O(1) incremental | Fixed |
+| Novelty | O(1) amortized | `novelty_window` |
+| Period | O(1) amortized | The adaptive `period_hop` under a fixed operation budget. |
+| Change-point | O(1) | Fixed |
+
+Each frame carries a decaying state of every byte before it. An input of 512 KiB or more is still
+walked in runs across the cores: each run begins some bytes early from a guess of that state, and is
+kept only where the state it reached at its first byte is, bit for bit, the one the run before it
+left; a run that misses is walked again. The field is the one walk's bit for bit. A shorter input is
+read in one walk. `Read::spectral_field` keeps the field in an input's lattice.

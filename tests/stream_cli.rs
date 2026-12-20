@@ -112,6 +112,24 @@ fn a_pattern_that_cannot_commit_early_reports_what_it_retained() {
 }
 
 #[test]
+fn a_leaf_pattern_on_a_stream_reports_each_match_before_the_stream_ends() {
+    let (child, mut stdin, rx) = start(&["scan", "\\W (?bytes:ed\\b)"]);
+    // The word's part before the leaf and the leaf make one match inside the
+    // token. A leaf reads whitespace, so a line's last whitespace, which could
+    // run on into the next bytes, settles when the next line starts, and the
+    // match before it commits then, before the stream ends.
+    write(&mut stdin, b"he walked home\n");
+    write(&mut stdin, b"she talked\n");
+    assert_eq!(next_line(&rx), "[3..9] \"walked\"");
+    drop(stdin);
+    assert_eq!(next_line(&rx), "[19..25] \"talked\"");
+    let out = child.wait_with_output().expect("wait for the scan");
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("retained until the stream ended"), "{err}");
+}
+
+#[test]
 fn a_stream_with_no_match_says_so_and_require_match_fails_it() {
     let (mut child, mut stdin, rx) = start(&["scan", "\\I", "--require-match"]);
     write(&mut stdin, b"nothing here\n");

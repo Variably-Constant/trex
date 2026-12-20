@@ -13,6 +13,7 @@
 //! [`TokenKind`] variants - each recognized by a `try_*` function in
 //! precedence order.
 
+use crate::spill::{Placement, Scratch, SpillError, Store, Writer};
 use crate::token::{BracketKind, Token, TokenKind};
 
 /// The byte slice a token covers in the input.
@@ -29,6 +30,28 @@ pub fn lex(input: &[u8]) -> Vec<Token> {
     // twenty times for a megabyte of input, each time copying every token
     // written so far.
     lex_with_capacity(input, input.len() / TOKEN_BYTES_ESTIMATE)
+}
+
+/// The inside of `token` where it is a quoted string that holds anything: the
+/// bytes between its two quote characters, which `trex grep -t` lexes again as
+/// an input of their own.
+#[must_use]
+pub fn quoted_inside(token: &Token) -> Option<std::ops::Range<usize>> {
+    (token.kind == TokenKind::Quoted && token.end() - token.start() > 2).then(|| token.start() + 1..token.end() - 1)
+}
+
+/// Hand `each` every token `trex grep -t` reads in `text`, in the order they
+/// start: the tokens of `text`, and after each quoted string the tokens of its
+/// inside, lexed again as an input of its own, to every depth. `each` takes
+/// the text a token was lexed in, where that text starts in `text` counted
+/// from `base`, and the token, whose span is in the text it was lexed in.
+pub fn lex_nested(text: &[u8], base: usize, each: &mut impl FnMut(&[u8], usize, &Token)) {
+    for token in lex(text) {
+        each(text, base, &token);
+        if let Some(inside) = quoted_inside(&token) {
+            lex_nested(&text[inside.clone()], base + inside.start, each);
+        }
+    }
 }
 
 /// Input bytes per token, for sizing the token vector up front; the parallel
@@ -104,6 +127,19 @@ pub(crate) fn blob_runs_within(input: &[u8], lo: usize, hi: usize) -> Vec<(usize
     )
 }
 
+/// [`blob_runs`] inside the `stretches` of `input`, ascending and apart, each
+/// beginning the input or right after a whitespace byte: what the whole-input
+/// table holds there, each stretch read on to the end of the whitespace-free
+/// span it ends inside, across the cores.
+pub(crate) fn blob_runs_in_stretches(input: &[u8], stretches: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    crate::spectral::high_entropy_runs_in_stretches(
+        input,
+        stretches,
+        crate::spectral::BLOB_ENTROPY_PCT,
+        crate::spectral::BLOB_MIN_LEN,
+    )
+}
+
 /// Tokenize `input` using a caller-supplied blob table, in `input`-relative
 /// offsets, ascending and non-overlapping.
 ///
@@ -129,8 +165,20 @@ pub struct Seams {
 }
 
 /// Where the lexer writes what it classifies: the token vector the engines
-/// read, or the device path's significant kind codes and byte spans.
+/// read, the device path's significant kind codes and byte spans, a count, or
+/// a store's writer.
+///
+/// The lex pairs brackets through the sink. While it runs, the opens not yet
+/// closed form a chain through the sink's own mate slots, each holding the
+/// open under it, so the pairing keeps no stack of its own however deep the
+/// brackets nest; an open leaves the chain paired, or unpaired at the end.
 pub(crate) trait TokenSink {
+    /// Whether the lex pairs brackets into this sink. A sink that reads no
+    /// mate pairs none and keeps no chain.
+    const PAIRS: bool = true;
+    /// Whether the lex keeps what its pairing leaves for the pairing across
+    /// chunks: the opens left unclosed and the closes met with no open.
+    const SEAMS: bool = true;
     /// Record the token `kind` over `start..end`, returning its index in this
     /// sink.
     fn emit(&mut self, kind: TokenKind, start: usize, end: usize) -> usize;
@@ -143,6 +191,77 @@ pub(crate) trait TokenSink {
     /// per token would be a branch on the hot path for every caller, to serve
     /// the one that reports statistics.
     fn held(&self) -> usize;
+    /// Put the open at `open` on the chain, over `below`.
+    fn link(&mut self, _open: usize, _below: Option<usize>) {
+        unreachable!("a sink that pairs no bracket keeps no chain");
+    }
+    /// The open under `open` on the chain.
+    fn below(&self, _open: usize) -> Option<usize> {
+        unreachable!("a sink that pairs no bracket keeps no chain");
+    }
+    /// Whether the token at `index` opens a `bracket`.
+    fn opens(&self, _index: usize, _bracket: BracketKind) -> bool {
+        unreachable!("a sink that pairs no bracket keeps no chain");
+    }
+    /// Take the open at `open` off the chain unpaired.
+    fn unlink(&mut self, _open: usize) {
+        unreachable!("a sink that pairs no bracket keeps no chain");
+    }
+}
+
+/// The bracket pairing a lex runs over the tokens it writes to a sink: the
+/// top of the chain of opens not yet closed, which the sink holds.
+#[derive(Default)]
+struct Pairing {
+    top: Option<usize>,
+}
+
+impl Pairing {
+    /// The token at `index`, just written, opens a bracket.
+    #[inline]
+    fn open<S: TokenSink>(&mut self, toks: &mut S, index: usize) {
+        if S::PAIRS {
+            toks.link(index, self.top);
+            self.top = Some(index);
+        }
+    }
+
+    /// The token at `index`, just written, closes a `bracket`: it pairs with
+    /// the nearest open only where that open is of its kind, and a close that
+    /// meets a mismatched open pairs with nothing. A close met with no open is
+    /// kept in `bare` for the pairing across chunks, where an earlier chunk's
+    /// open may be its mate.
+    #[inline]
+    fn close<S: TokenSink>(&mut self, toks: &mut S, index: usize, bracket: BracketKind, bare: &mut Vec<usize>) {
+        if S::PAIRS {
+            match self.top {
+                Some(open) if toks.opens(open, bracket) => {
+                    self.top = toks.below(open);
+                    toks.mate(open, index);
+                }
+                Some(_) => {}
+                None if S::SEAMS => bare.push(index),
+                None => {}
+            }
+        }
+    }
+
+    /// The lex is over: every open still on the chain is unclosed. Each is
+    /// taken off unpaired and kept in `unclosed`, ascending, for the pairing
+    /// across chunks.
+    fn finish<S: TokenSink>(mut self, toks: &mut S, unclosed: &mut Vec<usize>) {
+        if S::PAIRS {
+            let kept = unclosed.len();
+            while let Some(open) = self.top {
+                self.top = toks.below(open);
+                toks.unlink(open);
+                if S::SEAMS {
+                    unclosed.push(open);
+                }
+            }
+            unclosed[kept..].reverse();
+        }
+    }
 }
 
 impl TokenSink for Vec<Token> {
@@ -163,11 +282,32 @@ impl TokenSink for Vec<Token> {
     fn held(&self) -> usize {
         self.len()
     }
+
+    #[inline]
+    fn link(&mut self, open: usize, below: Option<usize>) {
+        self[open].set_mate(below);
+    }
+
+    #[inline]
+    fn below(&self, open: usize) -> Option<usize> {
+        self[open].mate()
+    }
+
+    #[inline]
+    fn opens(&self, index: usize, bracket: BracketKind) -> bool {
+        self[index].kind == TokenKind::Open(bracket)
+    }
+
+    #[inline]
+    fn unlink(&mut self, open: usize) {
+        self[open].set_mate(None);
+    }
 }
 
 /// The significant-token stream as the device path reads it: kind codes and
 /// byte spans, whitespace dropped and no bracket paired, with `base` added to
 /// every span so a chunk's spans are absolute in the whole input.
+#[derive(Clone)]
 pub struct Significant {
     base: usize,
     /// Kind codes, one per significant token.
@@ -199,6 +339,8 @@ impl Significant {
 }
 
 impl TokenSink for Significant {
+    const PAIRS: bool = false;
+
     #[inline]
     fn emit(&mut self, kind: TokenKind, start: usize, end: usize) -> usize {
         if kind == TokenKind::Whitespace {
@@ -293,6 +435,138 @@ impl TokenSink for PairedSignificant {
     fn held(&self) -> usize {
         self.parts.held()
     }
+
+    #[inline]
+    fn link(&mut self, open: usize, below: Option<usize>) {
+        self.mates[open] = below.map_or(NO_MATE, |b| u32::try_from(b).expect("a token index within the stored width"));
+    }
+
+    #[inline]
+    fn below(&self, open: usize) -> Option<usize> {
+        let below = self.mates[open];
+        (below != NO_MATE).then_some(below as usize)
+    }
+
+    #[inline]
+    fn opens(&self, index: usize, bracket: BracketKind) -> bool {
+        self.parts.kinds[index] == TokenKind::Open(bracket).code()
+    }
+
+    #[inline]
+    fn unlink(&mut self, open: usize) {
+        self.mates[open] = NO_MATE;
+    }
+}
+
+/// The tokens a lex makes, counted and not kept: a cut's counting pass, which
+/// sizes the store the cut then writes. Pairing changes no count, so it pairs
+/// nothing and keeps no seams.
+#[derive(Default)]
+pub(crate) struct Count(pub(crate) usize);
+
+impl TokenSink for Count {
+    const PAIRS: bool = false;
+    const SEAMS: bool = false;
+
+    #[inline]
+    fn emit(&mut self, _kind: TokenKind, _start: usize, _end: usize) -> usize {
+        self.0 += 1;
+        self.0 - 1
+    }
+
+    #[inline]
+    fn mate(&mut self, _open: usize, _close: usize) {}
+
+    #[inline]
+    fn held(&self) -> usize {
+        self.0
+    }
+}
+
+/// The writer of a cut's token store as a sink: the tokens a cut writes after
+/// its count, paired through the writer. A cut lexes its whole input in one
+/// pass, so it keeps no seams.
+impl TokenSink for Writer<Token> {
+    const SEAMS: bool = false;
+
+    #[inline]
+    fn emit(&mut self, kind: TokenKind, start: usize, end: usize) -> usize {
+        self.push(Token::new(kind, start, end))
+    }
+
+    #[inline]
+    fn mate(&mut self, open: usize, close: usize) {
+        self.update(open, |t| t.set_mate(Some(close)));
+        self.update(close, |t| t.set_mate(Some(open)));
+    }
+
+    #[inline]
+    fn held(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn link(&mut self, open: usize, below: Option<usize>) {
+        self.update(open, |t| t.set_mate(below));
+    }
+
+    #[inline]
+    fn below(&self, open: usize) -> Option<usize> {
+        self.get(open).and_then(Token::mate)
+    }
+
+    #[inline]
+    fn opens(&self, index: usize, bracket: BracketKind) -> bool {
+        self.get(index).is_some_and(|t| t.kind == TokenKind::Open(bracket))
+    }
+
+    #[inline]
+    fn unlink(&mut self, open: usize) {
+        self.update(open, |t| t.set_mate(None));
+    }
+}
+
+/// A scratch store as a sink: the tokens one lex writes there after its
+/// count, paired through the store. A lex reads its whole input in one pass,
+/// so it keeps no seams.
+impl TokenSink for Scratch<Token> {
+    const SEAMS: bool = false;
+
+    #[inline]
+    fn emit(&mut self, kind: TokenKind, start: usize, end: usize) -> usize {
+        self.push(Token::new(kind, start, end))
+    }
+
+    #[inline]
+    fn mate(&mut self, open: usize, close: usize) {
+        self.update(open, |t| t.set_mate(Some(close)));
+        self.update(close, |t| t.set_mate(Some(open)));
+    }
+
+    #[inline]
+    fn held(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn link(&mut self, open: usize, below: Option<usize>) {
+        self.update(open, |t| t.set_mate(below));
+    }
+
+    #[inline]
+    fn below(&self, open: usize) -> Option<usize> {
+        self.get(open).and_then(Token::mate)
+    }
+
+    #[inline]
+    fn opens(&self, index: usize, bracket: BracketKind) -> bool {
+        self.get(index).is_some_and(|t| t.kind == TokenKind::Open(bracket))
+    }
+
+    #[inline]
+    fn unlink(&mut self, open: usize) {
+        self.update(open, |t| t.set_mate(None));
+    }
 }
 
 /// [`lex_with_blobs`] for one chunk of a larger input, with what its bracket
@@ -382,34 +656,61 @@ pub fn lex_with_shapes(
 }
 
 /// Fuse the tokens each declared kind's pattern matches into one token of
-/// that kind, and pair the brackets again over what remains. The library's
-/// unit kinds read from the context fuse together in one pass, their
-/// patterns joined as one union whose spans the guards sort by symbol;
-/// every other kind runs its own pass, in declaration order.
+/// that kind, and pair the brackets again over what remains, pass by pass as
+/// [`kind_passes`] orders them.
 fn fuse_pattern_kinds(input: &[u8], toks: &mut Vec<Token>, shapes: &crate::custom::ShapeSet) {
+    for pass in kind_passes(shapes) {
+        let spans = pass.spans(input, toks);
+        if spans.is_empty() {
+            continue;
+        }
+        let mut fused = Vec::with_capacity(toks.len());
+        fuse_into(toks, &spans, &mut fused);
+        *toks = fused;
+    }
+}
+
+/// One pass of the declared kinds' fusion.
+enum KindPass<'a> {
+    /// The library's unit kinds read from the context, fused together: their
+    /// patterns joined as one union, whose spans the guards sort by symbol.
+    Context(Vec<&'a crate::custom::PatternKind>, crate::ast::Pattern),
+    /// One other kind.
+    Plain(&'a crate::custom::PatternKind),
+}
+
+/// The passes the declared kinds of `shapes` fuse in: the context's unit
+/// kinds together first, where there are any, then every other kind on its
+/// own, in declaration order.
+fn kind_passes(shapes: &crate::custom::ShapeSet) -> Vec<KindPass<'_>> {
     let (context, plain): (Vec<&crate::custom::PatternKind>, Vec<&crate::custom::PatternKind>) =
         shapes.pattern_kinds().iter().partition(|k| crate::library::is_context_kind(k.id));
+    let mut passes = Vec::with_capacity(plain.len() + 1);
     if !context.is_empty() {
         let union = crate::library::context_union(&context);
-        let spans = kind_spans(&union, input, toks)
-            .into_iter()
-            .filter_map(|s| {
-                let text = &input[s.start()..s.end()];
-                context
-                    .iter()
-                    .find(|k| k.guard.is_some_and(|g| g.accepts(text)))
-                    .map(|k| (s, k.id))
-            })
-            .collect::<Vec<_>>();
-        fuse_spans(toks, &spans);
+        passes.push(KindPass::Context(context, union));
     }
-    for kind in plain {
-        let spans = kind_spans(&kind.pattern, input, toks)
-            .into_iter()
-            .filter(|s| kind.guard.is_none_or(|g| g.accepts(&input[s.start()..s.end()])))
-            .map(|s| (s, kind.id))
-            .collect::<Vec<_>>();
-        fuse_spans(toks, &spans);
+    passes.extend(plain.into_iter().map(KindPass::Plain));
+    passes
+}
+
+impl KindPass<'_> {
+    /// The spans the pass fuses over `toks`, each with the kind it fuses to.
+    fn spans(&self, input: &[u8], toks: &[Token]) -> Vec<(crate::engine::Span, u8)> {
+        match self {
+            KindPass::Context(context, union) => kind_spans(union, input, toks)
+                .into_iter()
+                .filter_map(|s| {
+                    let text = &input[s.start()..s.end()];
+                    context.iter().find(|k| k.guard.is_some_and(|g| g.accepts(text))).map(|k| (s, k.id))
+                })
+                .collect(),
+            KindPass::Plain(kind) => kind_spans(&kind.pattern, input, toks)
+                .into_iter()
+                .filter(|s| kind.guard.is_none_or(|g| g.accepts(&input[s.start()..s.end()])))
+                .map(|s| (s, kind.id))
+                .collect(),
+        }
     }
 }
 
@@ -423,59 +724,39 @@ fn kind_spans(pattern: &crate::ast::Pattern, input: &[u8], toks: &[Token]) -> Ve
     spans.into_iter().filter(|s| s.end() > s.start()).collect()
 }
 
-/// Replace the tokens each span covers with one token of the kind beside
-/// it, and pair the brackets again. The spans are ascending and disjoint,
-/// as a scan's matches are.
-fn fuse_spans(toks: &mut Vec<Token>, spans: &[(crate::engine::Span, u8)]) {
-    if spans.is_empty() {
-        return;
-    }
-    let mut fused = Vec::with_capacity(toks.len());
+/// Write `toks` to `out` with the tokens each span covers replaced by one
+/// token of the kind beside it, pairing the brackets as the lex does: each
+/// close with the nearest open of its kind before it, every other bracket
+/// unpaired. The spans are ascending and disjoint, as a scan's matches are.
+fn fuse_into<S: TokenSink>(toks: &[Token], spans: &[(crate::engine::Span, u8)], out: &mut S) {
+    let mut pairing = Pairing::default();
+    let mut bare = Vec::new();
     let mut next = spans.iter().peekable();
     let mut i = 0;
     while i < toks.len() {
         let t = toks[i];
-        match next.peek() {
+        let (kind, start, end) = match next.peek() {
             Some((s, id)) if t.start() >= s.start() && t.end() <= s.end() => {
-                fused.push(Token::new(TokenKind::Custom(*id), s.start(), s.end()));
                 while i < toks.len() && toks[i].end() <= s.end() {
                     i += 1;
                 }
+                let fused = (TokenKind::Custom(*id), s.start(), s.end());
                 next.next();
+                fused
             }
             _ => {
-                fused.push(t);
                 i += 1;
+                (t.kind, t.start(), t.end())
             }
-        }
-    }
-    *toks = fused;
-    pair_brackets(toks);
-}
-
-/// Pair each close bracket with the nearest open of its kind before it, as
-/// the lex does, and leave every other bracket unpaired.
-fn pair_brackets(toks: &mut [Token]) {
-    let mut open: Vec<(BracketKind, usize)> = Vec::new();
-    for i in 0..toks.len() {
-        match toks[i].kind {
-            TokenKind::Open(bk) => {
-                toks[i].set_mate(None);
-                open.push((bk, i));
-            }
-            TokenKind::Close(bk) => {
-                toks[i].set_mate(None);
-                if let Some(&(open_bk, open_at)) = open.last()
-                    && open_bk == bk
-                {
-                    open.pop();
-                    toks[open_at].set_mate(Some(i));
-                    toks[i].set_mate(Some(open_at));
-                }
-            }
+        };
+        let index = out.emit(kind, start, end);
+        match kind {
+            TokenKind::Open(_) => pairing.open(out, index),
+            TokenKind::Close(bracket) => pairing.close(out, index, bracket, &mut bare),
             _ => {}
         }
     }
+    pairing.finish(out, &mut Vec::new());
 }
 
 /// Tokenize `input` into `out`, cleared first, so a caller scanning many
@@ -495,6 +776,27 @@ pub fn lex_into(input: &[u8], out: &mut Vec<Token>) {
     lex_inner(input, &blob_runs(input), &crate::custom::ShapeSet::new(), out, &mut Seams::default());
 }
 
+/// [`lex_with_shapes`] into `out`, reading the blob runs from `blobs`, in
+/// `input`'s offsets, rather than finding them in `input`: the runs of a
+/// longer input that `input` is a part of, which a part cannot find alone,
+/// since a run reaches to the ends of the whitespace-free span it is in. A
+/// run reaching past `input`'s end ends at it, as every token of `input` does.
+pub(crate) fn lex_into_with_blobs(
+    input: &[u8],
+    blobs: &[(usize, usize)],
+    shapes: &crate::custom::ShapeSet,
+    out: &mut Vec<Token>,
+) {
+    out.clear();
+    out.reserve(input.len() / TOKEN_BYTES_ESTIMATE);
+    let n = input.len();
+    let inside: Vec<(usize, usize)> = blobs.iter().take_while(|&&(start, _)| start < n).map(|&(start, end)| (start, end.min(n))).collect();
+    lex_inner(input, &inside, shapes, out, &mut Seams::default());
+    if !shapes.pattern_kinds().is_empty() {
+        fuse_pattern_kinds(input, out, shapes);
+    }
+}
+
 /// Tokenize a whitespace-free run that holds no blob into `out`, cleared
 /// first: the tokens [`lex`] makes of the same bytes, with no entropy pass,
 /// since the caller has read the run for blobs through [`blob_runs_in_span`]
@@ -504,9 +806,396 @@ pub(crate) fn lex_run_into(input: &[u8], out: &mut Vec<Token>) {
     lex_inner(input, &[], &crate::custom::ShapeSet::new(), out, &mut Seams::default());
 }
 
+/// How a lex cuts bytes into tokens.
+///
+/// [`Standard`] is the cut the pattern language reads, and every lex the crate
+/// makes for matching uses it. Another profile is a different reader's cut over
+/// the same recognizers: [`Compress`] is the one a compressor codes against,
+/// where a token is a unit of prediction rather than a unit of matching.
+///
+/// The settings are associated constants rather than fields, so each profile
+/// compiles to its own lexer with the branches it does not take removed: the
+/// standard lex, which matching uses, runs none of the code another profile
+/// adds.
+pub trait Profile {
+    /// Whether a quoted string is one [`TokenKind::Quoted`] token. Off, a quote
+    /// is punctuation and what it encloses is lexed like any other bytes.
+    const QUOTES: bool;
+    /// Whether a number may open with a point or carry its sign: `.5`, `-.5`
+    /// and `+3` are each one number. Off, a sign and a leading point are
+    /// punctuation and the number starts at the first digit.
+    const SIGNED_NUMBERS: bool;
+    /// Whether a word is letters alone, so a digit ends it: `M632` is the word
+    /// `M` and the number `632`. Off, a word runs on through digits.
+    const LETTER_WORDS: bool;
+    /// Whether the typed recognizers run - URL, IP, timestamp and the rest.
+    /// Off, the only typed kind read is a hex color, at any of the lengths CSS
+    /// writes.
+    const TYPED: bool;
+    /// Whether a sustained high-entropy run collapses into one opaque token
+    /// rather than shredding into short words, numbers and punctuation.
+    const BLOBS: bool;
+    /// Whether a collapsed run is cut down to the base64 payload inside it:
+    /// the longest stretch of base64 bytes, as a [`TokenKind::Base64`] token
+    /// where it is base64-shaped, with what surrounds it lexed as usual. A
+    /// data URI's span is whitespace-bounded, so without this the attribute
+    /// name, the quote and the `data:image/png;base64,` before the payload
+    /// collapse into the same opaque token as the payload.
+    const PAYLOADS: bool;
+    /// Whether the supertoken cut ([`crate::supertoken::supertokens_as`])
+    /// reads markup and vector data: a tag's `<` and `>` divide units and an
+    /// element nests what it encloses until its closing tag, whitespace inside
+    /// a tag ends an attribute, and in an attribute's value a path command
+    /// letter starts a unit - the segment it heads. Off, units are trex's own:
+    /// ended by a newline, a `;` or a paired bracket, which reads a minified
+    /// SVG as one unit a line.
+    const MARKUP_UNITS: bool;
+}
+
+/// The cut the pattern language reads: every lex the crate makes for matching.
+pub struct Standard;
+
+impl Profile for Standard {
+    const QUOTES: bool = true;
+    const SIGNED_NUMBERS: bool = false;
+    const LETTER_WORDS: bool = false;
+    const TYPED: bool = true;
+    const BLOBS: bool = true;
+    const PAYLOADS: bool = false;
+    const MARKUP_UNITS: bool = false;
+}
+
+/// The cut a compressor codes against.
+///
+/// A compressor predicts each token from the ones before it, so it wants the
+/// units its predictions are about: the commands and coordinates inside an SVG
+/// path rather than one quoted string holding them, `-.6` as the number it is
+/// rather than two punctuation bytes and a digit, `M632` as a command and a
+/// coordinate. Quotes are punctuation, numbers carry their sign and may open
+/// with a point, words are letters alone, and the typed chain is off except for
+/// hex colors, since a typed recognizer is a bet on what the bytes mean that a
+/// path's numbers can lose: `1.5.5` there is two coordinates, not a version.
+///
+/// High-entropy runs still collapse: noise cut into tokens costs a decision a
+/// shard, where one opaque run is coded at the byte grain in one go.
+///
+/// The cut tiles the input like every other lex: the tokens' spans cover it,
+/// in order, with nothing left out.
+pub struct Compress;
+
+impl Profile for Compress {
+    const QUOTES: bool = false;
+    const SIGNED_NUMBERS: bool = true;
+    const LETTER_WORDS: bool = true;
+    const TYPED: bool = false;
+    const BLOBS: bool = true;
+    const PAYLOADS: bool = true;
+    const MARKUP_UNITS: bool = true;
+}
+
+/// Whether a lex under `P` makes the tokens [`Standard`] makes, which the
+/// parallel lexer makes across the cores: every setting that bears on the
+/// tokens is Standard's. The supertoken cut's setting bears on none.
+fn makes_standard_tokens<P: Profile>() -> bool {
+    P::QUOTES == Standard::QUOTES
+        && P::SIGNED_NUMBERS == Standard::SIGNED_NUMBERS
+        && P::LETTER_WORDS == Standard::LETTER_WORDS
+        && P::TYPED == Standard::TYPED
+        && P::BLOBS == Standard::BLOBS
+        && P::PAYLOADS == Standard::PAYLOADS
+}
+
+/// Whether `b` is a base64 byte, either alphabet, padding included.
+fn is_base64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'=')
+}
+
+/// Each blob cut down to the longest run of base64 bytes inside it, where
+/// that run is still as long as a blob must be, so what surrounds the payload
+/// lexes as usual. A blob with no such run - noise, packed binary - is kept
+/// whole: it is opaque for a reason other than carrying a payload.
+pub(crate) fn payloads(input: &[u8], blobs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    blobs.iter().map(|&(a, b)| payload(input, a, b)).collect()
+}
+
+/// The blob `a..b` cut down as [`payloads`] cuts each one.
+fn payload(input: &[u8], a: usize, b: usize) -> (usize, usize) {
+    let (mut best, mut i) = ((a, a), a);
+    while i < b {
+        if !is_base64_byte(input[i]) {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < b && is_base64_byte(input[i]) {
+            i += 1;
+        }
+        if i - s > best.1 - best.0 {
+            best = (s, i);
+        }
+    }
+    if best.1 - best.0 >= crate::spectral::BLOB_MIN_LEN { best } else { (a, b) }
+}
+
+/// The blob table a lex under `P` reads, found a stretch at a time as the lex
+/// reaches it: the runs [`blob_runs`] gives, each cut down to its payload
+/// where `P` reads payloads, and none where `P` collapses no blob.
+fn blob_stream<P: Profile>(input: &[u8]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    P::BLOBS
+        .then(|| crate::spectral::BlobRuns::new(input, crate::spectral::BLOB_ENTROPY_PCT, crate::spectral::BLOB_MIN_LEN))
+        .into_iter()
+        .flatten()
+        .map(move |(a, b)| if P::PAYLOADS { payload(input, a, b) } else { (a, b) })
+}
+
+/// The tokens of `input` under profile `P` and the declared `shapes`, the
+/// tokens [`lex_with_shapes_as`] makes, in a store made at their exact count.
+/// Standard tokens with no shape declared, where they are sure to fit in
+/// memory, are the parallel lexer's, made across the cores in one pass.
+/// Otherwise a counting lex runs first, which keeps no token, then the lex
+/// that writes them, in memory or spilled as `place` decides for their size,
+/// and each declared kind's fusion is counted and written the same way.
+///
+/// # Errors
+///
+/// What the placement or a store reports: `TREX_SPILL` holds a value it does
+/// not take, the system refused a spill file, or a count disagrees with what
+/// was written.
+pub(crate) fn lex_stored_as<P: Profile>(input: &[u8], shapes: &crate::custom::ShapeSet, place: &Placement) -> Result<Store<Token>, SpillError> {
+    // There is a token a byte at most, so that many fitting is the tokens
+    // being sure to fit.
+    if makes_standard_tokens::<P>() && shapes.is_empty() {
+        let most = (input.len() as u64).saturating_mul(size_of::<Token>() as u64);
+        if place.holds(most)? {
+            return Ok(Store::from(crate::lattice::whole_lex(input)));
+        }
+    }
+    let mut count = Count::default();
+    lex_inner_as::<_, P>(input, blob_stream::<P>(input), shapes, &mut count, &mut Seams::default());
+    let mut tokens = stored_tokens(count.0, place, |writer| {
+        lex_inner_as::<_, P>(input, blob_stream::<P>(input), shapes, writer, &mut Seams::default());
+    })?;
+    for pass in kind_passes(shapes) {
+        let spans = pass.spans(input, &tokens);
+        if spans.is_empty() {
+            continue;
+        }
+        let mut count = Count::default();
+        fuse_into(&tokens, &spans, &mut count);
+        tokens = stored_tokens(count.0, place, |writer| fuse_into(&tokens, &spans, writer))?;
+    }
+    Ok(tokens)
+}
+
+/// Two scratch stores that a run of lexes takes turns with. A lex writes its
+/// tokens into one, and each declared kind's fusion reads one and writes the
+/// other. Each store is made again at a lex's count only where it has room
+/// for fewer, so a run of many small lexes makes few stores.
+#[derive(Default)]
+pub(crate) struct LexScratch {
+    held: [Scratch<Token>; 2],
+}
+
+impl LexScratch {
+    /// The tokens of `input` under profile `P` and the declared `shapes`, the
+    /// tokens [`lex_stored_as`] makes, written into the scratch stores, each
+    /// in memory or spilled as `place` decides for its size.
+    ///
+    /// # Errors
+    ///
+    /// `TREX_SPILL` holds a value it does not take, or a spill file could not
+    /// be made.
+    pub(crate) fn lex<P: Profile>(&mut self, input: &[u8], shapes: &crate::custom::ShapeSet, place: &Placement) -> Result<&[Token], SpillError> {
+        let mut count = Count::default();
+        lex_inner_as::<_, P>(input, blob_stream::<P>(input), shapes, &mut count, &mut Seams::default());
+        let [first, second] = &mut self.held;
+        first.start(count.0, place)?;
+        lex_inner_as::<_, P>(input, blob_stream::<P>(input), shapes, first, &mut Seams::default());
+        let (mut from, mut to) = (first, second);
+        for pass in kind_passes(shapes) {
+            let spans = pass.spans(input, from.as_slice());
+            if spans.is_empty() {
+                continue;
+            }
+            let mut count = Count::default();
+            fuse_into(from.as_slice(), &spans, &mut count);
+            to.start(count.0, place)?;
+            fuse_into(from.as_slice(), &spans, to);
+            std::mem::swap(&mut from, &mut to);
+        }
+        Ok(from.as_slice())
+    }
+}
+
+/// The texts one leaf of [`TextTokens::of`] lexes before the pool balances
+/// the rest: enough to amortize a leaf's scratch, few enough that a leaf is
+/// outnumbered by the workers over a table of a few thousand cells.
+const TEXTS_A_RUN: usize = 64;
+
+/// The standard cut's tokens of many texts under the declared shapes, each
+/// text's run of them in order, lexed once across the cores: what a cut over
+/// a table or a JSON text reads of its cells and strings, for the detection
+/// of its layout and for its tokens alike. A token's span is in its text.
+pub(crate) struct TextTokens {
+    tokens: Store<Token>,
+    /// Where each text's tokens start among `tokens`, with one more entry,
+    /// the end; a text that is none has none.
+    starts: Store<u64>,
+}
+
+impl TextTokens {
+    /// The tokens of texts `0..n` under `shapes`, text `k` as `text(k)` gives
+    /// it and none where it gives none, lexed in runs of [`TEXTS_A_RUN`] into
+    /// stores placed by `place`: across the cores where there are two runs or
+    /// more, and on this thread where there is one, so a cut of a few texts
+    /// never starts the pool.
+    ///
+    /// # Errors
+    ///
+    /// `TREX_SPILL` holds a value it does not take, or a store could not be
+    /// made or written.
+    pub(crate) fn of<'a>(n: usize, text: impl Fn(usize) -> Option<std::borrow::Cow<'a, [u8]>> + Sync, shapes: &crate::custom::ShapeSet, place: &Placement) -> Result<TextTokens, SpillError> {
+        let runs = n.div_ceil(TEXTS_A_RUN);
+        // Each run's tokens, text after text, with how many each text has.
+        let mut lexed: Vec<LexedRun> = vec![Ok((Vec::new(), Vec::new())); runs];
+        let lex_runs = |base: usize, slots: &mut [LexedRun]| {
+            let mut scratch = LexScratch::default();
+            for (i, slot) in slots.iter_mut().enumerate() {
+                let run = base + i;
+                *slot = lex_run(run * TEXTS_A_RUN..((run + 1) * TEXTS_A_RUN).min(n), &text, shapes, place, &mut scratch);
+            }
+        };
+        if runs < 2 {
+            lex_runs(0, &mut lexed);
+        } else {
+            let batch = u32::try_from(runs.min(u32::MAX as usize)).expect("capped at what a plan counts");
+            let plan = flynnel::JobPlan::set_profile(0, batch, flynnel::DispatchProfile::Streaming);
+            flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf(&plan, &mut lexed, 1, lex_runs);
+        }
+        let mut by_run = Vec::with_capacity(lexed.len());
+        for run in lexed {
+            by_run.push(run?);
+        }
+        let total: usize = by_run.iter().map(|(tokens, _)| tokens.len()).sum();
+        let mut tokens: Writer<Token> = Writer::placed(total, place)?;
+        let mut starts: Writer<u64> = Writer::placed(n + 1, place)?;
+        let mut at = 0u64;
+        for (run_tokens, counts) in by_run {
+            for &count in &counts {
+                starts.push(at);
+                at += u64::from(count);
+            }
+            for token in run_tokens {
+                tokens.push(token);
+            }
+        }
+        starts.push(at);
+        Ok(TextTokens { tokens: tokens.finish()?, starts: starts.finish()? })
+    }
+
+    /// No tokens for any text: what a cut whose values hold no text makes,
+    /// without a store an entry a value.
+    pub(crate) fn none() -> TextTokens {
+        TextTokens { tokens: Store::default(), starts: Store::from(vec![0]) }
+    }
+
+    /// The tokens of text `k`; none past the texts the store was made for.
+    pub(crate) fn get(&self, k: usize) -> &[Token] {
+        if k + 1 >= self.starts.len() {
+            return &[];
+        }
+        let at = |i: usize| usize::try_from(self.starts[i]).expect("a count of tokens fits in memory");
+        &self.tokens[at(k)..at(k + 1)]
+    }
+
+    /// Whether the tokens are in a spill file.
+    #[cfg(test)]
+    pub(crate) fn is_spilled(&self) -> bool {
+        self.tokens.is_spilled()
+    }
+}
+
+/// One run's tokens, text after text, with how many each text has; or what
+/// lexing it refused.
+type LexedRun = Result<(Vec<Token>, Vec<u32>), SpillError>;
+
+/// The tokens of the texts `range` names, text after text, with how many
+/// each text has, lexed into `scratch`.
+fn lex_run<'a>(range: std::ops::Range<usize>, text: &impl Fn(usize) -> Option<std::borrow::Cow<'a, [u8]>>, shapes: &crate::custom::ShapeSet, place: &Placement, scratch: &mut LexScratch) -> LexedRun {
+    let (mut tokens, mut counts) = (Vec::new(), Vec::with_capacity(range.len()));
+    for k in range {
+        let count = match text(k) {
+            Some(text) => {
+                let lexed = scratch.lex::<Standard>(&text, shapes, place)?;
+                tokens.extend_from_slice(lexed);
+                lexed.len()
+            }
+            None => 0,
+        };
+        counts.push(u32::try_from(count).expect("a text's tokens fit thirty-two bits"));
+    }
+    Ok((tokens, counts))
+}
+
+/// A store of `count` tokens, placed by `place` and written by `write`.
+fn stored_tokens(count: usize, place: &Placement, write: impl FnOnce(&mut Writer<Token>)) -> Result<Store<Token>, SpillError> {
+    let folder = place.folder_for(count, size_of::<Token>())?;
+    let mut writer = Writer::new(count, folder.as_deref())?;
+    write(&mut writer);
+    writer.finish()
+}
+
+/// Tokenize `input` under profile `P`.
+///
+/// [`lex`] is this under [`Standard`].
+///
+/// ```
+/// use trex::lexer::{Compress, Standard, lex, lex_as};
+///
+/// let path = b"M628.24 5.68c-.6-1.59";
+/// let cut: Vec<&[u8]> = lex_as::<Compress>(path)
+///     .iter()
+///     .filter(|t| t.is_significant())
+///     .map(|t| &path[t.span()])
+///     .collect();
+/// // Under Compress each path command and each number is a token of its own.
+/// assert_eq!(cut, [&b"M"[..], b"628.24", b"5.68", b"c", b"-.6", b"-1.59"]);
+/// // Standard is the cut patterns read, the one `lex` makes.
+/// assert_eq!(lex_as::<Standard>(path), lex(path));
+/// ```
+#[must_use]
+pub fn lex_as<P: Profile>(input: &[u8]) -> Vec<Token> {
+    lex_with_shapes_as::<P>(input, &crate::custom::ShapeSet::new())
+}
+
+/// Tokenize `input` under profile `P` and the declared `shapes`: the
+/// shapes are tried as [`lex_with_shapes`] tries them under [`Standard`],
+/// and each declared kind fuses the tokens its pattern matches.
+#[must_use]
+pub fn lex_with_shapes_as<P: Profile>(input: &[u8], shapes: &crate::custom::ShapeSet) -> Vec<Token> {
+    let mut out = Vec::with_capacity(input.len() / TOKEN_BYTES_ESTIMATE);
+    let blobs = if P::BLOBS { blob_runs(input) } else { Vec::new() };
+    let blobs = if P::PAYLOADS { payloads(input, &blobs) } else { blobs };
+    lex_inner_as::<_, P>(input, blobs.iter().copied(), shapes, &mut out, &mut Seams::default());
+    if !shapes.pattern_kinds().is_empty() {
+        fuse_pattern_kinds(input, &mut out, shapes);
+    }
+    out
+}
+
 fn lex_inner<S: TokenSink>(
     input: &[u8],
     blobs: &[(usize, usize)],
+    shapes: &crate::custom::ShapeSet,
+    toks: &mut S,
+    seams: &mut Seams,
+) {
+    lex_inner_as::<S, Standard>(input, blobs.iter().copied(), shapes, toks, seams);
+}
+
+fn lex_inner_as<S: TokenSink, P: Profile>(
+    input: &[u8],
+    blobs: impl Iterator<Item = (usize, usize)>,
     shapes: &crate::custom::ShapeSet,
     toks: &mut S,
     seams: &mut Seams,
@@ -519,39 +1208,169 @@ fn lex_inner<S: TokenSink>(
     if crate::trace::keeping() {
         let held = toks.held();
         let began = std::time::Instant::now();
-        lex_counted(input, blobs, shapes, toks, seams);
+        lex_counted::<S, P>(input, blobs, shapes, toks, seams);
         crate::trace::lexed(toks.held().saturating_sub(held), began.elapsed());
         return;
     }
-    lex_counted(input, blobs, shapes, toks, seams);
+    lex_counted::<S, P>(input, blobs, shapes, toks, seams);
 }
 
-/// [`lex_inner`] with the counting taken off it, so the counted and uncounted
-/// paths run exactly the same code.
-fn lex_counted<S: TokenSink>(
+/// [`lex_inner_as`] with the counting taken off it, so the counted and
+/// uncounted paths run exactly the same code.
+fn lex_counted<S: TokenSink, P: Profile>(
     input: &[u8],
-    blobs: &[(usize, usize)],
+    blobs: impl Iterator<Item = (usize, usize)>,
     shapes: &crate::custom::ShapeSet,
     toks: &mut S,
     seams: &mut Seams,
 ) {
-    let n = input.len();
-    // Stack of indices (into `toks`) of opening brackets not yet closed;
-    // what it holds at the end is the input's unclosed opens. The kind of
-    // each is kept beside it, so a close is matched without reading the sink.
-    let Seams { open: open_stack, close: bare_closes } = seams;
-    let mut open_kinds: Vec<BracketKind> = Vec::new();
-    let mut i = 0;
+    lex_routed::<S, P>(input, blobs, shapes, toks, seams, lex_route());
+}
 
-    let mut bi = 0usize;
+/// How [`lex_routed`] sends an input to the lexer's two forms, which make the
+/// same tokens: the plain form, whose word branch decodes a letter beyond
+/// ASCII where it finds one, and the span form, which lexes a span of
+/// [`LEX_SPAN`] bytes at a time, each by the plain form's loop where the span
+/// holds no byte beyond ASCII and otherwise by the cold form's, whose word
+/// branch hands a run of such letters to [`word_end_past_ascii`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// The whole input to the plain form, with no byte read ahead of the lex.
+    Plain,
+    /// The whole input to the span form.
+    Spans,
+    /// Chunks of `bytes` bytes, each read for bytes beyond ASCII ahead of its
+    /// lex: a run of chunks that each hold at least `beyond` of them goes to
+    /// the span form, and a run of chunks that hold fewer to the plain form.
+    /// A `bytes` of `usize::MAX` makes the whole input one chunk.
+    Chunks { bytes: usize, beyond: usize },
+}
+
+/// The bytes a span of the span form holds.
+const LEX_SPAN: usize = 4096;
+
+/// The route where `TREX_LEX_ROUTE` names none: chunks of 16 kB, each sent to
+/// the span form where an eighth of its bytes or more are beyond ASCII, as in
+/// text whose letters run beyond it, and to the plain form where fewer are, as
+/// in plain text with a few marks or names beyond it.
+const LEX_ROUTE: Route = Route::Chunks { bytes: 16 * 1024, beyond: 2 * 1024 };
+
+/// The route [`lex_counted`] takes: `TREX_LEX_ROUTE` names it, `plain`,
+/// `spans`, `input` for the whole input as one chunk that holds one byte
+/// beyond ASCII, the bytes a chunk holds, or those bytes and the bytes beyond
+/// ASCII that send one to the span form, as `16384/2048`; and it is
+/// [`LEX_ROUTE`] where the setting is not there. Read once a process.
+fn lex_route() -> Route {
+    static ROUTE: crate::set_once::SetOnce<Route> = crate::set_once::SetOnce::new();
+    *ROUTE.get_or_build(|| match std::env::var("TREX_LEX_ROUTE") {
+        Ok(setting) => match setting.as_str() {
+            "plain" => Route::Plain,
+            "spans" => Route::Spans,
+            "input" => Route::Chunks { bytes: usize::MAX, beyond: 1 },
+            chunks => {
+                let (bytes, beyond) = chunks.split_once('/').unwrap_or((chunks, "1"));
+                let count = |text: &str| match text.parse::<usize>() {
+                    Ok(count) if count > 0 => count,
+                    Ok(_) => panic!("TREX_LEX_ROUTE {chunks:?} names a count of none"),
+                    Err(e) => panic!("TREX_LEX_ROUTE is plain, spans, input, or a chunk's bytes with its bytes beyond ASCII after a slash, not {chunks:?}: {e}"),
+                };
+                Route::Chunks { bytes: count(bytes), beyond: count(beyond) }
+            }
+        },
+        Err(std::env::VarError::NotPresent) => LEX_ROUTE,
+        Err(std::env::VarError::NotUnicode(setting)) => panic!("TREX_LEX_ROUTE is not text: {setting:?}"),
+    })
+}
+
+/// [`lex_counted`] by the route given. Each run of the input goes to one form;
+/// a token can run past the end of its run, and the next run opens where it
+/// ends. The runs share one cursor, one blob table and one bracket pairing,
+/// which [`Place`] carries from each to the next.
+fn lex_routed<S: TokenSink, P: Profile>(
+    input: &[u8],
+    mut blobs: impl Iterator<Item = (usize, usize)>,
+    shapes: &crate::custom::ShapeSet,
+    toks: &mut S,
+    seams: &mut Seams,
+    route: Route,
+) {
+    let n = input.len();
+    let Seams { open: unclosed, close: bare_closes } = seams;
+
+    // The first blob that ends past the cursor, the one it can be inside.
+    let first = blobs.next();
+    let mut place = Place { i: 0, blob: first, pairing: Pairing::default() };
+
+    match route {
+        Route::Plain => place = lex_plain::<S, P>(input, n, &mut blobs, place, shapes, toks, bare_closes),
+        Route::Spans => place = lex_spans::<S, P>(input, n, &mut blobs, place, shapes, toks, bare_closes),
+        Route::Chunks { bytes, beyond } => {
+            while place.i < n {
+                let (to, dense) = run_of_chunks(input, place.i, bytes, beyond);
+                place = if dense {
+                    lex_spans::<S, P>(input, to, &mut blobs, place, shapes, toks, bare_closes)
+                } else {
+                    lex_plain::<S, P>(input, to, &mut blobs, place, shapes, toks, bare_closes)
+                };
+            }
+        }
+    }
+    place.pairing.finish(toks, unclosed);
+}
+
+/// The end of the run of chunks of `bytes` bytes from `i` that agree on
+/// whether each holds `beyond` bytes beyond ASCII or more, and whether they do.
+fn run_of_chunks(input: &[u8], i: usize, bytes: usize, beyond: usize) -> (usize, bool) {
+    let n = input.len();
+    let mut to = i.saturating_add(bytes).min(n);
+    let dense = crate::byte_simd::beyond_ascii_reach(&input[i..to], beyond);
+    while to < n {
+        let next = to.saturating_add(bytes).min(n);
+        if crate::byte_simd::beyond_ascii_reach(&input[to..next], beyond) != dense {
+            break;
+        }
+        to = next;
+    }
+    (to, dense)
+}
+
+/// The state of a lex between two of its runs: the cursor, the first blob
+/// that ends past it, and the bracket pairing.
+struct Place {
+    i: usize,
+    blob: Option<(usize, usize)>,
+    pairing: Pairing,
+}
+
+/// The tokens that open from `place`'s cursor up to `to` by the plain form,
+/// and the lex's state after the last of them, whose end can be past
+/// `to`. The state comes in and goes out by value, so the loop holds it as
+/// locals, as a lex of a whole input in one run does.
+#[inline(never)]
+fn lex_plain<S: TokenSink, P: Profile>(
+    input: &[u8],
+    to: usize,
+    mut blobs: impl Iterator<Item = (usize, usize)>,
+    place: Place,
+    shapes: &crate::custom::ShapeSet,
+    toks: &mut S,
+    bare_closes: &mut Vec<usize>,
+) -> Place {
+    // The run's end, never past the input's, so the loop's own test bounds
+    // every index the body takes at the cursor.
+    let n = to.min(input.len());
+    let Place { mut i, mut blob, mut pairing } = place;
 
     while i < n {
         // Collapse a high-entropy blob covering the cursor into one token.
-        while bi < blobs.len() && blobs[bi].1 <= i {
-            bi += 1;
+        while let Some((_, end)) = blob
+            && end <= i
+        {
+            blob = blobs.next();
         }
-        if bi < blobs.len() && i >= blobs[bi].0 {
-            let end = blobs[bi].1;
+        if let Some((start, end)) = blob
+            && i >= start
+        {
             // A high-entropy blob that is exactly base64-shaped is a Base64
             // token; every other blob stays Other.
             let kind = if try_base64(input, i) == Some(end) {
@@ -561,7 +1380,7 @@ fn lex_counted<S: TokenSink>(
             };
             toks.emit(kind, i, end);
             i = end;
-            bi += 1;
+            blob = blobs.next();
             continue;
         }
         // A `Before` shape outranks every built-in, so it is tried first.
@@ -584,12 +1403,13 @@ fn lex_counted<S: TokenSink>(
                 1
             };
             toks.emit(TokenKind::Whitespace, start, i);
-        } else if b == b'"'
+        } else if P::QUOTES
+            && b == b'"'
             && let Some(end) = double_quoted_end(input, i)
         {
             toks.emit(TokenKind::Quoted, i, end);
             i = end;
-        } else if b == b'\'' && char_literal_end(input, i).is_some() {
+        } else if P::QUOTES && b == b'\'' && char_literal_end(input, i).is_some() {
             // A bounded single-quoted char literal (`'a'`, `'\n'`, `'"'`). The
             // bound is what makes this safe across languages: a Rust lifetime
             // (`'static`) and a multi-char single-quoted string (`'hello'`) have
@@ -600,7 +1420,8 @@ fn lex_counted<S: TokenSink>(
             let start = i;
             i = char_literal_end(input, i).unwrap_or(i + 1);
             toks.emit(TokenKind::Quoted, start, i);
-        } else if b == b'\''
+        } else if P::QUOTES
+            && b == b'\''
             && let Some(end) = single_quoted_end(input, i)
         {
             toks.emit(TokenKind::Quoted, i, end);
@@ -608,8 +1429,10 @@ fn lex_counted<S: TokenSink>(
         } else {
             // The typed recognizers and the word branch both begin by walking
             // the word run at `i`; it is walked once here and both read it.
-            let (typed, word_end) = if typed_token_possible(b) {
-                try_typed_token(input, i)
+            let (typed, word_end) = if P::TYPED {
+                if typed_token_possible(b) { try_typed_token(input, i) } else { (None, i) }
+            } else if b == b'#' {
+                (css_color_end(input, i).map(|end| (TokenKind::HexColor, end)), i)
             } else {
                 (None, i)
             };
@@ -624,10 +1447,22 @@ fn lex_counted<S: TokenSink>(
                 // fuse what the default classifiers would split.
                 toks.emit(TokenKind::Custom(id), i, end);
                 i = end;
+            } else if P::SIGNED_NUMBERS
+                && matches!(b, b'-' | b'+' | b'.')
+                && let Some(end) = signed_number_end(input, i)
+            {
+                toks.emit(TokenKind::Number, i, end);
+                i = end;
             } else if b.is_ascii_digit() {
                 let start = i;
                 i = scan_number(input, i);
                 toks.emit(TokenKind::Number, start, i);
+            } else if P::LETTER_WORDS
+                && (b == b'_' || b.is_ascii_alphabetic() || utf8_letter_at(input, i).is_some())
+            {
+                let start = i;
+                i = letter_word_end(input, i);
+                toks.emit(TokenKind::Word, start, i);
             } else if b == b'_' || b.is_ascii_alphabetic() || utf8_letter_at(input, i).is_some() {
                 let start = i;
                 // SIMD-classify the identifier run: 32 bytes per step,
@@ -644,26 +1479,14 @@ fn lex_counted<S: TokenSink>(
                 toks.emit(TokenKind::Word, start, i);
             } else if let Some(bk) = open_bracket(b) {
                 let idx = toks.emit(TokenKind::Open(bk), i, i + 1);
-                open_stack.push(idx);
-                open_kinds.push(bk);
+                pairing.open(toks, idx);
                 i += 1;
             } else if let Some(bk) = close_bracket(b) {
                 let idx = toks.emit(TokenKind::Close(bk), i, i + 1);
-                // Pair with the nearest open only when the kind matches; a
-                // mismatched close is left unpaired (mate stays None). A
-                // close over an empty stack is kept for the pairing across
-                // chunks, where an earlier chunk's open may be its mate.
-                match open_kinds.last() {
-                    Some(open_bk) if *open_bk == bk => {
-                        open_kinds.pop();
-                        let open_idx = open_stack.pop().expect("one index per open kind");
-                        toks.mate(open_idx, idx);
-                    }
-                    Some(_) => {}
-                    None => bare_closes.push(idx),
-                }
+                pairing.close(toks, idx, bk, bare_closes);
                 i += 1;
-            } else if b == 0xE2
+            } else if P::TYPED
+                && b == 0xE2
                 && input.get(i + 1..i + 3) == Some(&[0x88, 0x92])
                 && let Some(end) = crate::quantity::recognize(input, i)
             {
@@ -686,6 +1509,203 @@ fn lex_counted<S: TokenSink>(
             }
         }
     }
+    Place { i, blob, pairing }
+}
+
+/// The tokens that open from `place`'s cursor up to `to` by the span form,
+/// and the lex's state after the last of them.
+fn lex_spans<S: TokenSink, P: Profile>(
+    input: &[u8],
+    to: usize,
+    blobs: &mut impl Iterator<Item = (usize, usize)>,
+    place: Place,
+    shapes: &crate::custom::ShapeSet,
+    toks: &mut S,
+    bare_closes: &mut Vec<usize>,
+) -> Place {
+    let Place { mut i, mut blob, mut pairing } = place;
+    while i < to {
+        let end = (i + LEX_SPAN).min(to);
+        i = if crate::byte_simd::beyond_ascii(&input[i..end]) {
+            lex_span::<S, P, true>(input, i, end, blobs, &mut blob, shapes, toks, &mut pairing, bare_closes)
+        } else {
+            lex_span::<S, P, false>(input, i, end, blobs, &mut blob, shapes, toks, &mut pairing, bare_closes)
+        };
+    }
+    Place { i, blob, pairing }
+}
+
+/// The tokens of [`lex_spans`] that open in `i..to`, by the cold form where
+/// `COLD` holds and by the plain form's loop where it does not; the end of
+/// the last of them, which can be past `to`.
+#[allow(clippy::too_many_arguments)]
+fn lex_span<S: TokenSink, P: Profile, const COLD: bool>(
+    input: &[u8],
+    mut i: usize,
+    to: usize,
+    blobs: &mut impl Iterator<Item = (usize, usize)>,
+    blob: &mut Option<(usize, usize)>,
+    shapes: &crate::custom::ShapeSet,
+    toks: &mut S,
+    pairing: &mut Pairing,
+    bare_closes: &mut Vec<usize>,
+) -> usize {
+    while i < to {
+        // Collapse a high-entropy blob covering the cursor into one token.
+        while let Some((_, end)) = *blob
+            && end <= i
+        {
+            *blob = blobs.next();
+        }
+        if let Some((start, end)) = *blob
+            && i >= start
+        {
+            // A high-entropy blob that is exactly base64-shaped is a Base64
+            // token; every other blob stays Other.
+            let kind = if try_base64(input, i) == Some(end) {
+                TokenKind::Base64
+            } else {
+                TokenKind::Other
+            };
+            toks.emit(kind, i, end);
+            i = end;
+            *blob = blobs.next();
+            continue;
+        }
+        // A `Before` shape outranks every built-in, so it is tried first.
+        if !shapes.is_empty()
+            && let Some((id, end)) =
+                shapes.longest_at(input, i, crate::custom::Precedence::Before)
+        {
+            toks.emit(TokenKind::Custom(id), i, end);
+            i = end;
+            continue;
+        }
+        let b = input[i];
+        if b.is_ascii_whitespace() {
+            let start = i;
+            // A lone whitespace byte, the usual case between two words, is
+            // its own run; the SIMD run search is for the longer ones.
+            i += if input.get(i + 1).is_some_and(u8::is_ascii_whitespace) {
+                crate::byte_simd::space_run(&input[i..])
+            } else {
+                1
+            };
+            toks.emit(TokenKind::Whitespace, start, i);
+        } else if P::QUOTES
+            && b == b'"'
+            && let Some(end) = double_quoted_end(input, i)
+        {
+            toks.emit(TokenKind::Quoted, i, end);
+            i = end;
+        } else if P::QUOTES && b == b'\'' && char_literal_end(input, i).is_some() {
+            // A bounded single-quoted char literal (`'a'`, `'\n'`, `'"'`). The
+            // bound is what makes this safe across languages: a Rust lifetime
+            // (`'static`) and a multi-char single-quoted string (`'hello'`) have
+            // no closing quote within the char-literal window, so they fall
+            // through to the punctuation path unchanged. Scanning it as one
+            // Quoted token stops an inner `"` (as in `'"'`) from opening a
+            // string that swallows the rest of the file.
+            let start = i;
+            i = char_literal_end(input, i).unwrap_or(i + 1);
+            toks.emit(TokenKind::Quoted, start, i);
+        } else if P::QUOTES
+            && b == b'\''
+            && let Some(end) = single_quoted_end(input, i)
+        {
+            toks.emit(TokenKind::Quoted, i, end);
+            i = end;
+        } else {
+            // The typed recognizers and the word branch both begin by walking
+            // the word run at `i`; it is walked once here and both read it.
+            let (typed, word_end) = if P::TYPED {
+                if typed_token_possible(b) { try_typed_token(input, i) } else { (None, i) }
+            } else if b == b'#' {
+                (css_color_end(input, i).map(|end| (TokenKind::HexColor, end)), i)
+            } else {
+                (None, i)
+            };
+            if let Some((kind, end)) = typed {
+                toks.emit(kind, i, end);
+                i = end;
+            } else if !shapes.is_empty()
+                && let Some((id, end)) =
+                    shapes.longest_at(input, i, crate::custom::Precedence::After)
+            {
+                // No built-in recognized this span, so an `After` shape may
+                // fuse what the default classifiers would split.
+                toks.emit(TokenKind::Custom(id), i, end);
+                i = end;
+            } else if P::SIGNED_NUMBERS
+                && matches!(b, b'-' | b'+' | b'.')
+                && let Some(end) = signed_number_end(input, i)
+            {
+                toks.emit(TokenKind::Number, i, end);
+                i = end;
+            } else if b.is_ascii_digit() {
+                let start = i;
+                i = scan_number(input, i);
+                toks.emit(TokenKind::Number, start, i);
+            } else if P::LETTER_WORDS
+                && (b == b'_' || b.is_ascii_alphabetic() || utf8_letter_at(input, i).is_some())
+            {
+                let start = i;
+                i = letter_word_end(input, i);
+                toks.emit(TokenKind::Word, start, i);
+            } else if b == b'_' || b.is_ascii_alphabetic() || utf8_letter_at(input, i).is_some() {
+                let start = i;
+                // SIMD-classify the identifier run: 32 bytes per step,
+                // stopping at the first non-word byte. The SIMD path is ASCII
+                // (a byte >= 0x80 stops it); the plain form then decodes the
+                // UTF-8 char there and continues while it is alphabetic, and
+                // the cold form hands that to `word_end_past_ascii`, so a
+                // multi-byte letter joins the word instead of shattering into
+                // per-byte tokens. An ASCII word start already has its run.
+                i = if word_end > i { word_end } else { i + crate::byte_simd::word_run(&input[i..]) };
+                if COLD {
+                    if input.get(i).is_some_and(|&c| c >= 0x80) {
+                        i = word_end_past_ascii(input, i);
+                    }
+                } else {
+                    while let Some(len) = utf8_letter_at(input, i) {
+                        i += len;
+                        i += crate::byte_simd::word_run(&input[i..]);
+                    }
+                }
+                toks.emit(TokenKind::Word, start, i);
+            } else if let Some(bk) = open_bracket(b) {
+                let idx = toks.emit(TokenKind::Open(bk), i, i + 1);
+                pairing.open(toks, idx);
+                i += 1;
+            } else if let Some(bk) = close_bracket(b) {
+                let idx = toks.emit(TokenKind::Close(bk), i, i + 1);
+                pairing.close(toks, idx, bk, bare_closes);
+                i += 1;
+            } else if P::TYPED
+                && b == 0xE2
+                && input.get(i + 1..i + 3) == Some(&[0x88, 0x92])
+                && let Some(end) = crate::quantity::recognize(input, i)
+            {
+                // The minus sign U+2212 opens a signed quantity as `-` does.
+                toks.emit(TokenKind::Quantity, i, end);
+                i = end;
+            } else {
+                // A non-ASCII, non-letter char is one whole token, never
+                // split into its UTF-8 bytes: unicode whitespace lexes as
+                // Whitespace, everything else (em-dash, curly quote, emoji)
+                // as Punct.
+                let (c, len) = utf8_char_at(input, i);
+                let kind = if len > 1 && c.is_whitespace() {
+                    TokenKind::Whitespace
+                } else {
+                    TokenKind::Punct
+                };
+                toks.emit(kind, i, i + len);
+                i += len;
+            }
+        }
+    }
+    i
 }
 
 /// Decode the UTF-8 char starting at byte `i`, returning `(char, byte_len)`.
@@ -699,19 +1719,54 @@ pub(crate) fn utf8_char_at(input: &[u8], i: usize) -> (char, usize) {
     if b0 < 0x80 {
         return (char::from(b0), 1);
     }
-    let len = match b0 {
-        0xC2..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF4 => 4,
-        _ => return ('\u{FFFD}', 1),
+    utf8_wide_at(input, i).unwrap_or(('\u{FFFD}', 1))
+}
+
+/// The char that a sequence of two to four bytes at `i` spells, and its
+/// length, where the bytes there are well-formed UTF-8: a lead byte, then the
+/// continuation bytes it asks for, the first of them held to the narrower
+/// range that rules out overlong forms, surrogates and values past U+10FFFF.
+/// That is the Unicode standard's table 3-7, which `std::str::from_utf8`
+/// follows too, so a sequence decodes here exactly where it decodes there.
+#[inline]
+fn utf8_wide_at(input: &[u8], i: usize) -> Option<(char, usize)> {
+    let lead = input[i];
+    let (len, second) = match lead {
+        0xC2..=0xDF => (2, 0x80..=0xBF),
+        0xE0 => (3, 0xA0..=0xBF),
+        0xE1..=0xEC | 0xEE..=0xEF => (3, 0x80..=0xBF),
+        0xED => (3, 0x80..=0x9F),
+        0xF0 => (4, 0x90..=0xBF),
+        0xF1..=0xF3 => (4, 0x80..=0xBF),
+        0xF4 => (4, 0x80..=0x8F),
+        _ => return None,
     };
-    if i + len <= input.len()
-        && let Ok(s) = std::str::from_utf8(&input[i..i + len])
-        && let Some(c) = s.chars().next()
-    {
-        return (c, len);
+    let bytes = input.get(i..i + len)?;
+    if !second.contains(&bytes[1]) || bytes[2..].iter().any(|&b| b & 0xC0 != 0x80) {
+        return None;
     }
-    ('\u{FFFD}', 1)
+    let mut value = u32::from(lead & (0x7F >> len));
+    for &b in &bytes[1..] {
+        value = (value << 6) | u32::from(b & 0x3F);
+    }
+    char::from_u32(value).map(|c| (c, len))
+}
+
+// `LETTER_PLANE`: a bit a char over the Basic Multilingual Plane, set where
+// `char::is_alphabetic` holds, which build.rs writes from that answer.
+include!(concat!(env!("OUT_DIR"), "/letter_plane.rs"));
+
+/// Whether `c` is alphabetic, as `char::is_alphabetic` answers: from the
+/// letter plane built with the library over the Basic Multilingual Plane, and
+/// from the answer itself above the plane, where text seldom goes. The
+/// standard library's answer for a char past ASCII is a search of its ranges;
+/// the plane is one load, with nothing to build when a process starts.
+fn is_letter(c: char) -> bool {
+    let v = u32::from(c);
+    if v >= 0x1_0000 {
+        return c.is_alphabetic();
+    }
+    (LETTER_PLANE[(v >> 6) as usize] >> (v & 63)) & 1 == 1
 }
 
 /// When a multi-byte alphabetic char starts at byte `i`, its byte length;
@@ -722,8 +1777,8 @@ pub(crate) fn utf8_letter_at(input: &[u8], i: usize) -> Option<usize> {
     if i >= input.len() || input[i] < 0x80 {
         return None;
     }
-    let (c, len) = utf8_char_at(input, i);
-    (len > 1 && c.is_alphabetic()).then_some(len)
+    let (c, len) = utf8_wide_at(input, i)?;
+    is_letter(c).then_some(len)
 }
 
 /// If a bounded single-quoted char literal starts at byte `i` (`'a'`, `'\n'`,
@@ -774,6 +1829,187 @@ fn escape_width(input: &[u8], j: usize) -> usize {
 pub(crate) fn backslash_before_newline(input: &[u8], nl: usize) -> bool {
     let end = if nl > 0 && input[nl - 1] == b'\r' { nl - 1 } else { nl };
     end > 0 && input[end - 1] == b'\\'
+}
+
+/// Whether a char literal holds the newline at `newline`: a quote, the
+/// newline and a quote, or a quote, a backslash, the newline and a quote.
+/// The lexer reads those bytes as one token, so the newline parts no two.
+pub(crate) fn char_literal_holds(input: &[u8], newline: usize) -> bool {
+    let held = |quote: usize| char_literal_end(input, quote) == Some(newline + 2);
+    (newline >= 1 && held(newline - 1)) || (newline >= 2 && held(newline - 2))
+}
+
+/// Whether the newline at `newline` parts two tokens, as far as the bytes
+/// beside it show: no backslash is before it, directly or before its CR, and
+/// no char literal holds it.
+///
+/// A string runs on over a line's end only where a backslash escapes it, and
+/// no other token crosses one, so a newline this passes is outside every
+/// token wherever the strings before it open and close. One with a backslash
+/// before it is taken as holding whether a string is open there or not, which
+/// joins its two lines into one stretch that lexes as the whole input does.
+pub(crate) fn newline_breaks(input: &[u8], newline: usize) -> bool {
+    !backslash_before_newline(input, newline) && !char_literal_holds(input, newline)
+}
+
+/// Where the lexer is once it has read every token it starts before `to`,
+/// reading from `from`, a byte it starts one at: the end of the last of them,
+/// at `to` or past it. `blobs` are the input's blob runs.
+pub(crate) fn lexed_past(input: &[u8], blobs: &[(usize, usize)], from: usize, to: usize) -> usize {
+    let mut ahead = blobs[blobs.partition_point(|&(_, end)| end <= from)..].iter().copied();
+    let place = Place { i: from, blob: ahead.next(), pairing: Pairing::default() };
+    lex_plain::<Count, Standard>(input, to, ahead, place, &crate::custom::ShapeSet::new(), &mut Count::default(), &mut Vec::new()).i
+}
+
+/// Whether a token opening with `b` reads the byte before it: a path's slash,
+/// a single quote, a sign and the lead byte of the minus sign. A lex that
+/// starts at such a token with the bytes before it gone reads the input's
+/// start there, where the lex of the whole input reads that byte, so a part
+/// of an input is not cut to begin with one.
+pub(crate) fn reads_back(b: u8) -> bool {
+    matches!(b, b'/' | b'\'' | b'-' | b'+' | 0xE2)
+}
+
+/// More separators than any recognizer reads across: a card's groups, a
+/// phone number's, the double space of a syslog stamp. Past each one it
+/// crosses, a recognizer reads to the next byte [`stops_recognizers`] names
+/// at the furthest.
+const SEPARATORS_READ: usize = 8;
+
+/// Whether every recognizer that reads from a token's start stops at `b`,
+/// unless it crosses `b` as one of a bounded number of separators: a URL's
+/// body runs to the next whitespace, `"`, `<` or `>`, and every other
+/// recognizer's bytes are a subset of a URL's.
+const fn stops_recognizers(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'<' | b'>')
+}
+
+/// How many of `toks`, the tokens a lex of `input` made from its first byte on
+/// under `shapes`, which declare no kind fused from a pattern, a lex of any
+/// longer input that begins with `input` makes alike, `blobs` being that
+/// longer input's blob runs: the tokens before the first whose deciding reads
+/// reach `input`'s end. Where shapes are declared, the lex tries each at every
+/// start a blob does not cover, so every such token's reads reach at least
+/// the longest shape's window from its start.
+///
+/// What deciding a token reads, by the branch of the lex that made it: a blob
+/// from the table, through the run's end there, which can be past `input`'s
+/// end where the lex cut the run short; a whitespace run, the byte after it; a quote,
+/// what its string or char literal reads, which stops at the first newline
+/// that no backslash or char literal carries over, and the bytes
+/// [`char_literal_holds`] reads beside that newline; a byte no recognizer
+/// opens at and no branch reads past, only itself; any other byte beyond
+/// ASCII, its character; a plain word or number the chain is not entered
+/// for, its runs, the bytes [`refused_before_the_chain`] reads, and the
+/// character after the word or the byte after the number; and any other
+/// start, past the [`SEPARATORS_READ`]th byte at or after it that
+/// [`stops_recognizers`] names.
+///
+/// A kind declared from a pattern fuses the tokens its pattern matches over
+/// that lex, its matches taken leftmost and apart, each reading no more
+/// significant tokens than its pattern spans; so the fused tokens are settled
+/// up to the start of the significant token that many back, summed over the
+/// kinds, from where the unfused lex is settled. A kind whose pattern spans no
+/// bounded number of tokens, or holds an anchor, leaves none settled.
+pub(crate) fn settled_count(input: &[u8], toks: &[Token], blobs: &[(usize, usize)], shapes: &crate::custom::ShapeSet) -> usize {
+    if shapes.pattern_kinds().is_empty() {
+        return settled_unfused(input, toks, blobs, shapes);
+    }
+    let spans: Option<usize> = shapes
+        .pattern_kinds()
+        .iter()
+        .map(|k| if k.pattern.holds_an_anchor() { None } else { k.pattern.tokens_read() })
+        .sum();
+    let Some(back) = spans else { return 0 };
+    let n = input.len();
+    let inside: Vec<(usize, usize)> = blobs.iter().take_while(|&&(start, _)| start < n).map(|&(start, end)| (start, end.min(n))).collect();
+    let mut unfused = Vec::with_capacity(n / TOKEN_BYTES_ESTIMATE);
+    lex_inner(input, &inside, shapes, &mut unfused, &mut Seams::default());
+    let mut k = settled_unfused(input, &unfused, blobs, shapes);
+    let mut stepped = 0;
+    while k > 0 && stepped < back {
+        k -= 1;
+        stepped += usize::from(unfused[k].is_significant());
+    }
+    if stepped < back || k == 0 {
+        return 0;
+    }
+    let frontier = unfused[k].start();
+    toks.partition_point(|t| t.end() <= frontier)
+}
+
+/// [`settled_count`] for tokens no kind has fused.
+fn settled_unfused(input: &[u8], toks: &[Token], blobs: &[(usize, usize)], shapes: &crate::custom::ShapeSet) -> usize {
+    let n = input.len();
+    let shape_window = shapes.shapes().iter().map(|s| s.window).max().unwrap_or(0);
+    let mut blob = 0;
+    // The positions of the stop bytes at or after the current token's start,
+    // read forward once from `scanned`.
+    let mut stops: std::collections::VecDeque<usize> = std::collections::VecDeque::with_capacity(SEPARATORS_READ);
+    let mut scanned = 0;
+    // The first newline at or after `newline_from` no string runs past.
+    let mut newline: Option<usize> = None;
+    let mut newline_from = 0;
+    for (k, t) in toks.iter().enumerate() {
+        let (start, end) = (t.start(), t.end());
+        if end > n {
+            return k;
+        }
+        while blob < blobs.len() && blobs[blob].1 <= start {
+            blob += 1;
+        }
+        let reach = if blob < blobs.len() && blobs[blob].0 == start {
+            blobs[blob].1.max(end)
+        } else {
+            let b = input[start];
+            let by_branch = if b.is_ascii_whitespace() {
+                end + 1
+            } else if b == b'"' || b == b'\'' {
+                if newline.is_none_or(|nl| nl <= start) {
+                    let mut from = newline_from.max(start + 1);
+                    newline = loop {
+                        let Some(rel) = crate::byte_simd::find(&input[from.min(n)..], b"\n") else { break None };
+                        let nl = from + rel;
+                        if newline_breaks(input, nl) {
+                            break Some(nl);
+                        }
+                        from = nl + 1;
+                    };
+                    newline_from = newline.map_or(n, |nl| nl + 1);
+                }
+                match newline {
+                    Some(nl) => (nl + 3).max(start + 4),
+                    None => return k,
+                }
+            } else if b < 0x80 && !typed_token_possible(b) {
+                end
+            } else if b >= 0x80 && b != 0xE2 && utf8_letter_at(input, start).is_none() {
+                (start + 4).max(end)
+            } else if b.is_ascii_alphanumeric() && refused_before_the_chain(input, start, &RunFacts::at(input, start)) {
+                (end + 4).max(start + 6)
+            } else {
+                while stops.front().is_some_and(|&s| s < start) {
+                    stops.pop_front();
+                }
+                scanned = scanned.max(start);
+                while stops.len() < SEPARATORS_READ && scanned < n {
+                    if stops_recognizers(input[scanned]) {
+                        stops.push_back(scanned);
+                    }
+                    scanned += 1;
+                }
+                match stops.get(SEPARATORS_READ - 1) {
+                    Some(&last) => last + 1,
+                    None => return k,
+                }
+            };
+            by_branch.max(start + shape_window)
+        };
+        if reach > n {
+            return k;
+        }
+    }
+    toks.len()
 }
 
 /// If a double-quoted string starts at byte `i`, return the byte just past its
@@ -890,21 +2126,100 @@ pub(crate) fn single_quoted_end(input: &[u8], i: usize) -> Option<usize> {
 /// A plain number is digits, then a point and more digits where a digit
 /// follows the point, and anything may follow it: `10M` is the number `10`
 /// and the word `M`. A longer number - a `0x`, `0b` or `0o` prefix and digits
-/// of that radix, or decimal digits with `_` before each further group of
-/// three, a fraction and an exponent (`1_000.5e-3`) - is one number only
-/// where no letter, digit, underscore or non-ASCII byte follows it, so `1e3`
-/// is one number and `1e3a` is the number `1` and the word `e3a`. Where
-/// several readings fit, the token is the longest.
+/// of that radix, a hexadecimal floating literal (`0x1.8p-1`), or decimal
+/// digits with `_` before each further group of three, a fraction and an
+/// exponent (`1_000.5e-3`) - is one number only where no letter, digit,
+/// underscore or non-ASCII byte follows it, so `1e3` is one number and
+/// `1e3a` is the number `1` and the word `e3a`. Where several readings fit,
+/// the token is the longest: a hexadecimal floating literal reaches past the
+/// `0x` number its digits begin.
 fn scan_number(input: &[u8], start: usize) -> usize {
     let n = input.len();
     let mut plain = start + crate::byte_simd::digit_run(&input[start..]);
     if plain + 1 < n && input[plain] == b'.' && input[plain + 1].is_ascii_digit() {
         plain += 1 + crate::byte_simd::digit_run(&input[plain + 1..]);
     }
-    match radix_number_end(input, start).or_else(|| decimal_number_end(input, start)) {
+    match hex_float_end(input, start).or_else(|| radix_number_end(input, start)).or_else(|| decimal_number_end(input, start)) {
         Some(end) if end > plain => end,
         _ => plain,
     }
+}
+
+/// The end of a number that opens with a sign or a point at `i`, under a
+/// profile with [`Profile::SIGNED_NUMBERS`]: a `-` or `+` followed by a number
+/// [`scan_number`] reads or by a point and digits, or a point and digits on
+/// their own. `None` where neither follows, so the byte is punctuation.
+///
+/// A number opening with a point takes its digits and nothing more: `.5.5` is
+/// two numbers, which is how a minified path writes two coordinates.
+fn signed_number_end(input: &[u8], i: usize) -> Option<usize> {
+    let mut j = i;
+    if matches!(input[j], b'-' | b'+') {
+        j += 1;
+    }
+    match input.get(j) {
+        Some(d) if d.is_ascii_digit() => Some(scan_number(input, j)),
+        Some(b'.') if input.get(j + 1).is_some_and(u8::is_ascii_digit) => {
+            Some(j + 1 + crate::byte_simd::digit_run(&input[j + 1..]))
+        }
+        _ => None,
+    }
+}
+
+/// The end of a word whose run of ASCII word bytes stops at `i`, on a byte
+/// past ASCII: each letter beyond ASCII from there joins the word. After a
+/// letter, the letters beyond ASCII that follow it are read a window at a
+/// time where their leads open blocks of letters, and the ASCII run is asked
+/// for only where an ASCII word byte follows, since in text of multi-byte
+/// letters the next byte is mostly another lead byte, where the run would
+/// end at once. Kept out of line and cold, so the word loop's code over
+/// ASCII text is the small test that leads here.
+#[cold]
+#[inline(never)]
+fn word_end_past_ascii(input: &[u8], mut i: usize) -> usize {
+    while let Some(len) = utf8_letter_at(input, i) {
+        i += len;
+        i += crate::byte_simd::letter_run(&input[i..]);
+        if input.get(i).is_some_and(|&c| c == b'_' || c.is_ascii_alphanumeric()) {
+            i += crate::byte_simd::word_run(&input[i..]);
+        }
+    }
+    i
+}
+
+/// The end of the word of letters starting at `i`, under a profile with
+/// [`Profile::LETTER_WORDS`]: ASCII letters, `_` and multi-byte letters, with a
+/// digit or anything else ending it.
+fn letter_word_end(input: &[u8], mut i: usize) -> usize {
+    while i < input.len() {
+        let b = input[i];
+        if b == b'_' || b.is_ascii_alphabetic() {
+            i += 1;
+        } else if let Some(len) = utf8_letter_at(input, i) {
+            i += len;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// A hex color as CSS writes one: `#` then three, four, six or eight hex
+/// digits, not run into an adjacent letter, digit or `_`. The profiles that
+/// leave the typed chain off still read this one kind, since a color's digits
+/// lexed as numbers and words would be split at every letter.
+fn css_color_end(input: &[u8], i: usize) -> Option<usize> {
+    let mut j = i + 1;
+    while j < input.len() && input[j].is_ascii_hexdigit() {
+        j += 1;
+    }
+    if !matches!(j - (i + 1), 3 | 4 | 6 | 8) {
+        return None;
+    }
+    if j < input.len() && (input[j].is_ascii_alphanumeric() || input[j] == b'_') {
+        return None;
+    }
+    Some(j)
 }
 
 /// Whether a word cannot continue at `at`: the input ends there, or the byte
@@ -940,6 +2255,48 @@ fn radix_number_end(input: &[u8], start: usize) -> Option<usize> {
         }
     }
     (digits > 0 && word_ends_at(input, i)).then_some(i)
+}
+
+/// The end of a hexadecimal floating literal at `start`, as C, Java and Go
+/// write one: `0x` or `0X`, hex digits with a point among or after them or
+/// before them all, at least one hex digit, one `_` allowed between two of
+/// them, then `p` or `P`, a sign or none, and decimal digits (`0x1.8p-1`,
+/// `0x1p10`, `0x.8p1`), with no letter, digit, underscore or non-ASCII byte
+/// after it. `None` where there is no such number.
+fn hex_float_end(input: &[u8], start: usize) -> Option<usize> {
+    if input[start] != b'0' || !matches!(input.get(start + 1), Some(b'x' | b'X')) {
+        return None;
+    }
+    // The hex digits from `i`, one `_` allowed between two of them: where
+    // they end, and how many there are.
+    let hex_run = |mut i: usize| {
+        let mut digits = 0usize;
+        loop {
+            match input.get(i) {
+                Some(b) if b.is_ascii_hexdigit() => {
+                    digits += 1;
+                    i += 1;
+                }
+                Some(&b'_') if digits > 0 && input.get(i + 1).is_some_and(u8::is_ascii_hexdigit) => i += 1,
+                _ => return (i, digits),
+            }
+        }
+    };
+    let (mut i, mut digits) = hex_run(start + 2);
+    if input.get(i) == Some(&b'.') {
+        let (end, after) = hex_run(i + 1);
+        i = end;
+        digits += after;
+    }
+    if digits == 0 || !matches!(input.get(i), Some(b'p' | b'P')) {
+        return None;
+    }
+    let mut j = i + 1;
+    if matches!(input.get(j), Some(b'+' | b'-')) {
+        j += 1;
+    }
+    let exponent = crate::byte_simd::digit_run(input.get(j..)?);
+    (exponent > 0 && word_ends_at(input, j + exponent)).then_some(j + exponent)
 }
 
 /// The end of the longest decimal number at `start` that is longer than a
@@ -1024,12 +2381,13 @@ pub(crate) fn punct_kind(b: u8) -> TokenKind {
 /// The set is deliberately generous. Everything alphanumeric is in it, since
 /// an email or a path or a hex-lettered digest may start there, and so are the
 /// punctuation marks that anchor a recognizer: `+` a phone, `$` money, `#` a
-/// hex color, `/` a path, `.` a relative path, `-` a signed coordinate, `:`
-/// an IPv6 run, `_` an identifier-ish local part. A byte outside it starts no
-/// typed token, so skipping the chain there changes nothing.
+/// hex color, `/` a path, `.` a relative path, `~` a path from the home folder,
+/// `\` a UNC path, `-` a signed coordinate, `:` an IPv6 run, `_` an
+/// identifier-ish local part. A byte outside it starts no typed token, so
+/// skipping the chain there changes nothing.
 const fn typed_token_possible(b: u8) -> bool {
     b.is_ascii_alphanumeric()
-        || matches!(b, b'+' | b'$' | b'#' | b'/' | b'.' | b'-' | b':' | b'_')
+        || matches!(b, b'+' | b'$' | b'#' | b'/' | b'.' | b'-' | b':' | b'_' | b'~' | b'\\')
 }
 
 /// The shortest word run that can hold a typed token: the fourteen-byte
@@ -1078,6 +2436,21 @@ impl RunFacts {
 #[inline(always)]
 fn try_typed_token(input: &[u8], i: usize) -> (Option<(TokenKind, usize)>, usize) {
     let facts = RunFacts::at(input, i);
+    if refused_before_the_chain(input, i, &facts) {
+        return (None, facts.word_end);
+    }
+    (try_typed_token_chain(input, i, Some(&facts)), facts.word_end)
+}
+
+/// Whether the start at `i`, whose runs are `facts`, is a plain word or a
+/// plain number, which no recognizer in the chain can take: a word run under
+/// [`TYPED_WORD_RUN`] bytes that no joining byte follows, does not open a JWT
+/// header and is no syslog month, or a digit run under thirteen digits that
+/// no joining byte, byte beyond ASCII or unit symbol follows and that is not
+/// a four-digit group before a space. Reads the runs, the two bytes after
+/// them and at most six bytes from `i`.
+#[inline(always)]
+fn refused_before_the_chain(input: &[u8], i: usize, facts: &RunFacts) -> bool {
     let b = input[i];
     let run = facts.word_end - i;
     let after = input.get(facts.word_end).copied();
@@ -1098,10 +2471,7 @@ fn try_typed_token(input: &[u8], i: usize) -> (Option<(TokenKind, usize)>, usize
         && !after.is_some_and(|c| c >= 0x80)
         && !(after == Some(b' ')
             && crate::quantity::opens_a_symbol(input.get(facts.word_end + 1).copied()));
-    if plain_word || plain_number {
-        return (None, facts.word_end);
-    }
-    (try_typed_token_chain(input, i, Some(&facts)), facts.word_end)
+    plain_word || plain_number
 }
 
 /// The recognizer chain, most distinctive first: each recognizer checks its
@@ -1214,8 +2584,9 @@ fn try_typed_token_chain(
     if digit && gate(&octet_then_dot) && let Some(end) = try_ipv4(input, i) {
         return Some((TokenKind::Ip, end));
     }
-    // 13-19 digits, contiguous or in an issuer's grouping, that pass Luhn: a
-    // card, not a number. Contiguous, the run is at least thirteen long;
+    // 13-19 digits, contiguous or in an issuer's grouping, opening with a
+    // prefix a card network issues at that length and passing Luhn: a card,
+    // not a number. Contiguous, the run is at least thirteen long;
     // grouped, the first group is four digits and a space or a hyphen
     // follows it.
     if digit
@@ -1282,7 +2653,7 @@ fn try_typed_token_chain(
         return Some((TokenKind::HexColor, end));
     }
     // From a letter the only path form is a drive letter then a colon.
-    if (alpha || b == b'/' || b == b'.' || b == b'~')
+    if (alpha || b == b'/' || b == b'.' || b == b'~' || b == b'\\')
         && gate(&|f| !alpha || (f.word_end - i == 1 && after_word(f) == Some(b':')))
         && let Some(end) = try_path(input, i)
     {
@@ -1452,13 +2823,16 @@ pub(crate) fn country_code_len(digits: &[u8]) -> Option<usize> {
 
 /// A payment-card number: 13-19 digits, contiguous or grouped in one of
 /// [`CARD_LAYOUTS`] with one separator throughout, a space or a hyphen, that
-/// pass the Luhn checksum.
+/// open with a prefix a card network issues, at a length that network
+/// issues, and pass the Luhn checksum.
 ///
-/// The layout is a gate alongside Luhn, which about a tenth of arbitrary
-/// digit runs pass: separate numbers in any other layout stay the numbers
-/// they look like, and a card followed by a number is the card and then the
-/// number. Groups laid out as a card and passing Luhn are read as one
-/// whatever they meant, there being nothing in the bytes to separate them.
+/// Luhn alone passes about a tenth of arbitrary digit runs, so the network
+/// and the layout are gates beside it: an epoch time in milliseconds or a
+/// long id opening with a prefix no network issues is the number it looks
+/// like, separate numbers in any other layout stay those numbers, and a card
+/// followed by a number is the card and then the number. Groups laid out as
+/// a card, opening as one and passing Luhn are read as one whatever they
+/// meant, there being nothing in the bytes to separate them.
 fn try_creditcard(input: &[u8], i: usize) -> Option<usize> {
     let mut first = i;
     while first < input.len() && input[first].is_ascii_digit() {
@@ -1472,13 +2846,14 @@ fn try_creditcard(input: &[u8], i: usize) -> Option<usize> {
         for (d, &b) in digits.buf.iter_mut().zip(&input[i..first]) {
             *d = b - b'0';
         }
-        return (ends_cleanly(first) && luhn_ok(digits.as_slice())).then_some(first);
+        return (ends_cleanly(first) && issued(digits.as_slice()) && luhn_ok(digits.as_slice())).then_some(first);
     }
     // Grouped: one of the layouts, with one separator throughout.
     for layout in CARD_LAYOUTS {
         for &sep in b" -" {
             if let Some((digits, end)) = fixed_groups(input, i, layout, sep)
                 && ends_cleanly(end)
+                && issued(digits.as_slice())
                 && luhn_ok(digits.as_slice())
             {
                 return Some(end);
@@ -1486,6 +2861,12 @@ fn try_creditcard(input: &[u8], i: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether a card network issues numbers opening with these digit values at
+/// their length.
+fn issued(digits: &[u8]) -> bool {
+    crate::checksum::card_network(digits).is_some_and(|(_, lengths)| lengths.contains(&digits.len()))
 }
 
 /// The Luhn (mod-10) checksum over decimal digits, most-significant first.
@@ -1497,7 +2878,7 @@ fn luhn_ok(digits: &[u8]) -> bool {
 /// padding) is a multiple of four and at least 16, and which carries a
 /// base64-only char (`+` `/` `=`) or a mix of a digit with both cases - so a
 /// plain word or a camelCase identifier is not read as base64.
-fn try_base64(input: &[u8], i: usize) -> Option<usize> {
+pub(crate) fn try_base64(input: &[u8], i: usize) -> Option<usize> {
     let mut j = i;
     while j < input.len() && (input[j].is_ascii_alphanumeric() || matches!(input[j], b'+' | b'/')) {
         j += 1;
@@ -1667,8 +3048,51 @@ fn try_nanp(input: &[u8], i: usize) -> Option<usize> {
     Some(end)
 }
 
+/// Whether the byte at `j` joins the token before it to more of that token:
+/// `sep` holds of it and a letter or digit comes next. A separator with nothing
+/// to join is the text's punctuation, as the dot ending a sentence is.
+fn joins_on(input: &[u8], j: usize, sep: impl Fn(u8) -> bool) -> bool {
+    input.get(j).is_some_and(|&b| sep(b)) && input.get(j + 1).is_some_and(u8::is_ascii_alphanumeric)
+}
+
+/// How much of `body`, a URL's bytes after its `://`, belongs to the URL: all
+/// of it but the punctuation closing the text around it, a run of `.` `,` `;`
+/// `:` `!` `?` and backticks, and of closing brackets more than the URL opens.
+/// So `(https://a.com/x).` keeps `https://a.com/x`, and a closing bracket the
+/// URL opened stays, as in `https://a.com/x_(y)`.
+fn url_kept(body: &[u8]) -> usize {
+    let closes = |b: u8| matches!(b, b'.' | b',' | b';' | b':' | b'!' | b'?' | b'`' | b')' | b']' | b'}');
+    if !body.last().copied().is_some_and(closes) {
+        return body.len();
+    }
+    let unmatched = |open: u8, close: u8| {
+        let count = |b: u8| crate::byte_simd::count_byte(body, b);
+        count(close).saturating_sub(count(open))
+    };
+    let (mut round, mut square, mut curly) = (unmatched(b'(', b')'), unmatched(b'[', b']'), unmatched(b'{', b'}'));
+    let mut end = body.len();
+    while end > 0 {
+        let left = match body[end - 1] {
+            b'.' | b',' | b';' | b':' | b'!' | b'?' | b'`' => {
+                end -= 1;
+                continue;
+            }
+            b')' => &mut round,
+            b']' => &mut square,
+            b'}' => &mut curly,
+            _ => break,
+        };
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
+        end -= 1;
+    }
+    end
+}
+
 /// `scheme://rest`, where `rest` runs to the next whitespace, quote, or
-/// angle bracket.
+/// angle bracket, less the punctuation [`url_kept`] leaves out.
 fn try_url(input: &[u8], i: usize) -> Option<usize> {
     let n = input.len();
     let mut j = i;
@@ -1689,10 +3113,12 @@ fn try_url(input: &[u8], i: usize) -> Option<usize> {
     while j < n && !input[j].is_ascii_whitespace() && !matches!(input[j], b'"' | b'<' | b'>') {
         j += 1;
     }
-    if j == body { None } else { Some(j) }
+    let kept = url_kept(&input[body..j]);
+    if kept == 0 { None } else { Some(body + kept) }
 }
 
-/// `local@domain.tld`, with a 2+ letter top-level domain.
+/// `local@domain.tld`, with a 2+ letter top-level domain. A dot after the
+/// domain is the text's, as the one ending a sentence is.
 fn try_email(input: &[u8], i: usize) -> Option<usize> {
     let n = input.len();
     let mut j = i;
@@ -1710,16 +3136,18 @@ fn try_email(input: &[u8], i: usize) -> Option<usize> {
     while j < n && (input[j].is_ascii_alphanumeric() || matches!(input[j], b'.' | b'-')) {
         j += 1;
     }
-    let dom = &input[domain..j];
+    let end = domain + input[domain..j].iter().rposition(|&c| c != b'.').map_or(0, |last| last + 1);
+    let dom = &input[domain..end];
     let last_dot = dom.iter().rposition(|&c| c == b'.')?;
     let tld = &dom[last_dot + 1..];
     if tld.len() < 2 || !tld.iter().all(u8::is_ascii_alphabetic) {
         return None;
     }
-    Some(j)
+    Some(end)
 }
 
-/// Dotted-quad IPv4 with each octet in `0..=255`.
+/// Dotted-quad IPv4 with each octet in `0..=255`, and no fifth part, which a
+/// dot with a letter or digit after it would begin.
 fn try_ipv4(input: &[u8], i: usize) -> Option<usize> {
     let n = input.len();
     let mut j = i;
@@ -1744,7 +3172,7 @@ fn try_ipv4(input: &[u8], i: usize) -> Option<usize> {
             j += 1;
         }
     }
-    if j < n && (input[j].is_ascii_alphanumeric() || input[j] == b'.') {
+    if input.get(j).is_some_and(u8::is_ascii_alphanumeric) || joins_on(input, j, |b| b == b'.') {
         return None;
     }
     Some(j)
@@ -1823,11 +3251,27 @@ fn try_timestamp(input: &[u8], i: usize) -> Option<usize> {
         if j < n && matches!(input[j], b'T' | b't' | b' ')
             && let Some(jt) = try_time(input, j + 1, false)
         {
-            j = jt;
+            j = comma_fraction_end(input, jt).unwrap_or(jt);
         }
         return Some(j);
     }
     try_time(input, i, false)
+}
+
+/// The end of a fraction of a second written after a comma at `j`, as ISO
+/// 8601 allows and log4j and Python's logging write it, where a space or a
+/// tab follows its digits: a date and a clock before it, and the space
+/// after it, are the marker a table cell does not carry.
+fn comma_fraction_end(input: &[u8], j: usize) -> Option<usize> {
+    let seconds = j.checked_sub(6).is_some_and(|s| input[s] == b':' && input[s + 3] == b':');
+    if !seconds || input.get(j) != Some(&b',') || !input.get(j + 1).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut k = j + 1;
+    while input.get(k).is_some_and(u8::is_ascii_digit) {
+        k += 1;
+    }
+    matches!(input.get(k), Some(b' ' | b'\t')).then_some(k)
 }
 
 /// Whether a month abbreviation at `i` opens a syslog timestamp: three
@@ -1843,7 +3287,7 @@ fn syslog_head(input: &[u8], i: usize) -> bool {
 /// digits in `1..=31`, a space, and a clock time carrying seconds (`Sep 14
 /// 18:50:53`, `Sep  5 03:04:05`). A month and a day with no clock after them
 /// stay a word and a number.
-fn try_syslog(input: &[u8], i: usize) -> Option<usize> {
+pub(crate) fn try_syslog(input: &[u8], i: usize) -> Option<usize> {
     if !syslog_head(input, i) {
         return None;
     }
@@ -1977,7 +3421,7 @@ fn try_mac(input: &[u8], i: usize) -> Option<usize> {
             j += 1;
         }
     }
-    if j < n && (input[j].is_ascii_alphanumeric() || input[j] == b':' || input[j] == b'-') {
+    if input.get(j).is_some_and(u8::is_ascii_alphanumeric) || joins_on(input, j, |b| matches!(b, b':' | b'-')) {
         return None;
     }
     Some(j)
@@ -2003,7 +3447,7 @@ fn try_cidr(input: &[u8], i: usize) -> Option<usize> {
     if prefix > 32 {
         return None;
     }
-    if j < n && (input[j].is_ascii_alphanumeric() || input[j] == b'.') {
+    if input.get(j).is_some_and(u8::is_ascii_alphanumeric) || joins_on(input, j, |b| b == b'.') {
         return None;
     }
     Some(j)
@@ -2039,10 +3483,14 @@ fn try_semver(input: &[u8], i: usize) -> Option<usize> {
         return None;
     }
     // Optional `-prerelease` and `+build`: dot- or dash-joined alphanumerics,
-    // each taken only when an alphanumeric follows the introducer.
+    // each taken only when an alphanumeric follows the introducer. A dot joins
+    // two of them, so one with nothing after it is the text's.
     let ident = |j: &mut usize| {
         while *j < n && (input[*j].is_ascii_alphanumeric() || matches!(input[*j], b'.' | b'-')) {
             *j += 1;
+        }
+        while input[*j - 1] == b'.' {
+            *j -= 1;
         }
     };
     if j + 1 < n && input[j] == b'-' && input[j + 1].is_ascii_alphanumeric() {
@@ -2248,13 +3696,23 @@ fn consume_path(input: &[u8], mut j: usize, start: usize) -> Option<usize> {
     {
         j += 1;
     }
-    (j - start >= 3).then_some(j)
+    let end = path_kept(input, start, j);
+    (end - start >= 3).then_some(end)
+}
+
+/// Where a path running from `start` to `end` stops: before the dots that close
+/// the text around it, as the one ending a sentence does. A last component of
+/// dots alone keeps them, since `../..` and `./...` are paths as they are.
+fn path_kept(input: &[u8], start: usize, end: usize) -> usize {
+    let name = input[start..end].iter().rposition(|&b| matches!(b, b'/' | b'\\')).map_or(start, |slash| start + slash + 1);
+    input[name..end].iter().rposition(|&b| b != b'.').map_or(end, |last| name + last + 1)
 }
 
 /// A filesystem path. Recognized forms: a Unix absolute `/a/b` (only at a clean
 /// boundary, so the `/` in `a/b` division is not a path), the relative
 /// introducers `./` `../` `~/`, a Windows drive path `X:\...` or `X:/...`, and
-/// a UNC `\\server\share`.
+/// a UNC `\\server\share`: two backslashes, a server name, a backslash and a
+/// share's first byte, so an escaped backslash in a string (`\\n`) is no path.
 fn try_path(input: &[u8], i: usize) -> Option<usize> {
     let b = input[i];
     // Windows drive path: X:\ or X:/
@@ -2266,7 +3724,10 @@ fn try_path(input: &[u8], i: usize) -> Option<usize> {
     }
     // UNC: \\server\share
     if b == b'\\' && input.get(i + 1) == Some(&b'\\') {
-        return consume_path(input, i + 2, i);
+        let name = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-');
+        let server = input[i + 2..].iter().take_while(|c| name(c)).count();
+        let shared = server > 0 && input.get(i + 2 + server) == Some(&b'\\') && input.get(i + 3 + server).is_some_and(name);
+        return if shared { consume_path(input, i + 2, i) } else { None };
     }
     // Relative introducers: ./  ../  ~/
     let rel = (b == b'.' && input.get(i + 1) == Some(&b'/'))
@@ -2276,11 +3737,12 @@ fn try_path(input: &[u8], i: usize) -> Option<usize> {
         return consume_path(input, i, i);
     }
     // Unix absolute: /a/b, but only after a clean left boundary (start of
-    // input, whitespace, a quote, or an opening bracket). This keeps `a/b`
-    // division and an HTML close tag `</div>` from reading as a path, while a
-    // real path is preceded by a space, a quote, or a bracket.
+    // input, any of the ASCII whitespace bytes a whitespace run holds, a quote,
+    // or an opening bracket). This keeps `a/b` division and an HTML close tag
+    // `</div>` from reading as a path, while a real path is preceded by a
+    // space, a quote, or a bracket.
     if b == b'/'
-        && (i == 0 || matches!(input[i - 1], b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'(' | b'[' | b'{'))
+        && (i == 0 || input[i - 1].is_ascii_whitespace() || matches!(input[i - 1], b'"' | b'\'' | b'(' | b'[' | b'{'))
         && input.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
     {
         return consume_path(input, i, i);
@@ -2355,12 +3817,15 @@ fn try_time(input: &[u8], i: usize, space_zone: bool) -> Option<usize> {
 
 /// The end of a zone at `j`, or `None` where none is written: `Z` or `z`; a
 /// sign, two hour digits, then `:MM`, `MM` or nothing; with `space_zone`, a
-/// space then a sign and four digits. A zone that runs into a letter, a digit,
-/// a colon or a dot is not one, so `12:30:45-13:00:00` stays two times.
+/// space then a sign and four digits. A zone that runs into a letter or a
+/// digit, directly or over a colon or a dot, is not one, so
+/// `12:30:45-13:00:00` stays two times and a dot ending a sentence does not
+/// take the zone from `2026-11-04T01:02:03Z.`.
 fn zone_end(input: &[u8], j: usize, space_zone: bool) -> Option<usize> {
     let digit_at = |k: usize| input.get(k).is_some_and(u8::is_ascii_digit);
-    let ends_cleanly =
-        |e: usize| !input.get(e).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.'));
+    let ends_cleanly = |e: usize| {
+        !input.get(e).is_some_and(u8::is_ascii_alphanumeric) && !joins_on(input, e, |b| matches!(b, b':' | b'.'))
+    };
     match input.get(j) {
         Some(b'Z' | b'z') => ends_cleanly(j + 1).then_some(j + 1),
         Some(b'+' | b'-') => {
@@ -2386,6 +3851,223 @@ fn zone_end(input: &[u8], j: usize, space_zone: bool) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mates and seams a stack of the opens not yet closed gives: a close
+    /// pairs with the open on top where that open is of its kind, leaves a
+    /// mismatched open alone, and is a bare close over none.
+    fn paired_by_a_stack(toks: &[Token]) -> (Vec<Option<usize>>, Seams) {
+        let mut mates = vec![None; toks.len()];
+        let mut stack: Vec<(BracketKind, usize)> = Vec::new();
+        let mut seams = Seams::default();
+        for (i, t) in toks.iter().enumerate() {
+            match t.kind {
+                TokenKind::Open(bk) => stack.push((bk, i)),
+                TokenKind::Close(bk) => match stack.last() {
+                    Some(&(open_bk, open)) if open_bk == bk => {
+                        stack.pop();
+                        mates[open] = Some(i);
+                        mates[i] = Some(open);
+                    }
+                    Some(_) => {}
+                    None => seams.close.push(i),
+                },
+                _ => {}
+            }
+        }
+        seams.open = stack.into_iter().map(|(_, i)| i).collect();
+        (mates, seams)
+    }
+
+    /// Inputs that carry what a lex reads past a token: strings that close,
+    /// run past a backslash-ended line or never close, char literals holding
+    /// a newline, brackets, the typed recognizers including those that read
+    /// across spaces, blobs, letters and symbols beyond ASCII, and binary
+    /// bytes with a word, a number and a URL among NULs.
+    fn reaching_corpora() -> Vec<(&'static str, Vec<u8>)> {
+        let code = b"let s = \"a \\\"quoted\\\" str\";\nlet c = '\n';\nlet q = '\\'';\nlet t = 'x'; // a \"stray quote\n\
+let r = \"carried \\\nover\" + \"crlf \\\r\nnext\";\nfn f<'a>(x: &'a str) -> [u8; 4] { [1, 2, 3, 4] }\n\
+('90s and '80s) 'n 'massiewe aanval' don't \"unclosed at the end"
+            .to_vec();
+        let typed = b"2024-01-15T10:30:00.123456Z host 192.168.1.10/24 GET http://example.com/a/b?q=1#x 200\n\
+Mar  1 12:00:00 sshd[42]: user=alice@example.org card 4111 1111 1111 1111 phone +1 202 555 0100\n\
+[10/Oct/2000:13:55:36 -0700] 202-555-0100 at 40.7128, -74.0060 paid $1,234.56 for 12 kg and 5\xC2\xA0km\n\
+uuid 123e4567-e89b-12d3-a456-426614174000 mac 00:1A:2B:3C:4D:5E sha 9e107d9d372bb6826bd81d3542a419d6\n\
+v1.2.3-beta.1+build.5 50% 10MB 1500ms #ff8800 ./src/lib.rs C:\\Users\\x ~/notes \\\\server\\share\\f\n\
+eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fw 0x1.8p-1 1_000.5e-3 -12.5 +7 \xE2\x88\x923 V\n\
+2001:db8::1 fe80::1%eth0 3h20m 1.5GiB 25\xC2\xB0C 4111-1111-1111-1111 (202) 555-0100 2024-01-15 10:30:00,123 x\n"
+            .to_vec();
+        let mut binary = vec![0u8; 300];
+        binary.extend_from_slice(b"word");
+        binary.extend_from_slice(&[0u8; 40]);
+        binary.extend_from_slice(b"12345");
+        binary.extend_from_slice(&[0, 1, 2, 0x7F, 0x1B, 0]);
+        binary.extend_from_slice(b"http://x.y/");
+        binary.extend_from_slice(&[0u8; 120]);
+        binary.extend_from_slice(b" after (bracket] {x} <tag> word2 ");
+        binary.extend_from_slice(&[0u8; 60]);
+        binary.extend_from_slice("\u{1F600}\u{2014}\u{e9}t\u{e9}".as_bytes());
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..600 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            binary.push(state.to_le_bytes()[3]);
+        }
+        binary.extend_from_slice(&[0u8; 100]);
+        binary.extend_from_slice(b"needle");
+        let letters = "\u{e9}t\u{e9} na\u{ef}ve \u{3a9}mega \u{6771}\u{4eac} caf\u{e9}\u{a0}12 Stra\u{df}e \u{1F600} \u{2014} \u{201e}quote\u{201c}\n\
+\u{2bb}okina \u{3b1}\u{3b2}\u{3b3} x\u{301}y 25\u{b0}C 5\u{a0}\u{b5}s \u{2212}3 V \u{43a}\u{438}\u{440}\n"
+            .repeat(6)
+            .into_bytes();
+        let mut blobs = blobbed();
+        blobs.truncate(2500);
+        vec![("code", code), ("typed", typed), ("binary", binary), ("letters", letters), ("blobs", blobs)]
+    }
+
+    /// Every token of a prefix's lex that [`settled_count`] calls settled is
+    /// the token the whole input's lex makes there; and the lex of the input
+    /// from the last settled token's end that opens no token reading back, its
+    /// bytes before gone and its blob runs moved to it, makes the whole lex's
+    /// tokens from there on. That is what a stream cutting there reads, at
+    /// every prefix of every corpus, some of the cuts inside a line.
+    #[test]
+    fn a_settled_cut_lexes_as_the_whole_input_does() {
+        let mut declared = crate::custom::ShapeSet::new();
+        declared.declare("order = `[A-Z]{3}-[0-9]{4}`", crate::custom::Precedence::Before).expect("declare the shape");
+        let none = crate::custom::ShapeSet::new();
+        let mut kinded = crate::custom::ShapeSet::new();
+        kinded.declare_kind("pair = \\W \"=\" \\N").expect("declare the kind");
+        let mut orders = vec![0u8; 200];
+        orders.extend_from_slice(b"ABC-1234");
+        orders.extend_from_slice(&[0u8; 30]);
+        orders.extend_from_slice(b"XYZ-0007 order QRS-12 near\x01DEF-9000 key = 42\x00\x00k2=7");
+        orders.extend_from_slice(&[0u8; 50]);
+        let mut corpora = reaching_corpora();
+        corpora.push(("orders", orders));
+        for (name, input) in corpora {
+            for shapes in [&none, &declared, &kinded] {
+                settled_cuts_lex_as_the_whole_input_does(name, &input, shapes);
+            }
+        }
+    }
+
+    /// [`a_settled_cut_lexes_as_the_whole_input_does`] for one corpus under
+    /// one set of shapes.
+    fn settled_cuts_lex_as_the_whole_input_does(name: &str, input: &[u8], shapes: &crate::custom::ShapeSet) {
+        let lexed = |bytes: &[u8], runs: &[(usize, usize)]| -> Vec<Token> {
+            let mut toks = Vec::new();
+            lex_into_with_blobs(bytes, runs, shapes, &mut toks);
+            toks
+        };
+        let spans = |toks: &[Token], by: usize| -> Vec<(TokenKind, usize, usize)> {
+            toks.iter().map(|t| (t.kind, t.start() + by, t.end() + by)).collect()
+        };
+        {
+            let blobs = blob_runs(input);
+            let whole = spans(&lex_with_shapes(input, &blobs, shapes, 0), 0);
+            assert_eq!(spans(&lexed(input, &blobs), 0), whole, "{name}: a lex reading the runs is the lex");
+            let mut inside_a_line = 0usize;
+            for p in 0..=input.len() {
+                let prefix = &input[..p];
+                let toks = lexed(prefix, &blobs);
+                let settled = settled_count(prefix, &toks, &blobs, shapes);
+                assert_eq!(spans(&toks[..settled], 0), whole[..settled], "{name}: the settled tokens of the first {p} bytes");
+                let ends_at = |k: usize| if k == 0 { 0 } else { toks[k - 1].end() };
+                let kept = (0..=settled)
+                    .rev()
+                    .find(|&k| k == 0 || ends_at(k) >= input.len() || !reads_back(input[ends_at(k)]))
+                    .unwrap_or(0);
+                let cut = ends_at(kept);
+                let moved: Vec<(usize, usize)> =
+                    blobs.iter().filter(|&&(_, end)| end > cut).map(|&(start, end)| (start.saturating_sub(cut), end - cut)).collect();
+                assert_eq!(
+                    spans(&lexed(&input[cut..], &moved), cut),
+                    whole[kept..],
+                    "{name}: the lex resumed at {cut}, settled from the first {p} bytes"
+                );
+                inside_a_line += usize::from(cut > 0 && input[cut - 1] != b'\n');
+            }
+            assert!(inside_a_line > 0, "{name}: a settled cut is inside a line");
+        }
+    }
+
+    /// Words with runs of base64 between them, which the lex collapses into
+    /// blob tokens.
+    fn blobbed() -> Vec<u8> {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut out = Vec::new();
+        for line in 0..200 {
+            out.extend_from_slice(format!("line {line} = ").as_bytes());
+            for _ in 0..(40 + line % 90) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                out.push(alphabet[(state % 64) as usize]);
+            }
+            out.extend_from_slice(b" (done)\n");
+        }
+        out
+    }
+
+    /// Brackets nested deep, left open, stray and crossed, beside code, text
+    /// and blobs.
+    fn bracket_inputs() -> Vec<Vec<u8>> {
+        let mut deep = Vec::new();
+        for _ in 0..5000 {
+            deep.extend_from_slice(b"[{(");
+        }
+        deep.extend_from_slice(b" x ");
+        for _ in 0..4000 {
+            deep.extend_from_slice(b")}]");
+        }
+        vec![
+            deep,
+            b")) ]} ([)] {(}) [[ ((".to_vec(),
+            b"(".to_vec(),
+            b")".to_vec(),
+            Vec::new(),
+            blobbed(),
+            include_bytes!("lexer.rs").to_vec(),
+            include_bytes!("supertoken.rs").to_vec(),
+        ]
+    }
+
+    #[test]
+    fn the_chain_of_opens_pairs_brackets_as_a_stack_of_them_does() {
+        assert!(lex(&blobbed()).iter().any(|t| matches!(t.kind, TokenKind::Base64 | TokenKind::Other)), "the blobs collapse");
+        for input in bracket_inputs() {
+            let toks = lex(&input);
+            let (mates, _) = paired_by_a_stack(&toks);
+            assert_eq!(toks.iter().map(Token::mate).collect::<Vec<_>>(), mates, "the mates over {} bytes", input.len());
+            let (chunk, seams) = lex_chunk(&input, &blob_runs(&input), 0);
+            assert_eq!(chunk, toks);
+            assert_eq!(seams, paired_by_a_stack(&chunk).1, "the seams a chunk of {} bytes leaves", input.len());
+        }
+    }
+
+    #[test]
+    fn a_counted_and_stored_lex_makes_the_tokens_the_lex_makes() {
+        let folder = std::env::temp_dir();
+        let empty = crate::custom::ShapeSet::new();
+        let mut declared = crate::custom::ShapeSet::new();
+        declared.declare_text("kind assign = \\W \"=\" \\N").expect("declares");
+        let sets = [&empty, &declared, crate::library::standard()];
+        let mut inputs = bracket_inputs();
+        inputs.push(b"f(x = 1) y = 2 (z = 3".to_vec());
+        for input in &inputs {
+            for set in sets {
+                let lexed = lex_with_shapes_as::<Standard>(input, set);
+                let compressed = lex_with_shapes_as::<Compress>(input, set);
+                for place in [Placement::Measured, Placement::Spill(folder.clone())] {
+                    let stored = lex_stored_as::<Standard>(input, set, &place).expect("stores");
+                    assert_eq!(stored.as_slice(), &lexed[..], "{} bytes under the standard profile", input.len());
+                    let stored = lex_stored_as::<Compress>(input, set, &place).expect("stores");
+                    assert_eq!(stored.as_slice(), &compressed[..], "{} bytes under the compress profile", input.len());
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_kind_from_a_pattern_fuses_its_match_into_one_token_and_pairs_the_brackets_again() {
@@ -2419,6 +4101,102 @@ mod tests {
         let spans = crate::engine::scan_with_shapes(&pat, input, &set);
         assert_eq!(spans.len(), 1);
         assert_eq!((spans[0].start(), spans[0].end()), (2, 7));
+    }
+
+    /// What the lexer reads `text` as, each token's text and kind.
+    fn read(text: &str) -> Vec<(&str, TokenKind)> {
+        lex(text.as_bytes()).iter().filter(|t| t.is_significant()).map(|t| (&text[t.start()..t.end()], t.kind)).collect()
+    }
+
+    /// The dot closing a sentence leaves an email, an address, a block, a
+    /// time's zone and a path whole, and is a token of its own.
+    #[test]
+    fn a_sentence_s_final_dot_leaves_the_token_before_it_whole() {
+        let cases = [
+            ("bob@x.com", TokenKind::Email),
+            ("10.1.2.3", TokenKind::Ip),
+            ("10.0.0.0/8", TokenKind::Cidr),
+            ("2026-11-04T01:02:03Z", TokenKind::Timestamp),
+            ("2026-11-04T01:02:03+05:30", TokenKind::Timestamp),
+            ("/var/log/a.log", TokenKind::Path),
+            ("C:\\x\\y.txt", TokenKind::Path),
+            ("./a/b.txt", TokenKind::Path),
+            ("https://a.com/x", TokenKind::Url),
+            ("1.2.3-rc.1", TokenKind::Version),
+            ("1.2.3+build.5", TokenKind::Version),
+        ];
+        for (token, kind) in cases {
+            for closing in [".", "..", ".)"] {
+                let text = format!("see {token}{closing} next");
+                let got = read(&text);
+                assert_eq!(got[1], (token, kind), "{text}");
+                assert_eq!(got[2].0, ".", "{text}");
+            }
+        }
+    }
+
+    /// A separator with a letter or digit after it still joins: a fifth part
+    /// is no address, a longer dotted name no email ends early, and the
+    /// separator after a time's zone begins another time.
+    #[test]
+    fn a_separator_before_more_of_the_token_still_joins_it() {
+        assert_ne!(read("1.2.3.4.5")[0], ("1.2.3.4", TokenKind::Ip));
+        assert_ne!(read("10.1.2.3.example")[0], ("10.1.2.3", TokenKind::Ip));
+        assert_ne!(read("10.0.0.0/8.1")[0], ("10.0.0.0/8", TokenKind::Cidr));
+        assert_eq!(read("bob@x.com.au")[0], ("bob@x.com.au", TokenKind::Email));
+        assert_eq!(read("12:30:45-13:00:00")[0].1, TokenKind::Timestamp);
+        assert_ne!(read("12:30:45-13:00:00")[0].0, "12:30:45-13:00:00");
+        assert_ne!(read("00:1a:2b:3c:4d:5e:6f")[0], ("00:1a:2b:3c:4d:5e", TokenKind::Mac));
+        assert_eq!(read("the 00:1a:2b:3c:4d:5e: next")[1], ("00:1a:2b:3c:4d:5e", TokenKind::Mac));
+    }
+
+    /// A URL leaves out the punctuation closing the text around it, and a
+    /// closing bracket only where the URL did not open it, however they mix.
+    /// The expected ends are what GitHub's autolinks give, read off goldmark's
+    /// through Hugo, but for the marks this rule treats differently: `;` and
+    /// `}` leave the URL, and `*` `_` `~` stay in it.
+    #[test]
+    fn a_url_leaves_out_the_punctuation_closing_the_text_around_it() {
+        let cases = [
+            ("see https://a.com/x. next", "https://a.com/x"),
+            ("see https://a.com/x, next", "https://a.com/x"),
+            ("see https://a.com/x; next", "https://a.com/x"),
+            ("see https://a.com/x: next", "https://a.com/x"),
+            ("see https://a.com/x! next", "https://a.com/x"),
+            ("see https://a.com/x? next", "https://a.com/x"),
+            ("see https://a.com/x) next", "https://a.com/x"),
+            ("see https://a.com/x] next", "https://a.com/x"),
+            ("see https://a.com/x} next", "https://a.com/x"),
+            ("see https://a.com/x.. next", "https://a.com/x"),
+            ("see https://a.com/x.) next", "https://a.com/x"),
+            ("see https://a.com/x). next", "https://a.com/x"),
+            ("see `https://a.com/x` next", "https://a.com/x"),
+            ("see `https://a.com/x`. next", "https://a.com/x"),
+            ("see (https://a.com/x) next", "https://a.com/x"),
+            ("see https://a.com/x(a) next", "https://a.com/x(a)"),
+            ("see (https://a.com/x(a)) next", "https://a.com/x(a)"),
+            ("see https://a.com/a(b(c)d)e) next", "https://a.com/a(b(c)d)e"),
+            ("see https://a.com/x?a=1, next", "https://a.com/x?a=1"),
+            ("see https://a.com/a,b next", "https://a.com/a,b"),
+            ("see https://a.com/x/ next", "https://a.com/x/"),
+            ("see https://a.com/x' next", "https://a.com/x'"),
+            ("see https://a.com/x* next", "https://a.com/x*"),
+            ("see https://a.com/x_ next", "https://a.com/x_"),
+            ("see https://a.com/x~ next", "https://a.com/x~"),
+        ];
+        for (text, url) in cases {
+            assert_eq!(read(text).iter().find(|t| t.1 == TokenKind::Url), Some(&(url, TokenKind::Url)), "{text}");
+        }
+        assert!(read("see https://... next").iter().all(|t| t.1 != TokenKind::Url), "punctuation alone is no URL");
+    }
+
+    /// A path keeps a last component of dots alone, so a parent directory and
+    /// Go's package wildcard read as they did.
+    #[test]
+    fn a_path_keeps_a_last_component_of_dots() {
+        for path in ["../..", "/a/..", "./...", "/a/."] {
+            assert_eq!(read(path)[0], (path, TokenKind::Path), "{path}");
+        }
     }
 
     fn kinds(input: &str) -> Vec<TokenKind> {
@@ -2537,6 +4315,19 @@ mod tests {
         assert_eq!(then_number.first(), Some(&TokenKind::CreditCard));
         assert_eq!(then_number.last(), Some(&TokenKind::Number));
         assert_eq!(numbers("4111 1111 1111 1111 42"), 1);
+    }
+
+    #[test]
+    fn a_luhn_valid_run_no_card_network_issues_is_a_number() {
+        // Each passes Luhn, and none opens with a prefix a network issues at
+        // its length: an epoch time in milliseconds, a nineteen-digit id, a
+        // run opening with 9, and fifteen digits opening as a Visa, which
+        // issues 13, 16 or 19.
+        for run in ["1696758363000", "1234567890123456785", "9111111111111110", "411111111111116"] {
+            assert_eq!(kinds(run), vec![TokenKind::Number], "{run}");
+        }
+        assert_eq!(kinds("2200000000000004"), vec![TokenKind::CreditCard], "a Mir number");
+        assert_eq!(kinds("4111111111111111"), vec![TokenKind::CreditCard], "a Visa number");
     }
 
     #[test]
@@ -2768,6 +4559,212 @@ mod tests {
         ]);
         // An invalid sequence (a lone continuation byte) still advances.
         assert_eq!(lex(&[0x80, b'a']).len(), 2);
+    }
+
+    /// The char at `i` as the standard library's UTF-8 validation reads it,
+    /// the reference the hand decoder is held to: a lead byte asks for its
+    /// length, and the bytes there are one char where the first valid chunk
+    /// the standard library finds in them runs their whole length. Anything
+    /// else, a sequence cut short by the end of the input among them, reads
+    /// as one replacement char of length 1.
+    fn char_at_by_the_standard_library(input: &[u8], i: usize) -> (char, usize) {
+        let b0 = input[i];
+        if b0 < 0x80 {
+            return (char::from(b0), 1);
+        }
+        let len = match b0 {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return ('\u{FFFD}', 1),
+        };
+        if let Some(sequence) = input.get(i..i + len)
+            && let Some(chunk) = sequence.utf8_chunks().next()
+            && chunk.valid().len() == len
+            && let Some(c) = chunk.valid().chars().next()
+        {
+            return (c, len);
+        }
+        ('\u{FFFD}', 1)
+    }
+
+    #[test]
+    fn the_hand_decoder_reads_every_sequence_as_the_standard_library_reads_it() {
+        // Every ASCII byte; every byte from 0x80 with every second byte, which
+        // holds the stray continuation bytes, the overlong leads C0 and C1 and
+        // the leads past U+10FFFF, F5 to FF; every three-byte lead with every
+        // second and third byte, which holds the overlongs after E0 and the
+        // surrogates after ED; every four-byte lead with every second byte and
+        // the bytes at each edge of the continuation range in the last two
+        // places, which holds the overlongs after F0 and the values past
+        // U+10FFFF after F4. Each sequence is read whole, cut short at every
+        // length as the end of the input cuts it, and with an ASCII byte after
+        // it, as a char and as a letter.
+        let check = |seq: &[u8]| {
+            let mut followed = [b'x'; 5];
+            followed[..seq.len()].copy_from_slice(seq);
+            for input in (1..=seq.len()).map(|cut| &seq[..cut]).chain([&followed[..=seq.len()]]) {
+                let want = char_at_by_the_standard_library(input, 0);
+                assert_eq!(utf8_char_at(input, 0), want, "{input:02x?}");
+                let letter = (want.1 > 1 && want.0.is_alphabetic()).then_some(want.1);
+                assert_eq!(utf8_letter_at(input, 0), letter, "{input:02x?}");
+            }
+        };
+        for b0 in 0..0x80u8 {
+            check(&[b0]);
+        }
+        let edges = [0x00u8, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xFF];
+        for b0 in 0x80..=0xFFu8 {
+            for b1 in 0..=0xFFu8 {
+                check(&[b0, b1]);
+                if (0xE0..=0xEF).contains(&b0) {
+                    for b2 in 0..=0xFFu8 {
+                        check(&[b0, b1, b2]);
+                    }
+                }
+                if (0xF0..=0xF4).contains(&b0) {
+                    for b2 in edges {
+                        for b3 in edges {
+                            check(&[b0, b1, b2, b3]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_letter_table_answers_every_char_as_the_standard_library_does() {
+        for c in (0..=0x10_FFFF_u32).filter_map(char::from_u32) {
+            assert_eq!(is_letter(c), c.is_alphabetic(), "U+{:04X}", u32::from(c));
+        }
+    }
+
+    #[test]
+    fn every_route_between_the_two_forms_lexes_the_same_tokens() {
+        // Stretches of plain ASCII long enough to hold whole spans, between
+        // stretches that mix in letters beyond ASCII, with brackets paired and
+        // unpaired, combining marks and blobs, lexed by the plain form whole,
+        // by the span form whole, and in chunks of a byte, of a few bytes, of
+        // a span, of several and of the whole input, each sent to the span
+        // form by one byte beyond ASCII or by more: the forms make the same
+        // tokens and leave the same seams wherever a run ends.
+        const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let plain_pieces: [&str; 3] = ["plain words and_more 123 ", "(a [b] {c}) ", "} (a ] [ "];
+        let other_pieces: [&str; 4] = [
+            "\u{41c}\u{43e}\u{441}\u{43a}\u{432}\u{430} ",
+            "caf\u{e9}s ",
+            "\u{6771}\u{4eac}x ",
+            "x\u{301}y ",
+        ];
+        let mut input = Vec::new();
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut plain_only = false;
+        while input.len() < 8 * LEX_SPAN {
+            // Stretches take turns: plain ASCII for two spans and up, then a
+            // mix for half a span and up.
+            plain_only = !plain_only;
+            let least = if plain_only { 2 * LEX_SPAN } else { LEX_SPAN / 2 };
+            let until = input.len() + least + (next() >> 8) as usize % LEX_SPAN;
+            while input.len() < until {
+                let pick = next();
+                if pick % 9 == 8 {
+                    for _ in 0..96 {
+                        input.push(BASE64[(next() % 64) as usize]);
+                    }
+                    input.push(b' ');
+                } else if plain_only || pick % 2 == 0 {
+                    input.extend_from_slice(plain_pieces[(pick >> 8) as usize % 3].as_bytes());
+                } else {
+                    input.extend_from_slice(other_pieces[(pick >> 8) as usize % 4].as_bytes());
+                }
+            }
+        }
+        let blobs = blob_runs(&input);
+        assert!(!blobs.is_empty(), "the input holds blobs");
+        let longest_plain = input.split(|&b| b >= 0x80).map(<[u8]>::len).max();
+        assert!(longest_plain >= Some(2 * LEX_SPAN), "a stretch of plain ASCII holds a whole span");
+        let lexed = |route: Route| {
+            let mut out = Vec::new();
+            let mut seams = Seams::default();
+            let shapes = crate::custom::ShapeSet::new();
+            lex_routed::<_, Standard>(&input, blobs.iter().copied(), &shapes, &mut out, &mut seams, route);
+            (out, seams)
+        };
+        let plain = lexed(Route::Plain);
+        assert!(plain.0 == lex(&input), "the plain form lexes as lex does");
+        assert!(!plain.1.open.is_empty() && !plain.1.close.is_empty(), "the input leaves seams");
+        assert!(lexed(Route::Spans) == plain, "the span form");
+        assert!(lexed(LEX_ROUTE) == plain, "the route where none is named");
+        let chunks = [
+            (1, 1),
+            (2, 1),
+            (7, 1),
+            (64, 1),
+            (64, 8),
+            (1000, 1),
+            (1000, 100),
+            (LEX_SPAN, 1),
+            (LEX_SPAN, 512),
+            (3 * LEX_SPAN, 1),
+            (3 * LEX_SPAN, 1500),
+            (usize::MAX, 1),
+            (usize::MAX, usize::MAX),
+        ];
+        for (bytes, beyond) in chunks {
+            assert!(lexed(Route::Chunks { bytes, beyond }) == plain, "chunks of {bytes} bytes, {beyond} beyond ASCII");
+        }
+    }
+
+    #[test]
+    fn every_script_lexes_its_words_whole() {
+        // Letters of many scripts in one, two, three and four bytes; combining
+        // marks, which are letters only where the standard calls them
+        // alphabetic; invalid bytes; sequences cut short, at the end of the
+        // input and before it. Each Word holds word chars only and ends where
+        // the next char is not one, as the standard library reads the chars.
+        let samples: [&[u8]; 12] = [
+            "\u{41C}\u{43E}\u{441}\u{43A}\u{432}\u{430} \u{438} \u{421}\u{430}\u{43D}\u{43A}\u{442}".as_bytes(),
+            "\u{6771}\u{4EAC}\u{90FD} \u{6E0B}\u{8C37}\u{533A}".as_bytes(),
+            "\u{1F00}\u{3C1}\u{3C7}\u{1F74} \u{3BB}\u{3CC}\u{3B3}\u{3BF}\u{3C2}".as_bytes(),
+            "\u{5E9}\u{5DC}\u{5D5}\u{5DD} \u{645}\u{631}\u{62D}\u{628}\u{627}".as_bytes(),
+            "\u{928}\u{92E}\u{938}\u{94D}\u{924}\u{947} \u{926}\u{941}\u{928}\u{93F}\u{92F}\u{93E}".as_bytes(),
+            "x\u{303}y e\u{301}t\u{20DD}o".as_bytes(),
+            "\u{D55C}\u{AD6D}\u{C5B4} \u{3042}\u{3099}\u{30AB}\u{309B}".as_bytes(),
+            "\u{1D518}\u{1D52B}\u{1D526} \u{10437}\u{1F600}a".as_bytes(),
+            b"ab\xC3",
+            b"\xE2\x82 caf\xC3\xA9 \xF0\x9F\x98",
+            b"\xFF\xFE\x80abc\xED\xA0\x80d\xC0\xAFe",
+            b"G\xC3\xBC\xC3\x9F\xC3e\xE4\xB8\xADx\xE4\xB8",
+        ];
+        let word_char_at = |input: &[u8], at: usize| {
+            let (c, len) = char_at_by_the_standard_library(input, at);
+            (c == '_' || c.is_ascii_alphanumeric() || (len > 1 && c.is_alphabetic()), len)
+        };
+        for input in samples {
+            let toks = lex(input);
+            assert!(tiles(input, &toks), "{input:02x?} does not tile");
+            for t in toks.iter().filter(|t| t.kind == TokenKind::Word) {
+                let mut at = t.start();
+                while at < t.end() {
+                    let (word, len) = word_char_at(input, at);
+                    assert!(word, "{input:02x?}: byte {at} of a Word is no word char");
+                    at += len;
+                }
+                assert_eq!(at, t.end(), "{input:02x?}: a Word ends inside a char");
+                assert!(
+                    t.end() == input.len() || !word_char_at(input, t.end()).0,
+                    "{input:02x?}: the Word at {} stops before a word char",
+                    t.start()
+                );
+            }
+        }
     }
 
     #[test]
@@ -3029,6 +5026,24 @@ mod tests {
     }
 
     #[test]
+    fn a_comma_fraction_joins_a_dated_stamp_where_a_space_follows() {
+        // log4j and Python's logging write the fraction after a comma.
+        assert_eq!(
+            kinds("2015-10-17 16:52:25,635 INFO"),
+            vec![TokenKind::Timestamp, TokenKind::Whitespace, TokenKind::Word]
+        );
+        assert_eq!(kinds("2015-10-17T16:52:25,635\tx")[0], TokenKind::Timestamp);
+        // Without a space after the digits, or without a date and seconds
+        // before the comma, the comma stays a separator.
+        assert_eq!(
+            kinds("2015-10-17 16:52:25,635,7"),
+            vec![TokenKind::Timestamp, TokenKind::Punct, TokenKind::Number, TokenKind::Punct, TokenKind::Number]
+        );
+        assert_eq!(kinds("16:52:25,635 INFO")[..3], [TokenKind::Timestamp, TokenKind::Punct, TokenKind::Number]);
+        assert_eq!(kinds("2015-10-17 16:52,635 x")[..3], [TokenKind::Timestamp, TokenKind::Punct, TokenKind::Number]);
+    }
+
+    #[test]
     fn a_slash_date_is_one_timestamp_in_every_order_the_calendar_holds() {
         for ts in [
             "2026/09/15",
@@ -3107,6 +5122,15 @@ mod tests {
         assert_eq!(texts("1.e3"), ["1", ".", "e3"]);
         assert_eq!(texts("10e"), ["10", "e"]);
         assert_eq!(texts("10M"), ["10", "M"]);
+        // A hexadecimal floating literal is one number: hex digits with a
+        // point among them, then a binary exponent. With no exponent, no
+        // digit in it or a letter after it, it is not one.
+        for whole in ["0x1.8p-1", "0x1p10", "0X1.FFFFFFFFFFFFFP+1023", "0x.8p1", "0x1.p3", "0x1_0p-2", "0x1.921fb54442d18p+1"] {
+            assert_eq!(kinds(whole), vec![TokenKind::Number], "{whole} is one number");
+        }
+        assert_eq!(texts("0x1.8"), ["0x1", ".", "8"]);
+        assert_eq!(texts("0x1p"), ["0", "x1p"]);
+        assert_eq!(texts("0x1.8p-1f"), ["0x1", ".", "8", "p", "-", "1", "f"]);
         // A comma stays a separator: a CSV row writes `1,000` as two fields.
         assert_eq!(texts("1,000"), ["1", ",", "000"]);
         // Where several readings fit, the longest wins: the groups end before
@@ -3207,9 +5231,26 @@ mod tests {
         assert_eq!(kinds("./rel/f.txt"), vec![TokenKind::Path]);
         assert_eq!(kinds("../up/one"), vec![TokenKind::Path]);
         assert_eq!(kinds("C:\\dir\\file"), vec![TokenKind::Path]);
+        assert_eq!(kinds("~/a/b"), vec![TokenKind::Path]);
+        assert_eq!(kinds("\\\\server\\share"), vec![TokenKind::Path]);
+        assert_eq!(
+            kinds("see \\\\nas-1\\docs\\f.txt now"),
+            vec![TokenKind::Word, TokenKind::Whitespace, TokenKind::Path, TokenKind::Whitespace, TokenKind::Word]
+        );
+        // A Unix path opens after each byte a whitespace run holds.
+        for space in [" ", "\t", "\n", "\r", "\x0C"] {
+            assert_eq!(kinds(&format!("x{space}/usr/bin")), vec![TokenKind::Word, TokenKind::Whitespace, TokenKind::Path], "{space:?}");
+        }
         // `a/b` is division / a bare pair, not a path (the `/` is glued to a
         // word), so it does not read as a single Path token.
         assert!(!kinds("a/b").contains(&TokenKind::Path));
+        // A lone `~` or `\`, `~user`, and an escaped backslash in a string
+        // read as they do with no path rule.
+        assert!(!kinds("~").contains(&TokenKind::Path));
+        assert!(!kinds("~user").contains(&TokenKind::Path));
+        assert!(!kinds("\\").contains(&TokenKind::Path));
+        assert!(!kinds("\"a\\\\nb\"").contains(&TokenKind::Path));
+        assert!(!kinds("\\\\server").contains(&TokenKind::Path));
     }
 
     #[test]
@@ -3311,6 +5352,236 @@ mod tests {
                     "token {t} (significant {s}) in {:?}",
                     String::from_utf8_lossy(src)
                 );
+            }
+        }
+    }
+
+    /// The tokens a profile cuts `input` into, as (kind, text) pairs.
+    fn cut<P: Profile>(input: &str) -> Vec<(TokenKind, &str)> {
+        lex_as::<P>(input.as_bytes()).iter().map(|t| (t.kind, &input[t.span()])).collect()
+    }
+
+    /// Whether `toks` tile `input`: each starts where the last ended, the first
+    /// at zero and the last at the end, none empty.
+    fn tiles(input: &[u8], toks: &[Token]) -> bool {
+        let mut at = 0usize;
+        for t in toks {
+            if t.start() != at || t.end() <= t.start() {
+                return false;
+            }
+            at = t.end();
+        }
+        at == input.len()
+    }
+
+    #[test]
+    fn the_standard_profile_is_the_lex() {
+        let mut samples: Vec<Vec<u8>> = vec![
+            b"ping 10.0.0.1 at 2024-01-05T10:00:00Z, \"quoted \\\" str\" 'c' 1.5e3 0x1F #fff".to_vec(),
+            "na\u{EF}ve caf\u{E9} \u{4E2D}\u{6587} a\u{2014}b \u{2212}5\u{B0}C".as_bytes().to_vec(),
+            b"<path fill=\"#6e2b0f\" d=\"M628.24 5.68c-.6-1.59 3.26-.4\" opacity=\".95\"/>".to_vec(),
+        ];
+        let mut s = 0x243f_6a88_85a3_08d3u64;
+        samples.push(
+            (0..4096)
+                .map(|_| {
+                    s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    (s >> 56) as u8
+                })
+                .collect(),
+        );
+        for input in &samples {
+            assert_eq!(lex_as::<Standard>(input), lex(input), "the standard profile cut {:?} differently", String::from_utf8_lossy(input));
+        }
+    }
+
+    #[test]
+    fn the_compress_profile_cuts_path_data_into_commands_and_numbers() {
+        use TokenKind::{Number as N, Whitespace as S, Word as W};
+        assert_eq!(cut::<Compress>("M628.24 5.68c-.6-1.59 3.26-.4"), vec![
+            (W, "M"),
+            (N, "628.24"),
+            (S, " "),
+            (N, "5.68"),
+            (W, "c"),
+            (N, "-.6"),
+            (N, "-1.59"),
+            (S, " "),
+            (N, "3.26"),
+            (N, "-.4"),
+        ]);
+        // A point with digits after a number is the next coordinate, and a
+        // version-shaped run is coordinates when the typed chain is off.
+        assert_eq!(cut::<Compress>("1.5.5 +3"), vec![(N, "1.5"), (N, ".5"), (S, " "), (N, "+3")]);
+        // A sign or point with no digit after it stays punctuation.
+        assert_eq!(cut::<Compress>("a-b ."), vec![
+            (W, "a"),
+            (TokenKind::Punct, "-"),
+            (W, "b"),
+            (S, " "),
+            (TokenKind::Punct, ".")
+        ]);
+    }
+
+    #[test]
+    fn the_compress_profile_opens_quotes_and_keeps_colors() {
+        use TokenKind::{HexColor as H, Number as N, Punct as P, Whitespace as S, Word as W};
+        assert_eq!(cut::<Compress>("<path fill=\"#6e2b0f\" d=\"M1 2\"/>"), vec![
+            (P, "<"),
+            (W, "path"),
+            (S, " "),
+            (W, "fill"),
+            (P, "="),
+            (P, "\""),
+            (H, "#6e2b0f"),
+            (P, "\""),
+            (S, " "),
+            (W, "d"),
+            (P, "="),
+            (P, "\""),
+            (W, "M"),
+            (N, "1"),
+            (S, " "),
+            (N, "2"),
+            (P, "\""),
+            (P, "/"),
+            (P, ">"),
+        ]);
+        // Every length CSS writes a color at; a run of another length is not one.
+        for c in ["#fff", "#ffff", "#ffffff", "#ffffff80"] {
+            assert_eq!(cut::<Compress>(c), vec![(H, c)], "{c}");
+        }
+        assert_eq!(cut::<Compress>("#fffff")[0], (P, "#"));
+    }
+
+    #[test]
+    fn the_compress_profile_cuts_a_data_uri_down_to_its_payload() {
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let payload: String = (0..400)
+            .map(|_| {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                char::from(alphabet[(s >> 58) as usize])
+            })
+            .collect();
+        let input = format!("<image xlink:href=\"data:image/png;base64,{payload}\"/>");
+        let toks = lex_as::<Compress>(input.as_bytes());
+        assert!(tiles(input.as_bytes(), &toks));
+        let blob: Vec<_> = toks.iter().filter(|t| t.len() >= 100).collect();
+        assert_eq!(blob.len(), 1, "one token holds the payload: {toks:?}");
+        assert_eq!(&input[blob[0].span()], payload, "and only the payload");
+        assert_eq!(blob[0].kind, TokenKind::Base64);
+        // The standard profile's cut is unchanged.
+        assert!(lex(input.as_bytes()).iter().any(|t| t.kind == TokenKind::Other && t.len() > payload.len()));
+    }
+
+    #[test]
+    fn the_compress_profile_ends_words_at_digits_and_tiles_everything() {
+        use TokenKind::{Number as N, Word as W};
+        assert_eq!(cut::<Compress>("utf8 h1"), vec![
+            (W, "utf"),
+            (N, "8"),
+            (TokenKind::Whitespace, " "),
+            (W, "h"),
+            (N, "1")
+        ]);
+        assert_eq!(cut::<Compress>("Gr\u{FC}\u{DF}e42"), vec![(W, "Gr\u{FC}\u{DF}e"), (N, "42")]);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let noise: Vec<u8> = (0..20_000)
+            .map(|_| {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (s >> 56) as u8
+            })
+            .collect();
+        let mut samples: Vec<Vec<u8>> = vec![
+            noise,
+            b"\"unterminated 'quote -. +. .. -- ++ 1e-5 0x1F 1_000 #g #12345 \t\r\n".to_vec(),
+            "\u{1F600}\u{2014}\u{2212}5 \u{3000}x".as_bytes().to_vec(),
+        ];
+        samples.push((0..=255u8).cycle().take(3000).collect());
+        for input in &samples {
+            let toks = lex_as::<Compress>(input);
+            assert!(tiles(input, &toks), "the compress profile did not tile {:?}", String::from_utf8_lossy(input));
+        }
+    }
+
+    /// A digest of `tokens`: each one's kind, start, end and mate, in order.
+    fn token_digest(tokens: &[Token]) -> u64 {
+        use std::hash::Hasher;
+        let mut digest = std::hash::DefaultHasher::new();
+        for token in tokens {
+            digest.write_u32(token.kind.code());
+            digest.write_u32(token.start);
+            digest.write_u32(token.end);
+            digest.write_u32(token.mate_plus_one.map_or(0, std::num::NonZeroU32::get));
+        }
+        digest.finish()
+    }
+
+    /// One round of what the serial lexer costs, for a runner that calls it
+    /// once a round: each file `TREX_LEX_FILES` lists, separated by `;`, lexed
+    /// five times, the files in an order the round `TREX_ROUND` names rotates.
+    /// Each line gives the median of the five in milliseconds, and a line for
+    /// each file gives its tokens and their digest, which every build that
+    /// lexes the file alike gives too.
+    #[test]
+    #[ignore = "a timing round over the files TREX_LEX_FILES lists, by TREX_ROUND"]
+    fn where_the_serial_lex_spends_its_time_on_each_file() {
+        let files = match std::env::var("TREX_LEX_FILES") {
+            Ok(files) => files,
+            Err(why) => panic!("TREX_LEX_FILES names the files to time: {why}"),
+        };
+        let round: usize = match std::env::var("TREX_ROUND") {
+            Ok(round) => match round.parse() {
+                Ok(round) => round,
+                Err(why) => panic!("TREX_ROUND is a count, not {round:?}: {why}"),
+            },
+            Err(why) => panic!("TREX_ROUND names the round: {why}"),
+        };
+        let paths: Vec<&str> = files.split(';').filter(|path| !path.is_empty()).collect();
+        for k in 0..paths.len() {
+            let path = paths[(round + k) % paths.len()];
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(why) => panic!("{path}: {why}"),
+            };
+            let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |name| name.to_string_lossy().into_owned());
+            let tokens = lex(&bytes);
+            println!("found\tlex {name}\t{} tokens, digest {:016x}", tokens.len(), token_digest(&tokens));
+            drop(tokens);
+            let mut times = [0.0f64; 5];
+            for time in &mut times {
+                let clock = std::time::Instant::now();
+                std::hint::black_box(lex(std::hint::black_box(&bytes)));
+                *time = clock.elapsed().as_secs_f64() * 1e3;
+            }
+            times.sort_by(f64::total_cmp);
+            println!("arm\tlex {name}\t{:.3}", times[2]);
+        }
+    }
+
+    /// The tokens of each file the list `TREX_LEX_DIGEST_LIST` names, a path a
+    /// line: a line for each file with its count of tokens and their digest,
+    /// so two builds that lex alike print the same lines. A file that cannot
+    /// be read gets a line saying why.
+    #[test]
+    #[ignore = "a check over the files the list TREX_LEX_DIGEST_LIST names"]
+    fn the_tokens_of_each_listed_file() {
+        let list = match std::env::var("TREX_LEX_DIGEST_LIST") {
+            Ok(list) => list,
+            Err(why) => panic!("TREX_LEX_DIGEST_LIST names the list of files: {why}"),
+        };
+        let paths = match std::fs::read_to_string(&list) {
+            Ok(paths) => paths,
+            Err(why) => panic!("{list}: {why}"),
+        };
+        for path in paths.lines().map(str::trim).filter(|path| !path.is_empty()) {
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    let tokens = lex(&bytes);
+                    println!("digest\t{path}\t{}\t{:016x}", tokens.len(), token_digest(&tokens));
+                }
+                Err(why) => println!("unread\t{path}\t{why}"),
             }
         }
     }

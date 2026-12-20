@@ -20,7 +20,7 @@ dynamic = ["version"]
 
 [project.urls]
 Repository = "https://github.com/Variably-Constant/trex"
-Documentation = "https://variably-constant.github.io/trex/docs/reference/python/"
+Documentation = "https://wiki.variablyconstant.com/trex/reference/python/"
 
 [tool.maturin]
 # The extension is `trex.trex` inside the `trex` package in python/trex/,

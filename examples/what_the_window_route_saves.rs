@@ -197,19 +197,13 @@ fn main() {
     // because the answer can change during one.
     //
     // The parallel lex parks its idle workers through Flynnel, whose parker
-    // takes an in-core monitor wait where the part supports it and falls back
-    // to the kernel park where the wait does not hold. The fallback latches in
-    // a process-global and is never cleared, so a run can begin on one idle
-    // path and end on the other. The two read alike in the times and differ by
-    // several microseconds a park, so the parallel column is only comparable
-    // against another run that answered this the same way. The serial and
-    // window columns never enter the scheduler and are unaffected.
+    // takes an in-core monitor wait where the part supports it and ends a wait
+    // in the kernel park where the monitor does not hold. The two read alike
+    // in the times and differ by several microseconds a park, so the parallel
+    // column is only comparable against a run with a like count. The serial
+    // and window columns never enter the scheduler and are unaffected.
     println!(
-        "\nthe parallel arm's parker: monitor wait {}",
-        if flynnel::sched::sleep::monitor_wait_held() {
-            "held throughout"
-        } else {
-            "did not hold, so this run fell back to the kernel park"
-        }
+        "\nthe parallel arm's parker: {} waits found the monitor not holding",
+        flynnel::sched::sleep::monitor_doubts().0
     );
 }

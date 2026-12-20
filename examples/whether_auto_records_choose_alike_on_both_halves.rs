@@ -21,7 +21,8 @@ use trex::records::RecordUnit;
 
 /// The cut offsets a unit makes: every record's start but the input's first.
 fn cuts(unit: &RecordUnit, input: &[u8]) -> Vec<usize> {
-    unit.records(input).iter().map(|&(s, _)| s).filter(|&s| s > 0).collect()
+    let records = unit.records(input).unwrap_or_else(|e| panic!("{unit:?}: {e}"));
+    records.iter().map(|&(s, _)| s).filter(|&s| s > 0).collect()
 }
 
 /// The share of `cuts` that land on a line start, the byte after a newline.

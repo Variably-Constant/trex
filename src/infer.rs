@@ -1,7 +1,7 @@
 //! Pattern inference from examples: the most specific pattern every example
 //! matches, read off an alignment of their token sequences. A position
 //! where every example has the same text is that literal; one where the
-//! kinds agree and the texts differ is the kind's atom; one where the kinds
+//! kinds match and the texts differ is the kind's atom; one where the kinds
 //! differ is the class of the kinds seen; a run of one kind whose length
 //! differs between examples is that kind repeated with the bounds seen; a
 //! position some examples lack is optional. The pattern is verified against
@@ -47,19 +47,19 @@ impl std::fmt::Display for InferError {
             InferError::Matched { counter, pattern } => write!(
                 f,
                 "the inferred pattern `{pattern}` still matches counter-example {}; \
-                 nothing the examples have in common tells them apart",
+                 nothing the examples have in common distinguishes them",
                 counter + 1
             ),
         }
     }
 }
 
-/// What the examples agree on at a position beyond their kinds, where their
-/// texts do not all agree.
+/// What the examples share at a position beyond their kinds, where their
+/// texts are not all the same.
 ///
 /// The two are ordered: a rung is tried before a range, because a rung still
 /// names the text every example had, under a folding, while a range only
-/// bounds the value. Nothing here is reached when the texts agree outright,
+/// bounds the value. Nothing here is reached when the texts are all the same,
 /// which is a literal and narrower than either.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Narrowing {
@@ -75,11 +75,12 @@ pub enum Narrowing {
 pub struct Slot {
     /// The kinds seen here, in the order first seen.
     pub kinds: Vec<TokenKind>,
-    /// The text every example has here, when they all agree.
+    /// The text every example has here, when they all match.
     pub text: Option<String>,
-    /// What the texts agree on when they do not all agree, where anything
-    /// does. A range here is a candidate, not a decision: it is printed only
-    /// where a counter-example rules it in, which [`infer_against`] settles.
+    /// What the texts share when they are not all the same, where they share
+    /// anything. A range here is a candidate, not a decision: it is printed
+    /// only where a counter-example rules it in, which [`infer_against`]
+    /// settles.
     pub narrowing: Option<Narrowing>,
     /// The fewest tokens an example has here.
     pub min: usize,
@@ -90,7 +91,7 @@ pub struct Slot {
 impl Slot {
     /// The slot as the pattern language spells it, trying the forms from the
     /// most specific down: the text every example has, the text they share
-    /// under an orbit rung, the range holding every value, the class of the
+    /// under an orbit rung, the range containing every value, the class of the
     /// kinds seen, and last the bare kind. Each step gives up exactly one
     /// thing the step above it kept. The repeat follows where the count
     /// varies, and a kind no atom names makes the slot `.`, which matches
@@ -144,7 +145,7 @@ fn atom_of(kind: TokenKind) -> Option<String> {
 /// `cat` and `dog` are one span under `shape`, and a pattern folded there
 /// would match words no example resembled.
 const FOLDING_RUNGS: [crate::orbit::OrbitGroup; 8] = [
-    crate::orbit::OrbitGroup::Case,
+    crate::orbit::OrbitGroup::Case(crate::orbit::CaseFold::Simple),
     crate::orbit::OrbitGroup::Notation,
     crate::orbit::OrbitGroup::Numeric,
     crate::orbit::OrbitGroup::Ip,
@@ -154,8 +155,8 @@ const FOLDING_RUNGS: [crate::orbit::OrbitGroup; 8] = [
     crate::orbit::OrbitGroup::Fold,
 ];
 
-/// What one position's differing texts agree on: the rung folding them to
-/// one text, else the range holding every value, else nothing.
+/// What one position's differing texts share: the rung folding them to one
+/// text, else the range containing every value, else nothing.
 ///
 /// A rung is tried first because it still names the text every example had,
 /// where a range only bounds the value. Both are read only at a position
@@ -175,7 +176,7 @@ fn narrowing_of(column: &Column) -> Option<Narrowing> {
     range_of(kind, &texts).map(Narrowing::Range)
 }
 
-/// The range holding every text's value, as the predicate body `\K{...}`
+/// The range containing every text's value, as the predicate body `\K{...}`
 /// takes, or `None` where the kind has no range form or the texts do not
 /// share one.
 ///
@@ -197,7 +198,7 @@ fn range_of(kind: TokenKind, texts: &[&str]) -> Option<String> {
     }
 }
 
-/// The band of whole numbers holding every text, both ends rounded to the
+/// The band of whole numbers containing every text, both ends rounded to the
 /// leading digit place of the larger: `200 201 204` gives `200..299` and
 /// `8080 8443` gives `8000..8999`.
 ///
@@ -232,7 +233,7 @@ fn numeric_band(texts: &[&str]) -> Option<String> {
     Some(format!("{}..{}", if floor.is_empty() { "0" } else { floor }, band(lead(high), '9')))
 }
 
-/// The smallest CIDR block holding every address: the bits they share, with
+/// The smallest CIDR block containing every address: the bits they share, with
 /// the rest zeroed. Addresses of two families share no block.
 fn address_block(texts: &[&str]) -> Option<String> {
     use std::net::IpAddr;
@@ -288,7 +289,7 @@ fn address_block(texts: &[&str]) -> Option<String> {
     Some(format!("in:{address}/{shared}"))
 }
 
-/// The smallest calendar unit holding every timestamp, as the field clauses
+/// The smallest calendar unit containing every timestamp, as the field clauses
 /// that name it: the hour where they share one, else the day, the month or
 /// the year. Timestamps that share no year, or that carry no date, have no
 /// unit in common.
@@ -568,9 +569,9 @@ fn slots_of(columns: &[Column]) -> Vec<Slot> {
             last.narrowing = None;
         } else {
             // A narrowing describes one position's values, so it is read
-            // only where the slot is that one position. A merged run holds
-            // a varying number of tokens per example and no example's value
-            // is at a known place in it.
+            // only where the slot is that one position. A merged run has a
+            // varying number of tokens per example and no example's value is
+            // at a known position in it.
             slots.push(Slot {
                 kinds: column.kinds.clone(),
                 text: None,
@@ -587,7 +588,7 @@ fn slots_of(columns: &[Column]) -> Vec<Slot> {
 /// The most specific pattern every example matches.
 ///
 /// With no counter-examples no position takes a value range, so this is
-/// [`infer_against`] with nothing to tell the examples from.
+/// [`infer_against`] with no counter-examples.
 ///
 /// # Errors
 ///
@@ -601,9 +602,9 @@ pub fn infer(examples: &[&[u8]]) -> Result<Inferred, InferError> {
 /// does.
 ///
 /// A value range is printed only where a counter-example rules it in. With
-/// nothing to tell the examples from there is no evidence a range means
-/// anything - two numbers are a sample of two - so a position reports its
-/// bare kind however many examples agree. Where counter-examples are given,
+/// no counter-examples there is no evidence a range means anything - two
+/// numbers are a sample of two - so a position reports its bare kind however
+/// many examples share a range. Where counter-examples are given,
 /// the ranges that exclude them are added one at a time, most excluded
 /// first, so the pattern carries the ranges it needed and no others.
 ///

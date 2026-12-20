@@ -85,15 +85,15 @@ impl Arm {
             }
             Arm::RecordSeam => {
                 let (r, ms) = timed(|| RecordUnit::Seam.records(bytes));
-                (r.len(), ms)
+                (r.expect("the seam's records read").len(), ms)
             }
             Arm::RecordBind => {
                 let (r, ms) = timed(|| RecordUnit::Bind(None).records(bytes));
-                (r.len(), ms)
+                (r.expect("the binding's records read").len(), ms)
             }
             Arm::RecordAuto => {
                 let (r, ms) = timed(|| RecordUnit::Auto.records(bytes));
-                (r.len(), ms)
+                (r.expect("auto's records read").len(), ms)
             }
         }
     }

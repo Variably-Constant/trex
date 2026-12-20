@@ -43,7 +43,7 @@ pub(crate) fn github_token(text: &[u8]) -> bool {
     let Some(carried) = base62_value(checksum) else {
         return false;
     };
-    carried == u64::from(crc32(random))
+    carried == u64::from(crate::inflate::crc32(random))
 }
 
 /// The value six base62 characters hold, most significant first, or `None`
@@ -65,23 +65,6 @@ fn base62_value(text: &[u8]) -> Option<u64> {
     Some(value)
 }
 
-/// CRC-32 as IEEE 802.3 defines it and zlib computes it: the reflected
-/// polynomial, all ones in and all ones out.
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let take = crc & 1;
-            crc >>= 1;
-            if take == 1 {
-                crc ^= 0xEDB8_8320;
-            }
-        }
-    }
-    !crc
-}
-
 /// [`luhn_values`] over ASCII digits; any other byte fails.
 pub(crate) fn luhn(text: &[u8]) -> bool {
     if !text.iter().all(u8::is_ascii_digit) {
@@ -89,6 +72,49 @@ pub(crate) fn luhn(text: &[u8]) -> bool {
     }
     let values: Vec<u8> = text.iter().map(|b| b - b'0').collect();
     luhn_values(&values)
+}
+
+/// The card network whose published identification ranges a card number's
+/// digit values open with, and the lengths that network issues, or `None`
+/// where no network listed here issues the prefix.
+pub(crate) fn card_network(digits: &[u8]) -> Option<(&'static str, &'static [usize])> {
+    const SIXTEEN_TO_NINETEEN: &[usize] = &[16, 17, 18, 19];
+    let lead = |n: usize| -> u32 {
+        match digits.get(..n) {
+            Some(s) => s.iter().fold(0u32, |a, &d| a * 10 + u32::from(d)),
+            None => 0,
+        }
+    };
+    let (d1, d2, d3, d4, d6) = (lead(1), lead(2), lead(3), lead(4), lead(6));
+    if d2 == 34 || d2 == 37 {
+        return Some(("amex", &[15]));
+    }
+    if (622_126..=622_925).contains(&d6) || d4 == 6011 || (644..=649).contains(&d3) || d2 == 65 {
+        return Some(("discover", SIXTEEN_TO_NINETEEN));
+    }
+    if (3528..=3589).contains(&d4) {
+        return Some(("jcb", SIXTEEN_TO_NINETEEN));
+    }
+    if (300..=305).contains(&d3) || d4 == 3095 || d2 == 36 || d2 == 38 || d2 == 39 {
+        return Some(("diners", &[14, 15, 16, 17, 18, 19]));
+    }
+    if (2200..=2204).contains(&d4) {
+        return Some(("mir", SIXTEEN_TO_NINETEEN));
+    }
+    if (51..=55).contains(&d2) || (2221..=2720).contains(&d4) {
+        return Some(("mastercard", &[16]));
+    }
+    if d2 == 62 {
+        return Some(("unionpay", SIXTEEN_TO_NINETEEN));
+    }
+    if d1 == 4 {
+        return Some(("visa", &[13, 16, 19]));
+    }
+    if d2 == 50 || (56..=58).contains(&d2) || d4 == 6304 || d4 == 6759 || (6761..=6763).contains(&d4)
+    {
+        return Some(("maestro", &[12, 13, 14, 15, 16, 17, 18, 19]));
+    }
+    None
 }
 
 /// ISO 7064 mod 97-10 over `text` with its first four characters moved to
@@ -394,6 +420,111 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// The per-round shift amounts of MD5, sixteen a round.
+const MD5_SHIFTS: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16,
+    23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+
+/// The per-step constants of MD5: the integer part of `2^32 * abs(sin(i + 1))`.
+const MD5_K: [u32; 64] = [
+    0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee, 0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501, 0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
+    0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821, 0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa, 0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
+    0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed, 0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a, 0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
+    0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70, 0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05, 0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
+    0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039, 0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1, 0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
+    0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
+];
+
+/// A running MD5 as RFC 1321 defines it, fed in pieces; the FLAC stream
+/// info carries one over the decoded samples.
+pub(crate) struct Md5 {
+    state: [u32; 4],
+    /// Bytes not yet a whole block.
+    held: Vec<u8>,
+    /// Every byte fed so far.
+    length: u64,
+}
+
+impl Md5 {
+    pub(crate) fn new() -> Self {
+        Md5 { state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476], held: Vec::with_capacity(64), length: 0 }
+    }
+
+    /// Feeds `data`, compressing every whole block it completes.
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.length = self.length.wrapping_add(data.len() as u64);
+        let mut rest = data;
+        if !self.held.is_empty() {
+            let take = (64 - self.held.len()).min(rest.len());
+            self.held.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.held.len() < 64 {
+                return;
+            }
+            let block: [u8; 64] = self.held[..].try_into().expect("sixty-four held bytes");
+            self.compress(&block);
+            self.held.clear();
+        }
+        let (blocks, tail) = rest.as_chunks::<64>();
+        for block in blocks {
+            self.compress(block);
+        }
+        self.held.extend_from_slice(tail);
+    }
+
+    /// The digest of everything fed, after the padding and the bit length.
+    pub(crate) fn finish(mut self) -> [u8; 16] {
+        let bits = self.length.wrapping_mul(8);
+        let mut tail = vec![0x80u8];
+        while (self.held.len() + tail.len()) % 64 != 56 {
+            tail.push(0);
+        }
+        tail.extend_from_slice(&bits.to_le_bytes());
+        let length_before = self.length;
+        self.update(&tail);
+        debug_assert!(self.held.is_empty(), "the padding ends a block");
+        self.length = length_before;
+        let mut out = [0u8; 16];
+        for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state.iter()) {
+            *bytes = word.to_le_bytes();
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut m = [0u32; 16];
+        for (word, bytes) in m.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*bytes);
+        }
+        let [mut a, mut b, mut c, mut d] = self.state;
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let rotated = a.wrapping_add(f).wrapping_add(MD5_K[i]).wrapping_add(m[g]).rotate_left(MD5_SHIFTS[i]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(rotated);
+        }
+        for (slot, v) in self.state.iter_mut().zip([a, b, c, d]) {
+            *slot = slot.wrapping_add(v);
+        }
+    }
+}
+
+/// MD5 of `data`.
+#[cfg(test)]
+pub(crate) fn md5(data: &[u8]) -> [u8; 16] {
+    let mut running = Md5::new();
+    running.update(data);
+    running.finish()
+}
+
 const BASE58: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 /// `text` decoded from base58, or None where a byte is outside the alphabet.
@@ -564,6 +695,24 @@ mod tests {
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
             "the two-block FIPS example"
         );
+    }
+
+    #[test]
+    fn md5_matches_the_rfc_1321_vectors_fed_whole_or_in_pieces() {
+        assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(hex(&md5(b"message digest")), "f96b697d7cb7938d525a2f31aaf161d0");
+        let long = b"12345678901234567890123456789012345678901234567890123456789012345678901234567890";
+        assert_eq!(hex(&md5(long)), "57edf4a22be3c955ac49da2e2107b67a");
+        // Fed in uneven pieces, across the block boundary.
+        let mut running = Md5::new();
+        for piece in [&long[..3], &long[3..63], &long[63..65], &long[65..]] {
+            running.update(piece);
+        }
+        assert_eq!(hex(&running.finish()), "57edf4a22be3c955ac49da2e2107b67a");
+        // Exactly one block, then exactly two.
+        assert_eq!(hex(&md5(&[b'a'; 64])), "014842d480b571495a4a0363793f7367");
+        assert_eq!(hex(&md5(&[b'a'; 128])), "e510683b3f5ffe4093d021808bc6ff70");
     }
 
     #[test]

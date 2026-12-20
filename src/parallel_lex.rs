@@ -12,28 +12,36 @@
 //!
 //! Only two token kinds can span a newline: a whitespace run (a
 //! newline is whitespace) and a quoted string (it consumes bytes up to
-//! the closing quote). Every other kind stops at the first whitespace.
-//! So a byte position `p` is a guaranteed serial token boundary when
+//! the closing quote). Every other kind stops at the first whitespace. And
+//! a quoted string spans a newline only where a backslash is before it, or
+//! where it is a char literal containing the newline, which the bytes on both
+//! sides of it show. So a byte position `p` is a guaranteed serial token
+//! boundary when
 //!
-//! - `input[p - 1]` is a newline, and
-//! - `input[p]` is not whitespace, and
-//! - `p` is not inside a quoted string.
+//! - `input[p]` is not ASCII whitespace, and
+//! - the whitespace run ending at `p` contains a newline, and
+//! - no backslash is before that newline, directly or before its CR, and no
+//!   char literal contains it.
 //!
-//! At such a `p` the whitespace run ends exactly at `p` (because the
-//! next byte is significant) and no quoted string crosses it, so the
-//! chunk before `p` and the chunk at `p` lex exactly as the serial
-//! lexer would. Where a stretch of the input has no newline, the end of
-//! any whitespace run serves instead, provided the byte before the run is
-//! neither a quote nor a backslash (a char literal can hold a space), the
-//! byte at `p` is neither a digit nor a sign, and the run is not one space
-//! between a digit and a unit symbol: the recognizers that read across
-//! whitespace - a card's digit groups, a phone's groups, a coordinate pair -
-//! continue with a digit or a sign, and a quantity with its symbol one
-//! space after its number, so none of them spans such a `p`. The quoted
-//! strings are read from the quote bytes alone,
-//! each found by the SIMD search, and the newline near each division by
-//! the same search, so finding these points costs far less than the
-//! classification it enables to run in parallel.
+//! At such a `p` the whitespace run ends exactly at `p` and no quoted string
+//! crosses it, so the chunk before `p` and the chunk at `p` lex exactly as the
+//! serial lexer would, whatever quotes are in the line before it.
+//!
+//! Where a stretch of the input has no such newline, the end of any
+//! whitespace run serves instead, provided it is outside every quoted
+//! string, the byte before the run is neither a quote nor a backslash (a
+//! char literal can contain a space), the byte at `p` is neither a digit nor
+//! a sign, and the run is not one space between a digit and a unit symbol:
+//! the recognizers that read across whitespace - a card's digit groups, a
+//! phone's groups, a coordinate pair - continue with a digit or a sign, and a
+//! quantity with its symbol one space after its number, so none of them
+//! spans such a `p`. The quoted strings of the stretch's line are read from
+//! its start, from the quote bytes alone, each found by the SIMD search. A
+//! quote inside a high-entropy blob or a URL, which the lexer takes whole,
+//! opens nothing: those are the two tokens that contain a quote past their
+//! first byte. The newline near each division is found by the same search,
+//! so finding these points costs far less than the classification it enables
+//! to run in parallel.
 //!
 //! ## Stitching
 //!
@@ -51,17 +59,19 @@ use crate::lexer::{
 use crate::token::{Token, TokenKind};
 
 /// The blob spans covering `[s, e)`, rebased to be relative to that chunk.
+/// `blobs` are the whole input's, ascending and disjoint.
 ///
-/// A blob is whitespace-free and every chunk boundary is just after a
-/// newline, so no blob straddles a boundary; a span not wholly inside the
+/// A blob is whitespace-free and every chunk boundary is just after
+/// whitespace, so no blob straddles a boundary; a span not wholly inside the
 /// chunk is therefore not this chunk's and is dropped.
 /// Public alongside [`safe_boundaries`] and [`stitch_parallel`] so a bench can
 /// rebuild one chunk's inputs and time the phases separately.
 #[must_use]
 pub fn chunk_blobs(blobs: &[(usize, usize)], s: usize, e: usize) -> Vec<(usize, usize)> {
-    blobs
+    let first = blobs.partition_point(|&(a, _)| a < s);
+    blobs[first..]
         .iter()
-        .filter(|&&(a, b)| a >= s && b <= e)
+        .take_while(|&&(_, b)| b <= e)
         .map(|&(a, b)| (a - s, b - s))
         .collect()
 }
@@ -91,37 +101,51 @@ pub fn chunk_blobs(blobs: &[(usize, usize)], s: usize, e: usize) -> Vec<(usize, 
 /// on a shared machine the two arms drift differently and that difference
 /// exceeds the effect. And a row below the threshold runs the serial lexer
 /// down both columns, so it must read 1.00x; the bench flags it when it
-/// does not, which is what catches a harness measuring the order a call ran
-/// in rather than the work it did.
+/// does not, which is what catches a harness measuring the order in which a
+/// call ran rather than the work it did.
 ///
-/// The blob table and the boundary prescan run ahead of the chunks, each a
-/// pass over the whole input across the cores with its own crossover (see
-/// `crate::spectral::high_entropy_runs_parallel` and [`quoted_spans_across`]);
-/// what stays serial is the stitch's prefix sum and the final bracket pairing.
+/// The boundaries and the blob table are read ahead of the chunks: each
+/// division is searched for its cut, and the table is a pass over the whole
+/// input across the cores with its own crossover (see
+/// `crate::spectral::high_entropy_runs_parallel`). What else stays serial is the
+/// stitch's prefix sum and the final bracket pairing.
 const PARALLEL_LEX_THRESHOLD: usize = 64 * 1024;
 
-/// The chunks a core the parallel lexes divide an input into, at most. The
-/// leaves are equal in bytes and unequal in cost, and a fan-out ends when the
-/// last leaf started ends, so finer leaves shorten that tail at the cost of
-/// more boundaries and dispatches. Measured by `where_the_time_goes` on a
-/// 24-thread box, four against eight and sixteen a core: over 3,688,563
+/// Inputs shorter than this are read whole, with no cut into chunks, while this
+/// process's pool of workers has not started, where a cut would also cost the
+/// pool's start.
+///
+/// The start costs at most 1.3 ms beyond the same work on one thread
+/// (`filled::tests::what_a_processs_first_dispatch_takes`: 0.85 to 1.08 ms while
+/// the stored host profile serves, 1.16 to 1.30 ms when the start draws it). The
+/// serial lexer reads 217 to 513 MB/s over the corpora it has been read on,
+/// about 3 ns a byte, so by [`PARALLEL_LEX_THRESHOLD`]'s speedups the parallel
+/// route saves 0.17 ms at 256 kB, 1.14 ms at 768 kB and 1.47 ms at 1 MB: 1 MB is
+/// the first size of that table where it saves more than the start costs.
+const PARALLEL_LEX_THRESHOLD_COLD: usize = 1 << 20;
+
+/// The most chunks per core into which the parallel lexes divide an input.
+/// The leaves are equal in bytes and unequal in cost, and a fan-out ends when
+/// the last leaf started ends, so finer leaves shorten that tail at the cost
+/// of more boundaries and dispatches. Measured by `where_the_time_goes` on a
+/// 24-thread box, four against eight and sixteen per core: over 3,688,563
 /// bytes of this crate's own src sixteen took the lex in parts to 0.86 of
 /// four's and the set engine's lex to 0.95, over 4,787,795 bytes of
 /// real_code.txt to 0.92 and 0.96, over 12,070,602 bytes of train_corpus.txt
 /// to 0.92 and 0.99, with eight between at every size.
 const CHUNKS_A_CORE: usize = 16;
 
-/// The bytes a chunk holds, at the least, where the input is too small for
-/// [`CHUNKS_A_CORE`] a core; and a chunk never holds more than a quarter of
-/// a core's share of the input, so a leaf is always outnumbered by the
-/// workers four to one. Over 746,496 bytes of code_tail.txt, where four a
-/// core is 96 chunks of 7.8 kB, sixteen a core cost the set engine's lex 3%
-/// and eight gained it nothing, so the least chunk holds that input at 96;
-/// over 1,234,609 bytes of mobydick.txt its 150 chunks read the lex in parts
-/// at 0.96 of four a core's and the set engine's lex level.
+/// The fewest bytes in a chunk, where the input is too small for
+/// [`CHUNKS_A_CORE`] per core; and a chunk never has more than a quarter of a
+/// core's share of the input, so a leaf is always outnumbered by the workers
+/// four to one. Over 746,496 bytes of code_tail.txt, where four per core is
+/// 96 chunks of 7.8 kB, sixteen per core cost the set engine's lex 3% and
+/// eight gained it nothing, so the smallest chunk keeps that input at 96
+/// chunks; over 1,234,609 bytes of mobydick.txt its 150 chunks read the lex
+/// in parts at 0.96 of four per core's and the set engine's lex level.
 const LEAST_CHUNK_BYTES: usize = 8 * 1024;
 
-/// The chunks `n` bytes divide into across `cores`.
+/// The number of chunks into which `n` bytes divide across `cores`.
 ///
 /// Public so a bench asking [`safe_boundaries`] for boundaries asks for the
 /// count the parallel lexes ask for, and times the scan they run.
@@ -130,21 +154,22 @@ pub fn chunks_for(n: usize, cores: usize) -> usize {
     (n / LEAST_CHUNK_BYTES).clamp(cores * 4, cores * CHUNKS_A_CORE)
 }
 
-/// Bytes a piece of the quote scan across the cores holds, at the least:
-/// [`quoted_spans_across`] under [`safe_boundaries`].
+/// The fewest bytes in a piece of the quote scan across the cores,
+/// [`quoted_spans_across`].
 ///
 /// Measured by `benches/lex_scaling --phases-only` over the 46 runs of inputs
 /// of a megabyte and more, with 8 to 21 foreign cores on the box, the whole
 /// scan over the pieces from rotated medians: 16 kB per piece measured 1.83 at
 /// the median, 32 kB 1.95, 64 kB 1.77, 128 kB 1.68 and 256 kB 1.42, and 32 kB left
 /// the fewest runs under 0.97, three, two of them the UTF-16 table whose
-/// newlines are too far apart to cut at, which [`quote_piece_starts`] gives
+/// newlines are too far apart for a cut, which `quote_piece_starts` gives
 /// back to be read whole.
 ///
 /// Public so a bench reads the floor that ships beside the ones it sweeps.
 pub const QUOTE_SCAN_MIN_LEAF: usize = 32 * 1024;
 
-/// The input below which [`quoted_spans_across`] reads the quotes whole.
+/// The input below which [`quoted_spans_across`] reads the quotes whole, and the
+/// bytes of lines below which the boundaries read their strings on one core.
 ///
 /// Measured by `benches/lex_scaling --phases-only`, the scan whole against in
 /// pieces at 64 kB per piece, paired in one process with the whole
@@ -175,8 +200,8 @@ pub const QUOTE_SCAN_PARALLEL_BYTES: usize = 1_000_000;
 /// Read once: the value cannot change within a process, and reading it per
 /// call would take the environment lock on the lexer's entry.
 fn parallel_lex_threshold() -> usize {
-    static THRESHOLD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *THRESHOLD.get_or_init(|| match std::env::var("TREX_PARALLEL_LEX_THRESHOLD") {
+    static THRESHOLD: crate::set_once::SetOnce<usize> = crate::set_once::SetOnce::new();
+    *THRESHOLD.get_or_build(|| match std::env::var("TREX_PARALLEL_LEX_THRESHOLD") {
         Err(std::env::VarError::NotPresent) => PARALLEL_LEX_THRESHOLD,
         Err(e) => panic!("TREX_PARALLEL_LEX_THRESHOLD is set but unreadable: {e}"),
         Ok(v) => v.parse::<usize>().unwrap_or_else(|e| {
@@ -194,6 +219,23 @@ fn parallel_lex_threshold() -> usize {
 #[must_use]
 pub fn active_parallel_threshold() -> usize {
     parallel_lex_threshold()
+}
+
+/// Whether `TREX_PARALLEL_LEX_THRESHOLD` names the threshold, read once. A named
+/// threshold applies whether the pool has started or not, so a timing run that
+/// moves it reaches either route at any size.
+fn threshold_named() -> bool {
+    static NAMED: crate::set_once::SetOnce<bool> = crate::set_once::SetOnce::new();
+    *NAMED.get_or_build(|| std::env::var_os("TREX_PARALLEL_LEX_THRESHOLD").is_some())
+}
+
+/// Whether a lex of `len` bytes is read whole, with no cut into chunks: below
+/// the threshold in force, on one core, or below [`PARALLEL_LEX_THRESHOLD_COLD`]
+/// while this process's pool has not started and no threshold is named.
+fn reads_whole(len: usize, cores: usize) -> bool {
+    len < parallel_lex_threshold()
+        || cores <= 1
+        || (len < PARALLEL_LEX_THRESHOLD_COLD && !threshold_named() && !flynnel::sched::arena::global_local_arena_started())
 }
 
 /// The buffers the pool's lexer writes: a token vector and seam record per
@@ -224,18 +266,83 @@ thread_local! {
 /// Below the pool's threshold the lex is serial and takes a fresh vector,
 /// where `examples/held_scan_ab` measured a held one at 0.99x to 1.02x.
 ///
-/// The buffers are out for the call and back after it. A lex on this thread
-/// while they are out - one nested in `f`, or a job the thread runs while its
-/// own lex waits on the pool - finds none and lexes into buffers of its own.
+/// The buffers are out for the call and back after it, whether it returns or
+/// unwinds. A lex on this thread while they are
+/// out - one nested in `f`, or a job the thread runs while its own lex waits on
+/// the pool - finds none and lexes into buffers of its own.
 pub fn lex_parallel_held<R>(input: &[u8], f: impl FnOnce(&[Token]) -> R) -> R {
     if input.len() < parallel_lex_threshold() {
         return f(&crate::lexer::lex(input));
     }
-    let mut ws = HELD.take();
-    lex_parallel_into(input, &mut ws);
-    let out = f(&ws.toks);
-    HELD.set(ws);
-    out
+    let mut lent = crate::pool::Lent::take(&HELD);
+    lex_parallel_into(input, &mut lent.held);
+    f(&lent.held.toks)
+}
+
+/// The token stream of one input, with this thread's held workspace moved to
+/// the caller rather than lent for a call, so the caller can take the stream
+/// out of it and keep it with no copy made.
+///
+/// Dropping it returns the workspace to the thread. A stream taken out of it is
+/// not returned: the workspace goes back with no stream, and the thread's
+/// next lex grows one anew. Below the parallel threshold the stream is the
+/// serial lexer's own vector and no workspace is moved.
+pub struct OwnedTokens {
+    /// The workspace the stream was lexed into; `None` for a serial lex, and
+    /// between [`Drop`] taking it and the value going away.
+    ws: Option<TokenWorkspace>,
+    /// The serial lexer's stream, where the input was under the threshold.
+    serial: Vec<Token>,
+}
+
+impl OwnedTokens {
+    /// The token stream, in input order; empty once taken.
+    #[must_use]
+    pub fn tokens(&self) -> &[Token] {
+        match &self.ws {
+            Some(ws) => &ws.toks,
+            None => &self.serial,
+        }
+    }
+
+    /// The bytes of the stream's buffer, at the capacity to which it was grown.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        let capacity = match &self.ws {
+            Some(ws) => ws.toks.capacity(),
+            None => self.serial.capacity(),
+        };
+        capacity * std::mem::size_of::<Token>()
+    }
+
+    /// The token stream, taken out with no copy made. The workspace goes back
+    /// to the thread with no stream.
+    pub fn take(&mut self) -> Vec<Token> {
+        match &mut self.ws {
+            Some(ws) => std::mem::take(&mut ws.toks),
+            None => std::mem::take(&mut self.serial),
+        }
+    }
+}
+
+impl Drop for OwnedTokens {
+    fn drop(&mut self) {
+        if let Some(ws) = self.ws.take() {
+            HELD.set(ws);
+        }
+    }
+}
+
+/// [`lex_parallel_held`] with the workspace moved to the caller, who may take
+/// the stream out of it. See [`OwnedTokens`].
+#[must_use]
+pub fn lex_parallel_owned(input: &[u8]) -> OwnedTokens {
+    if input.len() < parallel_lex_threshold() {
+        return OwnedTokens { ws: None, serial: crate::lexer::lex(input) };
+    }
+    let mut lent = crate::pool::Lent::take(&HELD);
+    lex_parallel_into(input, &mut lent.held);
+    OwnedTokens { ws: Some(lent.keep()), serial: Vec::new() }
 }
 
 /// Tokenize `input` across the available cores through the work-stealing
@@ -251,12 +358,12 @@ pub fn lex_parallel(input: &[u8]) -> Vec<Token> {
     ws.toks
 }
 
-/// [`lex_parallel`] into `ws`, whose `toks` then hold the stream.
+/// [`lex_parallel`] into `ws`, whose `toks` then contain the stream.
 pub fn lex_parallel_into(input: &[u8], ws: &mut TokenWorkspace) {
     use flynnel::JobPlan;
 
     let TokenWorkspace { parts, toks } = ws;
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = crate::cores::count();
     // Split into several chunks per core, not one. Fine chunks give the
     // work-stealing pool something to balance (chunks vary in token
     // density) and amortize the dispatch over more work units, the regime
@@ -268,8 +375,8 @@ pub fn lex_parallel_into(input: &[u8], ws: &mut TokenWorkspace) {
     // input removes that dependence; a blob is whitespace-free and so is
     // within one chunk, since every boundary is just after a newline. The
     // boundaries and the table are each a pass over the whole input across the
-    // cores, taken before any leaf runs and phased apart from the leaves and
-    // the stitch.
+    // cores, taken before any leaf runs and phased separately from the leaves
+    // and the stitch.
     let (bounds, blobs) = bounds_and_blobs(
         input,
         cores,
@@ -314,7 +421,7 @@ pub fn lex_parallel_into(input: &[u8], ws: &mut TokenWorkspace) {
     let plan = JobPlan::new(0, ranges.len() as u32)
         .with_leaf_shape(flynnel::LeafShape::Streaming)
         .with_estimated_per_item_ns(per_chunk_ns);
-    let lexing = crate::trace::phase("the lex: a chunk a leaf");
+    let lexing = crate::trace::phase("the lex: one chunk per leaf");
     over_ranges_longest_first(&plan, &ranges, parts, |k, (chunk, seams)| {
         let (s, e) = ranges[k];
         lex_chunk_into(&input[s..e], &chunk_blobs(&blobs, s, e), chunk, seams);
@@ -348,21 +455,19 @@ pub fn lex_paired_parts_held<R>(
     input: &[u8],
     f: impl FnOnce(&[(PairedSignificant, Seams)]) -> R,
 ) -> R {
-    let mut ws = HELD_PAIRED.take();
-    let n = fill_paired_parts(input, &mut ws);
-    let out = f(&ws.parts[..n]);
-    HELD_PAIRED.set(ws);
-    out
+    let mut lent = crate::pool::Lent::take(&HELD_PAIRED);
+    let n = fill_paired_parts(input, &mut lent.held);
+    f(&lent.held.parts[..n])
 }
 
-/// Lex `input` into `ws` as paired significant parts, answering how many parts
-/// hold it, with every bracket paired and every mate in the whole stream's
+/// Lex `input` into `ws` as paired significant parts, returning how many parts
+/// it fills, with every bracket paired and every mate in the whole stream's
 /// index space.
 fn fill_paired_parts(input: &[u8], ws: &mut PairedWorkspace) -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = crate::cores::count();
     // The boundaries and the blob table are each a pass over the whole input
-    // across the cores, taken before any leaf runs and phased apart from the
-    // leaves and the join.
+    // across the cores, taken before any leaf runs and phased separately from
+    // the leaves and the join.
     let (bounds, blobs) =
         bounds_and_blobs(input, cores, (Some("the paired lex: the boundaries"), None));
     let ranges: Vec<(usize, usize)> = if bounds.len() <= 2 {
@@ -389,7 +494,7 @@ fn lex_paired_leaves(
         ws.parts
             .resize_with(ranges.len(), || (PairedSignificant::with_base(0, 0), Seams::default()));
     }
-    let _lexing = crate::trace::phase("the paired lex, a mate a token");
+    let _lexing = crate::trace::phase("the paired lex, one mate per token");
     let parts = &mut ws.parts[..ranges.len()];
     for (&(s, e), (part, seam)) in ranges.iter().zip(parts.iter_mut()) {
         part.reset(s);
@@ -406,7 +511,7 @@ fn lex_paired_leaves(
         return;
     }
 
-    // The leaf is the significant leaf writing one more word a token, so that
+    // The leaf is the significant leaf writing one more word per token, so that
     // leaf's per-byte estimate carries over.
     let lexed: usize = ranges.iter().map(|&(s, e)| e - s).sum();
     let avg_chunk_bytes = lexed / ranges.len().max(1);
@@ -428,7 +533,7 @@ fn lex_paired_leaves(
 /// first point that does, so it does both things that need knowing: it adds
 /// each chunk's base to the mates that chunk wrote, and it walks the seams -
 /// each chunk's unclosed opens and the closes it met over an empty stack, in
-/// stream order, through the stack the serial lexer holds there - writing the
+/// stream order, through the stack the serial lexer would have there - writing the
 /// pairs that span chunks in those same whole-stream indices. Every other
 /// bracket was paired inside its chunk or pairs with nothing serially.
 ///
@@ -538,17 +643,16 @@ thread_local! {
 /// kinds and spans to `f`. The device phase sweep measured its 16.5 MB lex at
 /// 9.0 ms into held buffers against 14.4 ms into fresh ones.
 ///
-/// The buffers are out for the call and back after it; a lex on this thread
-/// while they are out finds none and lexes into buffers of its own.
+/// The buffers are out for the call and back after it, whether it returns or
+/// unwinds; a lex on this thread while they are out finds none and lexes into
+/// buffers of its own.
 pub fn lex_significant_parallel_held<R>(
     input: &[u8],
     f: impl FnOnce(&[u32], &[(u32, u32)]) -> R,
 ) -> R {
-    let mut ws = HELD_SIGNIFICANT.take();
-    lex_significant_parallel_into(input, &mut ws);
-    let out = f(&ws.kinds, &ws.spans);
-    HELD_SIGNIFICANT.set(ws);
-    out
+    let mut lent = crate::pool::Lent::take(&HELD_SIGNIFICANT);
+    lex_significant_parallel_into(input, &mut lent.held);
+    f(&lent.held.kinds, &lent.held.spans)
 }
 
 /// [`lex_significant_parallel_held`]'s lex handing `f` each chunk's kinds and
@@ -560,11 +664,9 @@ pub fn lex_significant_parallel_held<R>(
 /// The buffers are out for the call and back after it, as they are for
 /// [`lex_significant_parallel_held`].
 pub fn lex_significant_parts_held<R>(input: &[u8], f: impl FnOnce(&[Significant]) -> R) -> R {
-    let mut ws = HELD_SIGNIFICANT.take();
-    let n = fill_significant_parts(input, &mut ws);
-    let out = f(&ws.parts[..n]);
-    HELD_SIGNIFICANT.set(ws);
-    out
+    let mut lent = crate::pool::Lent::take(&HELD_SIGNIFICANT);
+    let n = fill_significant_parts(input, &mut lent.held);
+    f(&lent.held.parts[..n])
 }
 
 /// The significant stream in the lexer's parts, with this thread's held
@@ -572,7 +674,7 @@ pub fn lex_significant_parts_held<R>(input: &[u8], f: impl FnOnce(&[Significant]
 ///
 /// [`lex_significant_parts_held`] puts the workspace back before it returns, so
 /// nothing it lends can outlive the closure. A cursor hands matches out for as
-/// long as it is kept, which is longer, and this is what it holds instead.
+/// long as it is kept, which is longer, and this is what it keeps instead.
 ///
 /// Dropping it returns the workspace, and scans on this thread after that find
 /// their buffers already mapped again. While one is alive they do not: the
@@ -587,16 +689,40 @@ pub fn lex_significant_parts_held<R>(input: &[u8], f: impl FnOnce(&[Significant]
 pub struct OwnedParts {
     /// `None` only between [`Drop`] taking it and the value going away.
     ws: Option<SignificantWorkspace>,
-    /// How many of the workspace's parts hold this input's stream.
+    /// How many of the workspace's parts contain this input's stream.
     n: usize,
 }
 
 impl OwnedParts {
-    /// The parts holding the significant stream, in input order.
+    /// The parts containing the significant stream, in input order; none once
+    /// taken.
     #[must_use]
     pub fn parts(&self) -> &[Significant] {
         let ws = self.ws.as_ref().expect("the workspace is taken only as this is dropped");
         &ws.parts[..self.n]
+    }
+
+    /// The bytes of the parts' buffers: each part's two arrays at the
+    /// capacity the lexer reserved for them, and the array of parts itself.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        let ws = self.ws.as_ref().expect("the workspace is taken only as this is dropped");
+        let arrays: usize = ws.parts[..self.n]
+            .iter()
+            .map(|part| part.kinds.capacity() * std::mem::size_of::<u32>() + part.spans.capacity() * std::mem::size_of::<(u32, u32)>())
+            .sum();
+        ws.parts.capacity() * std::mem::size_of::<Significant>() + arrays
+    }
+
+    /// The parts containing the significant stream, taken out with no copy
+    /// made. The workspace goes back to the thread with no parts, so its next
+    /// lex makes its parts anew.
+    pub fn take(&mut self) -> Vec<Significant> {
+        let ws = self.ws.as_mut().expect("the workspace is taken only as this is dropped");
+        let mut parts = std::mem::take(&mut ws.parts);
+        parts.truncate(self.n);
+        self.n = 0;
+        parts
     }
 }
 
@@ -612,22 +738,82 @@ impl Drop for OwnedParts {
 /// [`OwnedParts`] for what that costs the thread's other scans while it lives.
 #[must_use]
 pub fn lex_significant_parts_owned(input: &[u8]) -> OwnedParts {
-    let mut ws = HELD_SIGNIFICANT.take();
-    let n = fill_significant_parts(input, &mut ws);
-    OwnedParts { ws: Some(ws), n }
+    let mut lent = crate::pool::Lent::take(&HELD_SIGNIFICANT);
+    let n = fill_significant_parts(input, &mut lent.held);
+    OwnedParts { ws: Some(lent.keep()), n }
+}
+
+/// Puts `parts`, the significant parts of a lex that a lattice kept and let
+/// go, back in this thread's held workspace where it has no parts, so this
+/// thread's next lex writes into their pages rather than into fresh ones.
+/// Where the workspace has parts already, or the thread is ending, they are
+/// freed. Returns whether they went back.
+pub(crate) fn give_back_parts(parts: Vec<Significant>) -> bool {
+    let back = move |held: &std::cell::Cell<SignificantWorkspace>| {
+        let mut ws = held.take();
+        let empty = ws.parts.is_empty();
+        if empty {
+            ws.parts = parts;
+        }
+        held.set(ws);
+        empty
+    };
+    // `try_with` fails only as the thread ends and its storage goes, and the
+    // parts then go with the closure that would have put them back.
+    matches!(HELD_SIGNIFICANT.try_with(back), Ok(true))
+}
+
+/// How many parts this thread's held workspace has now, for the tests that
+/// check where kept parts go when a lattice lets them go.
+#[cfg(test)]
+pub(crate) fn held_parts() -> usize {
+    let ws = HELD_SIGNIFICANT.take();
+    let n = ws.parts.len();
+    HELD_SIGNIFICANT.set(ws);
+    n
+}
+
+/// Puts `tokens`, the stream of a lex that a lattice kept and let go, back in
+/// this thread's held workspace where it has no stream, so this thread's next
+/// lex writes into their pages rather than into fresh ones. Where the
+/// workspace has a stream already, or the thread is ending, they are freed.
+/// Returns whether they went back.
+pub(crate) fn give_back_tokens(tokens: Vec<Token>) -> bool {
+    let back = move |held: &std::cell::Cell<TokenWorkspace>| {
+        let mut ws = held.take();
+        let empty = ws.toks.capacity() == 0;
+        if empty {
+            ws.toks = tokens;
+        }
+        held.set(ws);
+        empty
+    };
+    // `try_with` fails only as the thread ends and its storage goes, and the
+    // stream then goes with the closure that would have put it back.
+    matches!(HELD.try_with(back), Ok(true))
+}
+
+/// The capacity in tokens of this thread's held stream, for the tests that
+/// check where a kept stream goes when a lattice lets it go.
+#[cfg(test)]
+pub(crate) fn held_tokens() -> usize {
+    let ws = HELD.take();
+    let n = ws.toks.capacity();
+    HELD.set(ws);
+    n
 }
 
 /// Lex `input`'s significant stream into `ws.parts`, returning how many of them
-/// hold it. The chunks are never copied into one pair of arrays.
+/// it fills. The chunks are never copied into one pair of arrays.
 ///
-/// Held apart from the scope that lends the workspace because the two have
+/// Kept separate from the scope that lends the workspace because the two have
 /// different lifetimes to serve. A caller that finishes inside the scope takes
 /// [`lex_significant_parts_held`]; one that must outlive it - a cursor, which
 /// hands matches out for as long as it is kept - needs this same fill with the
 /// workspace moved rather than lent.
 fn fill_significant_parts(input: &[u8], ws: &mut SignificantWorkspace) -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    // Three phases a scan, dividing the fill where its work divides: the
+    let cores = crate::cores::count();
+    // Three phases per scan, dividing the fill where its work divides: the
     // boundaries and the blob table are each one pass over the whole input
     // across the cores, taken before any leaf runs, and the leaves go across
     // the cores after them.
@@ -647,7 +833,7 @@ fn fill_significant_parts(input: &[u8], ws: &mut SignificantWorkspace) -> usize 
         return 1;
     }
     let ranges: Vec<(usize, usize)> = bounds.windows(2).map(|w| (w[0], w[1])).collect();
-    let _leafing = crate::trace::phase("the lex in parts: a chunk a leaf");
+    let _leafing = crate::trace::phase("the lex in parts: one chunk per leaf");
     lex_significant_leaves(input, &ranges, &blobs, &mut ws.parts).len()
 }
 
@@ -655,7 +841,7 @@ fn fill_significant_parts(input: &[u8], ws: &mut SignificantWorkspace) -> usize 
 /// [`lex_parallel`]'s stream, lexed across cores straight into `ws`: no
 /// token vector is built, stitched or walked again.
 ///
-/// `ws.kinds` and `ws.spans` hold the result, equal to
+/// `ws.kinds` and `ws.spans` contain the result, equal to
 /// `crate::gpu::significant_stream(&lex_parallel(input))`. The chunk
 /// boundaries, blob table and serial fallback are [`lex_parallel`]'s; each
 /// leaf writes its chunk's kinds and absolute spans into one of the
@@ -664,7 +850,7 @@ fn fill_significant_parts(input: &[u8], ws: &mut SignificantWorkspace) -> usize 
 pub fn lex_significant_parallel_into(input: &[u8], ws: &mut SignificantWorkspace) {
     ws.kinds.clear();
     ws.spans.clear();
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = crate::cores::count();
     // The whole-input blob table, for the reason `lex_parallel` computes it
     // once: a chunk-local gate reads a truncated window at the chunk's start.
     // It and the boundaries are taken unchanged.
@@ -696,10 +882,10 @@ pub fn lex_significant_range_into(
     lex_significant_range_onto(input, s, e, blobs, ws);
 }
 
-/// [`lex_significant_range_into`] appending to what `ws` already holds rather
+/// [`lex_significant_range_into`] appending to what is already in `ws` rather
 /// than replacing it, so a caller handing this range to another thread joined
-/// to tokens before it writes the join on the cores whose caches hold what
-/// they just lexed.
+/// to tokens before it writes the join on the cores whose caches still have
+/// what they just lexed.
 pub fn lex_significant_range_onto(
     input: &[u8],
     s: usize,
@@ -707,11 +893,14 @@ pub fn lex_significant_range_onto(
     blobs: &[(usize, usize)],
     ws: &mut SignificantWorkspace,
 ) {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let bounds = if e - s < parallel_lex_threshold() || cores <= 1 {
+    let cores = crate::cores::count();
+    let bounds = if reads_whole(e - s, cores) {
         Vec::new()
     } else {
-        safe_boundaries(&input[s..e], chunks_for(e - s, cores))
+        let divisions = Divisions::of(&input[s..e], chunks_for(e - s, cores));
+        // The range's blob runs are read only with a line's quotes.
+        let held = if divisions.stretches.is_empty() { Vec::new() } else { chunk_blobs(blobs, s, e) };
+        divisions.boundaries(&input[s..e], Some(&held))
     };
     if bounds.len() <= 2 {
         lex_significant_serial_into(input, s, e, blobs, ws);
@@ -765,7 +954,7 @@ fn over_ranges_longest_first<T: Send>(
 ) {
     use flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf;
 
-    assert_eq!(parts.len(), ranges.len(), "a part a range");
+    assert_eq!(parts.len(), ranges.len(), "one part per range");
     let mut order = longest_first(ranges);
     let parts_at = parts.as_mut_ptr() as usize;
     for_each_chunk_indexed_min_leaf(plan, &mut order, 1, |_, slots| {
@@ -782,7 +971,7 @@ fn over_ranges_longest_first<T: Send>(
 
 /// Lex the `ranges` of `input` across cores, each into its own chunk buffer of
 /// `parts` against its part of `blobs`, the whole input's blob table, growing
-/// `parts` to a buffer a range. Returns the buffers written, in range order.
+/// `parts` to one buffer per range. Returns the buffers written, in range order.
 #[allow(unsafe_code)]
 fn lex_significant_leaves<'a>(
     input: &[u8],
@@ -803,8 +992,8 @@ fn lex_significant_leaves<'a>(
         part.reserve((e - s) / crate::lexer::TOKEN_BYTES_ESTIMATE);
     }
 
-    // The leaf is `lex_parallel`'s leaf writing three words a significant
-    // token instead of four a token, so its per-byte estimate carries over.
+    // The leaf is `lex_parallel`'s leaf writing three words per significant
+    // token instead of four per token, so its per-byte estimate carries over.
     let lexed: usize = ranges.iter().map(|&(s, e)| e - s).sum();
     let avg_chunk_bytes = lexed / ranges.len().max(1);
     let per_chunk_ns = (avg_chunk_bytes as u64 * 6).min(u32::MAX as u64) as u32;
@@ -812,10 +1001,11 @@ fn lex_significant_leaves<'a>(
         .with_leaf_shape(flynnel::LeafShape::Streaming)
         .with_estimated_per_item_ns(per_chunk_ns);
     // Each leaf clocks itself where the rungs are being kept, and the four
-    // counts a scan say how the fan-out spent the phase around it: the leaves'
-    // summed time over the phase is the cores it held, the longest leaf over
-    // the phase is how far one leaf set the phase's length, and the latest
-    // start is how long the pool took to have every leaf running.
+    // counts per scan say how the fan-out spent the phase around it: the
+    // leaves' summed time over the phase is the cores it kept busy, the
+    // longest leaf over the phase is how far one leaf set the phase's length,
+    // and the latest start is how long the pool took to have every leaf
+    // running.
     let dispatched = crate::trace::keeping().then(std::time::Instant::now);
     let leaves = AtomicU64::new(0);
     let leaf_nanos = AtomicU64::new(0);
@@ -854,9 +1044,9 @@ fn lex_significant_leaves<'a>(
     parts
 }
 
-/// `d` in nanoseconds, in the width the counts hold.
+/// `d` in nanoseconds, in the width of the counts.
 fn nanos(d: std::time::Duration) -> u64 {
-    u64::try_from(d.as_nanos()).expect("a leaf shorter than the five hundred years the counter holds")
+    u64::try_from(d.as_nanos()).expect("a leaf shorter than the five hundred years the counter can count")
 }
 
 /// Lex the `ranges` of `input` across cores with [`lex_significant_leaves`],
@@ -873,7 +1063,7 @@ fn lex_significant_chunks_into(
     use flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf;
 
     let SignificantWorkspace { parts, kinds, spans } = ws;
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = crate::cores::count();
     let parts = lex_significant_leaves(input, ranges, blobs, parts);
 
     // Prefix sum: chunk `i`'s tokens occupy `offsets[i] .. offsets[i+1]` of
@@ -882,7 +1072,7 @@ fn lex_significant_chunks_into(
     if total == 0 {
         return;
     }
-    // What the arrays already hold keeps its place; the chunks fill from
+    // What is already in the arrays stays where it is; the chunks fill from
     // there on.
     let base = kinds.len();
     let mut offsets = Vec::with_capacity(parts.len());
@@ -932,7 +1122,7 @@ fn lex_significant_chunks_into(
 /// (offset-shifted, mate-rebased) tokens to those disjoint slots across
 /// cores, and the brackets that cross a chunk boundary - the opens a chunk
 /// left unclosed and the closes it met over an empty stack, which its
-/// [`Seams`] name - run through the stack the serial lexer would hold there,
+/// [`Seams`] name - run through the stack the serial lexer would have there,
 /// in stream order. Byte-identical to the serial lexer. Where the per-chunk
 /// lexing is independent fan-out, this coordinates through the prefix sum,
 /// so the O(tokens) offset and copy work parallelizes instead of running
@@ -944,7 +1134,7 @@ pub fn stitch_parallel(parts: &[(Vec<Token>, Seams)], ranges: &[(usize, usize)])
     out
 }
 
-/// [`stitch_parallel`] into `out`, cleared first and holding the stream
+/// [`stitch_parallel`] into `out`, cleared first and containing the stream
 /// after.
 #[allow(unsafe_code, clippy::uninit_vec)]
 pub fn stitch_parallel_into(
@@ -995,7 +1185,7 @@ pub fn stitch_parallel_into(
     // to absolute and re-base each intra-chunk mate index to global. A small
     // index array drives the fan-out; the writes never alias because the
     // ranges are disjoint.
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = crate::cores::count();
     let mut fan: Vec<u8> = vec![0; nchunks];
     let min_leaf = nchunks.div_ceil(cores * 4).max(1);
     // Rebasing walks each chunk's tokens and writes them into the output, so
@@ -1021,7 +1211,7 @@ pub fn stitch_parallel_into(
 
     // Pair the brackets that cross a chunk boundary: each chunk's unclosed
     // opens and the closes it met over an empty stack, in stream order,
-    // through the stack the serial lexer holds there. Every other bracket
+    // through the stack the serial lexer would have there. Every other bracket
     // was paired inside its chunk or pairs with nothing serially.
     let mut open_stack: Vec<usize> = Vec::new();
     for (ci, (_, seam)) in parts.iter().enumerate() {
@@ -1048,18 +1238,14 @@ pub fn stitch_parallel_into(
     }
 }
 
-/// The chunk boundaries and the whole-input blob table: the two passes a
-/// parallel lex makes over the whole input before any leaf runs.
+/// The chunk boundaries and the whole-input blob table, which a parallel lex
+/// reads before any leaf runs. They are read one after the other: the search
+/// for the boundaries is short beside the table's pass, and a stretch with no
+/// newline at which to cut reads its line's quotes by the table.
 ///
-/// They run one after the other. Forked under one join, measured over 40
-/// slices and whole files of six real corpora, the pair lost to the same two
-/// passes in turn on 6 of 12 inputs of 128 kB, by 4 to 13 percent, and on a
-/// 2 MB log tail by 8 to 10: where one pass is short, the fork's dispatch costs
-/// more than overlapping it saves.
-///
-/// Below the parallel threshold, or on one core, there are no boundaries; and
-/// where no boundary is found the lex that follows is serial, so the blob
-/// table is the serial one.
+/// Where [`reads_whole`] holds there are no boundaries; and where no boundary
+/// is found the lex that follows is serial, so the blob table is the serial
+/// one, unless a line's quotes were read by it.
 ///
 /// `phases` names each pass in the trace as its caller names it, and a pass its
 /// caller never timed stays untimed.
@@ -1068,166 +1254,432 @@ fn bounds_and_blobs(
     cores: usize,
     phases: (Option<&'static str>, Option<&'static str>),
 ) -> (Vec<usize>, Vec<(usize, usize)>) {
-    if input.len() < parallel_lex_threshold() || cores <= 1 {
+    if reads_whole(input.len(), cores) {
         return (Vec::new(), crate::lexer::blob_runs(input));
     }
     let (bounding, tabling) = phases;
-    let bounds = {
+    let divisions = {
         let _timed = bounding.map(crate::trace::phase);
-        safe_boundaries(input, chunks_for(input.len(), cores))
+        Divisions::of(input, chunks_for(input.len(), cores))
     };
+    if divisions.stretches.is_empty() {
+        let bounds = divisions.boundaries(input, None);
+        let _timed = tabling.map(crate::trace::phase);
+        let blobs = if bounds.len() <= 2 { crate::lexer::blob_runs(input) } else { crate::lexer::blob_runs_parallel(input) };
+        return (bounds, blobs);
+    }
     let blobs = {
         let _timed = tabling.map(crate::trace::phase);
-        if bounds.len() <= 2 {
-            crate::lexer::blob_runs(input)
-        } else {
-            crate::lexer::blob_runs_parallel(input)
-        }
+        crate::lexer::blob_runs_parallel(input)
     };
-    (bounds, blobs)
+    let _timed = bounding.map(crate::trace::phase);
+    (divisions.boundaries(input, Some(&blobs)), blobs)
 }
 
 /// The chunk boundaries `[0, b1, b2, ..., len]` for `target_chunks`
 /// roughly even chunks, each interior boundary a guaranteed serial token
 /// boundary: near each ideal division, a SIMD newline search finds the next
-/// newline outside every double-quoted string, and the boundary is the first
-/// significant byte after it. The whitespace run ends exactly there and no
-/// string crosses it, so the chunk before and the chunk after lex as the
-/// serial lexer would.
+/// newline that no token but a whitespace run crosses, as
+/// `crate::lexer::newline_breaks` tells it from the bytes beside it, and the
+/// boundary is the first byte after it that is not ASCII whitespace. The
+/// whitespace run ends exactly there, so the chunk before and the chunk after
+/// lex as the serial lexer would. Where the stretch to the next division has
+/// no such newline, the boundary is the end of a whitespace run outside every
+/// string, for which the stretch's line is read from its start.
 ///
 /// Public so the cost of this prescan can be timed on its own. It runs
-/// before any chunk is dispatched and reads the whole input for its quotes,
-/// across the cores through [`quoted_spans_across`], so it is one of the fixed
-/// costs the parallel route has and the serial route does not.
+/// before any chunk is dispatched, so it is one of the fixed costs the parallel
+/// route has and the serial route does not.
 #[must_use]
 pub fn safe_boundaries(input: &[u8], target_chunks: usize) -> Vec<usize> {
-    let n = input.len();
-    let quotes = quoted_spans_across(input, QUOTE_SCAN_MIN_LEAF);
-    // The string holding `p`, when one does.
-    let holding = |p: usize| {
-        let k = quotes.partition_point(|&(open, _)| open <= p);
-        (k > 0 && quotes[k - 1].1 >= p).then(|| quotes[k - 1])
-    };
-    let mut picked: Vec<usize> = Vec::new();
-    // Where the divisions' cuts came from, counted locally and handed to the
-    // trace once: a division cut at a newline, one cut at a whitespace run,
-    // one left uncut, and the whitespace runs the fallback walked to find out.
-    let (mut at_newline, mut at_space, mut uncut, mut runs_walked) = (0u64, 0u64, 0u64, 0u64);
-    for k in 1..target_chunks {
-        let mut from = k * n / target_chunks;
-        // The search stops at the next division, whose own search starts
-        // there, so the divisions together read the input once even when no
-        // newline is ahead of them.
-        let limit = ((k + 1) * n / target_chunks).min(n);
-        let before = picked.len();
-        while from < limit {
-            let Some(rel) = crate::byte_simd::find(&input[from..limit], b"\n") else {
-                break;
-            };
-            let newline = from + rel;
-            // A newline can be the char a char literal holds - a quote on each
-            // side, as wiki bold markup puts them, or a quote and a backslash
-            // before it - and the lexer reads the literal as one token across
-            // the line. The quote scan passes char literals over without
-            // recording them, so `holding` cannot see one, and the cut after
-            // such a newline is refused here.
-            let held = |at: usize| crate::lexer::char_literal_end(input, at) == Some(newline + 2);
-            if (newline >= 1 && held(newline - 1)) || (newline >= 2 && held(newline - 2)) {
-                from = newline + 1;
-                continue;
-            }
-            let mut b = newline + 1;
-            while b < n && input[b].is_ascii_whitespace() {
-                b += 1;
-            }
-            if b >= n {
-                break;
-            }
-            // A newline inside a string, or a boundary that would open one,
-            // is passed over for the next newline after that string.
-            match holding(newline).or_else(|| holding(b)) {
-                Some((_, close)) => from = close + 1,
-                None => {
-                    picked.push(b);
-                    at_newline += 1;
-                    break;
-                }
-            }
-        }
-        if picked.len() == before {
-            // No newline in the window: a whitespace run ends the chunk
-            // instead, where the byte before the run is neither a quote nor
-            // a backslash (a char literal holding a space), the significant
-            // byte after it is neither a digit nor a sign, which is what
-            // every recognizer that crosses whitespace - a card's groups, a
-            // phone's groups, a coordinate pair - continues with, and the
-            // run is not the one space between a quantity's number and its
-            // unit symbol.
-            let mut from = k * n / target_chunks;
-            while from < limit {
-                let w = from + crate::byte_simd::nonspace_run(&input[from..limit]);
-                if w >= limit {
-                    break;
-                }
-                runs_walked += 1;
-                let p = w + crate::byte_simd::space_run(&input[w..]);
-                // A run inside a string, or one a string opens after, is never
-                // a cut, and neither is any run before that string closes, so
-                // the search goes on past the close. Refusing the runs inside
-                // one by one instead costs a quarter of a million runs on 4 MB
-                // of code the lexer reads as 69% string.
-                if let Some((_, close)) = holding(w).or_else(|| holding(p)) {
-                    from = close + 1;
-                    continue;
-                }
-                let unit_after_a_number = p == w + 1
-                    && input[w] == b' '
-                    && input[w - 1].is_ascii_digit()
-                    && crate::quantity::spaced_symbol_len(input, p).is_some();
-                let safe = p < n
-                    && w > 0
-                    && !matches!(input[w - 1], b'\'' | b'\\')
-                    && !input[p].is_ascii_digit()
-                    && !matches!(input[p], b'-' | b'+')
-                    && !unit_after_a_number;
-                if safe {
-                    picked.push(p);
-                    at_space += 1;
-                    break;
-                }
-                from = p;
-            }
-            if picked.len() == before {
-                uncut += 1;
-            }
-        }
-    }
-    crate::trace::counted("the boundaries: divisions cut at a newline", at_newline);
-    crate::trace::counted("the boundaries: divisions cut at a whitespace run", at_space);
-    crate::trace::counted("the boundaries: divisions left uncut", uncut);
-    crate::trace::counted("the boundaries: whitespace runs the fallback walked", runs_walked);
-    picked.sort_unstable();
-    picked.dedup();
+    Divisions::of(input, target_chunks).boundaries(input, None)
+}
 
-    let mut bounds = Vec::with_capacity(picked.len() + 2);
+/// [`safe_boundaries`] for a caller that has the input's blob runs, `blobs`.
+pub(crate) fn safe_boundaries_with(input: &[u8], target_chunks: usize, blobs: &[(usize, usize)]) -> Vec<usize> {
+    Divisions::of(input, target_chunks).boundaries(input, Some(blobs))
+}
+
+/// The boundaries of [`safe_boundaries`] that are right after a newline, for a
+/// reader that takes its input in whole lines: a division whose cut is anywhere
+/// else is left uncut, and no line's quotes are read to cut inside it.
+pub(crate) fn line_boundaries(input: &[u8], target_chunks: usize) -> Vec<usize> {
+    let mut cuts = Divisions::of(input, target_chunks).cuts;
+    cuts.retain(|&cut| input[cut - 1] == b'\n');
+    bounds_over(cuts, input.len())
+}
+
+/// The boundaries of [`safe_boundaries`] after a newline, each the first byte
+/// past the newline that is not whitespace, past an indented line's indent
+/// too, for a reader that takes one token at a time: each is where the lexer
+/// starts a line's first token, so the chunks lex there as the whole input
+/// does. A division whose stretch has no newline is left uncut, and no line's
+/// quotes are read to cut inside it. Public so a measurement can read the
+/// chunks the word-literal route reads.
+#[doc(hidden)]
+#[must_use]
+pub fn newline_boundaries(input: &[u8], target_chunks: usize) -> Vec<usize> {
+    bounds_over(Divisions::of(input, target_chunks).cuts, input.len())
+}
+
+/// An input's divisions into chunks: the cut found after a newline near each,
+/// or the stretch that has no newline at which to cut.
+struct Divisions {
+    /// The cuts after newlines, ascending, one per division.
+    cuts: Vec<usize>,
+    /// The stretches with no newline at which to cut, from a division to the
+    /// next, ascending and disjoint.
+    stretches: Vec<(usize, usize)>,
+    /// How many divisions have no bytes before the next.
+    empty: u64,
+}
+
+impl Divisions {
+    /// The divisions of `input` into `target_chunks` roughly even chunks.
+    fn of(input: &[u8], target_chunks: usize) -> Divisions {
+        let n = input.len();
+        let mut divisions = Divisions { cuts: Vec::new(), stretches: Vec::new(), empty: 0 };
+        for k in 1..target_chunks {
+            let from = k * n / target_chunks;
+            // The search stops at the next division, whose own search starts
+            // there, so the divisions together read the input once even when no
+            // newline is ahead of them.
+            let limit = ((k + 1) * n / target_chunks).min(n);
+            if let Some(cut) = newline_cut(input, from, limit) {
+                divisions.cuts.push(cut);
+            } else if from < limit {
+                divisions.stretches.push((from, limit));
+            } else {
+                divisions.empty += 1;
+            }
+        }
+        divisions
+    }
+
+    /// The boundaries: the cuts after newlines and, in each stretch without one,
+    /// the end of a whitespace run where one is safe. `blobs` are the input's
+    /// blob runs, where the caller has them.
+    fn boundaries(self, input: &[u8], blobs: Option<&[(usize, usize)]>) -> Vec<usize> {
+        // Where the divisions' cuts came from, counted locally and handed to the
+        // trace once: a division cut at a newline, one cut at a whitespace run,
+        // one left uncut, and the whitespace runs the fallback walked to find out.
+        let at_newline = self.cuts.len() as u64;
+        let (mut at_space, mut uncut, mut runs_walked) = (0u64, self.empty, 0u64);
+        let mut picked = self.cuts;
+        if !self.stretches.is_empty() {
+            let strings = strings_of_lines(input, &self.stretches, blobs);
+            for &(from, limit) in &self.stretches {
+                match space_cut(input, &strings, from, limit, &mut runs_walked) {
+                    Some(cut) => {
+                        picked.push(cut);
+                        at_space += 1;
+                    }
+                    None => uncut += 1,
+                }
+            }
+        }
+        crate::trace::counted("the boundaries: divisions cut at a newline", at_newline);
+        crate::trace::counted("the boundaries: divisions cut at a whitespace run", at_space);
+        crate::trace::counted("the boundaries: divisions left uncut", uncut);
+        crate::trace::counted("the boundaries: whitespace runs the fallback walked", runs_walked);
+        bounds_over(picked, input.len())
+    }
+}
+
+/// The boundaries of an input of `n` bytes cut at `cuts`: its start, the cuts in
+/// order, each once, and its end.
+fn bounds_over(mut cuts: Vec<usize>, n: usize) -> Vec<usize> {
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut bounds = Vec::with_capacity(cuts.len() + 2);
     bounds.push(0);
-    bounds.extend(picked);
+    bounds.extend(cuts);
     bounds.push(n);
     bounds.dedup();
     bounds
 }
 
+/// The string of `strings` that contains byte `p`, where one does. `strings` are
+/// the strings of the lines the byte's stretch is in, as [`strings_of_lines`]
+/// reads them.
+fn string_holding(strings: &[(usize, usize)], p: usize) -> Option<(usize, usize)> {
+    let k = strings.partition_point(|&(open, _)| open <= p);
+    (k > 0 && strings[k - 1].1 >= p).then(|| strings[k - 1])
+}
+
+/// The first cut after a newline in `from..limit` of `input`: the end of the
+/// whitespace run that contains a newline no token but the run crosses
+/// ([`crate::lexer::newline_breaks`]), where the lexer starts the same token it
+/// would start with no byte before it, as [`space_cut`] says about a run's end.
+/// The bytes beside the newline and the cut show it, whatever strings are on
+/// the line. The cut can be past `limit`, where the run is. `None` where no
+/// newline in the range gives one.
+fn newline_cut(input: &[u8], mut from: usize, limit: usize) -> Option<usize> {
+    let n = input.len();
+    while from < limit {
+        let newline = from + crate::byte_simd::find(&input[from..limit], b"\n")?;
+        from = newline + 1;
+        if crate::lexer::newline_breaks(input, newline) {
+            let b = newline + 1 + crate::byte_simd::space_run(&input[newline + 1..]);
+            return (b < n).then_some(b);
+        }
+    }
+    None
+}
+
+/// The first cut at the end of a whitespace run that starts in `from..limit`
+/// of `input`, for a stretch with no newline at which to cut, outside every one
+/// of `strings`, the strings of the stretch's lines. The byte before the run
+/// is neither a quote nor a backslash, since a char literal can contain a
+/// space. The byte after it is neither a digit nor a sign, which is what every
+/// recognizer that crosses whitespace continues with: a card's groups, a
+/// phone's groups, a coordinate pair. The run is not the one space between a
+/// quantity's number and its unit symbol. The cut can be past `limit`, where
+/// the run is. `runs` counts the whitespace runs walked.
+///
+/// At the end of a whitespace run the lexer starts the same token it would
+/// start with no byte before it. Three readings depend on the bytes before a
+/// token: a Unix path and a single quote each open after any ASCII whitespace
+/// byte as at an input's start, and a comma at most one space back refuses a
+/// coordinate pair, which cannot happen at the end of a run that contains a
+/// newline, and a run that contains none is never cut before a digit or sign.
+fn space_cut(input: &[u8], strings: &[(usize, usize)], mut from: usize, limit: usize, runs: &mut u64) -> Option<usize> {
+    let n = input.len();
+    while from < limit {
+        let w = from + crate::byte_simd::nonspace_run(&input[from..limit]);
+        if w >= limit {
+            return None;
+        }
+        *runs += 1;
+        let p = w + crate::byte_simd::space_run(&input[w..]);
+        // A run inside a string, or one after which a string opens, is never a cut,
+        // and neither is any run before that string closes, so the search goes
+        // on past the close. Refusing the runs inside one by one instead costs a
+        // quarter of a million runs on 4 MB of code the lexer reads as 69%
+        // string.
+        if let Some((_, close)) = string_holding(strings, w).or_else(|| string_holding(strings, p)) {
+            from = close + 1;
+            continue;
+        }
+        let unit_after_a_number = w > 0
+            && p == w + 1
+            && input[w] == b' '
+            && input[w - 1].is_ascii_digit()
+            && crate::quantity::spaced_symbol_len(input, p).is_some();
+        let safe = p < n
+            && w > 0
+            && !matches!(input[w - 1], b'\'' | b'\\')
+            && !input[p].is_ascii_digit()
+            && !matches!(input[p], b'-' | b'+')
+            && !unit_after_a_number;
+        if safe {
+            return Some(p);
+        }
+        from = p;
+    }
+    None
+}
+
+/// The first point in `from..to` of `input` at which [`safe_boundaries`] could
+/// cut after a newline, by the same rule. A newline just before `from` counts,
+/// since the cut after it is at `from` or later. `None` where the stretch has no
+/// such point.
+pub(crate) fn newline_cut_in(input: &[u8], from: usize, to: usize) -> Option<usize> {
+    let newline_from = from.saturating_sub(1);
+    // A newline at `to - 1` or later cuts at `to` or later, past the stretch.
+    let newline_to = to.saturating_sub(1).max(newline_from);
+    newline_cut(input, newline_from, newline_to).filter(|&cut| cut < to)
+}
+
+/// The first point in `from..to` of `input`, a stretch in which
+/// [`newline_cut_in`] gives no point, at which [`safe_boundaries`] could cut,
+/// the end of a whitespace run, by the same rule. `strings` are the strings of
+/// the stretch's lines, from [`strings_of_lines`]. `None` where the stretch
+/// has no such point.
+pub(crate) fn space_cut_in(input: &[u8], strings: &[(usize, usize)], from: usize, to: usize) -> Option<usize> {
+    space_cut(input, strings, from, to, &mut 0).filter(|&cut| cut < to)
+}
+
+/// Where the line containing byte `at` starts, where the newline before it, the
+/// last that breaks the line ([`crate::lexer::newline_breaks`]), is at `floor`
+/// or after. `None` where it is before.
+fn line_start_from(input: &[u8], floor: usize, at: usize) -> Option<usize> {
+    const BLOCK: usize = 1 << 12;
+    let mut to = at;
+    while to > floor {
+        let from = to.saturating_sub(BLOCK).max(floor);
+        // The search says whether the block has a newline at all, and most of
+        // a long line's blocks have none.
+        if crate::byte_simd::find(&input[from..to], b"\n").is_some() {
+            while let Some(rel) = input[from..to].iter().rposition(|&b| b == b'\n') {
+                let newline = from + rel;
+                if crate::lexer::newline_breaks(input, newline) {
+                    return Some(newline + 1);
+                }
+                to = newline;
+            }
+        }
+        to = from;
+    }
+    None
+}
+
+/// Which quotes outside every string open one, or a char literal, as the lexer
+/// takes them: those at which it starts a token. It starts none at a quote
+/// inside a blob run, which it takes whole, and none at a single quote inside
+/// a URL, which runs on over one. No other token contains a quote past its
+/// first byte.
+struct QuoteOpens<'a> {
+    input: &'a [u8],
+    blobs: &'a [(usize, usize)],
+    /// The first blob run that ends past the last quote asked about.
+    blob: usize,
+    /// A byte at which the lexer starts a token, before every quote not yet
+    /// asked about.
+    known: usize,
+    /// The end of the URL that contains the last quote asked about, where one
+    /// does: a quote before it is inside it too.
+    inside_to: usize,
+}
+
+impl<'a> QuoteOpens<'a> {
+    /// The rule from `start`, a byte at which the lexer starts a token, over an input
+    /// whose blob runs are `blobs`.
+    fn new(input: &'a [u8], blobs: &'a [(usize, usize)], start: usize) -> Self {
+        QuoteOpens { input, blobs, blob: blobs.partition_point(|&(_, end)| end <= start), known: start, inside_to: start }
+    }
+
+    /// Whether the lexer starts a token at the quote at `p`, which no string or
+    /// char literal contains. The quotes are asked about in order.
+    fn opens(&mut self, p: usize) -> bool {
+        if p < self.inside_to {
+            return false;
+        }
+        while self.blobs.get(self.blob).is_some_and(|&(_, end)| end <= p) {
+            self.blob += 1;
+        }
+        if self.blobs.get(self.blob).is_some_and(|&(start, _)| start <= p) {
+            return false;
+        }
+        if self.input[p] == b'\'' && self.a_url_may_hold(p) {
+            let at = crate::lexer::lexed_past(self.input, self.blobs, self.known, p);
+            if at > p {
+                self.inside_to = at;
+                self.known = at;
+                return false;
+            }
+        }
+        self.known = p;
+        true
+    }
+
+    /// Whether a URL can contain the byte at `p`: `://` is before it with no byte
+    /// between that ends a URL, whitespace, a double quote or an angle bracket.
+    fn a_url_may_hold(&self, p: usize) -> bool {
+        let before = &self.input[self.known..p];
+        let from = match before.iter().rposition(|&b| b.is_ascii_whitespace() || matches!(b, b'"' | b'<' | b'>')) {
+            Some(k) => k + 1,
+            None => 0,
+        };
+        before[from..].windows(3).any(|w| w == b"://")
+    }
+}
+
+/// The strings on the lines that the `stretches` of `input` are in, each
+/// line's as far as its last stretch reaches and a string open there to its
+/// close: inclusive `[open, close]` byte ranges, ascending, each a token the
+/// lexer makes. `blobs` are the input's blob runs, where the caller has them;
+/// where it has not, the runs on the lines are read. The stretches are ascending
+/// and do not overlap.
+///
+/// A line starts after a newline no token but a whitespace run crosses, so its
+/// quotes are read from there, outside every string, whatever is before it, and
+/// the lines are read at once across the cores.
+pub(crate) fn strings_of_lines(
+    input: &[u8],
+    stretches: &[(usize, usize)],
+    blobs: Option<&[(usize, usize)]>,
+) -> Vec<(usize, usize)> {
+    use flynnel::JobPlan;
+    use flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf;
+
+    /// The stretch of one line that is read, and what was read of it.
+    struct Line {
+        from: usize,
+        to: usize,
+        strings: Vec<(usize, usize)>,
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    let mut floor = 0;
+    for &(from, to) in stretches {
+        match line_start_from(input, floor, from) {
+            Some(start) => {
+                if let Some(before) = lines.last_mut() {
+                    before.to = before.to.min(start);
+                }
+                lines.push(Line { from: start, to, strings: Vec::new() });
+            }
+            None => match lines.last_mut() {
+                // The stretch is on the same line as the one before it.
+                Some(line) => line.to = to,
+                None => lines.push(Line { from: 0, to, strings: Vec::new() }),
+            },
+        }
+        floor = from;
+    }
+    // A line with no quote has no string.
+    lines.retain(|line| crate::byte_simd::QuotePositions::new(&input[..line.to]).next_at_or_after(line.from).is_some());
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let bytes: usize = lines.iter().map(|line| line.to - line.from).sum();
+    let read_here;
+    let blobs = match blobs {
+        Some(blobs) => blobs,
+        // The long spans of the whole input are found across the cores, and those
+        // of some of its lines are not.
+        None if bytes > input.len() / 2 => {
+            read_here = crate::lexer::blob_runs_parallel(input);
+            read_here.as_slice()
+        }
+        None => {
+            let ranges: Vec<(usize, usize)> = lines.iter().map(|line| (line.from, line.to)).collect();
+            read_here = crate::lexer::blob_runs_in_stretches(input, &ranges);
+            read_here.as_slice()
+        }
+    };
+    let read = |line: &mut Line| {
+        let mut rule = QuoteOpens::new(input, blobs, line.from);
+        line.strings = match quote_scan_where(input, line.from, line.to, &mut |p| Some(rule.opens(p))) {
+            Some(read) => read.spans,
+            None => unreachable!("a rule that settles every quote abandons no reading"),
+        };
+    };
+    if bytes < QUOTE_SCAN_PARALLEL_BYTES || lines.len() < 2 {
+        lines.iter_mut().for_each(&read);
+    } else {
+        // One reading of a line's bytes, at the rate at which
+        // [`quoted_spans_in_pieces`] reads a piece.
+        let per_line_ns = (bytes as u64 * 150 / 1000 / lines.len() as u64).min(u64::from(u32::MAX)) as u32;
+        let count = u32::try_from(lines.len()).expect("lines within the dispatch's count");
+        let plan = JobPlan::new(0, count).with_leaf_shape(flynnel::LeafShape::Streaming).with_estimated_per_item_ns(per_line_ns);
+        for_each_chunk_indexed_min_leaf(&plan, &mut lines, 1, |_base, slots| slots.iter_mut().for_each(&read));
+    }
+    lines.into_iter().flat_map(|line| line.strings).collect()
+}
+
 /// The strings of `input` as inclusive `[open, close]` byte ranges,
 /// ascending, read as the lexer reads them. A double quote outside a string
-/// opens one under [`crate::lexer::double_quoted_end`]'s rule, closed on its
+/// opens one under `crate::lexer::double_quoted_end`'s rule, closed on its
 /// line with a backslash escaping the byte or the CRLF after it, or is nothing.
 /// A single quote outside a string opens one under
-/// [`crate::lexer::single_quoted_end`]'s rule, closed on its line, or is a char
-/// literal passed over whole with the quote it may hold, or is nothing. Only
+/// `crate::lexer::single_quoted_end`'s rule, closed on its line, or is a char
+/// literal passed over whole with the quote it may contain, or is nothing. Only
 /// the quote bytes are visited, each read off a SIMD classification of the
 /// input a block at a time, and a double-quoted string's close is read the
 /// same way, off its double quotes and newlines
-/// ([`crate::lexer::double_quoted_end_at`]), rather than walked to.
+/// (`crate::lexer::double_quoted_end_at`), rather than walked to.
 ///
 /// Public so a bench can time it against [`quoted_spans_across`].
 #[must_use]
@@ -1239,7 +1691,7 @@ pub fn quoted_spans(input: &[u8]) -> Vec<(usize, usize)> {
 }
 
 /// [`quoted_spans`] where a quote outside a string is read only if `opens`
-/// says so of its position: `Some(false)` where the lexer takes that quote
+/// says so about its position: `Some(false)` where the lexer takes that quote
 /// inside another token, so it is passed over as a plain byte, `None` where
 /// it cannot be settled, which abandons the whole reading.
 pub(crate) fn quoted_spans_where(
@@ -1275,8 +1727,8 @@ fn quote_scan_where(
     // off a mask a block at a time: a string or a char literal passed over
     // moves `from` to its end, and the quotes inside it are never visited. The
     // search is over the input up to `to` and no further, since a search that
-    // runs on past it finds nothing this stretch reads and, on input holding
-    // no quote after it, walks every block to the input's end.
+    // runs on past it finds nothing this stretch reads and, on input with no
+    // quote after it, walks every block to the input's end.
     let mut quotes = crate::byte_simd::QuotePositions::new(&input[..to]);
     // Where a double-quoted string closes or ends its line, read the same way
     // over the whole input, since a string opening before `to` is read to its
@@ -1322,19 +1774,19 @@ fn quote_scan(input: &[u8], from: usize, to: usize) -> QuoteRead {
 ///
 /// No string is open across such a newline. A string of either quote ends on
 /// its line - a backslash is all that carries one past a newline - and a char
-/// literal reaches past it only where the newline is the char it holds, which
+/// literal reaches past it only where the newline is the char in it, which
 /// [`quoted_spans_across`] finds as the scan resuming past the cut.
 ///
 /// An input whose newlines are further apart than a piece divides into pieces
 /// few and uneven, and finding each cut is a search as long as the gap: the
-/// UTF-16 table in the measured set holds 29 newlines in 31 MB, and on 2 MB of
+/// UTF-16 table in the measured set has 29 newlines in 31 MB, and on 2 MB of
 /// it the pieces lost to the whole scan. So the first search to come up empty
 /// gives the input back to be read whole. Each search reaches no further than
-/// the least a piece holds: one the length of a whole piece, 325 kB on that
-/// table, finds a few of its newlines before one misses and costs the scan 4
-/// percent, where one this long costs it a microsecond. A file with a line
-/// longer than that is read whole too - the measured code and data hold lines
-/// of 108 kB and 294 kB, which a piece's length misses as well.
+/// the smallest piece, [`QUOTE_SCAN_MIN_LEAF`]: one the length of a whole
+/// piece, 325 kB on that table, finds a few of its newlines before one misses
+/// and costs the scan 4 percent, where one this long costs it a microsecond. A
+/// file with a line longer than that is read whole too - the measured code and
+/// data have lines of 108 kB and 294 kB, which a piece's length misses as well.
 fn quote_piece_starts(input: &[u8], leaf_bytes: usize) -> Option<Vec<usize>> {
     let n = input.len();
     let reach = leaf_bytes.min(QUOTE_SCAN_MIN_LEAF);
@@ -1370,18 +1822,18 @@ fn quote_piece_starts(input: &[u8], leaf_bytes: usize) -> Option<Vec<usize>> {
 /// [`quoted_spans`] read across the cores: the same spans.
 ///
 /// The input is cut after newlines with no backslash before them
-/// ([`quote_piece_starts`]), where the scan is outside every string, and the
+/// (`quote_piece_starts`), where the scan is outside every string, and the
 /// pieces are read at once. They are then taken in order; one the scan enters
-/// past its first byte, through a char literal holding the newline it was cut
-/// at, is read again from there.
+/// past its first byte, through a char literal containing the newline at
+/// which it was cut, is read again from there.
 ///
-/// No piece holds fewer than `least_a_leaf` bytes. An input under
+/// No piece has fewer than `least_a_leaf` bytes. An input under
 /// [`QUOTE_SCAN_PARALLEL_BYTES`], one that does not divide into two pieces, and
-/// one whose newlines are too far apart to cut at are read as [`quoted_spans`]
+/// one whose newlines are too far apart for a cut are read as [`quoted_spans`]
 /// reads them.
 ///
-/// Public so a bench can time it against [`quoted_spans`], and sweep the least
-/// a piece holds.
+/// Public so a bench can time it against [`quoted_spans`], and sweep the
+/// smallest piece size.
 #[must_use]
 pub fn quoted_spans_across(input: &[u8], least_a_leaf: usize) -> Vec<(usize, usize)> {
     if input.len() < QUOTE_SCAN_PARALLEL_BYTES {
@@ -1390,7 +1842,7 @@ pub fn quoted_spans_across(input: &[u8], least_a_leaf: usize) -> Vec<(usize, usi
     quoted_spans_in_pieces(input, quote_piece_bytes(input.len(), least_a_leaf))
 }
 
-/// How many pieces [`quoted_spans_across`] reads `input` in, one where it reads
+/// In how many pieces [`quoted_spans_across`] reads `input`, one where it reads
 /// it whole. Public so a bench states the route each timing took.
 #[must_use]
 pub fn quote_scan_pieces(input: &[u8], least_a_leaf: usize) -> usize {
@@ -1400,10 +1852,10 @@ pub fn quote_scan_pieces(input: &[u8], least_a_leaf: usize) -> usize {
     quote_piece_starts(input, quote_piece_bytes(input.len(), least_a_leaf)).map_or(1, |s| s.len())
 }
 
-/// The length a piece of `n` bytes' quote scan aims at: four pieces a core,
-/// and never under `least_a_leaf`.
+/// The piece length at which the quote scan of `n` bytes aims: four pieces
+/// per core, and never under `least_a_leaf`.
 fn quote_piece_bytes(n: usize, least_a_leaf: usize) -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = crate::cores::count();
     n.div_ceil(cores * 4).max(least_a_leaf).max(1)
 }
 
@@ -1424,10 +1876,11 @@ fn quoted_spans_in_pieces(input: &[u8], leaf_bytes: usize) -> Vec<(usize, usize)
     let ends: Vec<usize> = starts[1..].iter().copied().chain(std::iter::once(n)).collect();
     let mut read: Vec<QuoteRead> = vec![QuoteRead::default(); starts.len()];
     // What a piece costs, for the pool's own choice between the cores and
-    // inline: one reading of its bytes at 0.15 ns a byte, the rate this quote
-    // scan reads the 4,787,795 bytes of real_code.txt at whole, 0.724 ms.
+    // inline: one reading of its bytes at 0.15 ns a byte, the rate at which
+    // this quote scan reads the 4,787,795 bytes of real_code.txt whole,
+    // 0.724 ms.
     let per_piece_ns = (leaf_bytes as u64 * 150 / 1000).min(u64::from(u32::MAX)) as u32;
-    let pieces = u32::try_from(starts.len()).expect("a piece count of at most four a core, and one");
+    let pieces = u32::try_from(starts.len()).expect("a piece count of at most four per core, and one");
     let plan = JobPlan::new(0, pieces)
         .with_leaf_shape(flynnel::LeafShape::Streaming)
         .with_estimated_per_item_ns(per_piece_ns);
@@ -1477,7 +1930,7 @@ pub(crate) struct QuoteScan<'a> {
     /// this and nothing above it.
     ///
     /// Searching to the end instead is what the resumable form exists to avoid,
-    /// and looking for the leftmost quote is still a search: on an input holding
+    /// and looking for the leftmost quote is still a search: on an input with
     /// no quote at all, an unbounded search for each kind reads every byte twice
     /// to report that there is nothing, which every anchored route then
     /// incurs before asking its first question.
@@ -1519,9 +1972,9 @@ impl<'a> QuoteScan<'a> {
         &self.spans
     }
 
-    /// How far the scan has searched for quote bytes, which is what a test
-    /// holding it to reading no more than it was asked about reads.
-    #[cfg(test)]
+    /// How far the scan has searched for quote bytes: what a test reads to
+    /// check that it read no more than it was asked about, and the bytes the
+    /// word-literal route counts its quote scan as reading.
     pub(crate) fn searched_to(&self) -> usize {
         self.searched_to
     }
@@ -1539,7 +1992,7 @@ impl<'a> QuoteScan<'a> {
                 .flatten()
         };
         while !self.done && self.settled_to <= upto {
-            // How far this ask needs read: to the position asked about, and
+            // How far this ask needs to read: to the position asked about, and
             // never less than twice what is already read. One ask wants the
             // least, but a scan asks at every occurrence of its literal and
             // wants the fewest: bounding each of fifty thousand ascending asks
@@ -1551,7 +2004,7 @@ impl<'a> QuoteScan<'a> {
             let horizon = upto.saturating_add(1).max(self.searched_to.saturating_mul(2)).min(n);
             // Neither kind occurs below what has been searched, so searching
             // further is the only way to find the next quote, or to find that
-            // the horizon holds none.
+            // there is none below the horizon.
             if self.next_double.is_none() && self.next_single.is_none() && self.searched_to < horizon
             {
                 self.next_double = next(self.searched_to, horizon, b'"');
@@ -1563,7 +2016,7 @@ impl<'a> QuoteScan<'a> {
                 (Some(q), None) | (None, Some(q)) => q,
                 (None, None) => {
                     // No quote of either kind below the horizon, so every span
-                    // starting below it is already held. Only a horizon at the
+                    // starting below it is already recorded. Only a horizon at the
                     // end finishes the scan; a shorter one leaves it resumable.
                     if horizon == n {
                         self.done = true;
@@ -1610,7 +2063,7 @@ impl<'a> QuoteScan<'a> {
             }
             self.settled_to = from;
             // A string or char literal read whole can reach past the bytes
-            // searched, and a quote inside it is no quote the scan reads: the
+            // searched, and a quote inside it is not a quote the scan reads: the
             // next search starts past it, not where the last one stopped.
             if from > self.searched_to {
                 self.searched_to = from;
@@ -1680,6 +2133,39 @@ mod tests {
         assert_eq!(flat(outer.parts()), flat(inner.parts()));
     }
 
+    /// What is taken out of the lexer's buffers is the lex, the parts and the
+    /// stream alike. The workspace goes back without it, and the thread's next
+    /// lex makes the same lex anew, over an input the parallel lexer cuts into
+    /// parts and one the serial lexer reads whole.
+    #[test]
+    fn a_lex_taken_out_of_the_buffers_is_the_lex_and_the_next_lex_makes_it_again() {
+        fn flat(parts: &[Significant]) -> Vec<(u32, u32, u32)> {
+            parts.iter().flat_map(|p| p.kinds.iter().zip(&p.spans).map(|(k, s)| (*k, s.0, s.1))).collect()
+        }
+        let mut big = String::new();
+        for i in 0..20_000u32 {
+            big.push_str(&format!("let value_{i} = {} ; call_{i}(a, \"q\") ;\n", i * 7));
+        }
+        assert!(big.len() > PARALLEL_LEX_THRESHOLD, "the big input takes the parallel lexer");
+        for input in [b"a 1 b 2\n" as &[u8], big.as_bytes()] {
+            let want_parts = lex_significant_parts_held(input, flat);
+            let mut owned = lex_significant_parts_owned(input);
+            let taken = owned.take();
+            assert!(owned.parts().is_empty(), "nothing is left to read once the parts are taken");
+            drop(owned);
+            assert_eq!(flat(&taken), want_parts, "{} bytes: the parts taken are the lex", input.len());
+            assert_eq!(lex_significant_parts_held(input, flat), want_parts, "{} bytes: the next lex makes its parts anew", input.len());
+            let want_tokens = lex(input);
+            let mut owned = lex_parallel_owned(input);
+            assert_eq!(owned.tokens(), want_tokens.as_slice());
+            let taken = owned.take();
+            assert!(owned.tokens().is_empty(), "nothing is left to read once the stream is taken");
+            drop(owned);
+            assert_eq!(taken, want_tokens, "{} bytes: the stream taken is the lex", input.len());
+            assert_eq!(lex_parallel_held(input, <[Token]>::to_vec), want_tokens, "{} bytes: the next lex grows its stream anew", input.len());
+        }
+    }
+
     /// The quote scan read in pieces is the scan read whole, cut at every
     /// newline the rule allows and at coarser divisions, over real source and
     /// over every construct that carries the scan's state across a newline.
@@ -1691,9 +2177,9 @@ mod tests {
         let mut edges = String::new();
         for i in 0..40 {
             // A double-quoted string carried over three lines by backslashes,
-            // holding an escaped quote and closing after an escaped backslash.
+            // containing an escaped quote and closing after an escaped backslash.
             edges.push_str(&format!("let s{i} = \"first line\\\nsecond \\\" line\\\nthird \\\\\";\n"));
-            // A char literal holding the newline itself, the one reach past a
+            // A char literal containing the newline itself, the one reach past a
             // cut that no backslash marks.
             edges.push_str("let c = '\n';\n");
             // A single-quoted string carried past its line by a backslash.
@@ -1705,7 +2191,7 @@ mod tests {
             // A backslash before a newline outside every string.
             edges.push_str("macro \\\nnext\n");
             // An apostrophe that opens nothing, and a double quote whose line
-            // holds no close, which opens nothing either.
+            // has no close, which opens nothing either.
             edges.push_str("don't \"quote runs\n on here\n");
         }
         let mut open_end = edges.clone();
@@ -1722,7 +2208,7 @@ mod tests {
         ] {
             let whole = quoted_spans(input);
             for &leaf in leaves {
-                assert_eq!(quoted_spans_in_pieces(input, leaf), whole, "{name}, {leaf} bytes a piece");
+                assert_eq!(quoted_spans_in_pieces(input, leaf), whole, "{name}, {leaf} bytes per piece");
             }
             assert_eq!(quoted_spans_across(input, 1), whole, "{name}, across the cores");
         }
@@ -1748,14 +2234,14 @@ mod tests {
                 cut_after.insert(s - 1);
             }
         }
-        let held = input.windows(3).position(|w| w == b"'\n'").expect("the edges hold a char literal holding a newline");
+        let held = input.windows(3).position(|w| w == b"'\n'").expect("the edges have a char literal containing a newline");
         assert!(cut_after.contains(&(held + 1)), "no cut came after the newline inside a char literal");
     }
 
     /// Newlines further apart than a piece give the input back to be read
     /// whole, having searched no further than one piece's length for a cut.
     #[test]
-    fn newlines_too_far_apart_to_cut_at_are_read_whole() {
+    fn newlines_too_far_apart_for_a_cut_are_read_whole() {
         let mut sparse = "x".repeat(5000);
         sparse.push_str(" \"a\" 'b'\n");
         sparse.push_str(&"y".repeat(5000));
@@ -1769,10 +2255,10 @@ mod tests {
     }
 
     #[test]
-    fn the_resumable_quote_scan_agrees_with_the_eager_one() {
+    fn the_resumable_quote_scan_matches_the_eager_one() {
         // The point of the resumable form is that it reads less, and it is
-        // only allowed to read less if it decides the same thing. This holds
-        // it to the eager scan: the spans it has decided must be that scan's
+        // only allowed to read less if it decides the same thing. This checks
+        // it against the eager scan: the spans it has decided must be that scan's
         // spans, in order, at every point along the way and at the end.
         let mut quoted = String::new();
         for i in 0..400 {
@@ -1784,7 +2270,7 @@ mod tests {
                 _ => quoted.push_str(&format!("q_{i} = \"trailing \\\\\" ;\n")),
             }
         }
-        // An input holding no quote at all, and one holding none until its last
+        // An input with no quote at all, and one with none until its last
         // line. The scan reads to a horizon rather than to the end, so these
         // are where a horizon that stopped too early would report a quote it
         // had not reached as absent.
@@ -1835,7 +2321,7 @@ mod tests {
     /// A scan asked about one position has read no further than it needs to
     /// decide that position, which is the whole reason it is resumable.
     ///
-    /// Asserted on an input holding no quote, because that is where an
+    /// Asserted on an input with no quote, because that is where an
     /// unbounded search costs the most and shows the least: it reads every byte
     /// to report that there is nothing.
     #[test]
@@ -1895,38 +2381,352 @@ mod tests {
         assert!(scan.unsettled(), "the quote is reached once it is asked about");
     }
 
-    /// Every position outside a double-quoted string that directly follows a
-    /// newline, and every one that directly follows a whitespace run where the
-    /// whitespace rule holds, by a byte-at-a-time walk with the lexer's rule -
-    /// a string closes at the first unescaped quote on its line, and a quote
-    /// whose line holds none opens nothing: what a boundary must be. A quote
-    /// that opens a string is no boundary, and one that opens nothing may be.
-    fn candidates_by_walk(input: &[u8]) -> Vec<usize> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < input.len() {
-            let b = input[i];
-            if let Some(end) = crate::lexer::double_quoted_end(input, i) {
-                i = end;
-                continue;
+    /// Every position at which the serial lex starts a token after ASCII
+    /// whitespace: what a boundary must be. The token can be a whitespace
+    /// character past ASCII, which is a token of its own.
+    fn starts_after_whitespace(input: &[u8]) -> Vec<usize> {
+        lex(input).iter().map(Token::start).filter(|&at| at > 0 && input[at - 1].is_ascii_whitespace()).collect()
+    }
+
+    /// At each count of chunks, every boundary of `input` is a position at
+    /// which the serial lex starts a token after ASCII whitespace, and the
+    /// chunks between the boundaries lex, stitched, to the serial stream; and so
+    /// do the chunks between the restart points. Gives how many boundaries there were.
+    fn boundaries_hold(input: &[u8], chunks: &[usize], what: &str) -> usize {
+        let serial = lex(input);
+        let allowed = starts_after_whitespace(input);
+        let blobs = crate::lexer::blob_runs(input);
+        let mut held = 0;
+        let mut stitched = |bounds: &[usize], how: &str| {
+            for &b in &bounds[1..bounds.len() - 1] {
+                assert!(allowed.binary_search(&b).is_ok(), "{what}, {how}: the serial lex starts no token at the boundary {b}");
             }
-            if i > 0 && input[i - 1].is_ascii_whitespace() && !b.is_ascii_whitespace() {
-                let mut w = i;
-                while w > 0 && input[w - 1].is_ascii_whitespace() {
-                    w -= 1;
-                }
-                let after_newline = input[i - 1] == b'\n';
-                let by_whitespace = w > 0
-                    && !matches!(input[w - 1], b'\'' | b'\\')
-                    && !b.is_ascii_digit()
-                    && !matches!(b, b'-' | b'+');
-                if after_newline || by_whitespace {
-                    out.push(i);
-                }
+            let ranges: Vec<(usize, usize)> = bounds.windows(2).map(|w| (w[0], w[1])).collect();
+            let parts: Vec<(Vec<Token>, Seams)> =
+                ranges.iter().map(|&(s, e)| lex_chunk(&input[s..e], &chunk_blobs(&blobs, s, e), 16)).collect();
+            let chunked = stitch_parallel(&parts, &ranges);
+            let apart = (0..chunked.len().max(serial.len())).find(|&k| chunked.get(k) != serial.get(k));
+            assert!(
+                apart.is_none(),
+                "{what}, {how}: token {apart:?} of the chunks' lex is {:?}, and of the serial one {:?}",
+                apart.map(|k| chunked.get(k)),
+                apart.map(|k| serial.get(k)),
+            );
+            held += bounds.len() - 2;
+        };
+        for &count in chunks {
+            // An empty input's bounds are its start alone, with nothing to stitch.
+            let bounds = safe_boundaries(input, count);
+            if bounds.len() > 1 {
+                stitched(&bounds, &format!("{count} chunks"));
             }
-            i += 1;
+        }
+        let restarts = crate::lattice::restarts::Restarts::of(input);
+        let mut points: Vec<usize> = (0..restarts.chunks()).filter_map(|k| restarts.in_chunk(k)).collect();
+        points.push(input.len());
+        points.dedup();
+        if points.len() > 1 {
+            stitched(&points, "its restart points");
+        }
+        held
+    }
+
+    /// `len` bytes or a little over of the stretches that bear on where a string
+    /// opens, at random: quotes of both kinds, backslashes, newlines and CRLFs
+    /// with and without one before them, spaces, words, contractions, numbers
+    /// and their units, URLs and what ends them, bytes past ASCII, char
+    /// literals, runs of base64 and of bytes at random long enough to be blobs,
+    /// alone and inside a URL. With `lines` false none contains a newline.
+    fn quote_heavy(seed: u64, len: usize, lines: bool) -> Vec<u8> {
+        const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const PIECES: [&[u8]; 44] = [
+            b"\"", b"\"", b"\"", b"'", b"'", b"'", b"\\", b"\\\"", b"\\'", b" ", b" ", b"  ", b"\t", b"word ", b"don't ", b"it's", b"'n ",
+            b" 5 kg ", b"4111 1111 1111 1111", b"+44 20 7123 4567 ", b"37.7749, -122.4194 ", b"-", b"7", b"http://x.y/a", b"https://b.c/d?e=f'g ",
+            b"://", b"<", b">", b"(", b"]", b"{", b"' '", b"'\\ '", b"'x'", b"'\"'", b"\"a b\" ", b"'a b' ", "\u{e9}".as_bytes(), "\u{2014}".as_bytes(),
+            b"\xFF", b"\x80", b"/usr/bin ", b"a@b.cd ", b", ",
+        ];
+        const ENDS: [&[u8]; 8] = [b"\n", b"\n", b"\r\n", b"\\\n", b"\\\r\n", b"'\n'", b"'\\\n'", b"\n\t "];
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move || {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) as usize
+        };
+        let mut out = Vec::with_capacity(len + 256);
+        while out.len() < len {
+            match next() % 24 {
+                0 if lines => out.extend_from_slice(ENDS[next() % ENDS.len()]),
+                1 if lines => out.extend_from_slice(ENDS[next() % ENDS.len()]),
+                2 => {
+                    if next() % 3 == 0 {
+                        out.extend_from_slice(b"http://b/");
+                    }
+                    for _ in 0..40 + next() % 120 {
+                        out.push(BASE64[next() % BASE64.len()]);
+                    }
+                }
+                3 => {
+                    for _ in 0..40 + next() % 160 {
+                        let b = next() as u8;
+                        out.push(if b.is_ascii_whitespace() { b'\'' } else { b });
+                    }
+                }
+                _ => out.extend_from_slice(PIECES[next() % PIECES.len()]),
+            }
         }
         out
+    }
+
+    /// A chunk boundary is a position at which the serial lexer starts a token,
+    /// and the chunks lex to its stream, over inputs with many quotes, in every
+    /// position where a token can have one: at random, on lines and on one
+    /// line, at counts of chunks from two to one for every byte.
+    #[test]
+    fn boundaries_hold_over_quotes_in_every_position() {
+        let mut held = 0;
+        for seed in 0..240u64 {
+            for lines in [true, false] {
+                let input = quote_heavy(seed * 2 + u64::from(lines), 600 + (seed as usize * 97) % 9_000, lines);
+                held += boundaries_hold(&input, &[2, 3, 7, 16, 64, input.len()], &format!("seed {seed}, lines {lines}"));
+            }
+        }
+        assert!(held > 40_000, "{held} boundaries");
+    }
+
+    /// Whatever is before a whitespace run, whatever bytes the run is and whatever
+    /// token is after it, a boundary there is a position at which the serial
+    /// lexer starts a token, and the chunks on its two sides lex to the serial
+    /// stream: the byte
+    /// before a token, the form feed among them, opens it or does not as the
+    /// serial lexer reads it.
+    #[test]
+    fn boundaries_hold_at_any_whitespace_before_any_token() {
+        const BEFORE: [&str; 18] =
+            ["", "a", "5", "5.5000", "1.5000,", ",", "\"", "'", "\\", "'x'", "\"s\"", ")", "/", "http://a.b", "+44", "4111", "\u{e9}", "\u{a0}"];
+        const RUNS: [&str; 15] =
+            [" ", "\t", "\r", "\x0C", "\n", "\r\n", "  ", " \x0C", "\x0C ", "\n\x0C", "\x0C\n", "\n ", "\n\n\x0C\x0C", ", ", ", \x0C"];
+        const AFTER: [&str; 40] = [
+            "/usr/bin", "/", "//", "/.x", "./a", "../a/b", "~/x", "C:\\Users\\x", "\\\\server\\share", "\\x", "'c'", "'a b'", "'n", "\"a b\"",
+            "word", "don't", "http://a.b/c", "a@b.cd", "192.168.0.1", "{", ")", "#fff", "$5", "5", "-5", ".5", "+44 20 7123 4567",
+            "37.7749, -122.4194", "37.7749,-122.4194", "-37.7749,122.4194", "\u{e9}t\u{e9}", "\u{a0}", "\u{2014}", "\u{2212}5 kg", "_x", "kg", "%",
+            "--flag", "2024-01-02", "12:30:45",
+        ];
+        let mut held = 0;
+        for before in BEFORE {
+            for run in RUNS {
+                for after in AFTER {
+                    let input = format!("{before}{run}{after} end");
+                    held += boundaries_hold(input.as_bytes(), &[2, 5, input.len()], &format!("{input:?}"));
+                }
+            }
+        }
+        assert!(held > 10_000, "{held} boundaries");
+    }
+
+    /// The same over bytes of every value at random, whose newlines and spaces
+    /// are few and whose blobs are long.
+    #[test]
+    fn boundaries_hold_over_bytes_at_random() {
+        let mut held = 0;
+        for seed in 0..60u64 {
+            let mut x = seed.wrapping_mul(0xD129_0BD3_2CF3_7C15) | 1;
+            let input: Vec<u8> = (0..40_000)
+                .map(|_| {
+                    x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    (x >> 33) as u8
+                })
+                .collect();
+            // With every newline a space, every boundary is one on one line.
+            let one_line: Vec<u8> = input.iter().map(|&b| if b == b'\n' { b' ' } else { b }).collect();
+            for (input, what) in [(&input, "lines"), (&one_line, "one line")] {
+                held += boundaries_hold(input, &[2, 5, 24, 384, input.len()], &format!("seed {seed}, {what}"));
+            }
+        }
+        assert!(held > 10_000, "{held} boundaries");
+    }
+
+    /// A quote inside a blob or a URL opens no string for a cut: a blob's quotes
+    /// are as many as its bytes make them, and the string after it, which
+    /// contains spaces and a newline over which a backslash carries it, is cut
+    /// nowhere.
+    #[test]
+    fn a_quote_inside_a_blob_or_a_url_opens_nothing_for_a_cut() {
+        // Every printable byte, each as far from itself as the others let it be.
+        let blob: Vec<u8> = (0..400u32).map(|i| (i * 73 % 94 + 33) as u8).chain(*b"\"'\"").collect();
+        let blobs = crate::lexer::blob_runs(&[b"a ", blob.as_slice(), b" b"].concat());
+        assert_eq!(blobs, [(2, 2 + blob.len())], "the bytes are one blob");
+        for opener in [blob.as_slice(), b"http://a.b/it's-'here'"] {
+            let mut input = Vec::new();
+            for line in 0..200 {
+                input.extend_from_slice(opener);
+                input.extend_from_slice(format!(" x = \"one two {line} three\" and 'four five' then \"carried \\\nover here\" end ").as_bytes());
+                if line % 9 == 8 {
+                    input.push(b'\n');
+                }
+            }
+            let one_line: Vec<u8> = input.iter().map(|&b| if b == b'\n' { b' ' } else { b }).collect();
+            for input in [&input, &one_line] {
+                let held = boundaries_hold(input, &[2, 8, 64, 1_000, input.len()], "strings after it");
+                assert!(held > 100, "{held} boundaries");
+            }
+        }
+    }
+
+    /// The strings read for a line are the strings of which the serial lex
+    /// makes tokens, char literals aside, over inputs on one line.
+    #[test]
+    fn the_strings_of_a_line_are_the_lexers() {
+        for seed in 0..200u64 {
+            let input = quote_heavy(seed * 2 + 1, 3_000, false);
+            let want: Vec<(usize, usize)> = lex(&input)
+                .iter()
+                .filter(|t| t.kind == TokenKind::Quoted && crate::lexer::char_literal_end(&input, t.start()) != Some(t.end()))
+                .map(|t| (t.start(), t.end() - 1))
+                .collect();
+            let blobs = crate::lexer::blob_runs(&input);
+            for (blobs, how) in [(Some(blobs.as_slice()), "the input's blob runs"), (None, "the line's own")] {
+                assert_eq!(strings_of_lines(&input, &[(0, input.len())], blobs), want, "seed {seed}, by {how}");
+            }
+        }
+    }
+
+    /// Every file of the corpus's file-type fixtures lexes in chunks as it does
+    /// whole, a Photoshop document, a WOFF font and a Sony raw photo among them,
+    /// whose blobs contain quotes: to its first megabyte.
+    #[test]
+    fn the_corpus_fixtures_lex_in_chunks_as_they_do_whole() {
+        let root = match std::env::var_os("TREX_CORPUS") {
+            Some(dir) => std::path::PathBuf::from(dir),
+            None => std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("corpus"),
+        };
+        let dir = include_str!("../tools/corpus.tsv")
+            .lines()
+            .filter_map(|line| line.strip_prefix("#dir\t"))
+            .find_map(|rest| rest.split_once('\t').filter(|(name, _)| *name == "file-type").map(|(_, dir)| dir))
+            .expect("the manifest names the source's directory");
+        let folder = root.join(dir).join("fixture");
+        assert!(
+            folder.is_dir(),
+            "{} is absent: run `python tools/fetch_corpus.py` to fetch the corpus, or name its directory in TREX_CORPUS",
+            folder.display()
+        );
+        let mut read = Vec::new();
+        for entry in std::fs::read_dir(&folder).expect("the fixtures' folder") {
+            let path = entry.expect("a fixture").path();
+            if path.is_file() {
+                read.push((path.clone(), std::fs::read(&path).expect("a fixture reads")));
+            }
+        }
+        for name in ["fixture.psd", "fixture.woff", "fixture-sony-zv-e10.arw"] {
+            assert!(read.iter().any(|(path, _)| path.ends_with(name)), "{name} is among the fixtures");
+        }
+        let mut held = 0;
+        for (path, bytes) in &read {
+            let input = &bytes[..bytes.len().min(1 << 20)];
+            held += boundaries_hold(input, &[2, 7, 96, 384], &path.display().to_string());
+        }
+        assert!(held > 1_000, "{held} boundaries over {} files", read.len());
+    }
+
+    /// Every file `TREX_LEX_FILES` names, or of the folders it names, separated
+    /// by `;`, lexes as the serial lexer lexes it: by the parallel lex as it
+    /// ships, and at counts of chunks from two to one for every kilobyte.
+    #[test]
+    #[ignore = "a check over the files and folders TREX_LEX_FILES names, separated by ;"]
+    fn the_files_named_lex_in_chunks_as_they_do_whole() {
+        let named = std::env::var("TREX_LEX_FILES").expect("TREX_LEX_FILES names files and folders");
+        let mut left: Vec<std::path::PathBuf> = named.split(';').map(std::path::PathBuf::from).collect();
+        let (mut files, mut bytes, mut held) = (0usize, 0u64, 0usize);
+        while let Some(path) = left.pop() {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(&path).expect("the folder reads") {
+                    left.push(entry.expect("an entry").path());
+                }
+                continue;
+            }
+            let input = std::fs::read(&path).expect("the file reads");
+            let what = path.display().to_string();
+            assert!(lex_parallel(&input) == lex(&input), "{what}: the parallel lex is not the serial one");
+            held += boundaries_hold(&input, &[2, 24, 96, 384, input.len() / 1024 + 2], &what);
+            files += 1;
+            bytes += input.len() as u64;
+        }
+        println!("{files} files, {bytes} bytes, {held} boundaries and restart points");
+    }
+
+    /// One round of what the lex across the cores costs, for a runner that calls
+    /// it once a round: over each file `TREX_LEX_FILES` lists, separated by `;`,
+    /// its boundaries, every token, the significant tokens, the restart points,
+    /// and for each pattern `TREX_LEX_PATTERNS` lists, separated by `;`, a scan,
+    /// whether there is a match and the shortest match's end, five times each after
+    /// one call not timed, the files in an order the round `TREX_ROUND` names
+    /// rotates. Each line gives the median of the five in milliseconds, and a line
+    /// for each file gives the tokens and what each pattern found.
+    ///
+    /// With `TREX_WALK_MARKS` set the five calls are between two marks in place of
+    /// that line, each a line written and a line waited for, so a runner that has the
+    /// process reads what it has used at each: `mark`, then `begin`, or `end` with what
+    /// was called and the median.
+    #[test]
+    #[ignore = "a timing round over the files TREX_LEX_FILES lists, by TREX_ROUND"]
+    fn where_the_lex_across_the_cores_spends_its_time_on_each_file() {
+        let files = std::env::var("TREX_LEX_FILES").expect("TREX_LEX_FILES names the files to time");
+        let patterns = std::env::var("TREX_LEX_PATTERNS").expect("TREX_LEX_PATTERNS names the scans to time");
+        let round: usize = std::env::var("TREX_ROUND").expect("TREX_ROUND names the round").parse().expect("a count");
+        let cores = crate::cores::count();
+        let paths: Vec<&str> = files.split(';').filter(|path| !path.is_empty()).collect();
+        let marked = std::env::var_os("TREX_WALK_MARKS").is_some();
+        let mark = |what: std::fmt::Arguments<'_>| {
+            println!("mark\t{what}");
+            let mut back = String::new();
+            std::io::stdin().read_line(&mut back).expect("a line is read back");
+            assert!(!back.is_empty(), "the runner writes a line back at each mark");
+        };
+        let timed = |what: &str, call: &mut dyn FnMut() -> usize| {
+            let made = call();
+            let mut times = [0.0f64; 5];
+            if marked {
+                mark(format_args!("begin"));
+            }
+            for time in &mut times {
+                let clock = std::time::Instant::now();
+                std::hint::black_box(call());
+                *time = clock.elapsed().as_secs_f64() * 1e3;
+            }
+            times.sort_by(f64::total_cmp);
+            if marked {
+                mark(format_args!("end\t{what}\t{:.4}", times[2]));
+            } else {
+                println!("arm\t{what}\t{:.4}", times[2]);
+            }
+            made
+        };
+        for k in 0..paths.len() {
+            let path = paths[(round + k) % paths.len()];
+            let input = std::fs::read(path).expect("the file reads");
+            let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |name| name.to_string_lossy().into_owned());
+            let chunks = chunks_for(input.len(), cores);
+            let cuts = timed(&format!("boundaries {name}"), &mut || safe_boundaries(&input, chunks).len());
+            let tokens = timed(&format!("lex {name}"), &mut || lex_parallel(&input).len());
+            let mut ws = SignificantWorkspace::default();
+            let significant = timed(&format!("significant {name}"), &mut || {
+                lex_significant_parallel_into(&input, &mut ws);
+                ws.kinds.len()
+            });
+            let points = timed(&format!("restarts {name}"), &mut || {
+                let restarts = crate::lattice::restarts::Restarts::of(&input);
+                (0..restarts.chunks()).filter(|&k| restarts.in_chunk(k).is_some()).count()
+            });
+            let mut matches = Vec::new();
+            for source in patterns.split(';').filter(|source| !source.is_empty()) {
+                let pattern = crate::parser::parse(source).expect("the pattern parses");
+                matches.push(timed(&format!("scan {source} {name}"), &mut || crate::scan(&pattern, &input).len()));
+                matches.push(timed(&format!("any {source} {name}"), &mut || usize::from(crate::engine::is_match(&pattern, &input))));
+                matches.push(timed(&format!("shortest {source} {name}"), &mut || {
+                    crate::cursor::shortest_match(&pattern, &input).map_or(0, |end| end + 1)
+                }));
+            }
+            println!("found\t{name}\t{cuts} boundaries, {tokens} tokens, {significant} significant, {points} restart points, matches {matches:?}");
+        }
     }
 
     #[test]
@@ -1934,7 +2734,7 @@ mod tests {
         // Strings with spaces inside them, quotes of the other kind inside
         // each, char literals, lifetimes, contractions and a string that a
         // newline leaves open: every chunking must read them as the whole lex
-        // does, and the spans must be the ones the lexer makes tokens of.
+        // does, and the spans must be the ones of which the lexer makes tokens.
         let corpus = concat!(
             "let a = 'one two' ;\n",
             "let b = 'has \"double\" inside' ; x\n",
@@ -1960,13 +2760,13 @@ mod tests {
     }
 
     #[test]
-    fn boundaries_fall_only_where_the_walk_allows() {
-        // Quotes whose lines hold no close, strings carried over lines by a
+    fn boundaries_are_only_where_the_serial_lex_starts_a_token() {
+        // Quotes whose lines have no close, strings carried over lines by a
         // backslash before an LF and before a CRLF, escaped quotes behind odd
         // and even backslash runs, a quote right after a newline, and lines of
         // plain text between: every boundary chosen at every chunk count must
-        // be a position the walk allows, and the stitched lex must be the
-        // serial one.
+        // be a position at which the serial lex starts a token after
+        // whitespace, and the stitched lex must be the serial one.
         let corpus = concat!(
             "let a = \"one\\\"two\" ;\n",
             "let b = \"spans\nlines\nhere\" ; x\n",
@@ -1983,33 +2783,24 @@ mod tests {
             "last line\n",
         );
         let input = corpus.as_bytes();
-        let allowed = candidates_by_walk(input);
-        for chunks in [2usize, 3, 5, 8, 13, 40] {
+        let counts = [2usize, 3, 5, 8, 13, 40];
+        for chunks in counts {
             let bounds = safe_boundaries(input, chunks);
             assert_eq!(bounds[0], 0);
             assert_eq!(*bounds.last().expect("a last bound"), input.len());
-            for &b in &bounds[1..bounds.len() - 1] {
-                assert!(allowed.contains(&b), "boundary {b} at {chunks} chunks is not after a newline outside a string");
-            }
-            let ranges: Vec<(usize, usize)> = bounds.windows(2).map(|w| (w[0], w[1])).collect();
-            let blobs = crate::lexer::blob_runs(input);
-            let parts: Vec<(Vec<Token>, Seams)> = ranges
-                .iter()
-                .map(|&(s, e)| lex_chunk(&input[s..e], &chunk_blobs(&blobs, s, e), 16))
-                .collect();
-            assert_eq!(stitch_parallel(&parts, &ranges), lex(input), "{chunks} chunks");
         }
+        assert!(boundaries_hold(input, &counts, "the lines") > 40, "lines at which to cut");
         let one_string = b"\"a\\\\\" b\nc\n";
         assert_eq!(quoted_spans(one_string), vec![(0, 4)]);
-        // An escaped quote leaves the string waiting on a close its line does
-        // not hold, so it is no string; a backslash before the newline carries
-        // one over to its close.
+        // An escaped quote leaves the string waiting for a close its line does
+        // not have, so it is not a string; a backslash before the newline
+        // carries one over to its close.
         assert_eq!(quoted_spans(b"\"\\\"\nx"), Vec::new());
         assert_eq!(quoted_spans(b"\"a\\\nb\" c"), vec![(0, 5)]);
         assert_eq!(quoted_spans(b"no quotes\n"), Vec::new());
     }
 
-    /// A string the resumable scan reads past the bytes it has searched holds
+    /// A string the resumable scan reads past the bytes it has searched contains
     /// quotes it must not read again as openers when a later ask searches
     /// further: its spans stay the eager scan's.
     #[test]
@@ -2020,7 +2811,7 @@ mod tests {
         }
         let open = src.len() + 4;
         // The string opens at the first ask's position and closes past what
-        // that ask searched, holding a single-quoted string and a char literal.
+        // that ask searched, containing a single-quoted string and a char literal.
         src.push_str("x = \"a 'held inside' and 'c' still in the string\" ;\n");
         for i in 0..200 {
             src.push_str(&format!("let later_{i} = 'z' ;\n"));
@@ -2073,7 +2864,7 @@ mod tests {
         // No newline anywhere, so every boundary comes from the whitespace
         // rule: chunked at every boundary it allows, the stream must be the
         // serial lexer's, so no card, phone, coordinate pair, quoted
-        // string or char literal holding a space is cut, and plain words,
+        // string or char literal containing a space is cut, and plain words,
         // numbers, paths, sizes and dates lex as they do serially.
         let corpus = concat!(
             "card 4111 1111 1111 1111 paid 4111-1111-1111-1111 also 12345678901234567 sum ",
@@ -2157,7 +2948,7 @@ mod tests {
     }
 
     /// The leaves take the ranges longest first, ranges of one length in
-    /// their order, and every part holds what its own range lexes to
+    /// their order, and every part has what its own range lexes to
     /// whatever order the leaves ran in.
     #[test]
     fn the_leaves_take_the_longest_range_first_and_write_each_part_once() {
@@ -2176,7 +2967,7 @@ mod tests {
             let mut want = Significant::with_base(0, 0);
             want.reset(s);
             lex_chunk_significant_into(&input[s..e], &chunk_blobs(&blobs, s, e), &mut want);
-            assert!(!want.kinds.is_empty(), "range {k} holds tokens");
+            assert!(!want.kinds.is_empty(), "range {k} has tokens");
             assert_eq!(got[k].kinds, want.kinds, "range {k}");
             assert_eq!(got[k].spans, want.spans, "range {k}");
         }
@@ -2304,6 +3095,22 @@ mod tests {
         assert_eq!(inner_sig, crate::gpu::significant_stream(&lex(&inner)));
     }
 
+    /// A held lex whose call unwinds puts the thread's buffers back: the next lex
+    /// on the thread finds the chunks it lexed into, and lexes the same stream
+    /// again.
+    #[test]
+    fn a_held_lex_that_unwinds_puts_its_buffers_back() {
+        let text = b"a (b) c\n".repeat(20_000);
+        assert!(text.len() > PARALLEL_LEX_THRESHOLD, "the lex must take the pool route, where the buffers are held");
+        let unwound = std::panic::catch_unwind(|| lex_significant_parts_held(&text, |parts| -> usize { panic!("a stop after {} parts", parts.len()) }));
+        assert!(unwound.is_err());
+        let ws = HELD_SIGNIFICANT.take();
+        assert!(!ws.parts.is_empty(), "the chunk buffers came back to the thread");
+        HELD_SIGNIFICANT.set(ws);
+        let joined: Vec<u32> = lex_significant_parts_held(&text, |parts| parts.iter().flat_map(|part| part.kinds.iter().copied()).collect());
+        assert_eq!(joined, crate::gpu::significant_stream(&lex(&text)).0);
+    }
+
     fn prose_and_blobs(lines: usize) -> Vec<u8> {
         const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = Vec::new();
@@ -2368,7 +3175,7 @@ mod tests {
     /// newline lexes differently from the serial lexer: wiki bold markup ending
     /// one line and opening the next.
     #[test]
-    fn a_newline_held_in_a_char_literal_is_never_a_cut() {
+    fn a_newline_inside_a_char_literal_is_never_a_cut() {
         assert_identical(b"see [[Hummingbird]].''\n'''Hummer''' is a [[marque]] of vehicles\n");
         assert_identical(b"let c = '\\\n' ;\nnext line\n");
         assert_identical(b"a '\n' b\n'\n'\nc\n");
@@ -2455,10 +3262,10 @@ mod tests {
     ///
     /// The outer brackets open in the first chunk and close in the last, so
     /// they are paired by the seam walk and by nothing else; the inner ones
-    /// close inside the chunk that opened them. Both readings have to agree, and
+    /// close inside the chunk that opened them. Both readings have to match, and
     /// the mates the walk writes are in the whole stream's indices while the
-    /// ones a chunk wrote began in its own, so this is also what holds the two
-    /// index spaces to each other.
+    /// ones a chunk wrote began in its own, so this also checks the two index
+    /// spaces against each other.
     #[test]
     fn the_paired_parts_pair_what_the_stitched_tokens_pair() {
         let mut src = String::from("( {\n");

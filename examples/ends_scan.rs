@@ -109,14 +109,10 @@ fn walk_adaptive(ends: &[i32]) -> usize {
     if takes_vector(ends) { walk_dispatched(ends) } else { walk_scalar(ends) }
 }
 
-/// The rung this CPU resolved, named without depending on how `Tier` prints.
+/// The rung this CPU resolved, by the name `TREX_CPU_MAX` takes for it rather
+/// than by how `Tier` prints.
 fn tier_name() -> &'static str {
-    match trex::isa::tier() {
-        trex::isa::Tier::Avx512 => "avx512",
-        trex::isa::Tier::Avx2 => "avx2",
-        trex::isa::Tier::Sse2 => "sse2",
-        trex::isa::Tier::Scalar => "scalar",
-    }
+    trex::isa::tier().name()
 }
 
 /// The median of `v`, which is sorted in place.

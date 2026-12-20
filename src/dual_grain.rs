@@ -76,18 +76,33 @@ impl GrainTiming {
 /// Scan `input` for `pattern` with the byte grain and token grain
 /// pipelined across two threads. Returns the matches (identical to
 /// [`crate::scan`]) and the timing that shows the two grains overlapped.
+///
+/// A raw search reads the input's bytes and no tokens, so it has no token
+/// grain: it runs alone on the byte grain, as one chunk, and the timing
+/// shows no overlap.
+///
+/// # Panics
+///
+/// On an input longer than 4 GiB, past what a [`Span`] can address;
+/// [`crate::captures_iter`] gives usize offsets at any length.
 #[must_use]
 pub fn scan_dual_grain(pattern: &Pattern, input: &[u8]) -> (Vec<Span>, GrainTiming) {
+    crate::engine::within_span_reach(input.len(), "scan_dual_grain");
+    if let Pattern::Raw(_) = pattern {
+        let t = Instant::now();
+        let spans = crate::engine::scan(pattern, input);
+        let busy = t.elapsed();
+        return (spans, GrainTiming { producer_busy: busy, consumer_busy: Duration::ZERO, wall: busy, chunks: 1 });
+    }
     let defers = pattern.depends_on_whole_input();
-
-    let target = (input.len() / CHUNK_BYTES).clamp(2, MAX_CHUNKS);
-    let bounds = crate::parallel_lex::safe_boundaries(input, target);
-    let ranges: Vec<(usize, usize)> = bounds.windows(2).map(|w| (w[0], w[1])).collect();
 
     // Computed once over the whole input: the spectral blob gate reads a
     // trailing window, so a chunk-local call would classify a chunk's opening
     // bytes against a truncated history and diverge from a whole-input lex.
     let blobs = crate::lexer::blob_runs(input);
+    let target = (input.len() / CHUNK_BYTES).clamp(2, MAX_CHUNKS);
+    let bounds = crate::parallel_lex::safe_boundaries_with(input, target, &blobs);
+    let ranges: Vec<(usize, usize)> = bounds.windows(2).map(|w| (w[0], w[1])).collect();
 
     let (tx, rx) = mpsc::channel::<ChunkMsg>();
     let wall_start = Instant::now();

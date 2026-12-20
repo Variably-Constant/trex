@@ -191,10 +191,10 @@ fn phases_only(path: Option<&str>, load: usize) {
     // The pool's split scan alone, at the chunk count the pool asks for.
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let chunks = trex::parallel_lex::chunks_for(bytes.len(), cores);
-    // The quote scan under the boundaries, read whole and read in pieces
-    // across the cores: the same spans, so the one thing between the two rows
-    // is how the scan is divided. The pieces are read at the floor that ships
-    // and at the floors either side of it, from which that floor is chosen.
+    // The quote scan, read whole and read in pieces across the cores: the same
+    // spans, so the one thing between the two rows is how the scan is divided.
+    // The pieces are read at the floor that ships and at the floors either side
+    // of it, from which that floor is chosen.
     let shipped = trex::parallel_lex::QUOTE_SCAN_MIN_LEAF;
     let sweep: Vec<usize> =
         [16usize, 32, 64, 128, 256].iter().map(|k| k << 10).filter(|&f| f != shipped).collect();
@@ -286,15 +286,11 @@ fn phases_only(path: Option<&str>, load: usize) {
         "the resumable quote scan disagrees with the whole scan"
     );
     println!("  the resumable quote scan agrees with it whole");
-    // Which parker the pool's arms ran on, since a run that fell back to the
-    // kernel park is not comparable with one that did not.
+    // How many of the pool's waits ended in the kernel park, since a run with
+    // many is not comparable with one with none.
     println!(
-        "  the parallel arms' parker: monitor wait {}",
-        if flynnel::sched::sleep::monitor_wait_held() {
-            "held throughout"
-        } else {
-            "did not hold, so this run fell back to the kernel park"
-        }
+        "  the parallel arms' parker: {} waits found the monitor not holding",
+        flynnel::sched::sleep::monitor_doubts().0
     );
 }
 

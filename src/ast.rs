@@ -71,6 +71,493 @@ impl Cmp {
     }
 }
 
+/// A reading of a unit a body clause compares: the unit's length, or a
+/// field of the fold the cut gave it ([`crate::supertoken::Role::fields`]
+/// says which a role has).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum UnitField {
+    /// The unit's length: frames of a sample stream, pixels of an image.
+    Len,
+    /// A wave's period, in frames or in time.
+    Period,
+    /// A wave's largest amplitude.
+    Peak,
+    /// A wave's root mean square amplitude.
+    Rms,
+    /// How well a sine of the wave's own period fits it, 0 to 1.
+    Fit,
+    /// How much of a pixel run or row repeats its west, in eighths, 0 to 8.
+    Flatness,
+    /// The mean magnitude of the change over a pixel run or row.
+    Activity,
+    /// The flow octant most pixels of a run or row take, 0 to 7, 8 for flat
+    /// ground.
+    Current,
+    /// The mean luma of a superpixel.
+    Mean,
+    /// The least luma of a superpixel.
+    Min,
+    /// The greatest luma of a superpixel.
+    Max,
+    /// The greatest luma of a superpixel less the least.
+    Range,
+    /// The size of the luma gradient at a superpixel's center.
+    Grad,
+    /// The octant of that gradient, 0 to 7, 8 for flat ground.
+    Dir,
+    /// How many of a superpixel's eight neighbors equal its center, 0 to 8.
+    Flat,
+    /// The bytes of a code unit, or of a database unit.
+    Bytes,
+    /// The calls in a code unit.
+    Calls,
+    /// The branches and jumps in a code unit.
+    Branches,
+    /// The stack bytes a code unit reserves.
+    Frame,
+    /// The rowid of a database row, or of the row a cell is in.
+    Rowid,
+    /// The cells of a database row, page or subtree.
+    Cells,
+    /// The rows of a page or a subtree.
+    Rows,
+    /// The number of the page a row was read from, of a page itself, or of
+    /// the interior page at a subtree's root.
+    Page,
+    /// The pages under a subtree.
+    Pages,
+    /// How many pages a subtree's root is below the b-tree's root, 1 for the
+    /// root itself.
+    Depth,
+    /// The free bytes on a page.
+    Free,
+    /// The freeblocks on a page.
+    Freeblocks,
+    /// The fragmented free bytes on a page.
+    Fragmented,
+    /// The entries sharing a key in an index member.
+    Entries,
+    /// A measure's number in its sequence, or a beat's in its measure.
+    Number,
+    /// A measure's time signature.
+    Numerator,
+    Denominator,
+    /// The tempo as a measure opens: `tempo` in microseconds a beat, `bpm`
+    /// in beats a minute.
+    Tempo,
+    Bpm,
+    /// The notes struck in a measure, a beat or a chord.
+    Notes,
+    /// The events in a measure or a beat.
+    Events,
+    /// A measure's or a beat's length in ticks.
+    Ticks,
+    /// A measure's, a beat's or a note's length in seconds.
+    Seconds,
+    /// A chord's lowest and highest pitch, and the semitones between them.
+    Low,
+    High,
+    Span,
+    /// A note's pitch, velocity, length in ticks and channel.
+    Pitch,
+    Velocity,
+    Duration,
+    Channel,
+    /// The track a note, a chord or a measure is in, from 1.
+    Track,
+    /// Where a unit of an event stream begins: its tick, and its time in
+    /// seconds.
+    Tick,
+    Time,
+    /// The measure a beat is in.
+    Measure,
+    /// The distinct names among a JSON object's members.
+    Keys,
+    /// The line a JSON Lines record is on.
+    Line,
+    /// The bytes after a unit's own to the end of the line it ends on: a
+    /// YAML block mapping's, block sequence's or document's trailing spaces
+    /// and comment, 0 for a unit a bracket, a tag or a quote closes.
+    Tail,
+    /// The bytes an XML reference's entity text takes with every reference
+    /// in it replaced; none for an entity TREX does not read.
+    Replaced,
+    /// A database row's rank in the index of this name, 0 where the index
+    /// does not hold the row.
+    Named(String),
+    /// A mesh unit's field by the name its file gives it: a vertex's `x`, a
+    /// face's `nz`, its `index` and `corners`, a PLY record's property.
+    Property(String),
+}
+
+impl UnitField {
+    /// The name a body writes; a rank field is written as its index's name,
+    /// which this gives as `rank`.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            UnitField::Len => "len",
+            UnitField::Period => "period",
+            UnitField::Peak => "peak",
+            UnitField::Rms => "rms",
+            UnitField::Fit => "fit",
+            UnitField::Flatness => "flatness",
+            UnitField::Activity => "activity",
+            UnitField::Current => "current",
+            UnitField::Mean => "mean",
+            UnitField::Min => "min",
+            UnitField::Max => "max",
+            UnitField::Range => "range",
+            UnitField::Grad => "grad",
+            UnitField::Dir => "dir",
+            UnitField::Flat => "flat",
+            UnitField::Bytes => "bytes",
+            UnitField::Calls => "calls",
+            UnitField::Branches => "branches",
+            UnitField::Frame => "frame",
+            UnitField::Rowid => "rowid",
+            UnitField::Cells => "cells",
+            UnitField::Rows => "rows",
+            UnitField::Page => "page",
+            UnitField::Pages => "pages",
+            UnitField::Depth => "depth",
+            UnitField::Free => "free",
+            UnitField::Freeblocks => "freeblocks",
+            UnitField::Fragmented => "fragmented",
+            UnitField::Entries => "entries",
+            UnitField::Number => "number",
+            UnitField::Numerator => "numerator",
+            UnitField::Denominator => "denominator",
+            UnitField::Tempo => "tempo",
+            UnitField::Bpm => "bpm",
+            UnitField::Notes => "notes",
+            UnitField::Events => "events",
+            UnitField::Ticks => "ticks",
+            UnitField::Seconds => "seconds",
+            UnitField::Low => "low",
+            UnitField::High => "high",
+            UnitField::Span => "span",
+            UnitField::Pitch => "pitch",
+            UnitField::Velocity => "velocity",
+            UnitField::Duration => "duration",
+            UnitField::Channel => "channel",
+            UnitField::Track => "track",
+            UnitField::Tick => "tick",
+            UnitField::Time => "time",
+            UnitField::Measure => "measure",
+            UnitField::Keys => "keys",
+            UnitField::Line => "line",
+            UnitField::Tail => "tail",
+            UnitField::Replaced => "replaced",
+            UnitField::Named(_) => "rank",
+            UnitField::Property(_) => "property",
+        }
+    }
+
+    /// The field written as `name`; never a rank field, which a body on a
+    /// database row makes from an index's name.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<UnitField> {
+        [
+            UnitField::Len,
+            UnitField::Period,
+            UnitField::Peak,
+            UnitField::Rms,
+            UnitField::Fit,
+            UnitField::Flatness,
+            UnitField::Activity,
+            UnitField::Current,
+            UnitField::Mean,
+            UnitField::Min,
+            UnitField::Max,
+            UnitField::Range,
+            UnitField::Grad,
+            UnitField::Dir,
+            UnitField::Flat,
+            UnitField::Bytes,
+            UnitField::Calls,
+            UnitField::Branches,
+            UnitField::Frame,
+            UnitField::Rowid,
+            UnitField::Cells,
+            UnitField::Rows,
+            UnitField::Page,
+            UnitField::Pages,
+            UnitField::Depth,
+            UnitField::Free,
+            UnitField::Freeblocks,
+            UnitField::Fragmented,
+            UnitField::Entries,
+            UnitField::Number,
+            UnitField::Numerator,
+            UnitField::Denominator,
+            UnitField::Tempo,
+            UnitField::Bpm,
+            UnitField::Notes,
+            UnitField::Events,
+            UnitField::Ticks,
+            UnitField::Seconds,
+            UnitField::Low,
+            UnitField::High,
+            UnitField::Span,
+            UnitField::Pitch,
+            UnitField::Velocity,
+            UnitField::Duration,
+            UnitField::Channel,
+            UnitField::Track,
+            UnitField::Tick,
+            UnitField::Time,
+            UnitField::Measure,
+            UnitField::Keys,
+            UnitField::Line,
+            UnitField::Tail,
+            UnitField::Replaced,
+        ]
+        .into_iter()
+        .find(|f| f.name() == name)
+    }
+
+    /// Whether the field is one only a unit of a JSON text has.
+    #[must_use]
+    pub fn is_json(&self) -> bool {
+        matches!(self, UnitField::Keys | UnitField::Line)
+    }
+
+    /// Whether the field is one an image's unit has and a database's has
+    /// not.
+    #[must_use]
+    pub fn is_image(&self) -> bool {
+        matches!(self, UnitField::Flatness | UnitField::Activity | UnitField::Current)
+    }
+
+    /// Whether the field is one a database's unit has and an image's has
+    /// not.
+    #[must_use]
+    pub fn is_rows(&self) -> bool {
+        matches!(
+            self,
+            UnitField::Rowid
+                | UnitField::Cells
+                | UnitField::Rows
+                | UnitField::Page
+                | UnitField::Pages
+                | UnitField::Depth
+                | UnitField::Free
+                | UnitField::Freeblocks
+                | UnitField::Fragmented
+                | UnitField::Entries
+                | UnitField::Named(_)
+        )
+    }
+
+    /// Whether the field is one only a unit of an event stream has.
+    #[must_use]
+    pub fn is_music(&self) -> bool {
+        matches!(
+            self,
+            UnitField::Number
+                | UnitField::Numerator
+                | UnitField::Denominator
+                | UnitField::Tempo
+                | UnitField::Bpm
+                | UnitField::Notes
+                | UnitField::Events
+                | UnitField::Ticks
+                | UnitField::Seconds
+                | UnitField::Low
+                | UnitField::High
+                | UnitField::Span
+                | UnitField::Pitch
+                | UnitField::Velocity
+                | UnitField::Duration
+                | UnitField::Channel
+                | UnitField::Track
+                | UnitField::Tick
+                | UnitField::Time
+                | UnitField::Measure
+        )
+    }
+
+    /// Whether the field is a time in seconds, which a body may write with
+    /// `s` or `ms`.
+    #[must_use]
+    pub fn is_time(&self) -> bool {
+        matches!(self, UnitField::Seconds | UnitField::Time)
+    }
+
+    /// The units a value compared against this field may carry.
+    #[must_use]
+    pub fn units(&self) -> &'static [UnitUnit] {
+        match self {
+            UnitField::Len => &[UnitUnit::None, UnitUnit::Frames, UnitUnit::Micros, UnitUnit::Pixels],
+            UnitField::Period => &[UnitUnit::None, UnitUnit::Frames, UnitUnit::Micros, UnitUnit::Hertz],
+            UnitField::Peak | UnitField::Rms => &[UnitUnit::None, UnitUnit::Decibels, UnitUnit::FullScale],
+            UnitField::Seconds | UnitField::Time => &[UnitUnit::None, UnitUnit::Micros],
+            UnitField::Fit
+            | UnitField::Flatness
+            | UnitField::Activity
+            | UnitField::Current
+            | UnitField::Mean
+            | UnitField::Min
+            | UnitField::Max
+            | UnitField::Range
+            | UnitField::Grad
+            | UnitField::Dir
+            | UnitField::Flat
+            | UnitField::Bytes
+            | UnitField::Calls
+            | UnitField::Branches
+            | UnitField::Frame
+            | UnitField::Rowid
+            | UnitField::Cells
+            | UnitField::Rows
+            | UnitField::Page
+            | UnitField::Pages
+            | UnitField::Depth
+            | UnitField::Free
+            | UnitField::Freeblocks
+            | UnitField::Fragmented
+            | UnitField::Entries
+            | UnitField::Number
+            | UnitField::Numerator
+            | UnitField::Denominator
+            | UnitField::Tempo
+            | UnitField::Bpm
+            | UnitField::Notes
+            | UnitField::Events
+            | UnitField::Ticks
+            | UnitField::Low
+            | UnitField::High
+            | UnitField::Span
+            | UnitField::Pitch
+            | UnitField::Velocity
+            | UnitField::Duration
+            | UnitField::Channel
+            | UnitField::Track
+            | UnitField::Tick
+            | UnitField::Measure
+            | UnitField::Keys
+            | UnitField::Line
+            | UnitField::Tail
+            | UnitField::Replaced
+            | UnitField::Named(_)
+            | UnitField::Property(_) => &[UnitUnit::None],
+        }
+    }
+}
+
+/// The unit a body clause's value is written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnitUnit {
+    /// A plain number, in the field's own units: frames or pixels for a
+    /// length, the sample's raw amplitude for a level.
+    None,
+    /// `f`: frames of a sample stream.
+    Frames,
+    /// `s` and `ms`: time, held as microseconds.
+    Micros,
+    /// `Hz`: a wave's frequency.
+    Hertz,
+    /// `px`: pixels.
+    Pixels,
+    /// `dB`: decibels against full scale.
+    Decibels,
+    /// `fs`: a fraction of full scale.
+    FullScale,
+}
+
+impl UnitUnit {
+    /// The unit a value's suffix names, and the number before it; a bare
+    /// number carries none.
+    #[must_use]
+    pub fn split(raw: &str) -> (&str, UnitUnit) {
+        let raw = raw.trim();
+        let lower = raw.to_ascii_lowercase();
+        let unit = |len: usize, unit: UnitUnit| (raw[..raw.len() - len].trim(), unit);
+        if lower.ends_with("ms") {
+            return unit(2, UnitUnit::Micros);
+        }
+        if lower.ends_with("hz") {
+            return unit(2, UnitUnit::Hertz);
+        }
+        if lower.ends_with("px") {
+            return unit(2, UnitUnit::Pixels);
+        }
+        if lower.ends_with("db") {
+            return unit(2, UnitUnit::Decibels);
+        }
+        if lower.ends_with("fs") {
+            return unit(2, UnitUnit::FullScale);
+        }
+        if lower.ends_with('s') {
+            return unit(1, UnitUnit::Micros);
+        }
+        if lower.ends_with('f') {
+            return unit(1, UnitUnit::Frames);
+        }
+        (raw, UnitUnit::None)
+    }
+
+    /// The suffix a body writes.
+    #[must_use]
+    pub fn suffix(self) -> &'static str {
+        match self {
+            UnitUnit::None => "",
+            UnitUnit::Frames => "f",
+            UnitUnit::Micros => "s",
+            UnitUnit::Hertz => "Hz",
+            UnitUnit::Pixels => "px",
+            UnitUnit::Decibels => "dB",
+            UnitUnit::FullScale => "fs",
+        }
+    }
+}
+
+/// One clause of a body on a unit anchor: a field of the unit against a
+/// value in its unit. A time is held in microseconds whichever of `s` and
+/// `ms` wrote it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct UnitClause {
+    pub field: UnitField,
+    pub cmp: Cmp,
+    pub value: Real,
+    pub unit: UnitUnit,
+}
+
+/// The clauses of a body on a unit anchor, `@super:silence{>1s,<=3s}`,
+/// `@super:wave{period>=100f,fit>0.9}`, every one of which must hold.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct UnitPred {
+    pub clauses: Vec<UnitClause>,
+}
+
+impl UnitPred {
+    /// Whether a clause reads time or frequency, which needs the stream's
+    /// rate.
+    #[must_use]
+    pub fn reads_seconds(&self) -> bool {
+        self.clauses.iter().any(|c| matches!(c.unit, UnitUnit::Micros | UnitUnit::Hertz))
+    }
+
+    /// Whether a clause reads a field only an image's unit has.
+    #[must_use]
+    pub fn reads_image(&self) -> bool {
+        self.clauses.iter().any(|c| c.field.is_image())
+    }
+
+    /// Whether a clause reads a field only a database's unit has.
+    #[must_use]
+    pub fn reads_rows(&self) -> bool {
+        self.clauses.iter().any(|c| c.field.is_rows())
+    }
+
+    /// Whether a clause reads a field only an event stream's unit has.
+    #[must_use]
+    pub fn reads_events(&self) -> bool {
+        self.clauses.iter().any(|c| c.field.is_music())
+    }
+}
+
 /// A reading of the echo axis at one token: how often its content recurs in
 /// the input, which occurrence this one is, and whether the recurrence is
 /// regularly spaced.
@@ -283,7 +770,7 @@ impl MagPred {
     /// [`crate::magnitude::token_magnitude`] and call this, so the compare
     /// lives in one place.
     #[must_use]
-    pub fn matches(&self, mag: f32, context: Option<&crate::profile::MagnitudeProfile>) -> bool {
+    pub fn matches(&self, mag: f32, context: Option<&crate::profile::MagnitudeReading>) -> bool {
         match self {
             MagPred::Ge(centi) => mag * 100.0 >= *centi as f32,
             MagPred::Le(centi) => mag * 100.0 <= *centi as f32,
@@ -555,6 +1042,22 @@ pub enum AnchorKind {
     /// is a value and a number inside a call is an argument, and this is what
     /// tells them apart without a grammar for the language.
     SuperRole(crate::supertoken::Role),
+    /// `@super:role{>1s,<=44100f}`, `@super:wave{period>=100f,fit>0.9}`,
+    /// `@super:patch{range<16}`: a unit of the partition or of a layer
+    /// holding the current token has this role, and its fold satisfies every
+    /// clause.
+    SuperRun(crate::supertoken::Role, UnitPred),
+    /// `@frame`: the current token is the first sample of a frame of the
+    /// sample stream the reading's cut laid out. Holds nowhere without a
+    /// layout.
+    FrameStart,
+    /// `@row`: the current token is the first pixel of a row of the image
+    /// the reading's cut laid out. Holds nowhere without a layout.
+    RowStart,
+    /// `@edge>k`, `@edge>=k`: the current token is a pixel whose largest
+    /// channel step from the pixel before it in its row passes `k`; a row's
+    /// first pixel is no edge.
+    Edge(Cmp, u32),
     /// `\K`: report the match as beginning here, discarding what was matched
     /// before it.
     ///
@@ -655,6 +1158,127 @@ impl TokenClass {
 }
 
 impl Atom {
+    /// Whether the atom reads a token's place in its stream: a predicate on
+    /// a sample's channel or time, or on a pixel's position or superpixel, in
+    /// a class or on its own.
+    #[must_use]
+    pub fn reads_layout(&self) -> bool {
+        self.reads_samples()
+            || self.reads_pixels()
+            || self.reads_instructions()
+            || self.reads_rows()
+            || self.reads_events()
+            || self.reads_json()
+            || matches!(self, Atom::Unit(role, _) if role.is_audio() || role.is_image() || role.is_code() || role.is_rows() || role.is_music() || role.is_json())
+    }
+
+    /// Whether the atom reads an event stream: an event's fields, or a unit
+    /// of the events cut whole.
+    #[must_use]
+    pub fn reads_events(&self) -> bool {
+        match self {
+            Atom::KindPred(TokenKind::Event(_), _) => true,
+            Atom::Unit(role, _) => role.is_music(),
+            Atom::Class(c) => c.members().any(Atom::reads_events),
+            _ => false,
+        }
+    }
+
+    /// Whether the atom reads a JSON text: a value's fields, or a unit of the
+    /// json cut whole.
+    #[must_use]
+    pub fn reads_json(&self) -> bool {
+        match self {
+            Atom::KindPred(TokenKind::Json(_), _) => true,
+            Atom::Unit(role, _) => role.is_json(),
+            Atom::Class(c) => c.members().any(Atom::reads_json),
+            _ => false,
+        }
+    }
+
+    /// Whether the atom reads a mesh: a unit of the mesh cut whole.
+    #[must_use]
+    pub fn reads_mesh(&self) -> bool {
+        match self {
+            Atom::Unit(role, _) => role.is_mesh(),
+            Atom::Class(c) => c.members().any(Atom::reads_mesh),
+            _ => false,
+        }
+    }
+
+    /// Whether the atom reads an instruction's fields, which only a reading
+    /// laid out as code decodes, or a code unit whole.
+    #[must_use]
+    pub fn reads_instructions(&self) -> bool {
+        match self {
+            Atom::KindPred(TokenKind::Instruction(_), _) => true,
+            Atom::Unit(role, _) => role.is_code(),
+            Atom::Class(c) => c.members().any(Atom::reads_instructions),
+            _ => false,
+        }
+    }
+
+    /// Whether the atom reads a sample's place: its channel or its time, or
+    /// a unit of a sample stream whole.
+    #[must_use]
+    pub fn reads_samples(&self) -> bool {
+        match self {
+            Atom::KindPred(TokenKind::Sample(_), pred) => pred.reads_place(),
+            Atom::Unit(role, _) => role.is_audio(),
+            Atom::Class(c) => c.members().any(Atom::reads_samples),
+            _ => false,
+        }
+    }
+
+    /// Whether the atom reads a pixel's place: its position or the superpixel
+    /// around it, or a unit of an image whole; a row is an image's only where
+    /// its predicate reads an image's fields.
+    #[must_use]
+    pub fn reads_pixels(&self) -> bool {
+        match self {
+            Atom::KindPred(TokenKind::Pixel(_), pred) => pred.reads_place(),
+            Atom::Unit(crate::supertoken::Role::Row, pred) => pred.reads_image_fields(),
+            Atom::Unit(role, _) => role.is_image(),
+            Atom::Class(c) => c.members().any(Atom::reads_pixels),
+            _ => false,
+        }
+    }
+
+    /// Whether the atom reads a bit cut's atom's place: its place in its row
+    /// or its row.
+    #[must_use]
+    pub fn reads_atoms(&self) -> bool {
+        match self {
+            Atom::KindPred(TokenKind::Atom(_), pred) => pred.reads_place(),
+            Atom::Class(c) => c.members().any(Atom::reads_atoms),
+            _ => false,
+        }
+    }
+
+    /// Whether the atom reads a database member: a cell's or a rowid's
+    /// fields, or a unit of the rows cut whole; a row is a database's only
+    /// where its predicate reads a database's fields.
+    #[must_use]
+    pub fn reads_rows(&self) -> bool {
+        match self {
+            Atom::KindPred(TokenKind::Cell(_) | TokenKind::Rowid, _) => true,
+            Atom::Unit(crate::supertoken::Role::Row, pred) => pred.reads_rows_fields(),
+            Atom::Unit(role, _) => role.is_rows(),
+            Atom::Class(c) => c.members().any(Atom::reads_rows),
+            _ => false,
+        }
+    }
+
+    /// Whether the atom reads a sample's time in seconds or milliseconds.
+    #[must_use]
+    pub fn reads_seconds(&self) -> bool {
+        match self {
+            Atom::KindPred(TokenKind::Sample(_), pred) => pred.reads_seconds(),
+            Atom::Class(c) => c.members().any(Atom::reads_seconds),
+            _ => false,
+        }
+    }
+
     /// A literal compared byte-for-byte, the default reading.
     #[must_use]
     pub fn literal(text: &str) -> Atom {
@@ -729,6 +1353,11 @@ pub enum Atom {
     /// (`` `[A-Z][a-z]+` ``). The low grain composed into the token
     /// grain: regex-style byte matching inside one token.
     BytePattern(crate::bytepat::BytePat),
+    /// A token a byte-pattern with named groups matches whole
+    /// (`` `v(?<major>\d+)` ``): each group binds the part of the token it
+    /// took as a register. Never a class member, since a class tests a token
+    /// and binds nothing.
+    BoundBytes(Box<crate::byte_search::BoundBytes>),
     /// A token whose pooled spectral signature satisfies a predicate
     /// (`\F{...}`): the temporal substrate (entropy, period, texture,
     /// change-point) composed into the token grain.
@@ -753,6 +1382,13 @@ pub enum Atom {
     /// token's bytes, and of the clock for a timestamp clause, which each
     /// engine reads once per scan.
     KindPred(TokenKind, crate::typed::TypedPred),
+    /// A whole supertoken of a role as one step (`\{cell}`, `\{row}`,
+    /// `\{page}`, `\{wave}`, `\{function}`): the unit opening at the current
+    /// token, every token of it consumed, where its fold and its value
+    /// satisfy a typed predicate (`\{cell}{column=email,text=admin}`,
+    /// `\{row}{rowid>100}`). `@super:ROLE` is the zero-width anchor on the
+    /// same unit; this is the unit itself, matched the way a token is.
+    Unit(crate::supertoken::Role, crate::typed::TypedPred),
     /// A timestamp a written distance away from the one a register holds
     /// (`\T{>+1h:t}`): the difference between this instant and the bound one,
     /// compared against a signed duration. The threshold is read from the
@@ -803,6 +1439,7 @@ impl Atom {
             | Atom::RegisterKin(name, _)
             | Atom::Since(_, _, name) => rename(name),
             Atom::Magnitude(p) | Atom::KindMag(_, p) => p.rename_key(rename),
+            Atom::BoundBytes(b) => b.rename(rename),
             Atom::Class(c) => {
                 for member in c.members_mut() {
                     member.rename_registers(rename);
@@ -860,7 +1497,7 @@ impl AltMode {
 }
 
 /// Which way a zero-width assertion reads from the current position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Look {
     /// `~(P)`: `P` matches starting here.
     Ahead,
@@ -916,6 +1553,14 @@ pub enum Look {
     /// [`Pattern::depends_on_whole_input`] true and the prefix machinery
     /// decline the pattern rather than read a group a cut truncated.
     InGroup { at_least: usize, at_most: Option<usize> },
+    /// `~during(@talk.wav: P)`, `~before{2s}(@job.log: P)` and the rest of
+    /// the time relations: the relation holds from the unit of the scanned
+    /// input holding the position (a cue, a log entry, an audio frame) to a
+    /// unit of the stream the assertion names where `P` matches, both on the
+    /// shared time line. The stream, read when the pattern is parsed, and
+    /// what the assertion reads of it are [`crate::timeline::TimeLook`]'s,
+    /// which is why a `Look` is cloned rather than copied.
+    Time(crate::timeline::TimeLook),
 }
 
 impl Look {
@@ -925,11 +1570,12 @@ impl Look {
     ///
     /// A shortcut that reads such a sub-pattern's literals as required refuses
     /// an input unscanned that would have matched. The counting forms are the
-    /// only ones that can be satisfied this way: every other assertion runs its
-    /// sub-pattern and needs it to succeed.
+    /// only ones that can be satisfied this way among those that read the
+    /// scanned input; a time assertion's sub-pattern reads another input, the
+    /// stream it names, so it requires nothing of the scanned one either.
     #[must_use]
-    pub fn satisfied_by_absence(self) -> bool {
-        matches!(self, Self::Within { at_least: 0, .. } | Self::InGroup { at_least: 0, .. })
+    pub fn satisfied_by_absence(&self) -> bool {
+        matches!(self, Self::Within { at_least: 0, .. } | Self::InGroup { at_least: 0, .. } | Self::Time(_))
     }
 }
 
@@ -960,7 +1606,9 @@ pub enum Greed {
 /// names it with a leading `(?empty:perl)` or `(?empty:thompson)`, and
 /// [`crate::parser::parse_with_empty_loop`] hands it back beside the tree;
 /// the tree itself does not carry it, so no consumer can forget to unwrap it
-/// and read the wrong one.
+/// and read the wrong one. A raw search is the exception: it reads no such
+/// directive, and it holds the reading [`crate::PatternBuilder::empty_loop`]
+/// gave it, so every entry point answers by that reading.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EmptyLoop {
     /// The crate's reading, and the default. A thread whose body matched empty
@@ -1044,6 +1692,22 @@ pub enum Pattern {
     /// length, so what follows the group chooses among the alignments the
     /// way it chooses among an alternation's branches.
     Within(Vec<EditAtom>, u8),
+    /// A raw search, the whole of a pattern [`crate::parse_bytes`] reads: a
+    /// byte-pattern matched anywhere in the input's bytes rather than over
+    /// tokens, its matches leftmost-first and its groups captured by number
+    /// and by name.
+    Raw(crate::byte_search::RawSearch),
+    /// `\{bytes:PATTERN}`: a raw search from a token's first byte to a token's
+    /// last, over any number of tokens and the whitespace between. Every token
+    /// edge its readings reach is offered, in the order the pattern prefers
+    /// them, so what follows chooses among them as it chooses among an
+    /// alternation's branches, and an empty reading takes no token.
+    ///
+    /// It starts on the whitespace at its position, or failing that on the
+    /// next significant token, so the atoms around it see whole tokens. A
+    /// pattern that can open with it is the one pattern a match opens on
+    /// whitespace for ([`Self::opens_with_byte_span`]).
+    ByteSpan(crate::byte_search::ByteSpan),
 }
 
 /// One element of a `(A B C)~k` group.
@@ -1061,6 +1725,14 @@ pub struct EditAtom {
     /// nothing, as a register under an untaken optional does.
     pub bind: Option<(String, bool)>,
 }
+
+/// A pattern is `Send` and `Sync`: one compiled on a thread is scanned on
+/// another and shared between threads, and a field that is neither fails the
+/// build here.
+const _: () = {
+    const fn sent_and_shared<T: Send + Sync>() {}
+    sent_and_shared::<Pattern>();
+};
 
 impl Pattern {
     /// Wrap a pattern in a box. Small helper to keep the parser
@@ -1094,7 +1766,7 @@ impl Pattern {
         match self {
             Pattern::Atom(a) => atom_reads(a),
             Pattern::Within(v, _) => v.iter().any(|e| atom_reads(&e.atom)),
-            Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) => false,
+            Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Raw(_) | Pattern::ByteSpan(_) => false,
             Pattern::Bind(_, _, p)
             | Pattern::Balanced(_, p)
             | Pattern::Field(_, p)
@@ -1112,8 +1784,10 @@ impl Pattern {
     #[must_use]
     pub fn binds_anything(&self) -> bool {
         match self {
-            Pattern::Bind(..) => true,
-            Pattern::Within(v, _) => v.iter().any(|e| e.bind.is_some()),
+            Pattern::Bind(..) | Pattern::Atom(Atom::BoundBytes(_)) => true,
+            Pattern::Within(v, _) => v.iter().any(|e| e.bind.is_some() || matches!(e.atom, Atom::BoundBytes(_))),
+            Pattern::Raw(r) => r.regex().groups() > 0,
+            Pattern::ByteSpan(s) => s.names().next().is_some(),
             Pattern::Empty | Pattern::Atom(_) | Pattern::Guard(..) | Pattern::Anchor(_) => false,
             Pattern::Balanced(_, p)
             | Pattern::Field(_, p)
@@ -1128,7 +1802,8 @@ impl Pattern {
     }
 
     /// The same pattern with every binding removed, or `None` where it binds
-    /// nothing or an atom reads a binding back.
+    /// nothing, an atom reads a binding back, or it is a raw search, whose
+    /// groups are part of its program.
     ///
     /// The spans are the same, which is the whole of what a scan reports: the
     /// routes are written against the shapes the language spells without
@@ -1137,12 +1812,20 @@ impl Pattern {
     /// the original pattern over these spans.
     #[must_use]
     pub fn without_bindings(&self) -> Option<Pattern> {
-        if !self.binds_anything() || self.reads_a_register() {
+        if !self.binds_anything() || self.reads_a_register() || matches!(self, Pattern::Raw(_)) {
             return None;
+        }
+        fn unbound(a: &Atom) -> Atom {
+            match a {
+                Atom::BoundBytes(b) => Atom::BytePattern(b.plain()),
+                other => other.clone(),
+            }
         }
         fn strip(p: &Pattern) -> Pattern {
             match p {
                 Pattern::Bind(_, _, inner) => strip(inner),
+                Pattern::Atom(a) => Pattern::Atom(unbound(a)),
+                Pattern::ByteSpan(s) => Pattern::ByteSpan(s.unbound()),
                 Pattern::Balanced(k, p) => Pattern::Balanced(*k, strip(p).boxed()),
                 Pattern::Field(k, p) => Pattern::Field(*k, strip(p).boxed()),
                 Pattern::Star(p, g) => Pattern::Star(strip(p).boxed(), *g),
@@ -1150,11 +1833,11 @@ impl Pattern {
                 Pattern::Opt(p, g) => Pattern::Opt(strip(p).boxed(), *g),
                 Pattern::Repeat(p, lo, hi, g) => Pattern::Repeat(strip(p).boxed(), *lo, *hi, *g),
                 Pattern::Atomic(p) => Pattern::Atomic(strip(p).boxed()),
-                Pattern::Assert(p, neg, look) => Pattern::Assert(strip(p).boxed(), *neg, *look),
+                Pattern::Assert(p, neg, look) => Pattern::Assert(strip(p).boxed(), *neg, look.clone()),
                 Pattern::Concat(v) => Pattern::Concat(v.iter().map(strip).collect()),
                 Pattern::Alt(v, mode) => Pattern::Alt(v.iter().map(strip).collect(), *mode),
                 Pattern::Within(v, k) => Pattern::Within(
-                    v.iter().map(|e| EditAtom { atom: e.atom.clone(), bind: None }).collect(),
+                    v.iter().map(|e| EditAtom { atom: unbound(&e.atom), bind: None }).collect(),
                     *k,
                 ),
                 other => other.clone(),
@@ -1206,7 +1889,10 @@ impl Pattern {
     #[must_use]
     pub fn mentions_stream_end_anchor(&self) -> bool {
         match self {
-            Pattern::Anchor(AnchorKind::InputStart | AnchorKind::InputEnd) => true,
+            // A raw search's `\A` and `\z` read the input's bytes, and its other
+            // assertions the bytes around a match, which a slice answers wrongly
+            // at its edges too; a `\{bytes:...}` atom's pattern reads as one does.
+            Pattern::Anchor(AnchorKind::InputStart | AnchorKind::InputEnd) | Pattern::Raw(_) | Pattern::ByteSpan(_) => true,
             Pattern::Empty
             | Pattern::Atom(_)
             | Pattern::Within(..)
@@ -1236,7 +1922,9 @@ impl Pattern {
             | Pattern::Atom(_)
             | Pattern::Within(..)
             | Pattern::Anchor(_)
-            | Pattern::Guard(..) => false,
+            | Pattern::Guard(..)
+            | Pattern::Raw(_)
+            | Pattern::ByteSpan(_) => false,
             Pattern::Star(p, _)
             | Pattern::Plus(p, _)
             | Pattern::Opt(p, _)
@@ -1259,7 +1947,9 @@ impl Pattern {
             | Pattern::Atom(_)
             | Pattern::Within(..)
             | Pattern::Anchor(_)
-            | Pattern::Guard(..) => false,
+            | Pattern::Guard(..)
+            | Pattern::Raw(_)
+            | Pattern::ByteSpan(_) => false,
             Pattern::Star(p, _)
             | Pattern::Plus(p, _)
             | Pattern::Opt(p, _)
@@ -1281,7 +1971,7 @@ impl Pattern {
         match self {
             Pattern::Guard(..) => true,
             Pattern::Assert(p, _, _) => p.contains_guard(),
-            Pattern::Empty | Pattern::Atom(_) | Pattern::Within(..) | Pattern::Anchor(_) => false,
+            Pattern::Empty | Pattern::Atom(_) | Pattern::Within(..) | Pattern::Anchor(_) | Pattern::Raw(_) | Pattern::ByteSpan(_) => false,
             Pattern::Star(p, _) | Pattern::Plus(p, _) | Pattern::Opt(p, _) | Pattern::Bind(_, _, p) => {
                 p.contains_guard()
             }
@@ -1302,7 +1992,7 @@ impl Pattern {
         match self {
             Pattern::Field(..) | Pattern::Anchor(_) => true,
             Pattern::Assert(p, _, _) => p.contains_field(),
-            Pattern::Empty | Pattern::Atom(_) | Pattern::Within(..) | Pattern::Guard(..) => false,
+            Pattern::Empty | Pattern::Atom(_) | Pattern::Within(..) | Pattern::Guard(..) | Pattern::Raw(_) | Pattern::ByteSpan(_) => false,
             Pattern::Star(p, _) | Pattern::Plus(p, _) | Pattern::Opt(p, _) | Pattern::Bind(_, _, p) => {
                 p.contains_field()
             }
@@ -1327,7 +2017,7 @@ impl Pattern {
             || self.has_assert()
             || self.reads_context_window()
             || self.reads_related_context()
-            || self.any_node(&|p| matches!(p, Pattern::Anchor(k) if k.reads_whole_input()))
+            || self.any_node(&|p| matches!(p, Pattern::Anchor(k) if k.reads_whole_input()) || matches!(p, Pattern::Raw(_) | Pattern::ByteSpan(_)))
     }
 
     /// Whether a match's outcome can depend on input beyond the lines it
@@ -1340,7 +2030,9 @@ impl Pattern {
     pub fn depends_on_more_than_its_lines(&self) -> bool {
         self.contains_guard()
             || self.any_node(&|p| match p {
-                Pattern::Field(..) => true,
+                // A raw search's match is not cut at a line: it can run across
+                // a newline, and its assertions read the bytes around it.
+                Pattern::Field(..) | Pattern::Raw(_) | Pattern::ByteSpan(_) => true,
                 Pattern::Anchor(k) => !matches!(k, AnchorKind::LineStart | AnchorKind::LineEnd),
                 Pattern::Assert(_, _, look) => !matches!(look, Look::Within { .. } | Look::Behind),
                 _ => false,
@@ -1359,6 +2051,21 @@ impl Pattern {
         self.looks_behind_from(0)
     }
 
+    /// Whether an anchor is anywhere in the pattern. Each reads the bytes or
+    /// tokens around a position rather than the match's own: a line's start
+    /// reads the byte before it, which a stream that cut its input inside a
+    /// line no longer has.
+    #[must_use]
+    pub(crate) fn holds_an_anchor(&self) -> bool {
+        self.any_node(&|p| matches!(p, Pattern::Anchor(_)))
+    }
+
+    /// Whether the anchor `kind` is anywhere in the pattern.
+    #[must_use]
+    pub(crate) fn holds_anchor(&self, kind: &AnchorKind) -> bool {
+        self.any_node(&|p| matches!(p, Pattern::Anchor(k) if k == kind))
+    }
+
     /// [`Self::looks_behind_its_match`] for a node the match reaches having
     /// taken at least `before` tokens.
     fn looks_behind_from(&self, before: usize) -> bool {
@@ -1368,6 +2075,8 @@ impl Pattern {
                 None => true,
             },
             Pattern::Assert(p, _, _) => p.looks_behind_from(0),
+            // `\b` and `^` read the byte before a raw match's start.
+            Pattern::Raw(_) | Pattern::ByteSpan(_) => true,
             Pattern::Empty | Pattern::Atom(_) | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Within(..) => false,
             Pattern::Bind(_, _, p)
             | Pattern::Atomic(p)
@@ -1397,7 +2106,9 @@ impl Pattern {
     #[must_use]
     pub fn min_tokens(&self) -> usize {
         match self {
-            Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Assert(..) => 0,
+            // A raw match can take part of one token or none at all, and a
+            // span atom's reading can be empty.
+            Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Assert(..) | Pattern::Raw(_) | Pattern::ByteSpan(_) => 0,
             Pattern::Atom(_) => 1,
             // A run within `k` of `m` atoms drops at most `k` of them and is
             // never empty.
@@ -1494,14 +2205,16 @@ impl Pattern {
         self.any_node(&|p| matches!(p, Pattern::Anchor(AnchorKind::Order(_))))
     }
 
-    /// Whether the pattern reads a whitespace token itself (`\S`, or the
-    /// `\s` byte class), so a run of whitespace split at a cut would read
-    /// differently from the same run whole.
+    /// Whether the pattern reads a whitespace token itself (`\S`, the `\s`
+    /// byte class, or a `\{bytes:...}` atom, whose span reads the whitespace it
+    /// runs over), so a run of whitespace split at a cut would read differently
+    /// from the same run whole.
     #[must_use]
     pub fn reads_whitespace(&self) -> bool {
-        self.any_atom(&|a| {
-            matches!(a, Atom::Kind(TokenKind::Whitespace) | Atom::Byte(ByteClass::Space))
-        })
+        self.has_byte_span()
+            || self.any_atom(&|a| {
+                matches!(a, Atom::Kind(TokenKind::Whitespace) | Atom::Byte(ByteClass::Space))
+            })
     }
 
     /// The most tokens a match of the pattern can span, or `None` when an
@@ -1522,7 +2235,9 @@ impl Pattern {
             Pattern::Bind(_, _, p) | Pattern::Atomic(p) | Pattern::Opt(p, _) | Pattern::Field(_, p) => {
                 p.max_tokens()
             }
-            Pattern::Balanced(..) | Pattern::Star(..) | Pattern::Plus(..) => None,
+            // A raw match is counted in bytes, and can run over any number of
+            // tokens.
+            Pattern::Balanced(..) | Pattern::Star(..) | Pattern::Plus(..) | Pattern::Raw(_) | Pattern::ByteSpan(_) => None,
             Pattern::Repeat(p, _, most, _) => {
                 most.and_then(|n| p.max_tokens().and_then(|w| w.checked_mul(n)))
             }
@@ -1532,6 +2247,49 @@ impl Pattern {
             Pattern::Alt(v, _) => {
                 v.iter().try_fold(0usize, |acc, p| p.max_tokens().map(|w| acc.max(w)))
             }
+        }
+    }
+
+    /// The most tokens deciding a match of the pattern can read: those
+    /// [`Self::max_tokens`] counts, and one more where a reading can end on a
+    /// line anchor, which reads the token after it. A chunked scanner holds
+    /// this many from a match's start before it commits the match.
+    #[must_use]
+    pub(crate) fn tokens_read(&self) -> Option<usize> {
+        self.max_tokens().map(|most| most + usize::from(self.ends_on_a_line_anchor()))
+    }
+
+    /// Whether a reading can end on a line anchor, taking no token after it.
+    fn ends_on_a_line_anchor(&self) -> bool {
+        match self {
+            Pattern::Anchor(k) => matches!(k, AnchorKind::LineStart | AnchorKind::LineEnd),
+            Pattern::Bind(_, _, p)
+            | Pattern::Atomic(p)
+            | Pattern::Opt(p, _)
+            | Pattern::Star(p, _)
+            | Pattern::Plus(p, _)
+            | Pattern::Repeat(p, _, _, _) => p.ends_on_a_line_anchor(),
+            Pattern::Alt(v, _) => v.iter().any(Pattern::ends_on_a_line_anchor),
+            Pattern::Concat(v) => {
+                for p in v.iter().rev() {
+                    if p.ends_on_a_line_anchor() {
+                        return true;
+                    }
+                    if !p.takes_no_tokens() {
+                        return false;
+                    }
+                }
+                false
+            }
+            Pattern::Empty
+            | Pattern::Atom(_)
+            | Pattern::Within(..)
+            | Pattern::Balanced(..)
+            | Pattern::Guard(..)
+            | Pattern::Assert(..)
+            | Pattern::Field(..)
+            | Pattern::Raw(_)
+            | Pattern::ByteSpan(_) => false,
         }
     }
 
@@ -1563,6 +2321,9 @@ impl Pattern {
             Pattern::Plus(p, _) => p.takes_no_tokens(),
             // A balanced group is its brackets at least.
             Pattern::Balanced(..) => false,
+            // A raw match can be empty, or start inside a token, and a span
+            // atom can take nothing or open on a token of any kind.
+            Pattern::Raw(_) | Pattern::ByteSpan(_) => true,
             Pattern::Repeat(p, least, _, _) => *least == 0 || p.takes_no_tokens(),
             Pattern::Concat(v) => v.iter().all(Pattern::takes_no_tokens),
             Pattern::Alt(v, _) => v.iter().any(Pattern::takes_no_tokens),
@@ -1851,8 +2612,181 @@ impl Pattern {
     /// window once.
     #[must_use]
     pub fn has_super(&self) -> bool {
-        self.any_node(&|p| {
-            matches!(p, Pattern::Anchor(AnchorKind::SuperStart | AnchorKind::SuperRole(_)))
+        self.any_node(&|p| match p {
+            Pattern::Anchor(AnchorKind::SuperStart | AnchorKind::SuperRole(_) | AnchorKind::SuperRun(..)) => true,
+            Pattern::Atom(Atom::Unit(..)) => true,
+            Pattern::Within(v, _) => v.iter().any(|e| matches!(e.atom, Atom::Unit(..))),
+            _ => false,
+        })
+    }
+
+    /// Whether the pattern reads the layout of a sample stream or an image:
+    /// `@frame`, `@row`, `@edge`, a body on a supertoken role, or a sample
+    /// or pixel predicate on a place in the stream, each of which holds
+    /// nowhere without one.
+    #[must_use]
+    pub fn reads_layout(&self) -> bool {
+        self.any_node(&|p| match p {
+            Pattern::Anchor(AnchorKind::FrameStart | AnchorKind::RowStart | AnchorKind::Edge(..) | AnchorKind::SuperRun(..)) => true,
+            Pattern::Atom(a) => a.reads_layout(),
+            Pattern::Within(v, _) => v.iter().any(|e| e.atom.reads_layout()),
+            _ => false,
+        })
+    }
+
+    /// Whether the pattern reads a sample stream in particular: `@frame`, a
+    /// sample's channel or time, or a body on one of the samples cut's roles.
+    #[must_use]
+    pub fn reads_samples(&self) -> bool {
+        self.any_node(&|p| match p {
+            Pattern::Anchor(AnchorKind::FrameStart) => true,
+            Pattern::Anchor(AnchorKind::SuperRun(role, _)) => role.is_audio(),
+            Pattern::Atom(a) => a.reads_samples(),
+            Pattern::Within(v, _) => v.iter().any(|e| e.atom.reads_samples()),
+            _ => false,
+        })
+    }
+
+    /// Whether the pattern reads an image in particular: `@row`, `@edge`, a
+    /// pixel's place or superpixel, or a body on one of the pixels cut's
+    /// roles.
+    #[must_use]
+    pub fn reads_pixels(&self) -> bool {
+        self.any_node(&|p| match p {
+            Pattern::Anchor(AnchorKind::RowStart | AnchorKind::Edge(..)) => true,
+            Pattern::Anchor(AnchorKind::SuperRun(crate::supertoken::Role::Row, body)) => body.reads_image(),
+            Pattern::Anchor(AnchorKind::SuperRun(role, _)) => role.is_image(),
+            Pattern::Atom(a) => a.reads_pixels(),
+            Pattern::Within(v, _) => v.iter().any(|e| e.atom.reads_pixels()),
+            _ => false,
+        })
+    }
+
+    /// Whether every match of the pattern reads only the tokens it holds: no
+    /// anchor, guard, assertion, field, byte span or raw search, each of
+    /// which reads past them, so a window around the tokens finds the match.
+    #[must_use]
+    pub(crate) fn reads_only_its_tokens(&self) -> bool {
+        !self.any_node(&|p| matches!(p, Pattern::Anchor(_) | Pattern::Guard(..) | Pattern::Assert(..) | Pattern::Field(..) | Pattern::ByteSpan(_) | Pattern::Raw(_)))
+    }
+
+    /// Whether the pattern reads a bit cut's atoms in particular: an atom's
+    /// place in its row or its row.
+    #[must_use]
+    pub fn reads_atoms(&self) -> bool {
+        self.any_node(&|p| match p {
+            Pattern::Atom(a) => a.reads_atoms(),
+            Pattern::Within(v, _) => v.iter().any(|e| e.atom.reads_atoms()),
+            _ => false,
+        })
+    }
+
+    /// Whether the pattern reads code in particular: an instruction's fields,
+    /// or a body on one of the instructions cut's roles.
+    #[must_use]
+    pub fn reads_instructions(&self) -> bool {
+        self.any_node(&|p| match p {
+            Pattern::Anchor(AnchorKind::SuperRun(role, _)) => role.is_code(),
+            Pattern::Atom(a) => a.reads_instructions(),
+            Pattern::Within(v, _) => v.iter().any(|e| e.atom.reads_instructions()),
+            _ => false,
+        })
+    }
+
+    /// Whether the pattern reads a database member in particular: a cell's
+    /// or a rowid's fields, a unit of the rows cut, or a body on one of its
+    /// roles; a body on a row reads a database's where it names a database
+    /// row's field.
+    #[must_use]
+    pub fn reads_rows(&self) -> bool {
+        self.any_node(&|p| match p {
+            Pattern::Anchor(AnchorKind::SuperRun(crate::supertoken::Role::Row, body)) => body.reads_rows(),
+            Pattern::Anchor(AnchorKind::SuperRun(role, _)) => role.is_rows(),
+            Pattern::Atom(a) => a.reads_rows(),
+            Pattern::Within(v, _) => v.iter().any(|e| e.atom.reads_rows()),
+            _ => false,
+        })
+    }
+
+    /// Whether the pattern reads an event stream in particular: an event's
+    /// fields, a unit of the events cut, or a body on one of its roles.
+    #[must_use]
+    pub fn reads_events(&self) -> bool {
+        self.any_node(&|p| match p {
+            Pattern::Anchor(AnchorKind::SuperRun(role, _)) => role.is_music(),
+            Pattern::Atom(a) => a.reads_events(),
+            Pattern::Within(v, _) => v.iter().any(|e| e.atom.reads_events()),
+            _ => false,
+        })
+    }
+
+    /// Whether the pattern reads a JSON text in particular: a value's fields,
+    /// a unit of the json cut, or a body on one of its roles.
+    #[must_use]
+    pub fn reads_json(&self) -> bool {
+        self.any_node(&|p| match p {
+            Pattern::Anchor(AnchorKind::SuperRun(role, _)) => role.is_json(),
+            Pattern::Atom(a) => a.reads_json(),
+            Pattern::Within(v, _) => v.iter().any(|e| e.atom.reads_json()),
+            _ => false,
+        })
+    }
+
+    /// Whether the pattern reads a mesh in particular: a unit of the mesh
+    /// cut, or a body on one of its roles.
+    #[must_use]
+    pub fn reads_mesh(&self) -> bool {
+        self.any_node(&|p| match p {
+            Pattern::Anchor(AnchorKind::SuperRun(role, _)) => role.is_mesh(),
+            Pattern::Atom(a) => a.reads_mesh(),
+            Pattern::Within(v, _) => v.iter().any(|e| e.atom.reads_mesh()),
+            _ => false,
+        })
+    }
+
+    /// Whether every token the pattern can take is of a kind a structured
+    /// reading never makes a head of: each atom names a kind other than a
+    /// JSON value's, an XML document's, a table's or a YAML stream's, and no
+    /// node takes tokens any other way. A head holds the words inside it, so
+    /// such a pattern reads those words one by one wherever it reads them.
+    #[must_use]
+    pub(crate) fn takes_only_plain_kinds(&self) -> bool {
+        !self.any_node(&|p| match p {
+            Pattern::Atom(Atom::Kind(kind)) => matches!(kind, TokenKind::Json(_)),
+            Pattern::Atom(_)
+            | Pattern::Within(..)
+            | Pattern::Guard(..)
+            | Pattern::Anchor(_)
+            | Pattern::Raw(_)
+            | Pattern::ByteSpan(_)
+            | Pattern::Balanced(..)
+            | Pattern::Field(..) => true,
+            _ => false,
+        })
+    }
+
+    /// Whether the pattern is one atom, bound to a register or not, so that a
+    /// match of it takes one token.
+    #[must_use]
+    pub(crate) fn is_one_atom(&self) -> bool {
+        match self {
+            Pattern::Atom(_) => true,
+            Pattern::Bind(_, _, inner) => matches!(**inner, Pattern::Atom(_)),
+            _ => false,
+        }
+    }
+
+    /// Whether the pattern reads a time in seconds of a sample stream, which
+    /// needs its rate: a body or a sample's time written in seconds,
+    /// milliseconds or hertz.
+    #[must_use]
+    pub fn reads_seconds(&self) -> bool {
+        self.any_node(&|p| match p {
+            // A music unit's seconds come from the tempo map, not a rate.
+            Pattern::Anchor(AnchorKind::SuperRun(role, body)) => !role.is_music() && body.reads_seconds(),
+            Pattern::Atom(a) => a.reads_seconds(),
+            Pattern::Within(v, _) => v.iter().any(|e| e.atom.reads_seconds()),
+            _ => false,
         })
     }
 
@@ -1872,7 +2806,9 @@ impl Pattern {
             | Pattern::Atom(_)
             | Pattern::Within(..)
             | Pattern::Guard(..)
-            | Pattern::Anchor(_) => false,
+            | Pattern::Anchor(_)
+            | Pattern::Raw(_)
+            | Pattern::ByteSpan(_) => false,
             Pattern::Star(p, _) | Pattern::Plus(p, _) | Pattern::Opt(p, _) | Pattern::Bind(_, _, p) => {
                 p.any_node(pred)
             }
@@ -1926,7 +2862,10 @@ impl Pattern {
                     }
                 }
             }
-            Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) => {}
+            Pattern::ByteSpan(s) => s.rename(rename),
+            // A raw search's group names are its program's, which no `let`
+            // inlines.
+            Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Raw(_) => {}
             Pattern::Balanced(_, p)
             | Pattern::Field(_, p)
             | Pattern::Star(p, _)
@@ -1989,7 +2928,15 @@ impl Pattern {
                     p.collect_repetition_registers(out);
                 }
             }
-            Pattern::Within(..) | Pattern::Empty | Pattern::Atom(_) | Pattern::Guard(..) | Pattern::Anchor(_) => {}
+            // A raw group under a quantifier keeps the span of its last pass,
+            // as a regex's does, so it holds no list.
+            Pattern::Within(..)
+            | Pattern::Empty
+            | Pattern::Atom(_)
+            | Pattern::Guard(..)
+            | Pattern::Anchor(_)
+            | Pattern::Raw(_)
+            | Pattern::ByteSpan(_) => {}
         }
     }
 
@@ -2021,8 +2968,17 @@ impl Pattern {
                         out.push(name.clone());
                     }
                 }
+                if repeated {
+                    for bound in v.iter().filter_map(|e| bytes_of(&e.atom)) {
+                        add_names(bound.names(), out);
+                    }
+                }
             }
-            Pattern::Empty | Pattern::Atom(_) | Pattern::Guard(..) | Pattern::Anchor(_) => {}
+            // A token pattern's repetition keeps a list of what each pass bound
+            // in a group, though the group's own loops keep their last pass.
+            Pattern::Atom(Atom::BoundBytes(b)) if repeated => add_names(b.names(), out),
+            Pattern::ByteSpan(s) if repeated => add_names(s.names(), out),
+            Pattern::Empty | Pattern::Atom(_) | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Raw(_) | Pattern::ByteSpan(_) => {}
         }
     }
 
@@ -2039,12 +2995,26 @@ impl Pattern {
                 p.collect_capture_names(out);
             }
             Pattern::Within(v, _) => {
-                for name in v.iter().filter_map(|e| e.bind.as_ref()).map(|(n, _)| n) {
-                    if !out.contains(name) {
+                for e in v {
+                    if let Some((name, _)) = &e.bind
+                        && !out.contains(name)
+                    {
                         out.push(name.clone());
+                    }
+                    if let Some(bound) = bytes_of(&e.atom) {
+                        add_names(bound.names(), out);
                     }
                 }
             }
+            Pattern::Raw(r) => {
+                for name in r.regex().capture_names() {
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+            }
+            Pattern::Atom(Atom::BoundBytes(b)) => add_names(b.names(), out),
+            Pattern::ByteSpan(s) => add_names(s.names(), out),
             Pattern::Empty | Pattern::Atom(_) | Pattern::Guard(..) | Pattern::Anchor(_) => {}
             Pattern::Star(p, _) | Pattern::Plus(p, _) | Pattern::Opt(p, _) => {
                 p.collect_capture_names(out);
@@ -2094,8 +3064,21 @@ impl Pattern {
                     {
                         out.push((name.clone(), Pattern::Atom(e.atom.clone()).one_kind()));
                     }
+                    if let Some(bound) = bytes_of(&e.atom) {
+                        add_kindless(bound.names(), out);
+                    }
                 }
             }
+            // A raw group binds bytes, not tokens, so it has no kind.
+            Pattern::Raw(r) => {
+                for name in r.regex().capture_names() {
+                    if !out.iter().any(|(n, _)| *n == name) {
+                        out.push((name, None));
+                    }
+                }
+            }
+            Pattern::Atom(Atom::BoundBytes(b)) => add_kindless(b.names(), out),
+            Pattern::ByteSpan(s) => add_kindless(s.names(), out),
             Pattern::Empty | Pattern::Atom(_) | Pattern::Guard(..) | Pattern::Anchor(_) => {}
             Pattern::Star(p, _) | Pattern::Plus(p, _) | Pattern::Opt(p, _) => {
                 p.collect_capture_kinds(out);
@@ -2156,7 +3139,7 @@ impl Pattern {
             match p {
                 Pattern::Atom(a) => atom_into(a, out),
                 Pattern::Within(v, _) => v.iter().for_each(|e| atom_into(&e.atom, out)),
-                Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) => {}
+                Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Raw(_) | Pattern::ByteSpan(_) => {}
                 Pattern::Assert(p, _, _)
                 | Pattern::Star(p, _)
                 | Pattern::Plus(p, _)
@@ -2190,7 +3173,7 @@ impl Pattern {
     pub fn has_byte_constraint(&self) -> bool {
         fn atom_has(a: &Atom) -> bool {
             match a {
-                Atom::Byte(_) | Atom::BytePattern(_) => true,
+                Atom::Byte(_) | Atom::BytePattern(_) | Atom::BoundBytes(_) => true,
                 Atom::Class(c) => c.members().any(atom_has),
                 _ => false,
             }
@@ -2198,7 +3181,7 @@ impl Pattern {
         match self {
             Pattern::Atom(a) if atom_has(a) => true,
             Pattern::Within(v, _) if v.iter().any(|e| atom_has(&e.atom)) => true,
-            Pattern::Guard(..) => true,
+            Pattern::Guard(..) | Pattern::Raw(_) | Pattern::ByteSpan(_) => true,
             Pattern::Assert(p, _, _) => p.has_byte_constraint(),
             Pattern::Empty | Pattern::Atom(_) | Pattern::Within(..) | Pattern::Anchor(_) => false,
             Pattern::Star(p, _) | Pattern::Plus(p, _) | Pattern::Opt(p, _) | Pattern::Bind(_, _, p) => {
@@ -2231,7 +3214,9 @@ impl Pattern {
             | Pattern::Atom(_)
             | Pattern::Within(..)
             | Pattern::Guard(..)
-            | Pattern::Anchor(_) => false,
+            | Pattern::Anchor(_)
+            | Pattern::Raw(_)
+            | Pattern::ByteSpan(_) => false,
             Pattern::Star(p, _) | Pattern::Plus(p, _) | Pattern::Opt(p, _) | Pattern::Bind(_, _, p) => {
                 p.has_spectral()
             }
@@ -2279,8 +3264,10 @@ impl Pattern {
     #[must_use]
     pub fn binds(&self) -> bool {
         match self {
-            Pattern::Bind(..) => true,
-            Pattern::Within(v, _) => v.iter().any(|e| e.bind.is_some()),
+            Pattern::Bind(..) | Pattern::Atom(Atom::BoundBytes(_)) => true,
+            Pattern::Within(v, _) => v.iter().any(|e| e.bind.is_some() || matches!(e.atom, Atom::BoundBytes(_))),
+            Pattern::Raw(r) => r.regex().groups() > 0,
+            Pattern::ByteSpan(s) => s.names().next().is_some(),
             Pattern::Empty | Pattern::Atom(_) | Pattern::Guard(..) | Pattern::Anchor(_) => false,
             Pattern::Assert(p, _, _)
             | Pattern::Star(p, _)
@@ -2291,6 +3278,163 @@ impl Pattern {
             | Pattern::Balanced(_, p)
             | Pattern::Field(_, p) => p.binds(),
             Pattern::Concat(v) | Pattern::Alt(v, _) => v.iter().any(Pattern::binds),
+        }
+    }
+
+    /// Whether a `\{bytes:...}` atom appears anywhere in the pattern, so a scan
+    /// of it needs the tokens' ends in order.
+    #[must_use]
+    pub fn has_byte_span(&self) -> bool {
+        self.any_node(&|p| matches!(p, Pattern::ByteSpan(_)))
+    }
+
+    /// Whether a `(?bytes:...)` leaf appears anywhere in the pattern, so a
+    /// match can begin at a byte inside a token.
+    #[must_use]
+    pub fn has_any_byte_span(&self) -> bool {
+        self.any_node(&|p| matches!(p, Pattern::ByteSpan(s) if s.any_byte()))
+    }
+
+    /// The bytes a `(?bytes:...)` leaf of the pattern can begin a reading
+    /// with, over every such leaf, as a set of 256 bits; `None` where the
+    /// pattern has none. A token is cut, and a match begins inside one, only
+    /// at such a byte.
+    #[must_use]
+    pub(crate) fn any_byte_starts(&self) -> Option<[u64; 4]> {
+        let set = std::cell::Cell::new(None::<[u64; 4]>);
+        self.any_node(&|p| {
+            if let Pattern::ByteSpan(s) = p
+                && s.any_byte()
+            {
+                let starts = s.starts();
+                set.set(Some(match set.get() {
+                    Some(held) => std::array::from_fn(|i| held[i] | starts[i]),
+                    None => starts,
+                }));
+            }
+            false
+        });
+        set.get()
+    }
+
+    /// Whether a stream can tell, of each attempt of this pattern, that no
+    /// later byte can change it: the pattern has a `\{bytes:...}` atom or a
+    /// `(?bytes:...)` leaf, and what an attempt reads is bytes and tokens its
+    /// readings can name.
+    ///
+    /// That leaves out what [`Self::depends_on_more_than_its_lines`] leaves out
+    /// but for the atom itself, a field built over the whole stream, and every
+    /// token assertion, whose window reads tokens past the attempt or before
+    /// the bytes the stream keeps.
+    #[must_use]
+    pub(crate) fn settles_by_its_attempts(&self) -> bool {
+        self.has_byte_span()
+            && !self.contains_guard()
+            && !self.any_node(&|p| match p {
+                Pattern::Field(..) | Pattern::Raw(_) | Pattern::Assert(..) => true,
+                Pattern::Anchor(k) => !matches!(k, AnchorKind::LineStart | AnchorKind::LineEnd),
+                _ => false,
+            })
+            && !self.has_spectral()
+            && !self.reads_context_window()
+            && !self.reads_related_context()
+            && !self.has_super()
+            && ![Grain::Byte, Grain::Token, Grain::Super].into_iter().any(|grain| self.has_gravity_at(grain))
+    }
+
+    /// How many bytes before a position the pattern's raw searches and
+    /// `\{bytes:...}` atoms read by their lookbehinds.
+    #[must_use]
+    pub(crate) fn reaches_back(&self) -> usize {
+        let most = std::cell::Cell::new(0);
+        self.any_node(&|p| {
+            match p {
+                Pattern::Raw(r) => most.set(most.get().max(r.regex().reaches_back())),
+                Pattern::ByteSpan(s) => most.set(most.get().max(s.reaches_back())),
+                _ => {}
+            }
+            false
+        });
+        most.get()
+    }
+
+    /// Whether a span this pattern reports can start or end inside a
+    /// character: a raw search's can, and so can a register a byte-pattern in a
+    /// token pattern binds, whose `\xHH` takes its byte wherever it is. A text
+    /// type with no offset there refuses such a span.
+    #[must_use]
+    pub fn can_split_a_character(&self) -> bool {
+        self.any_atom(&|a| matches!(a, Atom::BoundBytes(_)))
+            || self.any_node(&|p| match p {
+                Pattern::Raw(_) | Pattern::ByteSpan(_) => true,
+                Pattern::Within(v, _) => v.iter().any(|e| matches!(e.atom, Atom::BoundBytes(_))),
+                _ => false,
+            })
+    }
+
+    /// Whether a reading can reach a `\{bytes:...}` atom having taken no token,
+    /// so a match can open on the atom, and through it on a whitespace token.
+    ///
+    /// A field anchor is left out: it names a significant token, so what it
+    /// holds opens on one.
+    #[must_use]
+    pub fn opens_with_byte_span(&self) -> bool {
+        match self {
+            Pattern::ByteSpan(_) => true,
+            Pattern::Bind(_, _, p)
+            | Pattern::Atomic(p)
+            | Pattern::Opt(p, _)
+            | Pattern::Star(p, _)
+            | Pattern::Plus(p, _)
+            | Pattern::Repeat(p, _, _, _) => p.opens_with_byte_span(),
+            Pattern::Alt(v, _) => v.iter().any(Pattern::opens_with_byte_span),
+            Pattern::Concat(v) => {
+                for p in v {
+                    if p.opens_with_byte_span() {
+                        return true;
+                    }
+                    if !p.takes_no_tokens() {
+                        return false;
+                    }
+                }
+                false
+            }
+            Pattern::Empty
+            | Pattern::Atom(_)
+            | Pattern::Within(..)
+            | Pattern::Balanced(..)
+            | Pattern::Guard(..)
+            | Pattern::Assert(..)
+            | Pattern::Anchor(_)
+            | Pattern::Field(..)
+            | Pattern::Raw(_) => false,
+        }
+    }
+}
+
+/// The byte-pattern with named groups `a` is, if it is one.
+fn bytes_of(a: &Atom) -> Option<&crate::byte_search::BoundBytes> {
+    match a {
+        Atom::BoundBytes(b) => Some(b),
+        _ => None,
+    }
+}
+
+/// Appends each of `names` not in `out` already.
+fn add_names<'a>(names: impl Iterator<Item = &'a str>, out: &mut Vec<String>) {
+    for name in names {
+        if !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+    }
+}
+
+/// Appends each of `names` not in `out` already, with no kind: a group binds
+/// bytes, not tokens.
+fn add_kindless<'a>(names: impl Iterator<Item = &'a str>, out: &mut Vec<(String, Option<TokenKind>)>) {
+    for name in names {
+        if !out.iter().any(|(n, _)| n == name) {
+            out.push((name.to_string(), None));
         }
     }
 }
@@ -2310,7 +3454,7 @@ impl Pattern {
 /// identities hold for the language a pattern accepts, not for which of the
 /// accepted lengths it reports, so collapsing `(r*?)*` to `r*` would keep the
 /// same inputs matching and change the spans returned for them. Three lazy
-/// pairs stay nested even so, for the reason [`foldable`] gives.
+/// pairs stay nested even so, for the reason `foldable` gives.
 #[must_use]
 pub fn normalize(p: Pattern) -> Pattern {
     match p {
@@ -2332,7 +3476,9 @@ pub fn normalize(p: Pattern) -> Pattern {
         | Pattern::Atom(_)
         | Pattern::Within(..)
         | Pattern::Guard(..)
-        | Pattern::Anchor(_)) => leaf,
+        | Pattern::Anchor(_)
+        | Pattern::Raw(_)
+        | Pattern::ByteSpan(_)) => leaf,
     }
 }
 
@@ -2404,16 +3550,17 @@ fn collapse_outer_opt(inner: Pattern, g: Greed) -> Pattern {
 fn has_capture(p: &Pattern) -> bool {
     match p {
         // An assertion is a condition on the match, so collapsing a quantifier
-        // around one could change which spans are reported.
-        Pattern::Bind(..) | Pattern::Guard(..) | Pattern::Assert(..) => true,
+        // around one could change which spans are reported; a raw search is
+        // opaque to the identities, its own groups and assertions inside.
+        Pattern::Bind(..) | Pattern::Guard(..) | Pattern::Assert(..) | Pattern::Raw(_) | Pattern::ByteSpan(_) => true,
         Pattern::Atom(
-            Atom::RegisterEq(..) | Atom::RegisterRelated(..) | Atom::RegisterWithin(..) | Atom::RegisterKin(..),
+            Atom::RegisterEq(..) | Atom::RegisterRelated(..) | Atom::RegisterWithin(..) | Atom::RegisterKin(..) | Atom::BoundBytes(_),
         ) => true,
         Pattern::Within(v, _) => v.iter().any(|e| {
             e.bind.is_some()
                 || matches!(
                     e.atom,
-                    Atom::RegisterEq(..) | Atom::RegisterRelated(..) | Atom::RegisterWithin(..) | Atom::RegisterKin(..)
+                    Atom::RegisterEq(..) | Atom::RegisterRelated(..) | Atom::RegisterWithin(..) | Atom::RegisterKin(..) | Atom::BoundBytes(_)
                 )
         }),
         Pattern::Atom(_) | Pattern::Empty | Pattern::Anchor(_) => false,

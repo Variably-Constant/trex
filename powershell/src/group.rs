@@ -14,8 +14,9 @@ use trex::aggregate::{Column, ColumnError};
 use trex::typed::Agg;
 
 use crate::atoms::TrexLibrary;
-use crate::common::{arg_err, duration, number, repeating, typed_value, units_of};
-use crate::matching::{Scanning, files_of, resolved};
+use crate::common::{arg_err, duration, number, repeating, typed_value, walk_under};
+use crate::matching::{Scanning, files_of, next_file, resolved};
+use crate::pattern::raw_read_of;
 use crate::window::{Part, Read};
 
 /// The order groups are written in.
@@ -120,7 +121,7 @@ fn aggregate(
     let Some(rendered) = held.report(col.agg, col.kind, style, form, method, clock) else {
         return Ok(PsObject::default());
     };
-    // A figure a double does not hold exactly is rendered as a JSON string.
+    // A figure that a double cannot represent exactly is rendered as a JSON string.
     let figure = match rendered.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
         Some(inner) => inner,
         None => rendered.as_str(),
@@ -152,9 +153,17 @@ fn aggregate(
 /// and a key reads the member that made each match as `${pattern}`.
 ///
 /// -Head, -Tail and -Lines group only the first lines of each input, its
-/// last, or a range of them, counted in records of -Unit where it names one,
+/// last, or a range of them, counted in records of -Record where it names one,
 /// a key reading each match at its input's own line; -First and -Last are
 /// -Head and -Tail. -MaxCount writes only the first groups.
+///
+/// -Bytes reads each pattern as a raw search, as Select-TrexMatch's does, and
+/// -InputBytes reads a byte[] as a file containing those bytes is read. Each
+/// Trex.Group's Bytes has its key's bytes, and groups stay separate by those
+/// bytes, so two groups can show the same Key, each showing a byte that is not
+/// text as U+FFFD; -Unique can write the same string twice for the same reason.
+/// A key writing `${longest_end}` or `${0:longest}` finds each match's longest
+/// end by itself.
 ///
 /// # Examples
 /// Group-TrexMatch '\I:ip' -Key '${ip:octet1-2}' -Path ./access.log
@@ -163,7 +172,8 @@ fn aggregate(
 /// Group-TrexMatch '\R:t' -Key all -Percentile 50, 95, 99 -PercentileOf t -Path ./timing.log
 /// Group-TrexMatch -PatternFile ./secrets.trex -Key '${pattern}' -Path ./src
 /// Group-TrexMatch '\I:ip' -Key '${ip}' -Path ./access.log -Tail 1000 -MaxCount 10
-#[cmdlet(verb = "Group", noun = "TrexMatch", alias = "Group-TxMatch", default_parameter_set = "Text", output = ["Trex.Group", "System.String"])]
+/// Group-TrexMatch -Bytes '\x7FELF.' -Key '${0}' -Path ./bin
+#[cmdlet(verb = "Group", noun = "TrexMatch", alias = "Group-TxMatch", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/grouping/#group-trexmatch", default_parameter_set = "Piped", output = ["Trex.Group", "System.String"])]
 #[derive(Default)]
 pub struct GroupTrexMatch {
     /// The patterns: TREX source text or Trex.Pattern objects; several group
@@ -180,23 +190,51 @@ pub struct GroupTrexMatch {
     #[param(mandatory, position = 1)]
     pub key: String,
     /// The text to scan; every string piped in is grouped with the rest.
-    #[param(mandatory, value_from_pipeline, set = "Text", allow_empty_string)]
-    pub input_object: String,
+    #[param(mandatory, set = "Text", attribute(type = "System.Management.Automation.AllowEmptyStringAttribute"))]
+    pub input_object: PsString,
+    /// A string piped in, read as the text -InputObject takes.
+    #[param(mandatory, set = "Piped", value_from_pipeline, dont_show, allow_empty_string)]
+    pub piped_line: String,
+    /// A Trex.Input from New-TrexInput to scan, read in place as the string
+    /// it was made from. One pattern's scan of the whole input reads the lex
+    /// the input keeps and keeps the one it makes. Every input piped in is
+    /// grouped with the rest.
+    #[param(mandatory, value_from_pipeline, set = "Input")]
+    pub input: Option<PsProxy<crate::input::TrexInput>>,
     /// Files or directories to scan; wildcards expand.
-    #[param(mandatory, set = "Path")]
+    #[param(mandatory, set = "Path", supports_wildcards)]
     pub path: Vec<String>,
     /// Files or directories to scan, read as written, as Get-ChildItem
     /// pipes them.
     #[param(mandatory, set = "LiteralPath", literal_path)]
     pub literal_path: Vec<String>,
+    /// A byte[] to scan, read as a file containing those bytes is read. Name
+    /// this parameter: piping an array reads each byte as the text of a
+    /// number.
+    #[param(mandatory, set = "InputBytes", allow_empty_collection)]
+    pub input_bytes: Option<Vec<u8>>,
+    /// Reads every pattern given as text as a raw search: a byte-pattern
+    /// matched anywhere in the input, which reads a file as its own bytes, a
+    /// byte order mark among them, binary or not, at byte offsets.
+    #[param]
+    pub bytes: bool,
+    /// With -Bytes, reads a file decoded, as a token pattern's scan reads
+    /// one, in place of its own bytes.
+    #[param]
+    pub decode: bool,
     /// Reads hidden files and directories a walk would skip.
     #[param(set = ["Path", "LiteralPath"])]
     pub hidden: bool,
     /// Reads files an ignore rule excludes.
     #[param(set = ["Path", "LiteralPath"])]
     pub no_ignore: bool,
-    /// Reads files that hold a NUL byte, which a walk treats as binary.
+    /// Reads an archive or an executable as one input rather than each of
+    /// its members as an input of its own, named a.zip/dir/file or
+    /// app.exe/.text.
     #[param(set = ["Path", "LiteralPath"])]
+    pub no_open: bool,
+    /// Reads files that hold a NUL byte, which a walk treats as binary.
+    #[param(set = ["Path", "LiteralPath", "InputBytes"])]
     pub binary: bool,
     /// The order the groups are written in: Count, most first, when absent.
     #[param]
@@ -205,14 +243,14 @@ pub struct GroupTrexMatch {
     #[param]
     pub max_count: Option<u32>,
     /// Groups the matches of the first this many lines of each input, or
-    /// records of -Unit, reading a file no further.
+    /// records of -Record, reading a file no further.
     #[param(alias = ["First"])]
     pub head: Option<u32>,
     /// Groups the matches of the last this many lines of each input, or
-    /// records of -Unit, reading a file backward from its end.
+    /// records of -Record, reading a file backward from its end.
     #[param(alias = ["Last"])]
     pub tail: Option<u32>,
-    /// Groups the matches of a range of lines, or records of -Unit, counted
+    /// Groups the matches of a range of lines, or records of -Record, counted
     /// from one: `"100..200"`, `"100.."`, `"..200"`, `"7"`, or PowerShell's
     /// `100..200`. A match counts only if it is wholly inside.
     #[param]
@@ -220,7 +258,7 @@ pub struct GroupTrexMatch {
     /// What -Head, -Tail and -Lines count: a line when absent, or a unit
     /// Find-TrexRecord reads, such as `paragraph` or `block`.
     #[param]
-    pub unit: Option<String>,
+    pub record: Option<String>,
     /// Writes the distinct keys alone.
     #[param]
     pub unique: bool,
@@ -326,23 +364,33 @@ impl GroupTrexMatch {
         let (Some(sc), Some(template)) = (&self.scanning, &self.template) else {
             return Err(arg_err("TrexNoPattern", "the pattern was not compiled"));
         };
-        let bytes = read.text.as_bytes();
-        let found = sc.found(bytes);
+        let bytes = read.bytes.as_slice();
+        let found = sc.found_of(read);
+        let ends = template.reads_longest().then(|| sc.longest_ends(bytes, &found));
+        sc.refuse_split(read, &found, ends.as_deref())?;
         let index = template.reads_place().then(|| read.index());
-        let mut units = template.reads_offsets().then(|| units_of(bytes));
-        for (member, m) in &found {
+        let mut units = template.reads_offsets().then(|| read.units());
+        for (k, (member, m)) in found.iter().enumerate() {
+            let end = ends.as_ref().map(|ends| ends[k]);
             let (line, col) = match &index {
                 Some(ix) => ix.line_col(bytes, m.start),
                 None => (0, 0),
             };
-            let offsets = match units.as_mut() {
-                Some(u) => read.unit_base.map(|ahead| (ahead + u.at(m.start), ahead + u.at(m.end))),
-                None => None,
+            let (offsets, longest_end) = match units.as_mut() {
+                Some(u) => (
+                    read.unit_base.map(|ahead| (ahead + u.at(m.start), ahead + u.at(m.end))),
+                    end.zip(read.unit_base).map(|(end, ahead)| ahead + u.at(end)),
+                ),
+                None => (None, None),
             };
             let name = sc.name(*member);
             let pattern = if member.is_some() { Some(name.as_str()) } else { None };
-            let place = trex::ReportAt { path, line, col, offsets, pattern, rule: None };
-            self.table.add(template.render_report(m, bytes, &place), m, bytes);
+            let place = trex::ReportAt { path, line, col, offsets, longest_end, pattern, rule: None };
+            let key = match end {
+                Some(end) => template.render_report_bytes(&trex::Longest { m, end }, bytes, &place),
+                None => template.render_report_bytes(m, bytes, &place),
+            };
+            self.table.add(key, m, bytes);
         }
         Ok(())
     }
@@ -350,7 +398,8 @@ impl GroupTrexMatch {
 
 impl Cmdlet for GroupTrexMatch {
     fn begin(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        let sc = Scanning::of(ps, &self.pattern, &self.pattern_file, &self.library)?;
+        let asked = raw_read_of(self.bytes, self.decode, &self.library)?;
+        let (sc, raw) = Scanning::of(ps, &self.pattern, &self.pattern_file, &self.library, asked)?;
         let template = trex::Template::parse_report(&self.key, &sc.capture_names())
             .map_err(|e| arg_err("TrexTemplateError", format!("-Key error at byte {}: {}", e.pos, e.msg)))?;
         // A key groups matches, and an axis reading is not one: nothing here
@@ -365,41 +414,54 @@ impl Cmdlet for GroupTrexMatch {
         let (columns, properties) = self.columns_of(&sc)?;
         self.table = trex::aggregate::Table::new(columns);
         self.properties = properties;
-        self.part = Part::of(self.head, self.tail, &self.lines, &self.unit)?;
+        self.part = Part::of(self.head, self.tail, &self.lines, &self.record)?.under(raw);
         self.template = Some(template);
         self.scanning = Some(sc);
         Ok(())
     }
 
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        if let Some(array) = &self.input_bytes {
+            return match self.part.of_array(array, self.binary)? {
+                Some(read) => self.tally("", &read),
+                None => ps.warning(&crate::common::binary_notice("-InputBytes")),
+            };
+        }
         if self.path.is_empty() && self.literal_path.is_empty() {
-            let read = self.part.of_text(&self.input_object);
+            let read = self.part.of_given(crate::remembered::Handed::of(&self.input_object, &self.piped_line), &self.input)?;
             return self.tally("", &read);
         }
         let (paths, literal) =
             if self.literal_path.is_empty() { (self.path.clone(), false) } else { (self.literal_path.clone(), true) };
-        let opts = trex::files::WalkOptions {
-            hidden: self.hidden,
-            no_ignore: self.no_ignore,
-            ..trex::files::WalkOptions::default()
-        };
+        let opts = walk_under(
+            trex::files::WalkOptions {
+                hidden: self.hidden,
+                no_ignore: self.no_ignore,
+                no_open: self.no_open,
+                ..trex::files::WalkOptions::default()
+            },
+            self.part.raw,
+        );
         let placed = self.reads_place();
         let named: Vec<std::path::PathBuf> =
             resolved(ps, &paths, literal)?.into_iter().map(std::path::PathBuf::from).collect();
-        for source in files_of(ps, &paths, literal, &opts)? {
-            let trex::files::Source::File(path) = source else {
+        let mut inputs = files_of(ps, &paths, literal, &opts)?;
+        while let Some(source) = next_file(ps, &mut inputs)? {
+            if source == trex::files::Source::Stdin {
                 continue;
-            };
-            match self.part.read(&path, self.binary, placed) {
-                Ok(Some(read)) => self.tally(&path.display().to_string(), &read)?,
+            }
+            let shown = source.name();
+            match self.part.read(&source, self.binary, placed) {
+                Ok(Some(read)) => self.tally(&shown, &read)?,
                 // A file named outright that holds a NUL byte is named in a
-                // warning, as Select-TrexMatch names one; a walk passes over one.
+                // warning, as Select-TrexMatch names one; a walk passes over
+                // one, every member of an archive among them.
                 Ok(None) => {
-                    if named.contains(&path) {
-                        ps.warning(&crate::common::binary_notice(&path.display().to_string()))?;
+                    if matches!(&source, trex::files::Source::File(path) if named.contains(path)) {
+                        ps.warning(&crate::common::binary_notice(&shown))?;
                     }
                 }
-                Err(e) => ps.write_error(&e)?,
+                Err(e) => ps.write_error(&crate::common::going_on(e))?,
             }
         }
         Ok(())
@@ -417,7 +479,7 @@ impl Cmdlet for GroupTrexMatch {
         }
         if self.unique {
             for row in rows {
-                ps.write(row.key.to_string())?;
+                ps.write(String::from_utf8_lossy(row.key).into_owned())?;
             }
             return Ok(());
         }
@@ -425,7 +487,10 @@ impl Cmdlet for GroupTrexMatch {
         let clock = trex::Clock::current();
         for row in rows {
             let group = pwrs::object::new_psobject("Trex.Group");
-            pwrs::object::add_note(&group, "Key", row.key.to_string().into_ps()?)?;
+            pwrs::object::add_note(&group, "Key", String::from_utf8_lossy(row.key).into_owned().into_ps()?)?;
+            if self.part.raw.is_some() {
+                pwrs::object::add_note(&group, "Bytes", PsObject::from_slice(row.key)?)?;
+            }
             pwrs::object::add_note(&group, "Count", (row.count as i64).into_ps()?)?;
             for ((col, held), name) in self.table.columns().iter().zip(&row.values).zip(&self.properties) {
                 let value = match held {

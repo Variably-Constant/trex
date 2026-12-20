@@ -39,6 +39,7 @@ let scan = trex::rule_scan::RuleScan::new(shapes).expect("rules that parse");
 let index = trex::files::LineIndex::new(conf);
 let found: Vec<(String, String)> = scan
     .findings(Some("app.conf"), conf, &index, None)
+    .expect("the findings read")
     .into_iter()
     .map(|f| (scan.rules()[f.rule].name.clone(), f.message))
     .collect();
@@ -95,6 +96,7 @@ let scan = trex::rule_scan::RuleScan::new(shapes).expect("rules that parse");
 let index = trex::files::LineIndex::new(conf);
 let lines: Vec<String> = scan
     .findings(Some("app.conf"), conf, &index, None)
+    .expect("the findings read")
     .iter()
     .map(|f| scan.github_line(Some("app.conf"), conf, &index, f))
     .collect();
@@ -146,7 +148,7 @@ let mut shapes = trex::ShapeSet::new();
 shapes.declare_text(rules).expect("a pattern file");
 let scan = trex::rule_scan::RuleScan::new(shapes).expect("rules that parse");
 let index = trex::files::LineIndex::new(conf);
-let (edits, skipped) = scan.fix_edits("app.conf", conf, &index);
+let (edits, skipped) = scan.fix_edits("app.conf", conf, &index).expect("the fixes read");
 assert!(skipped.is_empty());
 assert_eq!(
     trex::files::unified_diff("app.conf", conf, &edits, 3),

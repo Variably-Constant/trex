@@ -30,11 +30,79 @@
 //! - **boundary** (orbit-change): cut where the symmetry class shifts;
 //! - **match** (equivariance): a query matches every span in its orbit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::filled::{filled_by_lengths, filled_taking};
+use crate::token::Token;
+
+mod reading;
+
+pub use reading::{OrbitClasses, OrbitReading};
+
+/// The tokens of one run of a reading across the cores, and the bytes of one.
+const TOKENS_A_RUN: usize = 1 << 14;
+const BYTES_A_RUN: usize = 1 << 16;
+
+/// About how many nanoseconds an orbit token takes to make, which only says how the
+/// work is shared.
+const TOKEN_NS: usize = 150;
 
 /// An orbit-collapse table: each orbit representative mapped to the distinct
 /// raw forms that fold onto it.
 pub type CollapseTable = BTreeMap<String, Vec<String>>;
+
+/// How far the case rung folds. A group's name gives it after a slash: `case`
+/// is [`CaseFold::Simple`], and `case/ascii`, `case/full` and `case/lower`
+/// are the others.
+///
+/// The first three are maps of characters and nest: every two texts ASCII
+/// folding reads as one, simple folding does, and every two simple folding
+/// reads as one, full folding does. Lowercase is none of them, since what a
+/// letter lowercases to can turn on where it is in its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseFold {
+    /// ASCII letters alone: `A` to `Z` fold to `a` to `z`, and every other
+    /// character is itself.
+    Ascii,
+    /// Unicode simple case folding, one character to one: `S`, `s` and the
+    /// long s are one letter, and so are a capital sigma, a small one and a
+    /// final one.
+    Simple,
+    /// Unicode full case folding, one character to one, two or three: the
+    /// sharp s folds to `ss`, so `STRASSE` and its spelling with a sharp s
+    /// are one.
+    Full,
+    /// The text lowercased whole, as [`str::to_lowercase`] gives it: a
+    /// capital sigma at a word's end lowercases to a final sigma, so two
+    /// capital sigmas are not two small ones.
+    Lower,
+}
+
+impl CaseFold {
+    /// The fold a group's name gives after `case/`: `ascii`, `full` or
+    /// `lower`. Simple folding is `case` with nothing after it.
+    #[must_use]
+    pub(crate) fn parse(width: &str) -> Option<CaseFold> {
+        match width {
+            "ascii" => Some(CaseFold::Ascii),
+            "full" => Some(CaseFold::Full),
+            "lower" => Some(CaseFold::Lower),
+            _no_fold_of_that_name => None,
+        }
+    }
+
+    /// `text` under this fold.
+    #[inline]
+    #[must_use]
+    pub(crate) fn fold(self, text: &str) -> String {
+        match self {
+            CaseFold::Ascii => text.to_ascii_lowercase(),
+            CaseFold::Simple => crate::casefold::simple_text(text),
+            CaseFold::Full => crate::casefold::full_text(text),
+            CaseFold::Lower => text.to_lowercase(),
+        }
+    }
+}
 
 /// A symmetry group whose orbits define token identity. The E8 Weyl orbit is
 /// the next rung and slots in here.
@@ -42,8 +110,9 @@ pub type CollapseTable = BTreeMap<String, Vec<String>>;
 pub enum OrbitGroup {
     /// No symmetry: the token is its literal bytes (standard tokenization).
     Identity,
-    /// Case folding: `Cat` = `cat` = `CAT`.
-    Case,
+    /// Case folding at a width: `Cat` = `cat` = `CAT` at every one, and under
+    /// [`CaseFold::Simple`], which `case` names, a letter in any of its forms.
+    Case(CaseFold),
     /// Notation: `theta` = `\theta` = the Greek glyph (via `crate::canon`),
     /// which also folds case.
     Notation,
@@ -75,7 +144,8 @@ pub enum OrbitGroup {
     /// A filesystem path under either separator: `C:\a\b` = `C:/a/b`.
     Path,
     /// Text with compatibility forms decomposed, combining marks removed and
-    /// case folded: `Café` = `cafe` = the fullwidth form.
+    /// case folded by Unicode full case folding: `Café` = `cafe` = the
+    /// fullwidth form, and `STRASSE` = its spelling with a sharp s.
     Fold,
     /// A number in any notation: `1,000` = `1000` = `1e3` = `0x3e8`.
     Numeric,
@@ -97,9 +167,12 @@ impl OrbitGroup {
     /// Parse a group name from the CLI, a `(?orbit:G ...)` scope or an
     /// `=case x` reference: one of the rungs above, or the name of a typed
     /// relation, which is a rung of its own, with the width after a slash
-    /// where the relation takes one (`subnet/24`).
+    /// where the rung takes one (`case/ascii`, `subnet/24`).
     #[must_use]
     pub fn parse(name: &str) -> Option<OrbitGroup> {
+        if let Some(width) = name.strip_prefix("case/") {
+            return CaseFold::parse(width).map(OrbitGroup::Case);
+        }
         if let Some((base, width)) = name.split_once('/') {
             // Read digit by digit rather than through a parse that would hand
             // back an error this function has no way to carry: a name that is
@@ -115,7 +188,7 @@ impl OrbitGroup {
         }
         match name {
             "identity" => Some(OrbitGroup::Identity),
-            "case" => Some(OrbitGroup::Case),
+            "case" => Some(OrbitGroup::Case(CaseFold::Simple)),
             "notation" => Some(OrbitGroup::Notation),
             "shape" => Some(OrbitGroup::Shape),
             "e8" => Some(OrbitGroup::E8),
@@ -139,13 +212,17 @@ impl OrbitGroup {
         }
     }
 
-    /// A short, stable label. A typed rung carries its relation's name, so
-    /// `subnet/24` and a bare `subnet` label alike, as the relation does.
+    /// A short, stable label. The case rung carries its width, as its name
+    /// does. A typed rung carries its relation's name, so `subnet/24` and a
+    /// bare `subnet` label alike, as the relation does.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             OrbitGroup::Identity => "identity",
-            OrbitGroup::Case => "case",
+            OrbitGroup::Case(CaseFold::Simple) => "case",
+            OrbitGroup::Case(CaseFold::Ascii) => "case/ascii",
+            OrbitGroup::Case(CaseFold::Full) => "case/full",
+            OrbitGroup::Case(CaseFold::Lower) => "case/lower",
             OrbitGroup::Notation => "notation",
             OrbitGroup::Shape => "shape",
             OrbitGroup::E8 => "e8",
@@ -194,10 +271,15 @@ pub fn shape_char(b: u8) -> char {
 /// the same token under `group` exactly when their canonical forms are equal.
 #[must_use]
 pub fn canonical(span: &[u8], group: OrbitGroup) -> String {
+    // An ASCII span under any width of the case rung is its ASCII lowercase,
+    // and ASCII bytes are UTF-8.
+    if matches!(group, OrbitGroup::Case(_)) && span.is_ascii() {
+        return String::from_utf8(span.to_ascii_lowercase()).expect("ASCII bytes are UTF-8");
+    }
     let text = String::from_utf8_lossy(span);
     match group {
         OrbitGroup::Identity => text.into_owned(),
-        OrbitGroup::Case => text.to_lowercase(),
+        OrbitGroup::Case(fold) => fold.fold(&text),
         OrbitGroup::Notation => crate::canon::canon_symbol(&text),
         OrbitGroup::Shape => span.iter().map(|&b| shape_char(b)).collect(),
         OrbitGroup::E8 => {
@@ -322,22 +404,43 @@ pub fn tokenize(input: &[u8], group: OrbitGroup) -> Vec<OrbitToken> {
     tokenize_tokens(&crate::lexer::lex(input), input, group)
 }
 
-/// [`tokenize`] over tokens already lexed, as a lex under declarations reads
-/// them; whitespace is left out.
+/// [`tokenize`] of `input` over its whole default lex: through an
+/// [`Input`](crate::lattice::Input), the lex the input's lattice keeps, made on
+/// the first ask, so a lex kept earlier is not made again; over bytes, a lex of
+/// them made for this call.
 #[must_use]
-pub fn tokenize_tokens(toks: &[crate::token::Token], input: &[u8], group: OrbitGroup) -> Vec<OrbitToken> {
-    toks.iter()
-        .filter(|t| t.is_significant())
-        .map(|t| {
+pub fn tokenize_in(input: &(impl crate::lattice::AsInput + ?Sized), group: OrbitGroup) -> Vec<OrbitToken> {
+    use crate::lattice::input::sealed::{Given, Token as Asked};
+    match crate::lattice::AsInput::given(input, Asked(())) {
+        Given::Bytes(bytes) => tokenize_tokens(&crate::lattice::whole_lex(bytes), bytes, group),
+        Given::Input(input) => {
+            let read = input.read();
+            tokenize_tokens(read.tokens(), read.bytes(), group)
+        }
+    }
+}
+
+/// [`tokenize`] over tokens already lexed, as a lex under declarations reads
+/// them; whitespace is left out. A long stream is read across the cores.
+#[must_use]
+pub fn tokenize_tokens(toks: &[Token], input: &[u8], group: OrbitGroup) -> Vec<OrbitToken> {
+    let run = |r: usize| toks[r * TOKENS_A_RUN..toks.len().min((r + 1) * TOKENS_A_RUN)].iter().filter(|t| t.is_significant());
+    let counts = filled_taking(toks.len().div_ceil(TOKENS_A_RUN), 1, TOKENS_A_RUN, |first, slots| {
+        for r in first..first + slots.len() {
+            slots.push(run(r).count());
+        }
+    });
+    filled_by_lengths(&counts, TOKENS_A_RUN * TOKEN_NS, |r, slots| {
+        for t in run(r) {
             let span = &input[t.span()];
-            OrbitToken {
+            slots.push(OrbitToken {
                 start: t.start(),
                 end: t.end(),
                 raw: String::from_utf8_lossy(span).into_owned(),
                 orbit: canonical(span, group),
-            }
-        })
-        .collect()
+            });
+        }
+    })
 }
 
 /// The orbit-collapse table: each orbit representative to the distinct raw
@@ -345,30 +448,32 @@ pub fn tokenize_tokens(toks: &[crate::token::Token], input: &[u8], group: OrbitG
 /// vocabulary; an entry with more than one value is a genuine collapse.
 #[must_use]
 pub fn collapse(input: &[u8], group: OrbitGroup) -> CollapseTable {
-    collapse_of(tokenize(input, group))
+    let reading = OrbitReading::of(&crate::lattice::significant_lex(input), input, group);
+    let classes = reading.classes(input);
+    (0..classes.len())
+        .map(|k| {
+            let (orbit, texts) = classes.class(k);
+            (orbit.to_string(), reading.forms(input, texts))
+        })
+        .collect()
 }
 
 /// [`collapse`] over orbit tokens already read.
 #[must_use]
 pub fn collapse_of(tokens: impl IntoIterator<Item = OrbitToken>) -> CollapseTable {
-    let mut table: CollapseTable = BTreeMap::new();
+    let mut table: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for t in tokens {
-        let forms = table.entry(t.orbit).or_default();
-        if !forms.contains(&t.raw) {
-            forms.push(t.raw);
-        }
+        table.entry(t.orbit).or_default().insert(t.raw);
     }
-    for forms in table.values_mut() {
-        forms.sort();
-    }
-    table
+    table.into_iter().map(|(orbit, forms)| (orbit, forms.into_iter().collect())).collect()
 }
 
 /// `(distinct raw forms, distinct orbits)` - the vocabulary reduction the
 /// quotient achieves under `group`.
 #[must_use]
 pub fn collapse_stats(input: &[u8], group: OrbitGroup) -> (usize, usize) {
-    collapse_stats_of(&tokenize(input, group))
+    let reading = OrbitReading::of(&crate::lattice::significant_lex(input), input, group);
+    (reading.distinct_forms(input), reading.classes(input).len())
 }
 
 /// [`collapse_stats`] over orbit tokens already read.
@@ -388,18 +493,26 @@ pub fn collapse_stats_of(toks: &[OrbitToken]) -> (usize, usize) {
 /// This is the symmetry-axis boundary signal, orthogonal to frequency and
 /// predictability: it cuts where the *kind* of symbol changes, not where the
 /// statistics do.
+///
+/// A long input is read in runs across the cores, each from the byte before it.
 #[must_use]
 pub fn shape_boundaries(input: &[u8]) -> Vec<usize> {
-    let mut cuts = Vec::new();
-    let mut prev: Option<char> = None;
-    for (i, &b) in input.iter().enumerate() {
-        let c = kind_char(b);
-        if prev.is_some_and(|p| p != c) {
-            cuts.push(i);
+    let runs = filled_taking(input.len().div_ceil(BYTES_A_RUN), 1, BYTES_A_RUN, |first, slots| {
+        for r in first..first + slots.len() {
+            let from = r * BYTES_A_RUN;
+            let mut cuts = Vec::new();
+            let mut prev = from.checked_sub(1).map(|at| kind_char(input[at]));
+            for (k, &b) in input[from..input.len().min(from + BYTES_A_RUN)].iter().enumerate() {
+                let c = kind_char(b);
+                if prev.is_some_and(|p| p != c) {
+                    cuts.push(from + k);
+                }
+                prev = Some(c);
+            }
+            slots.push(cuts);
         }
-        prev = Some(c);
-    }
-    cuts
+    });
+    runs.concat()
 }
 
 /// Every span (start, end, raw) in `input` whose orbit equals `query`'s orbit
@@ -408,7 +521,16 @@ pub fn shape_boundaries(input: &[u8]) -> Vec<usize> {
 #[must_use]
 pub fn matches(input: &[u8], query: &[u8], group: OrbitGroup) -> Vec<OrbitToken> {
     let key = canonical(query, group);
-    tokenize(input, group).into_iter().filter(|t| t.orbit == key).collect()
+    let tokens = crate::lattice::significant_lex(input);
+    let reading = OrbitReading::of(&tokens, input, group);
+    reading
+        .in_orbit(&key)
+        .into_iter()
+        .map(|k| {
+            let t = &tokens[k];
+            OrbitToken { start: t.start(), end: t.end(), raw: String::from_utf8_lossy(&input[t.span()]).into_owned(), orbit: key.clone() }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -543,8 +665,125 @@ mod tests {
 
     #[test]
     fn case_orbit_folds_case_only() {
-        assert!(same_orbit(b"Cat", b"CAT", OrbitGroup::Case));
-        assert!(!same_orbit(b"cat", b"dog", OrbitGroup::Case));
+        for fold in [CaseFold::Ascii, CaseFold::Simple, CaseFold::Full, CaseFold::Lower] {
+            assert!(same_orbit(b"Cat", b"CAT", OrbitGroup::Case(fold)), "{fold:?}");
+            assert!(!same_orbit(b"cat", b"dog", OrbitGroup::Case(fold)), "{fold:?}");
+            // An ASCII span is its ASCII lowercase at every width: each prefix
+            // of a text of every capital, every digit and two marks.
+            let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+            for length in 0..=letters.len() {
+                let span = &letters[..length];
+                assert_eq!(canonical(span, OrbitGroup::Case(fold)).as_bytes(), span.to_ascii_lowercase(), "{fold:?} at {length} bytes");
+            }
+        }
+    }
+
+    /// The case rung is named with its width after a slash, and each width
+    /// labels as it is named: `case` is simple folding, and a width that is
+    /// no fold names no group.
+    #[test]
+    fn the_case_rung_is_named_with_its_width_after_a_slash() {
+        let named = [
+            ("case", CaseFold::Simple),
+            ("case/ascii", CaseFold::Ascii),
+            ("case/full", CaseFold::Full),
+            ("case/lower", CaseFold::Lower),
+        ];
+        for (name, fold) in named {
+            assert_eq!(OrbitGroup::parse(name), Some(OrbitGroup::Case(fold)), "{name}");
+            assert_eq!(OrbitGroup::Case(fold).label(), name);
+        }
+        for name in ["case/", "case/simple", "case/24", "case/Full", "case/full/2", "Case", "fold/full", "identity/ascii"] {
+            assert_eq!(OrbitGroup::parse(name), None, "{name}");
+        }
+    }
+
+    /// Two texts are one token under a width of the case rung, and under the
+    /// fold rung, exactly where the oracle finds them equal under that
+    /// reading. Simple folding is read from the Unicode Consortium's
+    /// CaseFolding.txt, each character through its C or S line. The others
+    /// are Python's answers in python_texts.tsv, written by
+    /// `python tools/case_folding_oracle.py`: A to Z written as a to z,
+    /// `str.lower`, `str.casefold`, and for the fold rung NFKD with marks
+    /// dropped and then `str.casefold`.
+    #[test]
+    fn each_fold_reads_two_texts_as_one_where_the_oracle_does() {
+        let file = crate::oracle::case_foldings();
+        let pairs = crate::oracle::python_text_pairs();
+        assert_eq!(pairs.len(), 80);
+        let same = |a: &str, b: &str, group: OrbitGroup| same_orbit(a.as_bytes(), b.as_bytes(), group);
+        for pair in &pairs {
+            let (a, b) = (pair.a.as_str(), pair.b.as_str());
+            assert_eq!(same(a, b, OrbitGroup::Identity), pair.equal, "{a:?} and {b:?} as written");
+            assert_eq!(same(a, b, OrbitGroup::Case(CaseFold::Ascii)), pair.ascii, "{a:?} and {b:?} under case/ascii");
+            assert_eq!(same(a, b, OrbitGroup::Case(CaseFold::Simple)), file.simply(a) == file.simply(b), "{a:?} and {b:?} under case");
+            assert_eq!(same(a, b, OrbitGroup::Case(CaseFold::Full)), pair.casefold, "{a:?} and {b:?} under case/full");
+            assert_eq!(same(a, b, OrbitGroup::Case(CaseFold::Lower)), pair.lower, "{a:?} and {b:?} under case/lower");
+            assert_eq!(same(a, b, OrbitGroup::Fold), pair.folded, "{a:?} and {b:?} under fold");
+            assert_eq!(file.fully(a) == file.fully(b), pair.casefold, "{a:?} and {b:?}: the file's full folding and Python's");
+        }
+        // The first 47 rows are pairs of single letters that lowercase apart,
+        // each one letter under simple folding.
+        let case = OrbitGroup::Case(CaseFold::Simple);
+        for pair in &pairs[..47] {
+            assert!(same(&pair.a, &pair.b, case), "{:?} and {:?} are one letter", pair.a, pair.b);
+            assert!(!pair.lower, "{:?} and {:?} lowercase apart", pair.a, pair.b);
+        }
+        let (capitals, smalls) = ("\u{3a3}\u{3a3}", "\u{3c3}\u{3c3}");
+        assert!(same(capitals, smalls, case), "two capital sigmas are two small ones");
+        assert!(!same(capitals, smalls, OrbitGroup::Case(CaseFold::Lower)));
+        let (dotted, with_a_dot) = ("\u{130}", "i\u{307}");
+        assert!(!same(dotted, with_a_dot, case), "a dotted capital I is not i and a combining dot under case");
+        assert!(same(dotted, with_a_dot, OrbitGroup::Fold), "and is under fold");
+        let (sharp, doubled) = ("stra\u{df}e", "STRASSE");
+        assert!(same(sharp, doubled, OrbitGroup::Fold), "STRASSE is its spelling with a sharp s under fold");
+        assert!(same(sharp, doubled, OrbitGroup::Case(CaseFold::Full)));
+        assert!(!same(sharp, doubled, case));
+    }
+
+    /// A literal under each width matches a token, and a back-reference under
+    /// each width a second token, exactly where the oracle reads the two
+    /// texts as one, by the route a scan takes, by the set engine and by the
+    /// single-pass engine alike. The pairs are those of python_texts.tsv
+    /// whose two texts are one token each; the oracles are those of
+    /// `each_fold_reads_two_texts_as_one_where_the_oracle_does`.
+    #[test]
+    fn a_literal_and_a_reference_fold_as_the_oracle_does() {
+        let file = crate::oracle::case_foldings();
+        let one_token = |text: &str| crate::lexer::lex(text.as_bytes()).len() == 1;
+        let parsed = |source: &str| match crate::parser::parse(source) {
+            Ok(pattern) => pattern,
+            Err(why) => panic!("{source}: {}", why.msg),
+        };
+        let mut read = 0;
+        for pair in crate::oracle::python_text_pairs() {
+            if !(one_token(&pair.a) && one_token(&pair.b)) {
+                continue;
+            }
+            read += 1;
+            let folds = [
+                ("identity", pair.equal),
+                ("case/ascii", pair.ascii),
+                ("case", file.simply(&pair.a) == file.simply(&pair.b)),
+                ("case/full", pair.casefold),
+                ("case/lower", pair.lower),
+                ("fold", pair.folded),
+            ];
+            for (group, alike) in folds {
+                let found = usize::from(alike);
+                let literal = parsed(&format!("(?orbit:{group} \"{}\")", pair.a));
+                let token = pair.b.as_bytes();
+                assert_eq!(crate::scan(&literal, token).len(), found, "{:?} under {group} over {:?}", pair.a, pair.b);
+                assert_eq!(crate::engine::scan(&literal, token).len(), found, "{:?} under {group} over {:?}, the set engine", pair.a, pair.b);
+                let single = crate::nfa::scan_nfa(&literal, token).expect("the single-pass engine takes a literal");
+                assert_eq!(single.len(), found, "{:?} under {group} over {:?}, the single-pass engine", pair.a, pair.b);
+                let reference = parsed(&format!(".:x ={group} x"));
+                let two = format!("{} {}", pair.a, pair.b);
+                assert_eq!(crate::scan(&reference, two.as_bytes()).len(), found, "={group} over {two:?}");
+                assert_eq!(crate::engine::scan(&reference, two.as_bytes()).len(), found, "={group} over {two:?}, the set engine");
+            }
+        }
+        assert_eq!(read, 76, "the pairs of the 80 whose two texts are one token each");
     }
 
     #[test]
@@ -579,7 +818,184 @@ mod tests {
     #[test]
     fn equivariant_match_finds_the_whole_orbit() {
         // A case query matches every case variant in the text.
-        let hits = matches(b"the Cat and the CAT and a cat", b"cat", OrbitGroup::Case);
+        let hits = matches(b"the Cat and the CAT and a cat", b"cat", OrbitGroup::Case(CaseFold::Simple));
         assert_eq!(hits.len(), 3, "Cat, CAT, cat all match up to case: {hits:?}");
+    }
+
+    /// Where the folds spend their time over real files, for rounds of timing:
+    /// the files `TREX_FOLD_FIXTURES` names, separated by `;`. For each file it
+    /// prints the milliseconds of one pass of each reader of a fold: the case
+    /// orbit's canonical form of every significant token, the fold orbit's, a
+    /// scan by the engine alone for a literal under the case orbit in ASCII and
+    /// in Cyrillic, a raw search for the same ASCII word under `(?i)`, and the
+    /// scan's token reading, which keeps each token's folded text.
+    #[test]
+    #[ignore = "a timing, run by name with TREX_FOLD_FIXTURES naming the files"]
+    fn where_a_fold_spends_its_time() {
+        let fixtures = match std::env::var("TREX_FOLD_FIXTURES") {
+            Ok(fixtures) => fixtures,
+            Err(why) => panic!("TREX_FOLD_FIXTURES names the files to time: {why}"),
+        };
+        let token_pattern = |source: &str| match crate::parser::parse(source) {
+            Ok(pattern) => pattern,
+            Err(why) => panic!("{source}: {}", why.msg),
+        };
+        let raw = match crate::parser::parse_bytes(r"(?i)\bthe\b") {
+            Ok(pattern) => pattern,
+            Err(why) => panic!("the raw search: {}", why.msg),
+        };
+        let ascii = token_pattern("(?orbit:case \"THE\")");
+        let cyrillic = token_pattern("(?orbit:case \"\u{41d}\u{410}\")");
+        for path in fixtures.split(';').filter(|path| !path.is_empty()) {
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(why) => panic!("{path}: {why}"),
+            };
+            let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+            let tokens = crate::lexer::lex(&bytes);
+            let timed = |label: &str, run: &mut dyn FnMut() -> usize| {
+                let clock = std::time::Instant::now();
+                let found = std::hint::black_box(run());
+                println!("arm\t{label} {name}\t{:.3}", clock.elapsed().as_secs_f64() * 1000.0);
+                found
+            };
+            let folded = |group: OrbitGroup| tokens.iter().filter(|t| t.is_significant()).map(|t| canonical(&bytes[t.span()], group).len()).sum::<usize>();
+            let engine = |pattern: &crate::ast::Pattern| crate::nfa::scan_nfa(pattern, &bytes).expect("the single-pass engine takes a literal").len();
+            timed("the case orbit's canonical forms", &mut || folded(OrbitGroup::Case(CaseFold::Simple)));
+            timed("the fold orbit's canonical forms", &mut || folded(OrbitGroup::Fold));
+            timed("a case orbit literal, ASCII", &mut || engine(&ascii));
+            timed("a case orbit literal, Cyrillic", &mut || engine(&cyrillic));
+            timed("a raw search under (?i)", &mut || crate::scan(&raw, &bytes).len());
+            timed("the scan's token reading", &mut || crate::lattice::tokens::scan_reading(&bytes).chunks());
+        }
+    }
+
+    /// The lowercase of `span`'s lossy text: what the lowercase width reads,
+    /// and the case rung's form of an ASCII span.
+    #[inline(never)]
+    fn lowercase_of_lossy_text(span: &[u8]) -> String {
+        String::from_utf8_lossy(span).to_lowercase()
+    }
+
+    /// `span`'s lossy text under simple case folding, which lowercases an
+    /// ASCII text.
+    #[inline(never)]
+    fn lossy_text_folded(span: &[u8]) -> String {
+        CaseFold::Simple.fold(&String::from_utf8_lossy(span))
+    }
+
+    /// `span`'s lossy text, copied and lowered in place where it is ASCII and
+    /// under simple case folding where it is not.
+    #[inline(never)]
+    fn lossy_text_lowered_in_place(span: &[u8]) -> String {
+        let text = String::from_utf8_lossy(span);
+        if text.is_ascii() { text.to_ascii_lowercase() } else { CaseFold::Simple.fold(&text) }
+    }
+
+    /// `span` lowercased a byte at a time where it is ASCII, and its lossy
+    /// text under simple case folding where it is not.
+    #[inline(never)]
+    fn ascii_lowered_a_byte_at_a_time(span: &[u8]) -> String {
+        if span.is_ascii() {
+            return span.iter().map(|&byte| char::from(byte.to_ascii_lowercase())).collect();
+        }
+        CaseFold::Simple.fold(&String::from_utf8_lossy(span))
+    }
+
+    /// `span`'s lowercased bytes, checked to be text, where it is ASCII, and
+    /// its lossy text under simple case folding where it is not.
+    #[inline(never)]
+    fn ascii_lowered_and_checked(span: &[u8]) -> String {
+        if span.is_ascii() {
+            return String::from_utf8(span.to_ascii_lowercase()).expect("ASCII bytes are UTF-8");
+        }
+        CaseFold::Simple.fold(&String::from_utf8_lossy(span))
+    }
+
+    /// `span` checked to be text and lowercased where it is ASCII, and its
+    /// lossy text under simple case folding where it is not.
+    #[inline(never)]
+    fn ascii_checked_and_lowercased(span: &[u8]) -> String {
+        if span.is_ascii() {
+            return std::str::from_utf8(span).expect("ASCII bytes are UTF-8").to_lowercase();
+        }
+        CaseFold::Simple.fold(&String::from_utf8_lossy(span))
+    }
+
+    /// The bytes in the forms `form` gives of `spans`.
+    fn forms(spans: &[&[u8]], form: impl Fn(&[u8]) -> String) -> usize {
+        spans.iter().map(|span| form(span).len()).sum()
+    }
+
+    /// Each reader the timing below compares gives [`canonical`]'s form under
+    /// the case rung: of every prefix of an ASCII text and, but for the
+    /// lowercase, of text past ASCII and of bytes that are no text.
+    #[test]
+    fn each_reader_of_the_case_rung_gives_its_form() {
+        let ascii = b"The Quick Brown Fox Jumps Over 0123456789 the_lazy_dog. The Quick Brown Fox";
+        let mut spans: Vec<&[u8]> = (0..=ascii.len()).map(|length| &ascii[..length]).collect();
+        spans.extend(["\u{3a3}\u{3a3} and \u{212a}".as_bytes(), "stra\u{df}e".as_bytes(), b"A\xFFb".as_slice(), b"\xC3".as_slice()]);
+        for span in spans {
+            let form = canonical(span, OrbitGroup::Case(CaseFold::Simple));
+            assert_eq!(lossy_text_folded(span), form, "{span:?}, its lossy text folded");
+            assert_eq!(lossy_text_lowered_in_place(span), form, "{span:?}, its lossy text lowered in place");
+            assert_eq!(ascii_lowered_a_byte_at_a_time(span), form, "{span:?}, lowered a byte at a time");
+            assert_eq!(ascii_lowered_and_checked(span), form, "{span:?}, lowered and checked");
+            assert_eq!(ascii_checked_and_lowercased(span), form, "{span:?}, checked and lowercased");
+            if span.is_ascii() {
+                assert_eq!(lowercase_of_lossy_text(span), form, "{span:?}, the lowercase of its lossy text");
+            }
+        }
+    }
+
+    /// What reads an ASCII span under the case rung in the least time, for
+    /// rounds of timing. Each reader is a function of its own, as
+    /// [`canonical`] is to its callers: the lowercase of the span's lossy
+    /// text; its lossy text under simple case folding, which lowercases an
+    /// ASCII text; its lossy text copied and lowered in place; its bytes
+    /// lowered one at a time; its lowered bytes checked to be text; its bytes
+    /// checked to be text and lowercased; and `canonical` itself. Each takes
+    /// every significant token of each file `TREX_FOLD_FIXTURES` names,
+    /// separated by `;`, and then four mebibytes of ASCII text cut into spans
+    /// of each power of two of bytes from one byte to a mebibyte. The readers
+    /// run in an order the round `TREX_ROUND` names rotates, and each prints
+    /// its milliseconds.
+    #[test]
+    #[ignore = "a timing round, run by name with TREX_FOLD_FIXTURES naming the files and TREX_ROUND the round"]
+    fn what_reads_an_ascii_span_under_the_case_rung() {
+        let fixtures = std::env::var("TREX_FOLD_FIXTURES").expect("TREX_FOLD_FIXTURES names the files to time");
+        let round: usize = std::env::var("TREX_ROUND").expect("TREX_ROUND names the round").parse().expect("TREX_ROUND is a count");
+        // A reader: its label, and the bytes in its forms of the spans.
+        type Reader = (&'static str, fn(&[&[u8]]) -> usize);
+        let readers: [Reader; 7] = [
+            ("the lowercase of the lossy text", |spans| forms(spans, lowercase_of_lossy_text)),
+            ("the lossy text folded", |spans| forms(spans, lossy_text_folded)),
+            ("the lossy text lowered in place", |spans| forms(spans, lossy_text_lowered_in_place)),
+            ("ASCII lowered a byte at a time", |spans| forms(spans, ascii_lowered_a_byte_at_a_time)),
+            ("ASCII lowered and checked as text", |spans| forms(spans, ascii_lowered_and_checked)),
+            ("ASCII checked as text and lowercased", |spans| forms(spans, ascii_checked_and_lowercased)),
+            ("canonical", |spans| forms(spans, |span| canonical(span, OrbitGroup::Case(CaseFold::Simple)))),
+        ];
+        let time = |input: &str, spans: &[&[u8]]| {
+            for k in 0..readers.len() {
+                let (label, reader) = readers[(round + k) % readers.len()];
+                let clock = std::time::Instant::now();
+                let read = reader(spans);
+                println!("arm\t{label}: {input}\t{:.3}", clock.elapsed().as_secs_f64() * 1e3);
+                std::hint::black_box(read);
+            }
+        };
+        for path in fixtures.split(';').filter(|path| !path.is_empty()) {
+            let bytes = std::fs::read(path).expect("the fixture reads");
+            let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+            let tokens = crate::lexer::lex(&bytes);
+            let spans: Vec<&[u8]> = tokens.iter().filter(|t| t.is_significant()).map(|t| &bytes[t.span()]).collect();
+            time(&name, &spans);
+        }
+        let text: Vec<u8> = b"The Quick Brown Fox Jumps Over 0123456789 the_lazy_dog. ".iter().copied().cycle().take(4 << 20).collect();
+        for bits in 0..=20 {
+            let spans: Vec<&[u8]> = text.chunks_exact(1 << bits).collect();
+            time(&format!("ASCII spans of {} bytes", 1u32 << bits), &spans);
+        }
     }
 }

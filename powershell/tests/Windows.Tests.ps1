@@ -39,14 +39,15 @@ BeforeAll {
 
     # Waits until the follow has written $Count objects, or warnings with
     # -Warnings, and fails with what it wrote and why where it stops first or
-    # half a minute passes.
+    # five minutes pass: a computer whose processors are all taken runs the
+    # follow late, and a follow that is working writes within that time.
     function Wait-Follow($Follow, [int] $Count, [switch] $Warnings) {
         # Assigned, not written from an if: output unrolls a collection.
         $items = $Follow.Output
         if ($Warnings) {
             $items = $Follow.Shell.Streams.Warning
         }
-        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        $deadline = [DateTime]::UtcNow.AddMinutes(5)
         while ($items.Count -lt $Count) {
             $state = $Follow.Shell.InvocationStateInfo
             $errors = (Get-Items $Follow.Shell.Streams.Error) -join '; '
@@ -54,7 +55,7 @@ BeforeAll {
                 throw "the follow ended ($($state.State)) with $($items.Count) of $Count written: $($state.Reason) $errors"
             }
             if ([DateTime]::UtcNow -gt $deadline) {
-                throw "waited 30 s for $Count; the follow wrote $($items.Count): $((Get-Items $items) -join ' | '); errors: $errors"
+                throw "waited 5 minutes for $Count; the follow wrote $($items.Count): $((Get-Items $items) -join ' | '); errors: $errors"
             }
             Start-Sleep -Milliseconds 100
         }
@@ -91,10 +92,10 @@ Describe 'Get-TrexLine' {
         $line.Path | Should -Be ''
     }
 
-    It 'counts paragraphs with -Unit' {
+    It 'counts paragraphs with -Record' {
         $f = New-TestFile 'para.txt' "a one`na two`n`nb one`n`nc one`nc two`n"
-        (Get-TrexLine -Path $f -First 1 -Unit paragraph).Text | Should -Be @('a one', 'a two')
-        (Get-TrexLine -Path $f -Last 1 -Unit paragraph).LineNumber | Should -Be @(6, 7)
+        (Get-TrexLine -Path $f -First 1 -Record paragraph).Text | Should -Be @('a one', 'a two')
+        (Get-TrexLine -Path $f -Last 1 -Record paragraph).LineNumber | Should -Be @(6, 7)
     }
 
     It 'writes strings with -Passthru, a header ahead of each file where several are read' {
@@ -274,9 +275,9 @@ Describe 'A window on a rewrite' {
         [System.IO.File]::ReadAllText($f) | Should -BeExactly "TODO one`nfine`nDONE two`n"
     }
 
-    It 'refuses -Unit without a window, and a followed file written back' {
+    It 'refuses -Record without a window, and a followed file written back' {
         $f = New-TestFile 'unit.txt' $Five
-        { Edit-TrexText '\N' 'X' -Path $f -Unit paragraph -ErrorAction Stop } | Should -Throw '*-Unit says what*'
+        { Edit-TrexText '\N' 'X' -Path $f -Record paragraph -ErrorAction Stop } | Should -Throw '*-Record says what*'
         { Edit-TrexText '\N' 'X' -Path $f -Follow -InPlace -ErrorAction Stop } | Should -Throw '*takes no -InPlace*'
         { Protect-TrexText '\N' -Path $f -Head 2 -Follow -ErrorAction Stop } | Should -Throw '*ends before the file does*'
     }

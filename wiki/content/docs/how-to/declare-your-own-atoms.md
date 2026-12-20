@@ -6,7 +6,9 @@ weight: 70
 
 Declare the identifiers only your data has, ticket ids and customer numbers here, so each lexes
 as one token a pattern names as `\{name}`; test them, then find, count and mask them. The forms
-of a declaration are on [pattern files](../../reference/pattern-files/).
+of a declaration are on [pattern files](../../reference/pattern-files/), and what a shape's
+byte-pattern can hold, such as `\d`, `\a` and `[\u\d]`, is on
+[Byte-patterns](../../reference/pattern-syntax/#byte-patterns).
 
 ```console
 $ cat ops.trex

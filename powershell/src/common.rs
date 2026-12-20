@@ -6,9 +6,68 @@ use pwrs::prelude::*;
 pub(crate) use trex::encoding::{OffsetUnit, Offsets};
 
 /// A failure the caller can fix by changing an argument: a pattern that does
-/// not parse, a declaration refused, a name nothing declares.
+/// not parse, a declaration refused, a name nothing declares. It reaches a
+/// script as a System.ArgumentException, and a cmdlet that returns it ends
+/// the command, as a parameter PowerShell refuses does.
 pub(crate) fn arg_err(id: &str, message: impl Into<String>) -> PsError {
-    PsError::new(ErrorCategory::InvalidArgument, id, message.into())
+    PsError::new(ErrorCategory::InvalidArgument, id, message.into()).with_exception("System.ArgumentException").terminating()
+}
+
+/// `e` as an error about one item among many: written, and the command goes
+/// on with the next.
+pub(crate) fn going_on(mut e: PsError) -> PsError {
+    e.terminating = false;
+    e
+}
+
+/// What stopped a reading of an input, by its kind: bytes that break the
+/// format, or a setting the reading does not take, as a
+/// System.ArgumentException; memory the system refused as a
+/// System.InsufficientMemoryException; and a spill store the system refused
+/// as a System.IO.IOException. Each has the reading's words, and the two
+/// refusals the category ResourceUnavailable.
+pub(crate) fn reading_err(id: &str, e: trex::spill::ReadError) -> PsError {
+    use trex::spill::ReadErrorKind;
+    match e.kind() {
+        ReadErrorKind::Invalid => PsError::new(ErrorCategory::InvalidArgument, id, String::from(e)).with_exception("System.ArgumentException"),
+        ReadErrorKind::Memory => PsError::new(ErrorCategory::ResourceUnavailable, id, String::from(e)).with_exception("System.InsufficientMemoryException"),
+        ReadErrorKind::Store => PsError::new(ErrorCategory::ResourceUnavailable, id, String::from(e)).with_exception("System.IO.IOException"),
+    }
+}
+
+/// [`reading_err`] of the file at `path`, whose words the path leads.
+pub(crate) fn file_reading_err(id: &str, path: &str, e: trex::spill::ReadError) -> PsError {
+    use trex::spill::ReadError;
+    let named = match e {
+        ReadError::Invalid(words) => ReadError::Invalid(format!("{path}: {words}")),
+        ReadError::Refused { refused, words } => ReadError::Refused { refused, words: format!("{path}: {words}") },
+    };
+    reading_err(id, named)
+}
+
+/// The .NET exception an io error reaches a script as, the type .NET's own
+/// file calls throw for it: System.IO.FileNotFoundException where the file
+/// is not there, System.UnauthorizedAccessException where the system refused
+/// access, and System.IO.IOException for anything else.
+pub(crate) fn io_exception(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "System.IO.FileNotFoundException",
+        std::io::ErrorKind::PermissionDenied => "System.UnauthorizedAccessException",
+        _ => "System.IO.IOException",
+    }
+}
+
+/// A file the module could not write, reported against `shown`, its path, as
+/// the exception [`io_exception`] names for `e`.
+pub(crate) fn write_err(id: &str, shown: &str, e: &std::io::Error) -> PsError {
+    PsError::new(ErrorCategory::WriteError, id, format!("{shown}: {e}")).with_exception(io_exception(e))
+}
+
+/// A record unit that could not read an input's records: the entry unit's
+/// log reading reports a store it could not make, write or read. It reaches a
+/// script as a System.IO.IOException.
+pub(crate) fn records_err(message: String) -> PsError {
+    PsError::new(ErrorCategory::ReadError, "TrexRecords", message).with_exception("System.IO.IOException")
 }
 
 /// A pattern that did not parse, naming the byte the parser stopped at.
@@ -16,14 +75,32 @@ pub(crate) fn parse_err(source: &str, e: &trex::ParseError) -> PsError {
     arg_err("TrexPatternError", format!("pattern error at byte {} of {source:?}: {}", e.pos, e.msg))
 }
 
+/// `pattern`, where it needs no layout, since a pattern here reads text
+/// through no cut; else an error naming what it reads and the cuts that read
+/// it.
+pub(crate) fn over_text(pattern: trex::ast::Pattern) -> PsResult<trex::ast::Pattern> {
+    match trex::engine::refusal_over_text(&pattern) {
+        Some(why) => Err(arg_err("TrexPatternReadsALayout", why)),
+        None => Ok(pattern),
+    }
+}
+
 /// A declaration the atom set refused, with TREX's own account of why.
 pub(crate) fn shape_err(e: &trex::ShapeError) -> PsError {
     arg_err("TrexDeclarationError", e.msg.clone())
 }
 
-/// A file the scan could not read, reported against its path.
+/// A file the scan could not read, reported against its path. It reaches a
+/// script as a System.IO.IOException; [`read_io_err`] types an io error by
+/// what the system said.
 pub(crate) fn read_err(path: &str, e: impl std::fmt::Display) -> PsError {
-    PsError::new(ErrorCategory::ReadError, "TrexRead", format!("{path}: {e}"))
+    PsError::new(ErrorCategory::ReadError, "TrexRead", format!("{path}: {e}")).with_exception("System.IO.IOException")
+}
+
+/// [`read_err`] for an io error, as the exception [`io_exception`] names
+/// for it.
+pub(crate) fn read_io_err(path: &str, e: &std::io::Error) -> PsError {
+    read_err(path, e).with_exception(io_exception(e))
 }
 
 /// The warning a cmdlet writes when a file it was given holds a NUL byte and
@@ -32,11 +109,99 @@ pub(crate) fn binary_notice(path: &str) -> String {
     format!("{path} holds a NUL byte and is binary; -Binary reads it")
 }
 
+/// What a walk opens: `opts`, or under a raw search, whose every other file is
+/// one input, file archives alone, as `--bytes` reads them.
+pub(crate) fn walk_under(mut opts: trex::files::WalkOptions, raw: Option<trex::files::ReadAs>) -> trex::files::WalkOptions {
+    opts.archives_only = raw.is_some();
+    opts
+}
+
+/// What -First, -Skip and -IncludeTotalCount leave of the records one call of
+/// a cmdlet makes, counted across every input it reads, so -First 10 over a
+/// directory is ten records and not ten a file.
+#[derive(Default)]
+pub(crate) struct Pager {
+    skip: u64,
+    first: u64,
+    total: bool,
+    seen: u64,
+}
+
+impl Pager {
+    /// The page this call asks for, of a cmdlet declaring `supports_paging`.
+    pub(crate) fn of(ps: &Pipeline<'_>) -> PsResult<Pager> {
+        let paging = ps.paging()?;
+        Ok(Pager { skip: paging.skip, first: paging.first, total: paging.include_total_count, seen: 0 })
+    }
+
+    /// Counts the next record, and says whether it is on the page.
+    pub(crate) fn admits(&mut self) -> bool {
+        let at = self.seen;
+        self.seen += 1;
+        at >= self.skip && at - self.skip < self.first
+    }
+
+    /// Of `records`, the next ones made, those on the page.
+    pub(crate) fn page<T>(&mut self, records: Vec<T>) -> Vec<T> {
+        records.into_iter().filter(|_| self.admits()).collect()
+    }
+
+    /// Whether the page is complete and no total is asked for, so nothing
+    /// later needs reading.
+    pub(crate) fn is_full(&self) -> bool {
+        !self.total && self.seen >= self.skip.saturating_add(self.first)
+    }
+
+    /// Writes the total -IncludeTotalCount asks for, every record counted.
+    pub(crate) fn finish(&self, ps: &Pipeline<'_>) -> PsResult<()> {
+        if self.total {
+            ps.write_total_count(self.seen, 1.0)?;
+        }
+        Ok(())
+    }
+}
+
 /// Byte offsets of a UTF-8 text read as UTF-16 code-unit offsets, the unit
 /// .NET indexes a string by, so `$text.Substring($m.Start, $m.Length)` is the
 /// match.
 pub(crate) fn units_of(text: &[u8]) -> Offsets<'_> {
     Offsets::new(text, OffsetUnit::Utf16)
+}
+
+/// What a record's Bytes holds: `bytes` where a raw search read them, and
+/// `$null` otherwise.
+pub(crate) fn exact_bytes(raw: bool, bytes: &[u8]) -> PsResult<PsObject> {
+    if raw { PsObject::from_slice(bytes) } else { Ok(PsObject::default()) }
+}
+
+/// Whether byte offset `at` of `text`, which is UTF-8, is inside a character.
+pub(crate) fn inside_character(text: &[u8], at: usize) -> bool {
+    text.get(at).is_some_and(|&b| b & 0xC0 == 0x80)
+}
+
+/// What a search over a string raises where a span starts or ends inside a
+/// character, since a string has no offset there. It reaches a script as a
+/// System.IO.InvalidDataException and ends the command, as a refused argument
+/// does: the call needs the bytes or the file in place of the string.
+pub(crate) fn split_character() -> PsError {
+    PsError::new(
+        ErrorCategory::InvalidData,
+        "TrexSplitCharacter",
+        "a span starts or ends inside a character, and a string has no offset there; read the bytes with -InputBytes, or the file with -Path",
+    )
+    .with_exception("System.IO.InvalidDataException")
+    .terminating()
+}
+
+/// Refuse `m`, a match of `text`, a string's bytes, where it or a register it
+/// bound starts or ends inside a character.
+pub(crate) fn whole_characters(text: &[u8], m: &trex::Match) -> PsResult<()> {
+    let captures = m.captures();
+    let bound = captures.iter().chain(m.lists().flat_map(|(_, spans)| spans)).flat_map(|s| [s.start(), s.end()]);
+    if [m.start, m.end].into_iter().chain(bound).any(|at| inside_character(text, at)) {
+        return Err(split_character());
+    }
+    Ok(())
 }
 
 /// A decimal written out in digits: its sign, every digit as one integer,
@@ -193,6 +358,21 @@ pub(crate) fn duration(ns: &str) -> PsResult<PsObject> {
 /// not parse as the kind or the kind carries no value.
 pub(crate) fn value_of(kind: trex::token::TokenKind, text: &str) -> PsResult<PsObject> {
     match trex::typed::value_of(kind, text) {
+        Some(v) => typed_value(kind, &v),
+        None => Ok(PsObject::default()),
+    }
+}
+
+/// [`value_of`] for a token's bytes at a place in its stream: a sample's
+/// value is read from its bytes under its form, a pixel's as its hex color, an
+/// instruction's as its listing text decoded under its section's layout, and
+/// any other kind's from its bytes as text.
+pub(crate) fn value_of_token(
+    kind: trex::token::TokenKind,
+    bytes: &[u8],
+    at: Option<trex::typed::TokenAt<'_>>,
+) -> PsResult<PsObject> {
+    match trex::typed::value_of_token(kind, bytes, at) {
         Some(v) => typed_value(kind, &v),
         None => Ok(PsObject::default()),
     }

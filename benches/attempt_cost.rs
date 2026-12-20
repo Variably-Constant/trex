@@ -1,6 +1,6 @@
 //! What a match attempt costs when it fails, against when it succeeds.
 //!
-//! `its sweep: an attempt a start` is the largest single line on the measured
+//! `its sweep: one attempt per start` is the largest single line on the measured
 //! surface, and the counts say 1,500,001 of its 1,650,000 attempts fail, every
 //! one of them coming back from `advance` with an empty state set. Whether a
 //! cheaper per-anchor rejection is worth building turns on what those failures
@@ -31,7 +31,7 @@
 const ROUNDS: usize = 5;
 
 /// The phase this exists to read.
-const PHASE: &str = "its sweep: an attempt a start";
+const PHASE: &str = "its sweep: one attempt per start";
 
 /// Statements whose assigned value decides whether the pattern can match: a
 /// number in one corpus and, in the other, a word of the same length with each

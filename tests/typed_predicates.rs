@@ -3,22 +3,18 @@
 //! set-reachability engine, which a committed choice forces. The two must
 //! agree on every case, and each case says what it expects to find.
 
-use std::sync::{Mutex, MutexGuard};
-
 use trex::{parse, scan};
 
 /// The instant every test reads: 2026-09-15T00:00:00Z, UTC.
 const NOW: i64 = 1_789_430_400;
 
-/// The clock is a process-wide setting, so the tests that set it run one at
-/// a time.
-static CLOCK: Mutex<()> = Mutex::new(());
-
-fn hold_clock() -> MutexGuard<'static, ()> {
-    let guard = CLOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+/// Set the process's clock to [`NOW`], in UTC. The clock is a process-wide
+/// setting, and every test here that reads it sets these same values, so tests
+/// that set them at once agree; the test that sets another zone is in
+/// tests/typed_zone.rs, a process of its own.
+fn set_clock() {
     trex::set_now(Some(NOW));
     trex::set_tz_offset(0);
-    guard
 }
 
 fn texts(pattern: &trex::ast::Pattern, bytes: &[u8]) -> Vec<String> {
@@ -154,7 +150,7 @@ fn a_large_word_list_is_one_lookup_a_token() {
 
 #[test]
 fn numbers_compare_by_value_and_ranges_are_inclusive() {
-    let _clock = hold_clock();
+    set_clock();
     let log = "GET /api/a 200 12ms\nPOST /api/b 503 3s\nGET /api/c 404 80ms\nPUT /api/d 599 1s\nGET /api/e 600 5ms\n";
     assert_eq!(found("\\N{500..599}", log), vec!["503", "599"]);
     assert_eq!(found("\\N{>=400,<500}", log), vec!["404"]);
@@ -172,11 +168,11 @@ fn numbers_compare_by_value_and_ranges_are_inclusive() {
 
 #[test]
 fn a_number_in_any_notation_is_one_token_compared_by_its_value() {
-    let _clock = hold_clock();
-    let text = "a 1e3 b 0x3e8 c 50 d 1_000 e 2.5e-4 f 6.02e23 g 0b1010";
-    assert_eq!(found("\\N{>100}", text), vec!["1e3", "0x3e8", "1_000", "6.02e23"]);
+    set_clock();
+    let text = "a 1e3 b 0x3e8 c 50 d 1_000 e 2.5e-4 f 6.02e23 g 0b1010 h 0x1.8p+7 i 0x1p-3";
+    assert_eq!(found("\\N{>100}", text), vec!["1e3", "0x3e8", "1_000", "6.02e23", "0x1.8p+7"]);
     assert_eq!(found("\\N{1000..1000}", text), vec!["1e3", "0x3e8", "1_000"]);
-    assert_eq!(found("\\N{<1}", text), vec!["2.5e-4"]);
+    assert_eq!(found("\\N{<1}", text), vec!["2.5e-4", "0x1p-3"]);
     assert_eq!(found("\\N{mag>20}", text), vec!["6.02e23"]);
     // A comma separates, so `1,000` is the numbers `1` and `000`.
     assert_eq!(found("\\N", "1,000"), vec!["1", "000"]);
@@ -184,7 +180,7 @@ fn a_number_in_any_notation_is_one_token_compared_by_its_value() {
 
 #[test]
 fn addresses_are_compared_as_addresses() {
-    let _clock = hold_clock();
+    set_clock();
     let log = "src=10.20.30.40 dst=192.168.1.9 via=fe80::1 ext=8.8.8.8 lan=10.0.255.1\n";
     assert_eq!(found("\\I{in:10.0.0.0/8}", log), vec!["10.20.30.40", "10.0.255.1"]);
     assert_eq!(found("\\I{v6}", log), vec!["fe80::1"]);
@@ -197,7 +193,7 @@ fn addresses_are_compared_as_addresses() {
 
 #[test]
 fn urls_emails_and_paths_read_their_fields() {
-    let _clock = hold_clock();
+    set_clock();
     let text = "see https://db.corp.internal:5432/x and http://example.com/internal?token=abc \
                 mail root@corp.internal or bob@example.org, logs in /var/log/app.log and ./notes.txt";
     assert_eq!(found("\\U{host:*.internal}", text), vec!["https://db.corp.internal:5432/x"]);
@@ -212,7 +208,7 @@ fn urls_emails_and_paths_read_their_fields() {
 
 #[test]
 fn timestamps_compare_as_instants_in_every_form() {
-    let _clock = hold_clock();
+    set_clock();
     let log = "2026-09-14T22:00:00Z start\nSep 14 23:30:00 warm\n15/Sep/2026:01:00:00 +0200 request\n\
                2026-09-10 08:00:00 old\n2024-01-01 ancient\n";
     assert_eq!(
@@ -233,21 +229,8 @@ fn timestamps_compare_as_instants_in_every_form() {
 }
 
 #[test]
-fn a_naive_timestamp_takes_the_zone_the_process_sets() {
-    let _clock = hold_clock();
-    let log = "2026-09-14T23:30:00 late\n";
-    let pat = parse("\\T{age<1h}").unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(scan(&pat, log.as_bytes()).len(), 1, "read as UTC it is half an hour old");
-    // Read as +02:00 it is 21:30Z, two and a half hours old.
-    trex::set_tz_offset(7200);
-    let pat = parse("\\T{age<1h}").unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(scan(&pat, log.as_bytes()).len(), 0);
-    trex::set_tz_offset(0);
-}
-
-#[test]
 fn versions_sizes_durations_money_cards_and_phones() {
-    let _clock = hold_clock();
+    set_clock();
     let text = "app 2.5.1 lib v1.4.2 tool 3.0.0-rc.1 core 1.9.9; disk 1.5GiB cache 512MB log 900KB; \
                 p50 80ms p99 2.5s max 3h20m; paid $1,234.56 then $99.00; \
                 card 4111 1111 1111 1111 or 3782 822463 10005; call +44 20 7123 4567 or 212-555-1234";
@@ -267,7 +250,7 @@ fn versions_sizes_durations_money_cards_and_phones() {
 
 #[test]
 fn a_back_reference_holds_under_a_typed_relation() {
-    let _clock = hold_clock();
+    set_clock();
     let logins = "login 10.0.0.5 ok; login 10.0.0.77 ok; login 10.0.9.1 ok; login fe80::1 ok; login fe80::9 ok";
     assert_eq!(
         found("\"login\" \\I:a .*? \"login\" =subnet a", logins),
@@ -296,7 +279,7 @@ fn a_back_reference_holds_under_a_typed_relation() {
 
 #[test]
 fn a_back_reference_holds_up_to_a_typed_representation() {
-    let _clock = hold_clock();
+    set_clock();
     assert_eq!(
         found("\\I:a .*? =ip a", "2001:DB8::1 x 2001:db8:0:0:0:0:0:1 y"),
         vec!["2001:DB8::1 x 2001:db8:0:0:0:0:0:1"]
@@ -317,7 +300,7 @@ fn a_back_reference_holds_up_to_a_typed_representation() {
 
 #[test]
 fn a_predicate_composes_with_binding_quantifiers_and_classes() {
-    let _clock = hold_clock();
+    set_clock();
     let text = "ports 22 80 443 8080 8443 and words alpha beta gamma";
     assert_eq!(found("\\N{>1024}+", text), vec!["8080 8443"]);
     assert_eq!(found("\\W{len>4}", text), vec!["ports", "words", "alpha", "gamma"]);

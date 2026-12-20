@@ -48,17 +48,18 @@ const fn hex_value(c: u8) -> Option<u8> {
 /// outside both alphabets refuses the whole run.
 #[must_use]
 pub fn base64(input: &[u8]) -> Option<Vec<u8>> {
-    let body: &[u8] = match input.iter().position(|&c| c == b'=') {
+    let body: &[u8] = match crate::byte_simd::find(input, b"=") {
         Some(at) => &input[..at],
         None => input,
     };
     if body.len() % 4 == 1 {
         return None;
     }
-    let mut out = Vec::with_capacity(body.len() / 4 * 3 + 2);
+    let mut out = Vec::with_capacity(body.len() / 4 * 3 + 2 + crate::base64_simd::SLACK);
+    let taken = crate::base64_simd::decode(body, &mut out)?;
     let mut acc: u32 = 0;
     let mut bits = 0u32;
-    for &c in body {
+    for &c in &body[taken..] {
         let v = b64_value(c);
         if v == 64 {
             return None;
@@ -71,6 +72,25 @@ pub fn base64(input: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// `bytes` written in the standard base64 alphabet with padding, as a JSON
+/// report writes bytes that are not text.
+#[must_use]
+pub fn base64_text(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let held = chunk.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b)) << (8 * (3 - chunk.len()));
+        for k in 0..4 {
+            if k <= chunk.len() {
+                out.push(char::from(ALPHABET[((held >> (18 - 6 * k)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// One decoded half of a JSON Web Token: the payload's bytes when `payload`,
@@ -104,6 +124,36 @@ pub fn bits_per_byte(bytes: &[u8]) -> Decimal {
     if bytes.is_empty() {
         return Decimal::from_u128(0);
     }
+    Decimal::parse(&format!("{:.2}", entropy(bytes))).expect("an entropy renders as a decimal")
+}
+
+/// The Shannon entropy of `bytes` in bits per byte, unrounded: `0` for one
+/// repeated byte, `8` where every byte value is equally likely, and `0` for
+/// no bytes.
+#[must_use]
+pub fn entropy(bytes: &[u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let counts = crate::cut_simd::byte_counts(bytes);
+    let total = bytes.len() as f64;
+    let mut h = 0.0f64;
+    for &c in &counts {
+        if c > 0 {
+            let p = c as f64 / total;
+            h -= p * p.log2();
+        }
+    }
+    h
+}
+
+/// [`entropy`] with the bytes counted a byte at a step into one table, which
+/// the counts through [`crate::cut_simd::byte_counts`] are held to.
+#[cfg(test)]
+pub(crate) fn entropy_a_byte_a_step(bytes: &[u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0;
+    }
     let mut counts = [0u32; 256];
     for &b in bytes {
         counts[b as usize] += 1;
@@ -116,14 +166,15 @@ pub fn bits_per_byte(bytes: &[u8]) -> Decimal {
             h -= p * p.log2();
         }
     }
-    Decimal::parse(&format!("{h:.2}")).expect("an entropy renders as a decimal")
+    h
 }
 
 /// The texture class of `bytes`, read by the spectral axis over the decoded
 /// content as it reads it over an input.
 #[must_use]
 pub fn texture(bytes: &[u8]) -> crate::spectral::Texture {
-    let field = crate::spectral::analyze(bytes);
+    use crate::spectral::{Needs, SpectralConfig};
+    let field = crate::spectral::analyze_needing(bytes, &SpectralConfig::default(), Needs::texture());
     crate::spectral::texture_of(&field.signature(0, bytes.len()))
 }
 
@@ -298,6 +349,26 @@ pub fn member(json: &[u8], key: &str) -> Option<Json> {
 mod tests {
     use super::*;
 
+    /// The entropy read from the kernel's counts is the one a byte at a step
+    /// gives, to the bit: at every length to 700 from every offset to 3 over
+    /// text, at the lengths either side of where the counts go through four
+    /// tables, over the whole of it, over a run of one value, and over every
+    /// value equally.
+    #[test]
+    fn the_entropy_reads_as_a_byte_at_a_step_reads_it() {
+        let text = "The quiet meadow held its breath; caf\u{e9} \u{20ac}12, 0.5 and 1e9.\n".repeat(160).into_bytes();
+        for offset in 0..4 {
+            for len in (0..=700).chain([4_095, 4_096, 4_097, 8_193]) {
+                let span = &text[offset..offset + len];
+                assert_eq!(entropy(span).to_bits(), entropy_a_byte_a_step(span).to_bits(), "{len} bytes at {offset}");
+            }
+        }
+        assert_eq!(entropy(&text).to_bits(), entropy_a_byte_a_step(&text).to_bits());
+        assert_eq!(entropy(&[7u8; 5_000]), 0.0);
+        let every: Vec<u8> = (0..=255u8).cycle().take(256 * 20).collect();
+        assert_eq!(entropy(&every), 8.0);
+    }
+
     #[test]
     fn both_alphabets_decode_padded_and_bare() {
         assert_eq!(base64(b"SGVsbG8gV29ybGQ=").as_deref(), Some(&b"Hello World"[..]));
@@ -309,6 +380,27 @@ mod tests {
         assert_eq!(base64(b"A"), None, "one character encodes no whole byte");
         assert_eq!(base64(b"SGVs bG8="), None, "a byte outside both alphabets");
         assert_eq!(base64(b"").as_deref(), Some(&[][..]));
+    }
+
+    /// RFC 4648's vectors, and every byte value back through [`base64`].
+    #[test]
+    fn bytes_are_written_in_the_standard_alphabet_with_padding() {
+        for (plain, written) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64_text(plain.as_bytes()), written, "{plain:?}");
+        }
+        assert_eq!(base64_text(&[0xFB, 0xFF]), "+/8=");
+        let every: Vec<u8> = (0..=255).collect();
+        for cut in [255, 256, 254] {
+            assert_eq!(base64(base64_text(&every[..cut]).as_bytes()).as_deref(), Some(&every[..cut]));
+        }
     }
 
     #[test]

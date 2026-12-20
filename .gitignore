@@ -6,7 +6,8 @@
 /.claude/
 /.dolt/
 /.local/
-/.cargo/
+/.cargo/*
+!/.cargo/config.toml
 *.db
 .beads-credential-key
 

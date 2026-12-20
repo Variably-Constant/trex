@@ -81,7 +81,7 @@ atoms, and each finds exactly its template's lines.
 A template is rare when it covers fewer lines than the mean template does - the lines with a
 template divided by the distinct templates - so the cut moves with the input. `--cut 5` makes
 it fewer than five lines and `--cut 1%` less than one percent of the lines. `--rare` prints the
-rare templates alone. The same reading is the `@shape:rare` anchor, which holds at every token
+rare templates alone. The same reading is the `@shape:rare` anchor, which matches at every token
 of a rare line.
 
 {{< tabs >}}
@@ -176,7 +176,7 @@ took <duration>
 use trex::records::RecordUnit;
 
 let log = b"job alpha\nstatus ok\ntook 12s\n\njob bravo\nstatus ok\ntook 30s\n\njob delta\nstatus failed\ntook 4s\n";
-let records = RecordUnit::Paragraph.records(log);
+let records = RecordUnit::Paragraph.records(log).expect("paragraphs read");
 let mining = trex::templates::Mining::mine_records(&trex::lexer::lex(log), log, &records);
 assert_eq!(mining.templates.len(), 1);
 assert_eq!(mining.templates[0].count(), 3);
@@ -186,13 +186,13 @@ assert_eq!(mining.templates[0].count(), 3);
 ```python
 >>> [(t["count"], t["readable"]) for t in trex.templates(path="stanzas.log")]
 [(6, '<word> <word>'), (3, 'took <duration>')]
->>> [(t["count"], t["readable"]) for t in trex.templates(path="stanzas.log", unit="paragraph")]
+>>> [(t["count"], t["readable"]) for t in trex.templates(path="stanzas.log", record="paragraph")]
 [(3, 'job <word>\nstatus <word>\ntook <duration>')]
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Get-TrexRecordShape -Path ./stanzas.log -Unit paragraph | Select-Object Count, Readable
+PS> Get-TrexRecordShape -Path ./stanzas.log -Record paragraph | Select-Object Count, Readable
 
 Count Readable
 ----- --------
@@ -204,7 +204,7 @@ Count Readable
 ### Against another input
 
 `--against FILE` mines a second input the same way and marks each template of the first
-`shared` or `novel`: shared when the other input holds a template that would accept these
+`shared` or `novel`: shared when the other input has a template that would accept these
 records - the same silhouette, a literal matching that literal and a slot admitting anything of
 its kind. The reading is asymmetric: a log that has seen one name at a position accepts only
 that name, and one that has seen several accepts them all. `--novel` prints only the novel
@@ -279,7 +279,7 @@ seen several names there.
 
 `infer` writes the most specific pattern every example matches, read off an alignment of the
 examples' tokens: a position where every example has the same text is that literal, one where
-the kinds agree and the texts differ is the kind's atom, one where the kinds differ is the
+the kinds match and the texts differ is the kind's atom, one where the kinds differ is the
 class of the kinds seen, a run of one kind whose length differs is that kind repeated with the
 bounds seen, and a position some examples lack is optional. The pattern is verified against
 every example before it is returned.
@@ -359,7 +359,7 @@ A counter-example, `--not`, is what decides whether a position reports a value r
 bare kind. With none every position reports its kind; where counter-examples are given, the
 ranges that exclude them are added one at a time, most excluded first. A range rounds outward
 to a boundary of the kind's own units: a number to the leading digit place of its larger bound,
-an address to the block its bits share, a timestamp to the calendar unit holding every one, a
+an address to the block its bits share, a timestamp to the calendar unit containing every one, a
 version to the line it is on. A counter-example nothing separates is refused.
 
 {{< tabs >}}
@@ -375,7 +375,7 @@ $ trex infer 'v 1.2.0' 'v 1.9.3' --not 'v 2.0.0'
 "v" \V{major=1}
 
 $ trex infer 'code 200' 'code 204' --not 'code 201'
-trex infer: the inferred pattern `"code" \N` still matches counter-example 1; nothing the examples have in common tells them apart
+trex infer: the inferred pattern `"code" \N` still matches counter-example 1; nothing the examples have in common distinguishes them
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -438,10 +438,10 @@ PS> ConvertTo-TrexPattern 'user bob logged in', 'user amy logged in' -Anchored
 With fields marked, `infer` builds the pattern that extracts them from every shape of the
 lines. A mark writes a value as `{name:text}`, the markup of PowerShell's `ConvertFrom-String`
 templates, and `{[int]name:text}` gives its type; a field is also named by a value it takes,
-found anywhere in the lines. Lines group by the kinds of their tokens: a group holding a field
+found anywhere in the lines. Lines group by the kinds of their tokens: a group with a field
 is a shape, a group whose tokens align with a shape joins it, and a group aligning with none is
 a shape of its own, its fields found between the literals that surround them in a marked shape,
-once the line holds one of that shape's words. Each shape is a branch of the pattern, which
+once the line has one of that shape's words. Each shape is a branch of the pattern, which
 matches whole lines unless unanchored, and the pattern is verified before it is returned:
 every line matched, every field read back as it was placed, no counter-example matched.
 
@@ -587,11 +587,11 @@ reading only beside its declarations.
 
 A field the lexer reads as several tokens, whose every value a shape of the shipped library
 reads as one, is that shape: `CVE-2023-1234` and `CVE-2024-56789` make the field `\{cve}`. The
-shape must carry evidence of its own - a letter or digit it holds as written (`CVE-`, `AKIA`)
+shape must carry evidence of its own - a letter or digit it contains as written (`CVE-`, `AKIA`)
 or a check that refuses a value with one character changed - and change no other token of the
 lines it is tried on.
 
-An unmarked column that holds a field's value in every line, while the field takes at least two
+An unmarked column that has a field's value in every line, while the field takes at least two
 values, is written as a back-reference to it, `=tag`, so a line where the two differ is refused.
 A value class of the shipped library (`\{log_level}`, `\{http_2xx}`, `\{month}`) is printed in a
 field's place only when a counter-example needs it; otherwise the report names each class every
@@ -644,7 +644,7 @@ PS> ('<i>it</i>', '<em>x</em>' | ConvertTo-TrexPattern -Marked '<{tag:b}>bold</b
 ### Lists, fields inside fields, and records
 
 A field marked more than once in one line is a list: the words between its first two values are
-the separator every later pair shares, and a line with one value holds a list of one. Its
+the separator every later pair shares, and a line with one value has a list of one. Its
 template is `${ip[*]}`, every value joined with a comma.
 
 {{< tabs >}}
@@ -755,7 +755,7 @@ Text   n m
 {{< /tabs >}}
 
 A field written `{name*:text}` begins a record, as a `ConvertFrom-String` template writes it: a
-line holding it starts one, the lines after it join it with the first value of each field kept,
+line with it starts one, the lines after it join it with the first value of each field kept,
 and a line before the first record starts none. A template may run over several lines, and a
 starred mark may span them, `{Person*:...}` around a name line and a phone line, its record's
 `Person` then the text of each line joined with a newline. A template line marking a starred
@@ -901,7 +901,7 @@ otherwise; in Python `lib=` takes a `trex.Library` or pattern files.
 
 A built pattern is a pattern like any other, built once and applied from then on. The pattern
 file a build writes - `--lib-file` on the command line, `file` in Python, `File` in
-PowerShell, `Built::file` in Rust - holds a `let` per shape, one named `extract` joining them, a
+PowerShell, `Built::file` in Rust - contains a `let` per shape, one named `extract` joining them, a
 `fields` line keeping what the marks said beyond the pattern, and a `test` line. The `fields`
 line writes each field in order as its mark with the example text left out: its `[type]`, the
 `*` of a field beginning a record, and the accessor of a field read from part of a token, as
@@ -977,5 +977,5 @@ month   os version kb
 
 A pattern with no `fields` line has one field per register. A field beginning a record makes a
 record of the lines that follow it, as it does for the build; `scan --format` with the template
-the report prints writes the fields one line a match instead. The `fields` line is described
+the report prints writes the fields one line per match instead. The `fields` line is described
 on the [pattern files](../pattern-files/#fields) page.

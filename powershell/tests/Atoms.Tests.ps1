@@ -57,10 +57,28 @@ Describe 'Session atoms' {
     }
 
     It 'refuses a byte-pattern escape, group flag or class backslash it does not define' {
-        { Register-TrexAtom limb -Shape '\x00{4}' -ErrorAction Stop } | Should -Throw '*is not a byte-pattern escape*'
-        { Register-TrexAtom limb -Shape '(?s:.){4}' -ErrorAction Stop } | Should -Throw '*is not byte-pattern syntax*'
-        { Register-TrexAtom limb -Shape '[\x00-\xff]{4}' -ErrorAction Stop } | Should -Throw '*class takes no backslash*'
+        { Register-TrexAtom limb -Shape '\e{4}' -ErrorAction Stop } | Should -Throw '*is not a byte-pattern escape*'
+        { Register-TrexAtom limb -Shape '(?s:.){4}' -ErrorAction Stop } | Should -Throw '*means nothing inside a token*'
+        { Register-TrexAtom limb -Shape '[\e]{4}' -ErrorAction Stop } | Should -Throw '*is not an escape a byte-pattern class takes*'
+        { Register-TrexAtom limb -Shape '[\x00-\xff]{4}' -ErrorAction Stop } | Should -Throw '*not from a character to a byte*'
+        { Register-TrexAtom limb -Shape '\u0041' -ErrorAction Stop } | Should -Throw '*write the character itself*'
+        { Register-TrexAtom limb -Shape '[[:alphanum:]]{4}' -ErrorAction Stop } | Should -Throw '*is not a POSIX class*'
+        { Register-TrexAtom limb -Shape '^[a-z]{4}$' -ErrorAction Stop } | Should -Throw '*matches a whole token*'
+        { Register-TrexAtom limb -Shape '(ab)\1' -ErrorAction Stop } | Should -Throw '*no backreferences*'
+        { Register-TrexAtom limb -Shape '[a-z]{4}+' -ErrorAction Stop } | Should -Throw '*no possessive quantifier*'
         Get-TrexAtom | Should -BeNullOrEmpty
+    }
+
+    It 'reads a ? after a byte-pattern quantifier as the quantifier alone' {
+        @(Select-TrexMatch '`[a-z]+?`' -InputObject 'ab 12 cd').Text | Should -Be @('ab', 'cd')
+    }
+
+    It 'reads escapes and POSIX names inside a byte-pattern class' {
+        Register-TrexAtom npm_token -Shape 'npm_[\a\d]{36}'
+        Register-TrexAtom plate -Shape '[[:upper:]]{2}[[:digit:]]{4}'
+        $text = 'npm_aaaaaaaaaabbbbbbbbbbcccccccccc012345 AB1234 npm_aaaaaaaaaabbbbbbbbbbcccccccccc01234_'
+        @(Select-TrexMatch '\{npm_token} | \{plate}' -InputObject $text).Text |
+            Should -Be @('npm_aaaaaaaaaabbbbbbbbbbcccccccccc012345', 'AB1234')
     }
 
     It 'checks -Accepts and -Rejects with Test-TrexAtom' {
@@ -165,6 +183,34 @@ Describe 'Import-TrexAtom' {
         $lib.Names | Should -Be @('ticket')
         (Select-TrexMatch '\{ticket}' -InputObject 'see AB-12' -Library $lib).Text | Should -BeExactly 'AB-12'
     }
+
+    It 'imports a lens a pattern file declares, reads through it, and tests it' {
+        # '//5oAGkA' is base64 for 'hi' in UTF-16 behind a byte order mark.
+        $defs = Join-Path $TestDrive 'lenses.trex'
+        $lines = @(
+            'let rhs = \N'
+            'test rhs accepts "42"'
+            'lens b64text = base64 text'
+            'test lens b64text accepts "//5oAGkA" as "hi" rejects "a-b c"'
+            'lens utf16 = text'
+            'test lens utf16 accepts "\xFF\xFEh\x00i\x00" as "ho"'
+        )
+        Write-TrexTestFile -Path $defs -Text (($lines -join "`n") + "`n")
+        Import-TrexAtom $defs
+        (Get-TrexToken '//5oAGkA' -Lens b64text).Text | Should -Be @('hi')
+        $results = @(Test-TrexAtom)
+        $results.Count | Should -Be 3
+        $results[0] | Should -BeOfType ([Trex.AtomTest])
+        $results[1] | Should -BeOfType ([Trex.LensTest])
+        $results[1].Name | Should -Be 'b64text'
+        $results[1].Passed | Should -BeTrue
+        $results[1].Accepts | Should -Be @('//5oAGkA')
+        $results[2].Accepts | Should -Be @('\xFF\xFEh\x00i\x00')
+        $results[2].Failures | Should -Be @('accepts "\xFF\xFEh\x00i\x00" as "ho": read through text standard as "hi"')
+        (Test-TrexAtom b64*).Name | Should -Be @('b64text')
+        Test-TrexAtom -Quiet | Should -BeFalse
+        (Get-TrexAtom).Name | Should -Be @('rhs')
+    }
 }
 
 Describe 'Libraries' {
@@ -251,5 +297,35 @@ Describe 'Shipped atoms' {
 
     It 'reads a shipped atom with no declaration' {
         (Select-TrexMatch '\{iban}' -InputObject 'pay GB82 WEST 1234 5698 7654 32 now').Text | Should -BeExactly 'GB82 WEST 1234 5698 7654 32'
+    }
+}
+
+Describe 'Lenses' {
+    BeforeEach {
+        Unregister-TrexAtom -All
+    }
+
+    It 'lists the shipped lenses, then the declared ones with the kind their expression gives' {
+        # '//5oAGkA' is base64 for 'hi' in UTF-16 behind a byte order mark.
+        (Get-TrexLens).Name | Should -Be @('standard', 'compress', 'text', 'base64', 'gzip', 'zlib', 'deflate', 'xz', 'lzip', 'bzip2', 'zstd', 'lzw', 'brotli', 'wav', 'aiff', 'flac', 'dsf', 'bmp', 'png', 'gif', 'jpeg', 'tiff', 'midi', 'rmi', 'candump', 'stl', 'ply', 'gltf', 'samples', 'pixels', 'bits', 'mesh', 'rows', 'instructions', 'events', 'json', 'jsonl', 'csv', 'tsv', 'xml', 'yaml', 'dicom', 'detect')
+        (Get-TrexLens standard).Kind | Should -Be 'cut'
+        Register-TrexLens b64text 'base64 text'
+        $maybe = Register-TrexLens maybe 'standard | text' -PassThru
+        $maybe | Should -BeOfType ([Trex.Lens])
+        @($maybe.Kind, $maybe.Source, $maybe.What) | Should -Be @('mixed', 'session', 'standard | text')
+        (Get-TrexLens b64*).Kind | Should -Be 'unwrap'
+        (Get-TrexToken '//5oAGkA' -Lens b64text).Text | Should -Be @('hi')
+        { Register-TrexLens b64text 'base64' -ErrorAction Stop } | Should -Throw '*a lens named b64text is declared here already*'
+        Register-TrexLens b64text 'base64' -Force
+        (Get-TrexToken 'aGk=' -Lens b64text).Text | Should -Be @('hi')
+        { Register-TrexLens never 'compress base64' -ErrorAction Stop } | Should -Throw '*no way through compress base64 reads an input*'
+    }
+
+    It 'declares a lens into a library in place of the session' {
+        $lib = New-TrexLibrary
+        Register-TrexLens b64 'base64' -Library $lib
+        (Get-TrexLens b64 -Library $lib).Source | Should -Be 'library'
+        @(Get-TrexLens b64).Count | Should -Be 0
+        (Get-TrexToken 'aGk=' -Lens b64 -Library $lib).Text | Should -Be @('hi')
     }
 }

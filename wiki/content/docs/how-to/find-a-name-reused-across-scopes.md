@@ -69,11 +69,11 @@ PS> (Measure-TrexRelation -Path ./totals.js -Detail).Chords | Format-Table
 
 From  To    Residual FromOffset ToOffset
 ----  --    -------- ---------- --------
-item  item  1        26         49
-total total 2        4          60
-total total 0        60         68
-item  item  0        49         76
-total total -1       68         98
+item  item         1         26       49
+total total        2          4       60
+total total        0         60       68
+item  item         0         49       76
+total total       -1         68       98
 ```
 {{< /tab >}}
 {{< /tabs >}}

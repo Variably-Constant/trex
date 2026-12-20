@@ -25,7 +25,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      # The compiler rust-toolchain.toml names.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
 
       - name: What the host has
         shell: bash
@@ -38,7 +41,7 @@ jobs:
       # The same version every other host builds with, or the manifests
       # differ and `cargo pwrs merge` refuses this folder.
       - name: Install the build tool
-        run: cargo install cargo-pwrs --version 0.3.1 --locked --force
+        run: cargo install cargo-pwrs --version 1.1.0 --locked --force
 
       # The report suites compare the module's output with the command's.
       - name: Build the trex command
@@ -49,6 +52,11 @@ jobs:
       - name: Build the module
         working-directory: powershell
         run: cargo pwrs build --release
+
+      # The corpus files the Pester suites read, fetched under target/corpus;
+      # the suites read the files alone, so no oracle is written.
+      - name: Fetch the test corpus
+        run: python3 tools/fetch_corpus.py --no-oracles --only chinook --only mutopia-bwv846 --only pydicom --only file-type --only giflib --only brotli
 
       - name: Run the Pester suites
         working-directory: powershell

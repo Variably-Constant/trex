@@ -60,7 +60,7 @@ test extract accepts "GET https://example.com/a 200"
 {{< /tab >}}
 {{< /tabs >}}
 
-`{host:host}` reads the host of the URL the field holds. The `fields` line keeps each field's
+`{host:host}` reads the host of the URL in the field. The `fields` line keeps each field's
 name, type and accessor beside the pattern; PowerShell casts a field to its `[type]`, and the
 other surfaces give its text.
 

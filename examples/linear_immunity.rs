@@ -12,7 +12,8 @@
 //! scanned in linear time by the single-pass engine. This example
 //! runs both across a size sweep and self-checks the growth shapes:
 //! the backtracker grows superlinearly (time roughly doubles per two
-//! extra characters), trex stays flat per token. It also checks, from
+//! extra characters), trex stays flat per token, each size timed at the
+//! least of five passes over every size. It also checks, from
 //! the recorded trace, that the single-pass engine answered the trex
 //! scan rather than a route that answers before the engine runs.
 //!
@@ -135,17 +136,28 @@ fn main() {
     drop(recording);
     println!("   every size answered by: the single-pass engine over a whole lex\n");
 
+    // Five passes, each scanning every size once, and each size's least
+    // time: a busy machine slows some scans, the least of a size's five is
+    // the one it slowed least, and a pass over every size meets the same
+    // load at every size.
+    const PASSES: usize = 5;
+    // n word tokens separated by spaces; no number appears.
+    let inputs: Vec<String> = sizes.iter().map(|&n| "a ".repeat(n)).collect();
+    let mut least = vec![f64::INFINITY; sizes.len()];
+    for _ in 0..PASSES {
+        for (k, input) in inputs.iter().enumerate() {
+            let start = Instant::now();
+            let matches = scan(&pat, input.as_bytes());
+            let secs = start.elapsed().as_secs_f64();
+            assert!(matches.is_empty(), "the adversarial pattern must not match");
+            least[k] = least[k].min(secs);
+        }
+    }
     let mut samples: Vec<(usize, f64)> = Vec::new();
-    for n in sizes {
-        // n word tokens separated by spaces; no number appears.
-        let input = "a ".repeat(n);
-        let start = Instant::now();
-        let matches = scan(&pat, input.as_bytes());
-        let secs = start.elapsed().as_secs_f64();
-        assert!(matches.is_empty(), "the adversarial pattern must not match");
+    for (&n, &secs) in sizes.iter().zip(&least) {
         let ns_per_token = secs * 1e9 / n as f64;
         println!(
-            "   N={n:>7} tokens : {ms:>7.1} ms   ({ns_per_token:>5.1} ns/token)",
+            "   N={n:>7} tokens : {ms:>7.1} ms   ({ns_per_token:>5.1} ns/token, the least of {PASSES} passes)",
             ms = secs * 1000.0
         );
         samples.push((n, ns_per_token));

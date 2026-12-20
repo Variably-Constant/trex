@@ -106,7 +106,7 @@ impl Action {
     /// folded to.
     #[must_use]
     pub fn of_profile(p: &Profile) -> Self {
-        Action { kinetic: p.magnitude.sumsq, potential: p.stress.sum_depth as f32 }
+        Action { kinetic: p.magnitude.energy(), potential: p.stress.sum_depth as f32 }
     }
 }
 
@@ -133,7 +133,7 @@ impl ActionField {
 #[must_use]
 pub fn analyze(toks: &[Token], bytes: &[u8]) -> ActionField {
     let stress = crate::stress::analyze(toks, bytes);
-    let ctx = AxisCtx { stress: Some(&stress), ..AxisCtx::new(bytes) };
+    let ctx = AxisCtx { stress: Some((&stress, toks)), ..AxisCtx::new(bytes) };
     let lagrangian: Vec<f32> = toks
         .iter()
         .enumerate()
@@ -153,7 +153,7 @@ pub fn analyze_bytes(bytes: &[u8]) -> ActionField {
 #[must_use]
 pub fn per_supertoken(toks: &[Token], bytes: &[u8]) -> Vec<Action> {
     let stress = crate::stress::analyze(toks, bytes);
-    let ctx = AxisCtx { stress: Some(&stress), ..AxisCtx::new(bytes) };
+    let ctx = AxisCtx { stress: Some((&stress, toks)), ..AxisCtx::new(bytes) };
     let units = crate::supertoken::supertokens_from(toks, bytes);
 
     // Both energies are plain sums over tokens, so a unit's reading is the
@@ -176,7 +176,7 @@ pub fn per_supertoken(toks: &[Token], bytes: &[u8]) -> Vec<Action> {
         // index is one load where the lookup is a binary search over every span
         // in the stream, and this runs once per token.
         let depth = stress.frames[i].depth;
-        kinetic.push(kinetic[i] + f64::from(m.sumsq));
+        kinetic.push(kinetic[i] + m.sumsq.value());
         potential.push(potential[i] + u64::from(depth));
     }
 
@@ -219,7 +219,7 @@ mod tests {
         ] {
             let toks = crate::lexer::lex(src);
             let stress = crate::stress::analyze(&toks, src);
-            let ctx = AxisCtx { stress: Some(&stress), ..AxisCtx::new(src) };
+            let ctx = AxisCtx { stress: Some((&stress, &toks)), ..AxisCtx::new(src) };
             let units = crate::supertoken::supertokens_from(&toks, src);
             let got = per_supertoken(&toks, src);
             assert_eq!(got.len(), units.len(), "one reading per unit for {src:?}");
@@ -321,7 +321,7 @@ mod tests {
         let total = |src: &[u8]| -> (f32, f32) {
             let toks = crate::lexer::lex(src);
             let stress = crate::stress::analyze(&toks, src);
-            let ctx = AxisCtx { stress: Some(&stress), ..AxisCtx::new(src) };
+            let ctx = AxisCtx { stress: Some((&stress, &toks)), ..AxisCtx::new(src) };
             let p: Profile = fold_tokens(0, &toks, &ctx);
             let a = Action::of_profile(&p);
             (a.kinetic, a.potential)

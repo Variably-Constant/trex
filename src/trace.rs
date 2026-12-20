@@ -17,6 +17,7 @@
 //! adds up what it drained. Nothing is added up where it is pushed, so a push
 //! costs the same whether it is the first of its name or the millionth.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -94,7 +95,7 @@ static RECORDED: SegQueue<Rung> = SegQueue::new();
 ///
 /// A queue of its own because the two are read by callers that want different
 /// things and would otherwise consume each other: a report naming the route it
-/// took TAKES [`RECORDED`], so that the rungs it reads are this input's and not
+/// took takes [`RECORDED`], so that the rungs it reads are this input's and not
 /// the whole run's, and a report counting the routes would then find it empty.
 /// Each reader drains only its own queue, so both readings survive the other
 /// being asked for.
@@ -117,7 +118,7 @@ pub struct RungTotal {
 /// The tokens lexed since recording began.
 ///
 /// An atomic rather than a queue, because a lex is not always a whole input. A
-/// route that lexes a token's worth of bytes at every occurrence of a literal
+/// route that lexes the lines around every occurrence of a literal
 /// reaches the count once an occurrence, and fifty thousand occurrences over a
 /// corpus of a few megabytes is fifty thousand pushes where one addition does.
 static LEXED_TOKENS: AtomicU64 = AtomicU64::new(0);
@@ -293,14 +294,97 @@ pub fn take_recorded() -> Vec<Rung> {
     out
 }
 
+thread_local! {
+    /// How many [`Quiet`]s this thread has made and not dropped.
+    static QUIET: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Keeps back the lines this thread's trace prints for as long as it lives,
+/// for a caller that makes many calls inside one of its own and names its own
+/// route once: grep's token search scans each line it reads, and each of those
+/// scans would print a route of its own. Rungs are still kept where a caller
+/// keeps them, so counts and totals read every call.
+pub struct Quiet {
+    /// A guard counts for the thread that made it, so it stays on that thread.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Quiet {
+    /// Keep this thread's trace lines back until this is dropped.
+    #[must_use]
+    pub fn start() -> Self {
+        QUIET.with(|made| made.set(made.get() + 1));
+        Quiet { _thread: std::marker::PhantomData }
+    }
+}
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        QUIET.with(|made| made.set(made.get() - 1));
+    }
+}
+
+/// Whether this thread has a [`Quiet`] alive.
+fn quiet() -> bool {
+    QUIET.with(Cell::get) > 0
+}
+
+/// When this process first traced an event, which [`event`] times from.
+static FIRST_EVENT: crate::set_once::SetOnce<std::time::Instant> = crate::set_once::SetOnce::new();
+
+/// Where a resident's trace lines go once it keeps a log: the log, so a command
+/// the resident runs for an asker, whose standard error is the asker's while it
+/// runs, sends the asker none of the resident's own lines. Elsewhere they go to
+/// the standard error.
+static SINK: crate::set_once::SetOnce<std::fs::File> = crate::set_once::SetOnce::new();
+
+/// Send every trace line from now on to `log`, in place of the standard error.
+///
+/// # Errors
+///
+/// `log` itself, given back, where a log was set first.
+pub fn send_to(log: std::fs::File) -> Result<(), std::fs::File> {
+    SINK.set(log)
+}
+
+/// Write `line` where trace lines go: the log [`send_to`] set, else the standard
+/// error, which also takes a line the log could not.
+pub(crate) fn say(line: std::fmt::Arguments<'_>) {
+    match SINK.get() {
+        Some(log) => {
+            if let Err(why) = write_line(log, line) {
+                eprintln!("{line} (the log could not take this line: {why})");
+            }
+        }
+        None => eprintln!("{line}"),
+    }
+}
+
+/// Write `line` and its line feed to `log` in one write, so a line another
+/// thread writes to the same log at the same time comes before or after it,
+/// never inside it.
+fn write_line(mut log: &std::fs::File, line: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+    use std::io::Write;
+    log.write_all(format!("{line}\n").as_bytes())
+}
+
+/// Say where trace lines go, where the trace is on, what happened now, timed in
+/// microseconds from the first event the process traced, so a process that
+/// outlives its calls shows what its threads did beside one another.
+pub fn event(what: std::fmt::Arguments<'_>) {
+    if on() && !quiet() {
+        say(format_args!("trex event: {:>12} us {what}", FIRST_EVENT.get_or_build(std::time::Instant::now).elapsed().as_micros()));
+    }
+}
+
 /// Name the rung of `ladder` that answered, where the trace is on or the
 /// rungs are being kept.
 ///
 /// `bytes` is the input's length, because the rungs differ in how much of it
 /// they read and the line is worth nothing without it.
 pub fn rung(ladder: &str, rung: &str, bytes: usize) {
-    if on() {
-        eprintln!("trex route: {ladder} over {bytes} bytes -> {rung}");
+    if on() && !quiet() {
+        say(format_args!("trex route: {ladder} over {bytes} bytes -> {rung}"));
     }
     if keeping() {
         let named = Rung { ladder: ladder.to_string(), rung: rung.to_string(), bytes };
@@ -311,7 +395,47 @@ pub fn rung(ladder: &str, rung: &str, bytes: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Recording, counted, keeping, on, phase, rung, take_counts, take_phases, take_recorded, take_totals};
+    use super::{Quiet, Recording, counted, keeping, on, phase, quiet, rung, take_counts, take_phases, take_recorded, take_totals, write_line};
+
+    /// Lines written to one log from many threads at once come out whole, each
+    /// before or after the others, never one inside another, however many
+    /// parts a line is formatted from.
+    #[test]
+    fn lines_written_to_a_log_from_many_threads_come_out_whole() {
+        const THREADS: usize = 8;
+        const LINES: usize = 200;
+        let path = std::env::temp_dir().join(format!("trex-trace-lines-{}", std::process::id()));
+        let log = std::fs::File::create(&path).expect("a log for the test");
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let log = &log;
+                scope.spawn(move || {
+                    for line in 0..LINES {
+                        let parts: Vec<String> = (0..40).map(|k| format!("({thread}, {line}, {k})")).collect();
+                        write_line(log, format_args!("thread {thread} line {line}: [{}]", parts.join(", "))).expect("the log takes the line");
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&path).expect("the log reads");
+        let mut seen = 0;
+        for line in text.lines() {
+            let Some((head, parts)) = line.split_once(": [") else {
+                panic!("a line with no list: {line:?}");
+            };
+            let Some(numbers) = head.strip_prefix("thread ") else {
+                panic!("a line that is not one written whole: {line:?}");
+            };
+            let Some((thread, written)) = numbers.split_once(" line ") else {
+                panic!("a line that is not one written whole: {line:?}");
+            };
+            let want: Vec<String> = (0..40).map(|k| format!("({thread}, {written}, {k})")).collect();
+            assert_eq!(parts, format!("{}]", want.join(", ")), "a line with another inside it");
+            seen += 1;
+        }
+        assert_eq!(seen, THREADS * LINES);
+        std::fs::remove_file(&path).expect("the test's log goes");
+    }
 
     #[test]
     fn the_trace_is_off_unless_the_environment_asks_for_it() {
@@ -360,5 +484,31 @@ mod tests {
         let kept = take_recorded().into_iter().filter(|r| r.ladder == "the trace test's ladder").count();
         assert_eq!(kept, THREADS * EACH);
         assert!(take_totals().iter().all(|t| t.ladder != "the trace test's ladder"), "a take leaves nothing to take twice");
+    }
+
+    /// A thread keeps its trace lines back while any guard it made lives, and
+    /// a guard on one thread leaves every other thread's lines alone.
+    #[test]
+    fn a_thread_keeps_its_lines_back_until_its_last_quiet_is_dropped() {
+        assert!(!quiet(), "a thread starts with its lines going out");
+        let outer = Quiet::start();
+        let inner = Quiet::start();
+        assert!(quiet());
+        drop(inner);
+        assert!(quiet(), "the outer guard still keeps them back");
+        let elsewhere = std::thread::spawn(quiet).join().expect("the other thread ends");
+        assert!(!elsewhere, "a guard keeps back its own thread's lines alone");
+        drop(outer);
+        assert!(!quiet(), "the last guard dropped lets them out again");
+        let guarded = std::thread::spawn(|| {
+            let held = Quiet::start();
+            let inside = quiet();
+            drop(held);
+            (inside, quiet())
+        })
+        .join()
+        .expect("the other thread ends");
+        assert_eq!(guarded, (true, false), "a thread's own guard keeps its lines back until dropped");
+        assert!(!quiet(), "another thread's guard left this one's lines alone");
     }
 }

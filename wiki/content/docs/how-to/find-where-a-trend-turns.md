@@ -153,7 +153,7 @@ PS> (Measure-TrexFlow 'f(a, g(b, h(c, d)), e)' -Signal Stress).Reversals
 
 Offset Text Slope Direction Momentum
 ------ ---- ----- --------- --------
-17     )    -0.5  Falling   1
+    17 )     -0.5 Falling          1
 ```
 {{< /tab >}}
 {{< /tabs >}}

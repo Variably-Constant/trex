@@ -39,7 +39,7 @@
 //! and its memory is a function of the pattern's size, not of a table.
 
 use crate::ast::{EmptyLoop, Greed, Pattern};
-use crate::orbit::OrbitGroup;
+use crate::orbit::{CaseFold, OrbitGroup};
 use crate::parser::ParseError;
 
 /// A pattern's source together with the readings it is to be parsed under.
@@ -49,6 +49,7 @@ pub struct PatternBuilder<'s> {
     swap_greed: bool,
     empty: EmptyLoop,
     nest_limit: u32,
+    bytes: bool,
 }
 
 impl<'s> PatternBuilder<'s> {
@@ -62,6 +63,7 @@ impl<'s> PatternBuilder<'s> {
             swap_greed: false,
             empty: EmptyLoop::Thompson,
             nest_limit: crate::parser::NEST_LIMIT,
+            bytes: false,
         }
     }
 
@@ -78,24 +80,29 @@ impl<'s> PatternBuilder<'s> {
         self.src
     }
 
-    /// Compare every literal in the pattern under case folding, so `"Cat"`
-    /// matches `cat` and `CAT`.
+    /// Compare every literal in the pattern under Unicode simple case
+    /// folding, so `"Cat"` matches `cat` and `CAT`, and a letter matches its
+    /// every form. It is [`Self::orbit`] with the case rung at
+    /// [`CaseFold::Simple`]; the other widths are given there.
     ///
     /// A register-equality atom keeps whichever group its own spelling gave
     /// it: `=case x` is a comparison the author named, and widening it here
     /// would make the pattern mean something other than what was written.
     #[must_use]
     pub fn case_insensitive(mut self, yes: bool) -> Self {
-        self.orbit = yes.then_some(OrbitGroup::Case);
+        self.orbit = yes.then_some(OrbitGroup::Case(CaseFold::Simple));
         self
     }
 
     /// Compare every literal in the pattern under `group`.
     ///
-    /// [`Self::case_insensitive`] is this with [`OrbitGroup::Case`], and it is
-    /// the only rung the regex crate has a name for. The others have no
-    /// counterpart there because a regular expression compares bytes and
-    /// these are equivalences over tokens:
+    /// [`Self::case_insensitive`] is this with [`OrbitGroup::Case`] at
+    /// [`CaseFold::Simple`], and the case rung is the only one the regex
+    /// crate has a name for. Its other widths are [`CaseFold::Ascii`], the
+    /// ASCII letters alone, [`CaseFold::Full`], which folds the sharp s to
+    /// `ss`, and [`CaseFold::Lower`], the text lowercased whole. The other
+    /// rungs have no counterpart there because a regular expression compares
+    /// bytes and these are equivalences over tokens:
     ///
     /// - [`OrbitGroup::Notation`] folds case and notation together, so
     ///   `theta`, `\theta` and the Greek letter are one token.
@@ -123,7 +130,8 @@ impl<'s> PatternBuilder<'s> {
         self
     }
 
-    /// Refuse a pattern nesting deeper than `limit` groups.
+    /// Refuse a pattern nesting deeper than `limit` groups, a byte-pattern's
+    /// groups between backticks counting with the pattern's own.
     #[must_use]
     pub fn nest_limit(mut self, limit: u32) -> Self {
         self.nest_limit = limit;
@@ -137,15 +145,44 @@ impl<'s> PatternBuilder<'s> {
         self
     }
 
+    /// Read the source as a raw search, a byte-pattern matched anywhere in the
+    /// input's bytes, as [`crate::parse_bytes`] reads it.
+    ///
+    /// The knobs carry over where they mean something over bytes:
+    /// [`Self::case_insensitive`], and [`Self::orbit`] with the case rung at
+    /// [`CaseFold::Simple`], fold the search's letters as `(?i)` does, the
+    /// case rung at [`CaseFold::Ascii`] folds them as `(?ia)` does, and
+    /// [`Self::swap_greed`] swaps its quantifiers as `(?U)` does, each from the
+    /// source's start, so the source's own flags still turn them off.
+    /// [`Self::nest_limit`] bounds its groups. [`Self::empty_loop`] names the
+    /// reading the search holds at every entry point, so a pattern built with
+    /// [`EmptyLoop::Perl`] takes the empty run of a loop and then leaves it
+    /// wherever it is scanned. A search over bytes folds one character to
+    /// one, so [`Self::build`] refuses the case rung at [`CaseFold::Full`],
+    /// which changes a text's length, and at [`CaseFold::Lower`], which reads
+    /// where a letter is in its text. The orbit groups that compare tokens
+    /// mean nothing to a search that reads no tokens, so it refuses them too.
+    #[must_use]
+    pub fn bytes(mut self, yes: bool) -> Self {
+        self.bytes = yes;
+        self
+    }
+
     /// The pattern, or the error that says why the source is not one.
     ///
     /// # Errors
     ///
-    /// A malformed pattern, or one nesting deeper than the limit.
+    /// A malformed pattern, or one nesting deeper than the limit; under
+    /// [`Self::bytes`], an orbit group other than the case rung at its simple
+    /// or its ASCII width.
     pub fn build(self) -> Result<Pattern, ParseError> {
+        if self.bytes {
+            return self.build_raw();
+        }
         let (src, _) = crate::parser::split_empty_loop(self.src)?;
         let shapes = crate::custom::ShapeSet::new();
-        let mut pat = crate::parser::parse_with_shapes_to_depth(src, &shapes, self.nest_limit)?;
+        let reading = crate::parser::SpanReading { swap_greed: self.swap_greed, empty: self.reading()? };
+        let mut pat = crate::parser::parse_reading(src, &shapes, self.nest_limit, reading)?;
         if let Some(group) = self.orbit {
             crate::parser::set_orbit(&mut pat, group);
         }
@@ -166,11 +203,37 @@ impl<'s> PatternBuilder<'s> {
     ///
     /// A malformed `(?empty:...)` directive.
     pub fn reading(&self) -> Result<EmptyLoop, ParseError> {
+        // A raw search's source has no `(?empty:...)` directive, so the
+        // reading is the one the builder gave it.
+        if self.bytes {
+            return Ok(self.empty);
+        }
         let (_, named) = crate::parser::split_empty_loop(self.src)?;
         if self.src.trim_start().starts_with("(?empty:") {
             return Ok(named);
         }
         Ok(self.empty)
+    }
+
+    /// The raw search the source spells, the builder's case folding and
+    /// swapped greed in force from its start, holding the builder's
+    /// empty-loop reading.
+    fn build_raw(self) -> Result<Pattern, ParseError> {
+        let refuse = |msg: String| ParseError { pos: 0, msg };
+        let fold = match self.orbit {
+            None | Some(OrbitGroup::Identity) => None,
+            Some(OrbitGroup::Case(width)) => match crate::bytepat::ByteFold::of(width) {
+                Ok(fold) => Some(fold),
+                Err(why) => return Err(refuse(format!("a raw search is a byte-pattern, and {why}"))),
+            },
+            Some(group) => {
+                return Err(refuse(format!(
+                    "the orbit group {} compares tokens, which a raw search does not read; case_insensitive folds a raw search's letters, as (?i) does",
+                    group.label()
+                )));
+            }
+        };
+        crate::byte_search::RawSearch::parse_reading(self.src, self.nest_limit, fold, self.swap_greed, self.empty).map(Pattern::Raw)
     }
 }
 
@@ -201,11 +264,15 @@ fn swap_greed(pat: &mut Pattern) {
                 swap_greed(p);
             }
         }
+        // A raw search and a span atom take their swapped greed as the parser's
+        // starting `(?U)`.
         Pattern::Empty
         | Pattern::Atom(_)
         | Pattern::Within(..)
         | Pattern::Guard(..)
-        | Pattern::Anchor(_) => {}
+        | Pattern::Anchor(_)
+        | Pattern::Raw(_)
+        | Pattern::ByteSpan(_) => {}
     }
 }
 
@@ -242,6 +309,65 @@ mod tests {
         let exact = PatternBuilder::new("\"cat\"").build().expect("builds");
         assert_eq!(crate::scan(&folded, input).len(), 3, "Cat, CAT and cat");
         assert_eq!(crate::scan(&exact, input).len(), 1, "only the exact one");
+    }
+
+    /// Each width of the case rung folds a literal as the oracle folds the
+    /// word: `is`, `IS` and `is` written with a long s are three tokens. The
+    /// long s folds to `s` by the line `017F; C; 0073` of Unicode's
+    /// CaseFolding.txt, under simple and under full folding. Python's row for
+    /// `is` and the long-s spelling in python_texts.tsv, written by
+    /// `python tools/case_folding_oracle.py`, has them apart with A to Z as a
+    /// to z and under `str.lower`.
+    #[test]
+    fn each_width_of_the_case_rung_folds_a_literal() {
+        let input = "is IS i\u{17F}".as_bytes();
+        let found = |fold: CaseFold| {
+            let pattern = PatternBuilder::new("\"is\"").orbit(OrbitGroup::Case(fold)).build().expect("builds");
+            crate::scan(&pattern, input).len()
+        };
+        assert_eq!(found(CaseFold::Ascii), 2);
+        assert_eq!(found(CaseFold::Simple), 3);
+        assert_eq!(found(CaseFold::Full), 3);
+        assert_eq!(found(CaseFold::Lower), 2);
+        let folded = PatternBuilder::new("\"is\"").case_insensitive(true).build().expect("builds");
+        assert_eq!(crate::scan(&folded, input).len(), 3, "case_insensitive is the simple width");
+    }
+
+    /// A raw search takes the case rung at its simple width as `(?i)` does and
+    /// at its ASCII width as `(?ia)` does, over the same three words, and
+    /// refuses the two widths that fold no character to one character, and a
+    /// group that compares tokens, each with its reason.
+    #[test]
+    fn a_raw_search_takes_the_simple_and_the_ascii_width_of_the_case_rung() {
+        let input = "is IS i\u{17F}".as_bytes();
+        let built = |fold: CaseFold| PatternBuilder::new("i.").bytes(true).orbit(OrbitGroup::Case(fold)).build();
+        let found = |fold: CaseFold| match built(fold) {
+            Ok(pattern) => crate::scan(&pattern, input).len(),
+            Err(why) => panic!("{fold:?} is refused: {}", why.msg),
+        };
+        assert_eq!(found(CaseFold::Simple), 3);
+        assert_eq!(found(CaseFold::Ascii), 3, "a dot is any character under either fold");
+        let word = |fold: CaseFold| match PatternBuilder::new("is").bytes(true).orbit(OrbitGroup::Case(fold)).build() {
+            Ok(pattern) => crate::scan(&pattern, input).len(),
+            Err(why) => panic!("{fold:?} is refused: {}", why.msg),
+        };
+        assert_eq!(word(CaseFold::Simple), 3);
+        assert_eq!(word(CaseFold::Ascii), 2);
+        let by_flag = |source: &str| crate::scan(&crate::parse_bytes(source).expect(source), input).len();
+        assert_eq!((by_flag("(?i)is"), by_flag("(?ia)is"), by_flag("is")), (3, 2, 1));
+        let folded = PatternBuilder::new("is").bytes(true).case_insensitive(true).build().expect("builds");
+        assert_eq!(crate::scan(&folded, input).len(), 3, "case_insensitive is the simple width");
+        let turned_off = PatternBuilder::new("(?-i)is").bytes(true).case_insensitive(true).build().expect("builds");
+        assert_eq!(crate::scan(&turned_off, input).len(), 1, "the source's own flag turns the fold off");
+        for (fold, reason) in [
+            (CaseFold::Full, "full case folding changes a text's length"),
+            (CaseFold::Lower, "lowercase reads where a letter is in its text"),
+        ] {
+            let refused = built(fold).expect_err("a fold of no one character");
+            assert!(refused.msg.contains(reason) && refused.msg.contains("(?ia)"), "{fold:?}: {}", refused.msg);
+        }
+        let refused = PatternBuilder::new("is").bytes(true).orbit(OrbitGroup::Shape).build().expect_err("a group over tokens");
+        assert!(refused.msg.contains("the orbit group shape compares tokens"), "{}", refused.msg);
     }
 
     #[test]
@@ -314,6 +440,21 @@ mod tests {
         PatternBuilder::new(&ok).build().expect("half the limit is fine");
         // And a limit a caller chose is the one that applies.
         let e = PatternBuilder::new(&ok).nest_limit(10).build().expect_err("must refuse at ten");
+        assert!(e.msg.contains("nests deeper"), "{}", e.msg);
+    }
+
+    #[test]
+    fn a_byte_pattern_nests_within_the_groups_around_it() {
+        // A byte-pattern's groups nest on the stack its token pattern's take,
+        // so the two count toward one limit, the whole pattern and the
+        // byte-pattern each counting as a level.
+        let parse = |src: &str| PatternBuilder::new(src).nest_limit(4).build();
+        parse("(`(a)`)").expect("two token levels and two byte-pattern levels");
+        parse("((`a`))").expect("three token levels and one byte-pattern level");
+        let e = parse("((`(a)`))").expect_err("five levels");
+        assert!(e.msg.contains("nests deeper than 4 groups, a byte-pattern's groups counting with the token pattern's"), "{}", e.msg);
+        let deep = format!("`{}a{}`", "(".repeat(10_000), ")".repeat(10_000));
+        let e = PatternBuilder::new(&deep).build().expect_err("ten thousand groups between backticks");
         assert!(e.msg.contains("nests deeper"), "{}", e.msg);
     }
 }

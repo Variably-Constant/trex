@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use pyo3::exceptions::{PyFileNotFoundError, PyOSError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
+use trex::detect::FieldValue;
+use trex::encoding::{OffsetUnit, Offsets};
 
 use crate::library::repr_of;
 use crate::{Input, PathArg, Pattern};
@@ -20,7 +22,7 @@ pub(crate) fn one_input(
     path: Option<PathBuf>,
 ) -> PyResult<(Vec<u8>, Option<String>)> {
     match (text, path) {
-        (Some(obj), None) => Ok((Input::of(obj)?.bytes().to_vec(), None)),
+        (Some(obj), None) => Ok((crate::input::Given::of(obj)?.held(py).into_vec(), None)),
         (None, Some(path)) => {
             let name = path.display().to_string();
             let raw = py.detach(|| std::fs::read(&path)).map_err(|e| PyOSError::new_err(format!("{name}: {e}")))?;
@@ -41,13 +43,13 @@ pub(crate) fn one_input(
 /// passed over, and refused where it was named alone.
 fn corpus_of(py: Python<'_>, text: Option<&Bound<'_, PyAny>>, path: Option<PathArg>) -> PyResult<Vec<u8>> {
     match (text, path) {
-        (Some(obj), None) => Ok(Input::of(obj)?.bytes().to_vec()),
+        (Some(obj), None) => Ok(crate::input::Given::of(obj)?.held(py).into_vec()),
         (None, Some(paths)) => {
-            let walked = crate::rules::walked(py, paths, &trex::files::WalkOptions::default())?;
-            let mut errors = walked.errors;
+            let mut walked = crate::rules::walked(py, paths, &trex::files::WalkOptions::default())?;
+            let mut errors = walked.errors_found();
             let mut corpus = Vec::new();
-            for (name, file) in &walked.files {
-                match py.detach(|| std::fs::read(file)) {
+            while let Some((name, file)) = walked.next_file(py, &mut errors) {
+                match py.detach(|| trex::files::read_source(&file)) {
                     Err(e) => errors.push(format!("{name}: {e}")),
                     Ok(raw) if trex::files::is_binary(&raw) => {
                         if walked.lone {
@@ -411,12 +413,13 @@ impl Index {
     }
 }
 
-/// The walk `hidden`, `no_ignore` and `globs` ask for, refused where a glob
-/// does not parse.
-fn walk_of(hidden: bool, no_ignore: bool, globs: Option<Vec<String>>) -> PyResult<trex::files::WalkOptions> {
+/// The walk `hidden`, `no_ignore`, `no_open` and `globs` ask for, refused
+/// where a glob does not parse.
+fn walk_of(hidden: bool, no_ignore: bool, no_open: bool, globs: Option<Vec<String>>) -> PyResult<trex::files::WalkOptions> {
     let walk = trex::files::WalkOptions {
         hidden,
         no_ignore,
+        no_open,
         globs: globs.unwrap_or_default(),
         ..trex::files::WalkOptions::default()
     };
@@ -448,7 +451,8 @@ impl Index {
         globs: Option<Vec<String>>,
     ) -> PyResult<Index> {
         tree(&path)?;
-        let walk = walk_of(hidden, no_ignore, globs)?;
+        // An index covers the files of a tree, so an archive stays one file.
+        let walk = walk_of(hidden, no_ignore, true, globs)?;
         let root = path.to_string_lossy().into_owned();
         let (sources, errors) = py.detach(|| trex::files::collect(std::slice::from_ref(&root), &walk));
         if !errors.is_empty() {
@@ -458,7 +462,7 @@ impl Index {
             .into_iter()
             .filter_map(|s| match s {
                 trex::files::Source::File(p) => Some(p),
-                trex::files::Source::Stdin => None,
+                trex::files::Source::Stdin | trex::files::Source::Member { .. } => None,
             })
             .collect();
         let index = py.detach(|| trex::index::Index::build(&path, &files));
@@ -493,17 +497,18 @@ impl Index {
     /// The files of the tree a scan of `pattern`, a `Pattern` or a pattern's
     /// source, must open: every file the walk finds that the index cannot
     /// rule out, one it has not seen or that changed since among them.
-    #[pyo3(signature = (pattern, *, hidden = false, no_ignore = false, globs = None))]
+    #[pyo3(signature = (pattern, *, hidden = false, no_ignore = false, no_open = false, globs = None))]
     fn candidates(
         &self,
         py: Python<'_>,
         pattern: &Bound<'_, PyAny>,
         hidden: bool,
         no_ignore: bool,
+        no_open: bool,
         globs: Option<Vec<String>>,
     ) -> PyResult<Vec<String>> {
         let compiled = if pattern.is_instance_of::<PyString>() {
-            Pattern::new(pattern.extract::<&str>()?, None)?.inner
+            Pattern::new(pattern.extract::<&str>()?, None, false, false, false)?.inner
         } else {
             pattern
                 .cast::<Pattern>()
@@ -512,21 +517,34 @@ impl Index {
                 .inner
                 .clone()
         };
-        let walk = walk_of(hidden, no_ignore, globs)?;
+        let walk = walk_of(hidden, no_ignore, no_open, globs)?;
         let root = self.root.clone();
-        let (sources, errors) = py.detach(|| trex::files::collect(std::slice::from_ref(&root), &walk));
+        // Each name is taken when the walk hands its file over, and a
+        // container's members are dropped before the next container is
+        // opened.
+        let (names, errors) = py.detach(|| {
+            let mut inputs = trex::files::Walk::new(std::slice::from_ref(&root), &walk);
+            let mut errors = inputs.errors_found();
+            let mut names = Vec::new();
+            for found in inputs {
+                match found {
+                    Ok(s) => match &s {
+                        trex::files::Source::File(p) if !self.index.refuses(&compiled, p) => names.push(s.name()),
+                        // A member of an archive is read through its archive,
+                        // and the index does not cover archives, so a scan
+                        // must open it.
+                        trex::files::Source::Member { .. } => names.push(s.name()),
+                        trex::files::Source::File(_) | trex::files::Source::Stdin => {}
+                    },
+                    Err(e) => errors.push(e),
+                }
+            }
+            (names, errors)
+        });
         if !errors.is_empty() {
             return Err(PyOSError::new_err(errors.join("; ")));
         }
-        Ok(py.detach(|| {
-            sources
-                .iter()
-                .filter_map(|s| match s {
-                    trex::files::Source::File(p) if !self.index.refuses(&compiled, p) => Some(s.name()),
-                    trex::files::Source::File(_) | trex::files::Source::Stdin => None,
-                })
-                .collect()
-        }))
+        Ok(names)
     }
 
     /// The index as a plain dict of its fields.
@@ -733,5 +751,247 @@ impl Prefilter {
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(format!("Prefilter(filter={}, bytes={})", repr_of(py, self.filter)?, self.bytes))
+    }
+}
+
+/// One type the bytes read as, with the evidence for it.
+#[pyclass(frozen, module = "trex")]
+pub(crate) struct DetectedType {
+    /// The type's name: `"png"`, `"json"`, `"text"` and the rest.
+    #[pyo3(get)]
+    name: String,
+    /// What the type is, in a few words.
+    #[pyo3(get)]
+    what: String,
+    /// The category of data it is: `"text"`, `"audio"`, `"music"`,
+    /// `"image"`, `"video"`, `"model"`, `"code"`, `"executable"`, `"document"`,
+    /// `"database"`, `"archive"`, `"compressed"`, `"encoded"`, `"random"`,
+    /// `"font"` or `"data"`.
+    #[pyo3(get)]
+    category: String,
+    /// How strongly the evidence holds it, strongest first: `"read"`,
+    /// `"confirmed"`, `"signature"`, `"measured"` or `"structure"`.
+    #[pyo3(get)]
+    strength: String,
+    /// What its header or its structure says of the bytes, under the names
+    /// its category documents: each an `int`, a `float`, a `str` or a
+    /// `bool`.
+    fields: Py<PyDict>,
+    /// The readings that point to it, each a short phrase whose offsets count
+    /// bytes from the start of the bytes the type was read in.
+    #[pyo3(get)]
+    evidence: Vec<String>,
+    /// The lens that reads the type, `None` where TREX has none.
+    #[pyo3(get)]
+    lens: Option<String>,
+    /// What the lens unwraps the bytes into, detected in turn and counted in
+    /// bytes; `None` where the lens unwraps nothing.
+    #[pyo3(get)]
+    inner: Option<Py<Detection>>,
+}
+
+#[pymethods]
+impl DetectedType {
+    /// The type as a plain dict of its fields, `inner` as a dict too.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("name", &self.name)?;
+        d.set_item("what", &self.what)?;
+        d.set_item("category", &self.category)?;
+        d.set_item("strength", &self.strength)?;
+        d.set_item("fields", self.fields.bind(py).copy()?)?;
+        d.set_item("evidence", &self.evidence)?;
+        d.set_item("lens", &self.lens)?;
+        match &self.inner {
+            Some(inner) => d.set_item("inner", inner.get().to_dict(py)?)?,
+            None => d.set_item("inner", py.None())?,
+        }
+        Ok(d)
+    }
+
+    /// What its header or its structure says of the bytes, under the names
+    /// its category documents, as a dict of its own: each value an `int`, a
+    /// `float`, a `str` or a `bool`.
+    #[getter]
+    fn fields<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.fields.bind(py).copy()
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(format!(
+            "DetectedType(name={}, category={}, strength={})",
+            repr_of(py, &self.name)?,
+            repr_of(py, &self.category)?,
+            repr_of(py, &self.strength)?
+        ))
+    }
+}
+
+/// A region of an input that reads as a type of its own.
+#[pyclass(frozen, module = "trex")]
+pub(crate) struct DetectedRegion {
+    /// Where it starts, in the input's units.
+    #[pyo3(get)]
+    start: usize,
+    /// Where it ends, exclusive, in the input's units.
+    #[pyo3(get)]
+    end: usize,
+    /// The types it reads as, strongest first.
+    #[pyo3(get)]
+    types: Vec<Py<DetectedType>>,
+    /// The regions found inside it that read as a type of their own, in the
+    /// order they start.
+    #[pyo3(get)]
+    regions: Vec<Py<DetectedRegion>>,
+}
+
+#[pymethods]
+impl DetectedRegion {
+    /// The region as a plain dict of its fields, its types and the regions
+    /// inside it as dicts.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("start", self.start)?;
+        d.set_item("end", self.end)?;
+        let types = self.types.iter().map(|t| t.get().to_dict(py)).collect::<PyResult<Vec<_>>>()?;
+        d.set_item("types", types)?;
+        let regions = self.regions.iter().map(|r| r.get().to_dict(py)).collect::<PyResult<Vec<_>>>()?;
+        d.set_item("regions", regions)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        let names: Vec<&str> = self.types.iter().map(|t| t.get().name.as_str()).collect();
+        format!("DetectedRegion(start={}, end={}, types={names:?})", self.start, self.end)
+    }
+}
+
+/// What an input is: the types the whole of it reads as and the regions
+/// inside it that read as a type of their own.
+#[pyclass(frozen, module = "trex")]
+pub(crate) struct Detection {
+    /// How long the input is, in its units.
+    #[pyo3(get)]
+    len: usize,
+    /// The types the whole input reads as, strongest first; the last says
+    /// whether it is text or binary data.
+    #[pyo3(get)]
+    types: Vec<Py<DetectedType>>,
+    /// The regions of the input in order, every unit in one; empty where
+    /// the whole input is one region holding no other.
+    #[pyo3(get)]
+    regions: Vec<Py<DetectedRegion>>,
+    report: Vec<String>,
+}
+
+#[pymethods]
+impl Detection {
+    /// The lines `trex detect` prints for the input, its offsets counting
+    /// bytes.
+    fn lines(&self) -> Vec<String> {
+        self.report.clone()
+    }
+
+    /// The detection as a plain dict of its fields, its types and regions as
+    /// dicts.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("len", self.len)?;
+        let types = self.types.iter().map(|t| t.get().to_dict(py)).collect::<PyResult<Vec<_>>>()?;
+        d.set_item("types", types)?;
+        let regions = self.regions.iter().map(|r| r.get().to_dict(py)).collect::<PyResult<Vec<_>>>()?;
+        d.set_item("regions", regions)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        let names: Vec<&str> = self.types.iter().map(|t| t.get().name.as_str()).collect();
+        format!("Detection(len={}, types={names:?}, regions={})", self.len, self.regions.len())
+    }
+}
+
+/// `t` as Python objects; what its lens unwraps is counted in bytes.
+fn detected_type(py: Python<'_>, t: &trex::detect::DetectedType) -> PyResult<Py<DetectedType>> {
+    let inner = match &t.inner {
+        Some(found) => Some(Py::new(py, detection_of(py, found, &mut Offsets::new(&[], OffsetUnit::Bytes))?)?),
+        None => None,
+    };
+    let fields = PyDict::new(py);
+    for f in &t.fields {
+        match &f.value {
+            FieldValue::Integer(n) => fields.set_item(f.name, *n)?,
+            FieldValue::Number(v) => fields.set_item(f.name, *v)?,
+            FieldValue::Text(s) => fields.set_item(f.name, s.as_str())?,
+            FieldValue::Flag(b) => fields.set_item(f.name, *b)?,
+        }
+    }
+    Py::new(
+        py,
+        DetectedType {
+            name: t.name.to_string(),
+            what: t.what.to_string(),
+            category: t.category.label().to_string(),
+            strength: t.strength.label().to_string(),
+            fields: fields.unbind(),
+            evidence: t.evidence.clone(),
+            lens: t.lens.map(str::to_string),
+            inner,
+        },
+    )
+}
+
+/// `r` as Python objects, its span and the spans of the regions inside it
+/// read through `units`.
+fn region_of(py: Python<'_>, r: &trex::detect::DetectedRegion, units: &mut Offsets<'_>) -> PyResult<Py<DetectedRegion>> {
+    let types = r.types.iter().map(|t| detected_type(py, t)).collect::<PyResult<Vec<_>>>()?;
+    let (start, end) = (units.at(r.start), units.at(r.end));
+    let regions = r.regions.iter().map(|inner| region_of(py, inner, units)).collect::<PyResult<Vec<_>>>()?;
+    Py::new(py, DetectedRegion { start, end, types, regions })
+}
+
+/// `found` as Python objects, the length and each region's span read through
+/// `units`.
+fn detection_of(py: Python<'_>, found: &trex::detect::Detection, units: &mut Offsets<'_>) -> PyResult<Detection> {
+    let types = found.types.iter().map(|t| detected_type(py, t)).collect::<PyResult<Vec<_>>>()?;
+    let regions = found.regions.iter().map(|r| region_of(py, r, units)).collect::<PyResult<Vec<_>>>()?;
+    Ok(Detection { len: units.at(found.len), types, regions, report: found.lines() })
+}
+
+/// What `text`, a str or bytes, or the file at `path=` is: the types its
+/// bytes read as, strongest first, each with its evidence and the lens that
+/// reads it, and the regions inside it that read as a type of their own. A
+/// file is read as its bytes are, binary included, kept in memory where they
+/// fit, else copied once into a spill file. The length and a region's span
+/// count characters of a str and bytes otherwise; the evidence, and what a
+/// lens unwraps, count bytes.
+#[pyfunction]
+#[pyo3(signature = (text = None, *, path = None))]
+pub(crate) fn detect(py: Python<'_>, text: Option<&Bound<'_, PyAny>>, path: Option<PathBuf>) -> PyResult<Detection> {
+    match (text, &path) {
+        (Some(obj), None) => {
+            let given = crate::input::Given::of(obj)?;
+            // A buffer or a map is read from one copy of its bytes, which
+            // the detection reads in many passes.
+            let held = given.held(py);
+            let input = held.input();
+            let bytes = input.bytes();
+            // Through a `trex.Input` the detection reads the readings kept of
+            // the input, and keeps the ones it makes.
+            let found = py.detach(|| match given.kept() {
+                Some(kept) => trex::detect::detect_in(&kept.whole(bytes, held.copied())),
+                None => trex::detect::detect(bytes),
+            });
+            detection_of(py, &found, &mut Offsets::new(bytes, input.unit()))
+        }
+        (None, Some(p)) => {
+            let read = py
+                .detach(|| trex::files::read_bytes(&trex::files::Source::File(p.clone())))
+                .map_err(|e| PyOSError::new_err(format!("{}: {e}", p.display())))?;
+            let found = py.detach(|| trex::detect::detect(&read));
+            detection_of(py, &found, &mut Offsets::new(&read, OffsetUnit::Bytes))
+        }
+        (Some(_), Some(_)) | (None, None) => {
+            Err(PyTypeError::new_err("give the text, a str or bytes, or path=, a file's path; one of them"))
+        }
     }
 }

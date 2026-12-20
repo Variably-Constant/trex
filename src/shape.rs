@@ -24,11 +24,11 @@
 use crate::token::{Token, TokenKind};
 
 /// Knobs for the shape reader. `Default` suits general token input.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShapeConfig {
     /// Largest token-lag the period search considers.
     pub max_lag: usize,
-    /// Trailing token window the period autocorrelation runs over.
+    /// Trailing token window over which the period autocorrelation runs.
     pub period_window: usize,
     /// Recompute the period every `period_hop` tokens (held between), so total
     /// periodicity work stays under a fixed op budget on large inputs.
@@ -63,7 +63,7 @@ const ROW_SPREAD: f32 = 0.5;
 
 /// One token's silhouette as a comparable `u32`: the `TokenKind` code in the
 /// high bits, plus - for `Word` - the [`crate::tokutil::shape`] class, and for
-/// `Punct` - the [`glyph`]. Two tokens with the same code are the same shape.
+/// `Punct` - the `glyph`. Two tokens with the same code are the same shape.
 #[must_use]
 pub fn shape_class(kind: TokenKind, tok_bytes: &[u8]) -> u32 {
     let base = kind.code() << 16;
@@ -113,13 +113,13 @@ pub struct ShapeFrame {
     pub novelty: f32,
 }
 
-/// The structural side table, keyed by byte offset (like `SpectralField`).
+/// The structural side table: one frame for each token it was read from. It
+/// keeps no copy of their spans, so its queries by byte offset, and those
+/// that answer in byte spans, take those tokens.
 #[derive(Clone, Debug, Default)]
 pub struct ShapeField {
     /// Token count.
     pub n_tokens: usize,
-    /// Byte span per token - the byte-offset key.
-    pub spans: Vec<(usize, usize)>,
     /// One frame per token.
     pub frames: Vec<ShapeFrame>,
     /// Shape-change-point byte offsets (silhouette-break cuts), sorted.
@@ -129,47 +129,58 @@ pub struct ShapeField {
 }
 
 impl ShapeField {
-    /// The token index covering `byte` (the last token whose span starts at or
-    /// before `byte`), or `None` if the field is empty.
-    fn token_at(&self, byte: usize) -> Option<usize> {
-        if self.spans.is_empty() {
-            return None;
-        }
-        let i = self.spans.partition_point(|&(s, _)| s <= byte);
-        Some(i.saturating_sub(1))
-    }
-
-    /// The shape-class of the token covering `byte` (`0` if empty).
+    /// The shape-class of the token covering `byte` (`0` if empty). `tokens`
+    /// are the ones the field was read from.
+    ///
+    /// # Panics
+    ///
+    /// `tokens` are not as many as the field's frames.
     #[must_use]
-    pub fn class_at(&self, byte: usize) -> u32 {
-        self.token_at(byte)
+    pub fn class_at(&self, tokens: &[Token], byte: usize) -> u32 {
+        crate::token::covering(self.n_tokens, tokens, byte)
             .and_then(|i| self.frames.get(i))
             .map_or(0, |f| f.class)
     }
 
-    /// The dominant shape-period and its strength at `byte`.
+    /// The dominant shape-period and its strength at `byte`. `tokens` are the
+    /// ones the field was read from.
+    ///
+    /// # Panics
+    ///
+    /// `tokens` are not as many as the field's frames.
     #[must_use]
-    pub fn period_at(&self, byte: usize) -> (u16, f32) {
-        self.token_at(byte)
+    pub fn period_at(&self, tokens: &[Token], byte: usize) -> (u16, f32) {
+        crate::token::covering(self.n_tokens, tokens, byte)
             .and_then(|i| self.frames.get(i))
             .map_or((0, 0.0), |f| (f.period, f.period_strength))
     }
 
-    /// Is `byte` inside a strong shape-period (template) run?
+    /// Is `byte` inside a strong shape-period (template) run? `tokens` are the
+    /// ones the field was read from.
+    ///
+    /// # Panics
+    ///
+    /// `tokens` are not as many as the field's frames.
     #[must_use]
-    pub fn in_template(&self, byte: usize) -> bool {
-        self.period_at(byte).1 >= self.template_strength
+    pub fn in_template(&self, tokens: &[Token], byte: usize) -> bool {
+        self.period_at(tokens, byte).1 >= self.template_strength
     }
 
     /// The periodic / template regions as byte spans plus their period: maximal
     /// runs of tokens whose period strength clears the template threshold, each
     /// ending at the last token that repeats the kind one period before it. The
-    /// structural map a tabular / template consumer reads.
+    /// structural map a tabular / template consumer reads. `tokens` are the
+    /// ones the field was read from.
+    ///
+    /// # Panics
+    ///
+    /// `tokens` are not as many as the field's frames.
     #[must_use]
-    pub fn shape_regions(&self) -> Vec<(usize, usize, u16)> {
+    pub fn shape_regions(&self, tokens: &[Token]) -> Vec<(usize, usize, u16)> {
+        crate::token::read_from(self.n_tokens, tokens);
         self.template_runs()
             .into_iter()
-            .map(|(first, last, period)| (self.spans[first].0, self.spans[last].1, period))
+            .map(|(first, last, period)| (tokens[first].start(), tokens[last].end(), period))
             .collect()
     }
 
@@ -217,61 +228,47 @@ impl ShapeField {
     /// words of different shapes in one column, `alpha` and `beta`, carry the
     /// run back; a kind other than a word, since every word is one kind and
     /// text of words alone repeats at any period. The reader finds a period
-    /// only once its trailing window holds a few repeats, so a run begins rows
+    /// only once its trailing window has a few repeats, so a run begins rows
     /// after the repetition does, and at the input's end it may be the last
-    /// row alone. Byte spans with their period, ascending by start.
+    /// row alone. Byte spans with their period, ascending by start. `tokens`
+    /// are the ones the field was read from.
+    ///
+    /// # Panics
+    ///
+    /// `tokens` are not as many as the field's frames.
     #[must_use]
-    pub fn template_spans(&self) -> Vec<(usize, usize, u16)> {
-        self.extended_runs(|_, _, _| true)
+    pub fn template_spans(&self, tokens: &[Token]) -> Vec<(usize, usize, u16)> {
+        self.extended_runs(tokens, |_, _, _| true)
     }
 
     /// [`Self::template_spans`] of the runs a table is made of. Their tokens
-    /// hold a kind other than a word, since words alone repeat at any period
-    /// and a sentence alternating short and long words is no table. And a run
-    /// that repeats every one or two tokens has regular rows, lines holding
-    /// about as many tokens as each other: a period that short holds no
+    /// have a kind other than a word, since words alone repeat at any period
+    /// and a sentence alternating short and long words is not a table. And a
+    /// run that repeats every one or two tokens has regular rows, lines with
+    /// about as many tokens as each other: a period that short has no
     /// columns - one kind over and over, or a value and a separator in turn -
     /// so the rows have to be lines, as a list of numbers is and a paragraph
-    /// of clauses and commas is not. `input` is the text the field was read
-    /// from, which holds the line breaks.
+    /// of clauses and commas is not. `tokens` are the ones the field was read
+    /// from, and `input` the text they were read from, which has the line
+    /// breaks.
+    ///
+    /// # Panics
+    ///
+    /// `tokens` are not as many as the field's frames.
     #[must_use]
-    pub fn table_spans(&self, input: &[u8]) -> Vec<(usize, usize, u16)> {
+    pub fn table_spans(&self, tokens: &[Token], input: &[u8]) -> Vec<(usize, usize, u16)> {
         let word = TokenKind::Word.code();
-        self.extended_runs(|first, last, period| {
+        self.extended_runs(tokens, |first, last, period| {
             (first..=last).any(|i| self.frames[i].class >> 16 != word)
-                && (period > 2 || self.rows_are_regular(input, first, last))
+                && (period > 2 || rows_are_regular(tokens, input, first, last))
         })
     }
 
-    /// Whether the lines holding tokens `first..=last` hold about as many
-    /// tokens as each other: two lines or more, the standard deviation of the
-    /// tokens a line holds at most [`ROW_SPREAD`] of their mean. A line ends
-    /// at a `\n` or `\r` between two tokens, and the first and last lines
-    /// count the tokens the run reaches in them.
-    fn rows_are_regular(&self, input: &[u8], first: usize, last: usize) -> bool {
-        let mut rows: Vec<f32> = Vec::new();
-        let mut tokens = 1u32;
-        for j in first + 1..=last {
-            if input[self.spans[j - 1].1..self.spans[j].0].iter().any(|&b| b == b'\n' || b == b'\r') {
-                rows.push(tokens as f32);
-                tokens = 1;
-            } else {
-                tokens += 1;
-            }
-        }
-        rows.push(tokens as f32);
-        if rows.len() < 2 {
-            return false;
-        }
-        let n = rows.len() as f32;
-        let mean = rows.iter().sum::<f32>() / n;
-        let variance = rows.iter().map(|r| (r - mean).powi(2)).sum::<f32>() / n;
-        variance.sqrt() <= ROW_SPREAD * mean
-    }
-
     /// The template runs `keep` takes by first and last token and period, each
-    /// reaching back over the periods before it that already repeat.
-    fn extended_runs(&self, keep: impl Fn(usize, usize, u16) -> bool) -> Vec<(usize, usize, u16)> {
+    /// reaching back over the periods before it that already repeat, as byte
+    /// spans of `tokens`, the ones the field was read from.
+    fn extended_runs(&self, tokens: &[Token], keep: impl Fn(usize, usize, u16) -> bool) -> Vec<(usize, usize, u16)> {
+        crate::token::read_from(self.n_tokens, tokens);
         let n = self.frames.len();
         let kind = |i: usize| self.frames[i].class >> 16;
         let repeats = |j: usize, lag: usize| {
@@ -296,12 +293,38 @@ impl ShapeField {
                     }
                     first = j;
                 }
-                (self.spans[first].0, self.spans[last].1, period)
+                (tokens[first].start(), tokens[last].end(), period)
             })
             .collect();
         out.sort_unstable_by_key(|&(s, _, _)| s);
         out
     }
+}
+
+/// Whether the lines with `tokens[first..=last]` have about as many tokens as
+/// each other: two lines or more, the standard deviation of the tokens in a
+/// line at most [`ROW_SPREAD`] of their mean. A line ends at a `\n` or
+/// `\r` of `input` between two tokens, and the first and last lines count the
+/// tokens the run reaches in them.
+fn rows_are_regular(tokens: &[Token], input: &[u8], first: usize, last: usize) -> bool {
+    let mut rows: Vec<f32> = Vec::new();
+    let mut count = 1u32;
+    for j in first + 1..=last {
+        if input[tokens[j - 1].end()..tokens[j].start()].iter().any(|&b| b == b'\n' || b == b'\r') {
+            rows.push(count as f32);
+            count = 1;
+        } else {
+            count += 1;
+        }
+    }
+    rows.push(count as f32);
+    if rows.len() < 2 {
+        return false;
+    }
+    let n = rows.len() as f32;
+    let mean = rows.iter().sum::<f32>() / n;
+    let variance = rows.iter().map(|r| (r - mean).powi(2)).sum::<f32>() / n;
+    variance.sqrt() <= ROW_SPREAD * mean
 }
 
 /// Analyze a token stream with the default configuration.
@@ -310,8 +333,8 @@ pub fn analyze(tokens: &[Token], bytes: &[u8]) -> ShapeField {
     analyze_with(tokens, bytes, &ShapeConfig::default())
 }
 
-/// Tokenize `bytes` (the significant-token lexer) and analyze- the convenience
-/// path for consumers that hold only bytes.
+/// Tokenize `bytes` (the significant-token lexer) and analyze - the convenience
+/// path for consumers that have only bytes.
 #[must_use]
 pub fn analyze_bytes(bytes: &[u8]) -> ShapeField {
     let toks = crate::tokutil::lex_sig(bytes);
@@ -338,7 +361,7 @@ pub fn shape_class_over(kind: TokenKind, tok_bytes: &[u8], group: crate::orbit::
     base | ((h ^ (h >> 16)) & 0xFFFF)
 }
 
-/// Build the field (spans, novelty, periodicity, change-points) from a
+/// Build the field (novelty, periodicity, change-points) from a
 /// precomputed silhouette-class per token - the shared core of [`analyze_with`]
 /// (built-in word-shape silhouette) and [`analyze_over_with`] (orbit-quotient
 /// silhouette).
@@ -346,16 +369,12 @@ fn build_field(tokens: &[Token], classes: &[u32], cfg: &ShapeConfig) -> ShapeFie
     let n = tokens.len();
     let mut field = ShapeField {
         n_tokens: n,
-        spans: Vec::with_capacity(n),
         frames: Vec::with_capacity(n),
         boundaries: Vec::new(),
         template_strength: cfg.template_strength,
     };
     if n == 0 {
         return field;
-    }
-    for t in tokens {
-        field.spans.push((t.start(), t.end()));
     }
 
     // 5.3 novelty + 5.4 change-point: rolling silhouette n-gram surprise.
@@ -418,6 +437,154 @@ fn build_field(tokens: &[Token], classes: &[u32], cfg: &ShapeConfig) -> ShapeFie
     field
 }
 
+/// The tokens a leaf of [`analyze_across_cores`] reads at the least, for a
+/// stream of `n`: a 512th of them, between 1024 and 8192.
+///
+/// Timed over 16 KB to 16 MB of code, prose and logs with the sizes taking
+/// turns in one process, this read the field within one hundredth of the
+/// serial walk's time of the fastest fixed size at every size. A fixed size is
+/// fastest at one end only: 1024 tokens read 64 KB in 0.35 of the walk's time
+/// where 8192 read it in 1.0, and 8192 read 16 MB in 0.107 where 1024 read it
+/// in 0.119. Under 2048 tokens it makes one leaf, which reads as the walk does.
+fn leaf_for(n: usize) -> usize {
+    (n >> 9).clamp(1 << 10, 1 << 13)
+}
+
+/// [`analyze`] with every part a token's frame needs read in runs across the
+/// cores: the same field, bit for bit.
+#[must_use]
+pub fn analyze_across_cores(tokens: &[Token], bytes: &[u8]) -> ShapeField {
+    analyze_across_cores_with(tokens, bytes, &ShapeConfig::default())
+}
+
+/// [`analyze_with`] with every part a token's frame needs read in runs across
+/// the cores: the same field, bit for bit.
+///
+/// A frame's class is its own token's. Its novelty counts its trigram among the
+/// `novelty_window` trigrams before it, so a run fills its window with those
+/// before its first token. Its period is the one read at the last hop at or
+/// before it, from the classes before that hop alone. Only the change points
+/// carry from one token to the next, the distance since the last one, and they
+/// are read in one walk over the novelties.
+#[must_use]
+pub fn analyze_across_cores_with(tokens: &[Token], bytes: &[u8], cfg: &ShapeConfig) -> ShapeField {
+    if tokens.len() < ACROSS_FROM {
+        return analyze_with(tokens, bytes, cfg);
+    }
+    analyze_in_leaves(tokens, bytes, cfg, leaf_for(tokens.len()))
+}
+
+/// The shape field of `input`'s significant tokens under `cfg`, read across the
+/// cores from the size at which that is faster, handed back to keep as long as
+/// the caller likes. Through an [`Input`](crate::lattice::Input) under the
+/// default settings it is the field the input's lattice keeps, made on the first
+/// ask; under other settings it is made for this call over the kept lex. A kept
+/// field the memory limit drops stops counting against the limit, and a caller
+/// that still has it keeps its memory until letting it go.
+#[must_use]
+pub fn analyze_in(input: &(impl crate::lattice::AsInput + ?Sized), cfg: &ShapeConfig) -> std::sync::Arc<ShapeField> {
+    use crate::lattice::input::sealed::{Given, Token as Asked};
+    match crate::lattice::AsInput::given(input, Asked(())) {
+        Given::Bytes(bytes) => std::sync::Arc::new(analyze_across_cores_with(&crate::lattice::input::significant_lex(bytes), bytes, cfg)),
+        Given::Input(input) => {
+            let read = input.read();
+            if *cfg == ShapeConfig::default() {
+                std::sync::Arc::clone(read.shape_field())
+            } else {
+                std::sync::Arc::new(analyze_across_cores_with(read.significant_tokens(), read.bytes(), cfg))
+            }
+        }
+    }
+}
+
+/// Below this many tokens [`analyze_across_cores`] reads the field in one
+/// walk. Timed through a lattice with the arms taking turns in one process,
+/// the field read across the cores took 1.04 to 1.25 of the walk's time at 4
+/// and 16 KB of code, 700 and 3,000 tokens, and 0.75 at 32 KB of prose, 6,300
+/// tokens.
+const ACROSS_FROM: usize = 4096;
+
+/// [`analyze_across_cores_with`] in leaves of at least `leaf` tokens.
+fn analyze_in_leaves(tokens: &[Token], bytes: &[u8], cfg: &ShapeConfig, leaf: usize) -> ShapeField {
+    use flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf;
+
+    let n = tokens.len();
+    let mut classes = vec![0u32; n];
+    let batch = n.min(u32::MAX as usize) as u32;
+    let plan = flynnel::JobPlan::set_profile(0, batch, flynnel::DispatchProfile::Streaming);
+    for_each_chunk_indexed_min_leaf(&plan, &mut classes, leaf, |from, run| {
+        for (class, t) in run.iter_mut().zip(&tokens[from..]) {
+            *class = shape_class(t.kind, &bytes[t.span()]);
+        }
+    });
+    let frames = crate::filled::filled(n, leaf, |from, slots| frames_over(&classes, cfg, from, slots));
+    let mut field = ShapeField {
+        n_tokens: n,
+        frames,
+        boundaries: Vec::new(),
+        template_strength: cfg.template_strength,
+    };
+    let mut last_cut: isize = -(cfg.cp_min_gap as isize);
+    for (i, frame) in field.frames.iter().enumerate() {
+        if frame.novelty > 0.5 && (i as isize - last_cut) >= cfg.cp_min_gap as isize && i > 0 {
+            field.boundaries.push(tokens[i].start());
+            last_cut = i as isize;
+        }
+    }
+    field
+}
+
+/// The frames of tokens `from..from + out.len()` into `out`, each the frame
+/// [`build_field`] reads there.
+fn frames_over(classes: &[u32], cfg: &ShapeConfig, from: usize, out: &mut crate::filled::Slots<'_, ShapeFrame>) {
+    let n = classes.len();
+    let k = cfg.novelty_k.max(1);
+    let trigram = |i: usize| -> u64 {
+        let mut h: u64 = 1469598103934665603;
+        for &c in &classes[i + 1 - k..=i] {
+            h = (h ^ u64::from(c)).wrapping_mul(1099511628211);
+        }
+        h
+    };
+    // The window as the walk keeps it before `from`: the hashes of the
+    // `novelty_window` trigrams ending before it.
+    let mut counts: std::collections::HashMap<u64, u32> = std::collections::HashMap::with_capacity(cfg.novelty_window.min(n) + 1);
+    let mut ring: std::collections::VecDeque<u64> = std::collections::VecDeque::with_capacity(cfg.novelty_window + 1);
+    for i in from.saturating_sub(cfg.novelty_window).max(k - 1)..from {
+        let h = trigram(i);
+        *counts.entry(h).or_insert(0) += 1;
+        ring.push_back(h);
+    }
+    let period_at = |i: usize| dominant_shape_period(&classes[i.saturating_sub(cfg.period_window)..=i], cfg.max_lag);
+    // The period the walk has before `from`: the one read at the last hop
+    // before it.
+    let mut cur = match from.checked_sub(1) {
+        Some(before) => period_at(before - before % cfg.period_hop),
+        None => (0, 0.0),
+    };
+    for (i, &class) in classes.iter().enumerate().take(from + out.len()).skip(from) {
+        let novelty = if i + 1 >= k {
+            let h = trigram(i);
+            let prev = *counts.get(&h).unwrap_or(&0);
+            *counts.entry(h).or_insert(0) += 1;
+            ring.push_back(h);
+            if ring.len() > cfg.novelty_window
+                && let Some(old) = ring.pop_front()
+                && let Some(c) = counts.get_mut(&old)
+            {
+                *c = c.saturating_sub(1);
+            }
+            1.0 / (1.0 + prev as f32)
+        } else {
+            1.0
+        };
+        if i.is_multiple_of(cfg.period_hop) || i + 1 == n {
+            cur = period_at(i);
+        }
+        out.push(ShapeFrame { class, period: cur.0, period_strength: cur.1, novelty });
+    }
+}
+
 /// The full one-pass reader over the built-in word-shape silhouette.
 #[must_use]
 pub fn analyze_with(tokens: &[Token], bytes: &[u8], cfg: &ShapeConfig) -> ShapeField {
@@ -455,8 +622,8 @@ pub fn analyze_over(tokens: &[Token], bytes: &[u8], group: crate::orbit::OrbitGr
     analyze_over_with(tokens, bytes, group, &ShapeConfig::default())
 }
 
-/// Tokenize `bytes` and analyzeover a chosen orbit quotient - the convenience
-/// path for consumers that hold only bytes.
+/// Tokenize `bytes` and analyze over a chosen orbit quotient - the convenience
+/// path for consumers that have only bytes.
 #[must_use]
 pub fn analyze_bytes_over(bytes: &[u8], group: crate::orbit::OrbitGroup) -> ShapeField {
     let toks = crate::tokutil::lex_sig(bytes);
@@ -594,7 +761,7 @@ pub fn classified_regions(input: &[u8]) -> Vec<(usize, usize, RegionKind)> {
 #[must_use]
 pub fn classified_regions_with(input: &[u8], spectral: &crate::spectral::SpectralConfig) -> Vec<(usize, usize, RegionKind)> {
     let toks = crate::tokutil::lex_sig(input);
-    let templates = analyze(&toks, input).table_spans(input);
+    let templates = analyze(&toks, input).table_spans(&toks, input);
     let encoded = encoded_spans(input, &toks);
     crate::spectral::code_regions_with(input, spectral)
         .into_iter()
@@ -699,14 +866,21 @@ mod tests {
         analyze_bytes(s.as_bytes())
     }
 
+    /// The significant tokens of `s` and the field read from them.
+    fn read(s: &str) -> (Vec<Token>, ShapeField) {
+        let toks = crate::tokutil::lex_sig(s.as_bytes());
+        let f = analyze(&toks, s.as_bytes());
+        (toks, f)
+    }
+
     #[test]
     fn ragged_csv_has_strong_shape_period() {
         // Field widths vary, so the byte period finds nothing; the shape period
         // (N , N , N per row) is strong.
-        let f = field("1,22,3\n444,5,66\n7,888,9\n12,3,456\n");
+        let (toks, f) = read("1,22,3\n444,5,66\n7,888,9\n12,3,456\n");
         let strong = f.frames.iter().any(|fr| fr.period > 0 && fr.period_strength >= 0.6);
         assert!(strong, "ragged CSV should show a strong shape period");
-        assert!(!f.shape_regions().is_empty(), "should report a template region");
+        assert!(!f.shape_regions(&toks).is_empty(), "should report a template region");
     }
 
     #[test]
@@ -743,19 +917,26 @@ mod tests {
         let f = field("");
         assert_eq!(f.n_tokens, 0);
         assert!(f.frames.is_empty());
-        assert!(f.shape_regions().is_empty());
-        assert_eq!(f.class_at(0), 0);
-        assert!(!f.in_template(0));
+        assert!(f.shape_regions(&[]).is_empty());
+        assert_eq!(f.class_at(&[], 0), 0);
+        assert!(!f.in_template(&[], 0));
     }
 
     #[test]
     fn class_at_maps_byte_to_silhouette() {
-        let f = field("foo(a, b)");
+        let (ft, f) = read("foo(a, b)");
         // The first token is the Word `foo`; its class is non-zero and stable.
-        assert_ne!(f.class_at(0), 0);
+        assert_ne!(f.class_at(&ft, 0), 0);
         // `foo` and a same-shaped word elsewhere share a class.
-        let g = field("bar(x, y)");
-        assert_eq!(f.class_at(0), g.class_at(0), "same silhouette -> same class");
+        let (gt, g) = read("bar(x, y)");
+        assert_eq!(f.class_at(&ft, 0), g.class_at(&gt, 0), "same silhouette -> same class");
+        // A byte reads the frame of the token covering it.
+        for (i, t) in ft.iter().enumerate() {
+            for byte in t.span() {
+                assert_eq!(f.class_at(&ft, byte), f.frames[i].class, "byte {byte}");
+                assert_eq!(f.period_at(&ft, byte).0, f.frames[i].period, "byte {byte}");
+            }
+        }
     }
 
     #[test]
@@ -771,11 +952,12 @@ mod tests {
     }
 
     #[test]
-    fn a_short_template_run_in_prose_is_no_table() {
+    fn a_short_template_run_in_prose_is_not_a_table() {
         let prose = "# Reading a directory\n\nThe walk reports what it found rather than what it was asked for. A filter that\nsilently drops a file reads exactly the same as a directory that never held one, and\nthe reader cannot tell the two apart afterwards.\n";
+        let (toks, f) = read(prose);
         assert!(
-            !field(prose).shape_regions().is_empty(),
-            "the prose holds a template run, which is what the rule must not take for a table"
+            !f.shape_regions(&toks).is_empty(),
+            "the prose has a template run, which is what the rule must not take for a table"
         );
         assert!(
             !classified_regions(prose.as_bytes()).iter().any(|&(_, _, k)| matches!(k, RegionKind::Table(_))),
@@ -801,7 +983,7 @@ mod tests {
 
     #[test]
     fn a_column_of_numbers_one_to_a_line_is_a_table() {
-        // A period of one token holds no columns, so the rows are the lines,
+        // A period of one token has no columns, so the rows are the lines,
         // one number each; a line may end at a carriage return alone.
         let column: String = (1..=40).map(|i| format!("{}\n", i * 37 % 1000)).collect();
         assert!(all_tables(&column), "{column:?}");
@@ -810,14 +992,14 @@ mod tests {
     }
 
     #[test]
-    fn a_list_run_along_one_line_is_no_table() {
+    fn a_list_run_along_one_line_is_not_a_table() {
         // A value and a separator in turn is a template of period two, and with
         // no line break it has no rows: a list, not a table. Broken into lines
         // of three, the same values are one.
         let list: String = (1..=60).map(|i| format!("{}, ", i * 37 % 1000)).collect();
-        let f = field(&list);
-        assert!(!f.template_spans().is_empty(), "the list repeats, which is what the row rule weighs");
-        assert!(f.table_spans(list.as_bytes()).is_empty(), "{list:?}");
+        let (toks, f) = read(&list);
+        assert!(!f.template_spans(&toks).is_empty(), "the list repeats, which is what the row rule weighs");
+        assert!(f.table_spans(&toks, list.as_bytes()).is_empty(), "{list:?}");
         let rows: String = (1..=60).map(|i| format!("{},{}", i * 37 % 1000, if i % 3 == 0 { "\n" } else { " " })).collect();
         assert!(all_tables(&rows), "{rows:?}");
     }
@@ -841,7 +1023,8 @@ mod tests {
             1e0700dba02c4e8baeafc5ab588b7b38c10caa19dbced125fa7472e1651a95e0\n\
             d109b20a1ef2dcc601d3fc3dca2b7d06f423b72d3a0fa650afb4cef5fa8e9a18\n\
             31f54ed24f1733a2029ebbbe08ed8343dd18c06de0356e5e3fc611fe700bd345\n";
-        assert!(!field(digests).table_spans(digests.as_bytes()).is_empty(), "the digests are a table by shape alone");
+        let (toks, f) = read(digests);
+        assert!(!f.table_spans(&toks, digests.as_bytes()).is_empty(), "the digests are a table by shape alone");
         let regions = classified_regions(digests.as_bytes());
         assert!(regions.iter().all(|&(_, _, k)| k == RegionKind::Blob), "{regions:?}");
     }
@@ -856,14 +1039,14 @@ mod tests {
 
     #[test]
     fn orbit_case_fold_finds_the_true_period() {
-        // The composition axis: a case-varied repeated phrase "the cat sat". The
+        // The composition axis: a case-varied repeated phrase "the cat sat".
         // The identity orbit sees the case-cycle (period 6); the case orbit folds
         // case and recovers the true phrase period (3). Orbit is the
         // pre-transform, shape the measurement that composes over it.
         let s: &[u8] = b"the cat sat THE CAT SAT the cat sat THE CAT SAT";
         let toks = crate::tokutil::lex_sig(s);
         let id = analyze_over(&toks, s, crate::orbit::OrbitGroup::Identity);
-        let ca = analyze_over(&toks, s, crate::orbit::OrbitGroup::Case);
+        let ca = analyze_over(&toks, s, crate::orbit::OrbitGroup::Case(crate::orbit::CaseFold::Simple));
         let id_p = id.frames.last().map_or(0, |f| f.period);
         let ca_p = ca.frames.last().map_or(0, |f| f.period);
         assert!(
@@ -881,5 +1064,102 @@ mod tests {
         let f = analyze_over(&toks, s, crate::orbit::OrbitGroup::Identity);
         assert_eq!(f.n_tokens, toks.len());
         assert!(f.frames.iter().any(|fr| fr.period > 0));
+    }
+
+    /// Text of rows, code and prose by turns, so templates start and stop and
+    /// trigrams recur near and far, `len` bytes from `seed`.
+    fn rows(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut out = String::with_capacity(len + 64);
+        let mut i = 0u64;
+        while out.len() < len {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            i += 1;
+            match (state >> 60) % 4 {
+                0 => out.push_str(&format!("r{i}, {}, x{}, CamelCase ;\n", i * 7, i % 3)),
+                1 => out.push_str(&format!("fn call_{}(a: i32) -> Res {{ ok(a) }}\n", i % 9)),
+                2 => out.push_str("the quiet meadow held its breath for a while\n"),
+                _ => out.push_str(&format!("{} {} {} | SCREAM snake_case\n", i % 17, i % 5, i % 2)),
+            }
+        }
+        let mut bytes = out.into_bytes();
+        bytes.truncate(len);
+        bytes
+    }
+
+    /// The field read in runs across the cores is the field read in one walk,
+    /// frame for frame bit for bit, with the same change points, at sizes that
+    /// have one run, its edges, and many runs.
+    #[test]
+    fn the_field_read_across_the_cores_is_the_field_read_in_one_walk() {
+        for len in [0, 10, 3_000, 60_000, 200_000, 700_000] {
+            let bytes = rows(len, len as u64 + 3);
+            let sig: Vec<Token> = crate::lexer::lex(&bytes).into_iter().filter(Token::is_significant).collect();
+            let serial = analyze(&sig, &bytes);
+            let across = analyze_across_cores(&sig, &bytes);
+            assert_eq!(across.n_tokens, serial.n_tokens, "{len}");
+            assert_eq!(across.boundaries, serial.boundaries, "{len}: change points");
+            assert_eq!(across.template_strength.to_bits(), serial.template_strength.to_bits());
+            for (k, (a, s)) in across.frames.iter().zip(&serial.frames).enumerate() {
+                let bits = |f: &ShapeFrame| (f.class, f.period, f.period_strength.to_bits(), f.novelty.to_bits());
+                assert_eq!(bits(a), bits(s), "{len}: frame {k}");
+            }
+            assert!(len < 700_000 || sig.len() > 4 * leaf_for(sig.len()), "{len} has several runs");
+            let small = analyze_in_leaves(&sig, &bytes, &ShapeConfig::default(), 7);
+            assert_eq!(small.boundaries, serial.boundaries, "{len} in runs of 7");
+            for (k, (a, s)) in small.frames.iter().zip(&serial.frames).enumerate() {
+                let bits = |f: &ShapeFrame| (f.class, f.period, f.period_strength.to_bits(), f.novelty.to_bits());
+                assert_eq!(bits(a), bits(s), "{len} in runs of 7: frame {k}");
+            }
+        }
+        // Settings a command's flags give.
+        let bytes = rows(60_000, 77);
+        let sig: Vec<Token> = crate::lexer::lex(&bytes).into_iter().filter(Token::is_significant).collect();
+        let base = ShapeConfig::default();
+        for cfg in [
+            ShapeConfig { max_lag: 8, ..base },
+            ShapeConfig { period_window: 32, ..base },
+            ShapeConfig { period_hop: 1, ..base },
+            ShapeConfig { period_hop: 33, ..base },
+            ShapeConfig { novelty_k: 1, ..base },
+            ShapeConfig { novelty_k: 0, ..base },
+            ShapeConfig { novelty_k: 5, ..base },
+            ShapeConfig { novelty_window: 16, ..base },
+            ShapeConfig { cp_min_gap: 1, ..base },
+            ShapeConfig { cp_min_gap: 50, ..base },
+            ShapeConfig { template_strength: 0.9, ..base },
+        ] {
+            let walk = analyze_with(&sig, &bytes, &cfg);
+            let across = analyze_in_leaves(&sig, &bytes, &cfg, 97);
+            assert_eq!(across.boundaries, walk.boundaries, "change points under {cfg:?}");
+            assert_eq!(across.template_strength.to_bits(), walk.template_strength.to_bits());
+            for (k, (a, s)) in across.frames.iter().zip(&walk.frames).enumerate() {
+                let bits = |f: &ShapeFrame| (f.class, f.period, f.period_strength.to_bits(), f.novelty.to_bits());
+                assert_eq!(bits(a), bits(s), "frame {k} under {cfg:?}");
+            }
+        }
+    }
+
+    /// A run read from any starting position reads the frames the whole walk
+    /// reads there: before and after the novelty window fills, on and off a
+    /// hop, and at the last token.
+    #[test]
+    fn a_run_read_from_any_position_reads_what_the_whole_walk_reads() {
+        let bytes = rows(90_000, 41);
+        let sig: Vec<Token> = crate::lexer::lex(&bytes).into_iter().filter(Token::is_significant).collect();
+        let cfg = ShapeConfig::default();
+        let classes: Vec<u32> = sig.iter().map(|t| shape_class(t.kind, &bytes[t.span()])).collect();
+        let whole = build_field(&sig, &classes, &cfg);
+        let n = classes.len();
+        for from in [0, 1, 2, 3, 7, 8, 9, 255, 257, 4095, 4096, 4097, 4099, 9_001, n - 9, n - 1] {
+            for len in [1, 2, 9, 300, n - from] {
+                let len = len.min(n - from);
+                let (run, _) = crate::filled::filled_in_runs(len, len, |_, slots| frames_over(&classes, &cfg, from, slots));
+                for (k, (a, s)) in run.iter().zip(&whole.frames[from..from + len]).enumerate() {
+                    let bits = |f: &ShapeFrame| (f.class, f.period, f.period_strength.to_bits(), f.novelty.to_bits());
+                    assert_eq!(bits(a), bits(s), "from {from}, frame {}", from + k);
+                }
+            }
+        }
     }
 }

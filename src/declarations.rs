@@ -142,7 +142,7 @@ impl std::fmt::Display for DeclareError {
             DeclareError::Exists { name } => write!(f, "an atom named {name} is already declared here"),
             DeclareError::NoKeyword { word } => write!(
                 f,
-                "{word:?} opens no declaration; a line opens with let, kind, shape, shape-after, test, fields or rule, or one of a rule's fix, meta, files, unless, record, record-start or record-span"
+                "{word:?} opens no declaration; a line opens with let, kind, shape, shape-after, test, fields, rule or lens, or one of a rule's fix, meta, files, unless, record, record-start or record-span"
             ),
             DeclareError::Read { file, reason } => write!(f, "{}: {reason}", file.display()),
             DeclareError::NoPatternFile { dir } => write!(f, "{}: no .trex file under it", dir.display()),
@@ -205,14 +205,27 @@ impl Declarations {
         Declarations::default()
     }
 
+    /// No declarations, over a set whose every pattern is a raw search, as
+    /// [`ShapeSet::raw`] reads one, and which refuses a shape, a kind or a
+    /// lens as it does.
+    #[must_use]
+    pub fn raw() -> Self {
+        Declarations { sources: Vec::new(), set: ShapeSet::raw() }
+    }
+
     /// The set every declaration here builds.
     #[must_use]
     pub fn set(&self) -> &ShapeSet {
         &self.set
     }
 
-    fn build(sources: &[Source]) -> Result<ShapeSet, DeclareError> {
-        let mut set = ShapeSet::new();
+    /// An empty set, of raw searches where this one's are.
+    fn empty_set(&self) -> ShapeSet {
+        if self.set.is_raw() { ShapeSet::raw() } else { ShapeSet::new() }
+    }
+
+    fn build(&self, sources: &[Source]) -> Result<ShapeSet, DeclareError> {
+        let mut set = self.empty_set();
         for source in sources {
             match source {
                 Source::Line { text, base, .. } => {
@@ -230,7 +243,7 @@ impl Declarations {
     /// Replace the list with `sources` where they build, leaving it as it was
     /// where they do not.
     fn commit(&mut self, sources: Vec<Source>) -> Result<(), DeclareError> {
-        let set = Self::build(&sources)?;
+        let set = self.build(&sources)?;
         self.sources = sources;
         self.set = set;
         Ok(())
@@ -244,10 +257,11 @@ impl Declarations {
 
     /// Declare one line as a pattern file writes it: `shape name =
     /// \`bytes\``, `shape-after`, `kind`, `let` or `rule`, which declare an
-    /// atom, or a line that adds to one: a `test` line, a `fields` line, or a
-    /// rule's `fix`, `meta`, `files`, `unless`, `record`, `record-start` or
-    /// `record-span` line. A relative `@file` in it is read from `base`, or
-    /// from the process's directory where that is `None`.
+    /// atom; a `lens` line, which declares a lens; or a line that adds to
+    /// one: a `test` line, a `fields` line, or a rule's `fix`, `meta`,
+    /// `files`, `unless`, `record`, `record-start` or `record-span` line. A
+    /// relative `@file` in it is read from `base`, or from the process's
+    /// directory where that is `None`.
     ///
     /// # Errors
     ///
@@ -261,7 +275,8 @@ impl Declarations {
         let form = match (keyword, Form::of_keyword(keyword)) {
             (_, Some(form)) => Some(form),
             (
-                "test" | "fields" | "fix" | "meta" | "files" | "unless" | "record" | "record-start" | "record-span",
+                "test" | "fields" | "lens" | "fix" | "meta" | "files" | "unless" | "record" | "record-start"
+                | "record-span",
                 None,
             ) => None,
             (word, None) => return Err(DeclareError::NoKeyword { word: word.to_string() }),
@@ -330,6 +345,31 @@ impl Declarations {
             definition: atom.definition.to_string(),
             text,
             base,
+        });
+        self.commit(next)
+    }
+
+    /// Declare the lens `name` as the lens expression `expr`, as a `lens`
+    /// line does. A lens of the same name that a line made here declares is
+    /// replaced where `replace` is set.
+    ///
+    /// # Errors
+    ///
+    /// The name or the expression holds a line break, or the set refuses
+    /// the lens; the declarations are as they were.
+    pub fn add_lens(&mut self, name: &str, expr: &str, replace: bool) -> Result<(), DeclareError> {
+        one_line("a lens's name", name)?;
+        one_line("a lens expression", expr)?;
+        let mut next = self.sources.clone();
+        if replace {
+            next.retain(|s| !matches!(s, Source::Line { text, .. } if lens_named(text) == Some(name)));
+        }
+        next.push(Source::Line {
+            name: name.to_string(),
+            form: None,
+            definition: expr.to_string(),
+            text: format!("lens {name} = {expr}"),
+            base: None,
         });
         self.commit(next)
     }
@@ -417,7 +457,7 @@ impl Declarations {
     /// Remove every line and every imported file.
     pub fn clear(&mut self) {
         self.sources.clear();
-        self.set = ShapeSet::new();
+        self.set = self.empty_set();
     }
 
     /// Every atom declared here, in declaration order, an imported file's
@@ -563,6 +603,13 @@ fn quoted(s: &str) -> String {
 }
 
 /// Refuses a text that a single line of a declaration cannot hold.
+/// The name a `lens NAME = EXPR` line declares; none for any other line.
+fn lens_named(text: &str) -> Option<&str> {
+    let (keyword, rest) = text.split_once(char::is_whitespace)?;
+    let (name, _) = rest.split_once('=')?;
+    (keyword == "lens").then(|| name.trim())
+}
+
 fn one_line(what: &'static str, text: &str) -> Result<(), DeclareError> {
     if text.contains(['\n', '\r']) {
         return Err(DeclareError::LineBreak { what });
@@ -576,6 +623,20 @@ mod tests {
 
     fn atom<'a>(name: &'a str, form: Form, definition: &'a str) -> AtomDecl<'a> {
         AtomDecl { name, form, definition, accepts: &[], rejects: &[] }
+    }
+
+    /// A set of raw searches stays one through every rebuild of it, and goes
+    /// on refusing what only a token pattern reads.
+    #[test]
+    fn a_raw_set_stays_raw_through_every_rebuild() {
+        let mut d = Declarations::raw();
+        d.declare("let low = a|ab", None).expect("a raw search's let");
+        assert!(d.set().is_raw());
+        assert!(d.declare("kind k = \"a\"", None).is_err(), "a raw search reads no kind");
+        assert!(d.declares("low"), "what was declared stays");
+        d.clear();
+        assert!(d.set().is_raw());
+        assert!(!Declarations::new().set().is_raw());
     }
 
     #[test]
@@ -615,6 +676,20 @@ mod tests {
         assert_eq!(atoms.len(), 1);
         assert_eq!(atoms[0].definition, "\\W");
         assert_eq!(d.add(&atom("s", Form::Shape, "a`b"), None, false), Err(DeclareError::Backtick));
+    }
+
+    #[test]
+    fn a_lens_added_by_name_is_a_lens_line_and_one_declared_again_is_replaced_when_asked() {
+        let mut d = Declarations::new();
+        d.add_lens("b64", "base64", false).expect("a lens");
+        assert_eq!(d.set().lenses()[0].source, "base64");
+        let e = d.add_lens("b64", "text", false).expect_err("one name twice");
+        assert!(e.to_string().contains("a lens named b64 is declared here already"), "{e}");
+        d.add_lens("b64", "text", true).expect("replaced");
+        let sources: Vec<&str> = d.set().lenses().iter().map(|l| l.source.as_str()).collect();
+        assert_eq!(sources, ["text"]);
+        assert!(d.atoms().expect("no file").is_empty(), "a lens is no atom");
+        assert_eq!(d.add_lens("b64", "text\nbase64", true), Err(DeclareError::LineBreak { what: "a lens expression" }));
     }
 
     #[test]

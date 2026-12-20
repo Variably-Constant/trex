@@ -3,11 +3,12 @@
 
 Every console, powershell, python and rust block under content/ is read with
 its surface's grammar, and each string literal holding TREX text is a slot: a
-pattern argument (pattern), a pattern-file line (decl) or a shape's
-byte-pattern (bytes). The slots go to data/pattern_slots.json, keyed by the
-MD5 of the block's text with carriage returns removed and trailing newlines
-cut, each slot as [start, end, kind, quoting] in characters of that text. A
-literal that spans lines gives one slot per line.
+pattern argument (pattern), a pattern-file line (decl), or a byte-pattern
+(bytes), which is a shape's definition or a raw search. The slots go to
+data/pattern_slots.json, keyed by the MD5 of the block's text with carriage
+returns removed and trailing newlines cut, each slot as [start, end, kind,
+quoting] in characters of that text. A literal that spans lines gives one slot
+per line.
 
     python3 pattern_slots.py             write data/pattern_slots.json
     python3 pattern_slots.py --check     exit 1 when the file differs from
@@ -70,8 +71,12 @@ CLI = {
         "--head": "N", "--tail": "N", "--lines": "A..B",
     }),
     "tokens": ([], {
-        "--text": "STRING", "--lib": "FILE|DIR", "--shape": "DECL", "--shape-after": "DECL",
-        "--kind": "DECL", "--let": "DECL", "--declare": "LINE",
+        "--text": "STRING", "--lens": "EXPR", "--lib": "FILE|DIR", "--shape": "DECL", "--shape-after": "DECL",
+        "--kind": "DECL", "--let": "DECL", "--declare": "LINE", "--layer": "NAME",
+    }),
+    "lenses": ([], {
+        "--lib": "FILE|DIR", "--shape": "DECL", "--shape-after": "DECL", "--kind": "DECL", "--let": "DECL",
+        "--declare": "LINE",
     }),
 }
 for _name in ("count-by", "top", "uniq"):
@@ -105,34 +110,38 @@ TREX_METAVARS = ("PATTERN", "DECL", "LINE", "'NAME = PATTERN'")
 # text, by what it holds. Each -Tx name binds as its -Trex cmdlet.
 CMDLETS = {
     "Select-TrexMatch": ({0: "Pattern", 1: "InputObject"}, {
-        "Binary", "Color", "Confirm", "Count", "CountMatches", "Descending", "DualGrain",
+        "AsJob", "Binary", "Bytes", "Color", "Confirm", "Count", "CountMatches", "Decode", "Descending", "DualGrain",
         "Explain", "FilesWithMatches", "FilesWithoutMatch", "Follow", "Hidden", "Index", "Json",
-        "KeepCount", "List", "NoIgnore", "NoIndex", "NotMatch", "Passthru", "PerString", "Quiet",
-        "Raw", "RequireMatch", "SingleMatch", "Stats", "WhatIf", "WholeLine"},
+        "KeepCount", "List", "LongestEnd", "NoIgnore", "NoIndex", "NoOpen", "NotMatch", "Passthru", "PerString",
+        "Quiet", "Raw", "RequireMatch", "SingleMatch", "Stats", "WhatIf", "WholeLine"},
         {"Pattern": "pattern", "RecordStart": "pattern", "RecordSpan": "pattern"}),
-    "Test-TrexMatch": ({0: "Pattern", 1: "InputObject"}, set(), {"Pattern": "pattern"}),
+    "Test-TrexMatch": ({0: "Pattern", 1: "InputObject"}, {"Bytes", "Decode"}, {"Pattern": "pattern"}),
     "Edit-TrexText": ({0: "Pattern", 1: "Template"}, {
-        "Binary", "Confirm", "Diff", "Explain", "Follow", "Hidden", "InPlace", "Interactive",
-        "KeepCount", "NoIgnore", "ShowSkipped", "WhatIf"}, {"Pattern": "pattern"}),
+        "Binary", "Bytes", "Confirm", "Decode", "Diff", "Explain", "Follow", "Hidden", "InPlace", "Interactive",
+        "KeepCount", "NoIgnore", "NoOpen", "ShowSkipped", "WhatIf"}, {"Pattern": "pattern"}),
     "Protect-TrexText": ({0: "Pattern"}, {
-        "Binary", "Confirm", "Diff", "Explain", "Follow", "Hidden", "InPlace", "Interactive",
-        "NoIgnore", "ShowSkipped", "WhatIf"}, {"Pattern": "pattern"}),
-    "Group-TrexMatch": ({0: "Pattern", 1: "Key"}, {"Binary", "Hidden", "NoIgnore", "Unique"},
+        "Binary", "Bytes", "Confirm", "Decode", "Diff", "Explain", "Follow", "Hidden", "InPlace", "Interactive",
+        "NoIgnore", "NoOpen", "ShowSkipped", "WhatIf"}, {"Pattern": "pattern"}),
+    "Group-TrexMatch": ({0: "Pattern", 1: "Key"}, {"Binary", "Bytes", "Decode", "Hidden", "NoIgnore", "NoOpen", "Unique"},
                         {"Pattern": "pattern"}),
-    "Find-TrexRecord": ({0: "Pattern", 1: "InputObject"}, {"All", "Any", "None"},
+    "Find-TrexRecord": ({0: "Pattern", 1: "InputObject"}, {"All", "Any", "Bytes", "Decode", "IncludeTotalCount", "None"},
                         {"Pattern": "pattern", "Not": "pattern", "RecordStart": "pattern",
                          "RecordSpan": "pattern"}),
     "ConvertFrom-TrexText": ({0: "Pattern", 1: "InputObject"}, {"MintShapes", "NoMint"},
                              {"Pattern": "pattern"}),
-    "New-TrexPattern": ({0: "Pattern"}, set(), {"Pattern": "pattern"}),
-    "New-TrexStreamScanner": ({0: "Pattern"}, set(), {"Pattern": "pattern"}),
-    "Get-TrexRecordShape": ({0: "InputObject"}, {"Binary", "Hidden", "NoIgnore", "Novel", "Rare"},
+    "New-TrexPattern": ({0: "Pattern"}, {"Bytes", "Decode", "Tokens"}, {"Pattern": "pattern"}),
+    "New-TrexStreamScanner": ({0: "Pattern"}, {"Bytes"}, {"Pattern": "pattern"}),
+    "Get-TrexRecordShape": ({0: "InputObject"}, {"Binary", "Hidden", "NoIgnore", "NoOpen", "Novel", "Rare"},
                             {"RecordStart": "pattern", "RecordSpan": "pattern"}),
     "Register-TrexAtom": ({0: "Name", 1: "Shape"}, {"After", "Force", "PassThru"},
                           {"Shape": "bytes", "Kind": "pattern", "Pattern": "pattern"}),
-    "New-TrexLibrary": ({0: "Path"}, {"FromSession"}, {"Declaration": "decl"}),
+    "New-TrexLibrary": ({0: "Path"}, {"Bytes", "Decode", "FromSession"}, {"Declaration": "decl"}),
 }
 PS_COMMON_SWITCHES = {"Verbose", "Debug"}
+# A parameter bound at another's position in a parameter set of its own, by
+# the one CMDLETS names there: -Input takes a Trex.Input where -InputObject
+# takes a string, and neither holds TREX text.
+PS_SAME_POSITION = {"Input": "InputObject"}
 
 
 class SlotError(Exception):
@@ -298,6 +307,10 @@ def console_slots(text):
                 positionals = []
             if any(a[2] == "--patterns" for a in args) and sub in ("count-by", "top", "uniq"):
                 positionals = ["KEY"]
+            # Under --bytes every pattern on the command line is a raw search,
+            # written in the byte-pattern language.
+            ends = next((i for i, a in enumerate(args) if a[2] == "--"), len(args))
+            pattern_kind = "bytes" if any(a[2] == "--bytes" for a in args[:ends]) else "pattern"
             k, p, ended = 0, 0, False
             while k < len(args):
                 val, quoted = args[k][2], args[k][3]
@@ -313,6 +326,8 @@ def console_slots(text):
                         continue
                     if k + 1 < len(args):
                         role = CLI_ROLE.get(flag) if meta in TREX_METAVARS else None
+                        if role == "pattern":
+                            role = pattern_kind
                         if role:
                             for qs, qe, quoting in args[k + 1][3]:
                                 slots[(qs, qe)] = (role, quoting)
@@ -322,7 +337,7 @@ def console_slots(text):
                 p += 1
                 if meta == "PATTERN":
                     for qs, qe, quoting in quoted:
-                        slots[(qs, qe)] = ("pattern", quoting)
+                        slots[(qs, qe)] = (pattern_kind, quoting)
                 k += 1
     return slots
 
@@ -507,18 +522,30 @@ def ps_scan(toks, lo, hi, slots, underscore=None):
         k, cmd_pos = k + 1, False
 
 
+def ps_param(toks, pieces, known):
+    """The parameter an argument names, as the cmdlet spells it, or None where
+    the argument is a value."""
+    first = toks[pieces[0][0]]
+    if not (len(pieces) == 1 and len(pieces[0]) == 1 and first[0] == "param"):
+        return None
+    given = first[3]
+    hits = [p for p in known if p.lower() == given.lower()] or \
+           [p for p in known if p.lower().startswith(given.lower())]
+    return hits[0] if len(hits) == 1 else given
+
+
 def ps_bind(name, toks, args, slots, underscore):
     positions, switches, roles = CMDLETS[name]
     known = set(positions.values()) | switches | set(roles)
+    # Under -Bytes each pattern the cmdlet takes is a raw search, written in the
+    # byte-pattern language.
+    if "Bytes" in switches and any(ps_param(toks, pieces, known) == "Bytes" for pieces in args):
+        roles = {p: ("bytes" if r == "pattern" else r) for p, r in roles.items()}
     pos, a = 0, 0
     while a < len(args):
         pieces = args[a]
-        first = toks[pieces[0][0]]
-        if len(pieces) == 1 and len(pieces[0]) == 1 and first[0] == "param":
-            given = first[3]
-            hits = [p for p in known if p.lower() == given.lower()] or \
-                   [p for p in known if p.lower().startswith(given.lower())]
-            pname = hits[0] if len(hits) == 1 else given
+        pname = ps_param(toks, pieces, known)
+        if pname is not None:
             if pname in switches or pname in PS_COMMON_SWITCHES:
                 a += 1
                 continue
@@ -600,14 +627,19 @@ def py_slot_exprs(call, helpers):
     name = dotted(call.func)
     last = name.rsplit(".", 1)[-1]
     method = isinstance(call.func, ast.Attribute)
+    # bytes=True makes each pattern the call takes a raw search, written in the
+    # byte-pattern language.
+    raw = any(k.arg == "bytes" and isinstance(k.value, ast.Constant) and k.value.value is True
+              for k in call.keywords)
+    searched = "bytes" if raw else "pattern"
     found = []
     if name in ("trex.Pattern", "Pattern", "trex.parse"):
-        found.append((py_arg(call, 0, "source"), "pattern"))
+        found.append((py_arg(call, 0, "source"), searched))
     elif name in ("trex.PatternSet", "PatternSet"):
-        found.append((py_arg(call, 0, "patterns"), "pattern"))
+        found.append((py_arg(call, 0, "patterns"), searched))
     elif name == "trex.query":
-        found += [(py_arg(call, 0, "patterns"), "pattern")] + \
-                 [(py_arg(call, None, kw), "pattern") for kw in ("exclude", "record_start", "record_span")]
+        found += [(py_arg(call, 0, "patterns"), searched)] + \
+                 [(py_arg(call, None, kw), searched) for kw in ("exclude", "record_start", "record_span")]
     elif name == "trex.templates":
         found += [(py_arg(call, None, kw), "pattern") for kw in ("record_start", "record_span")]
     elif name in ("trex.follow", "trex.follow_rewrite", "trex.follow_redact"):
@@ -622,7 +654,8 @@ def py_slot_exprs(call, helpers):
     elif method and last == "declare":
         found.append((py_arg(call, 0, "line"), "decl"))
     elif name in helpers:
-        found.append((py_arg(call, helpers[name], None), "pattern"))
+        index, kind = helpers[name]
+        found.append((py_arg(call, index, None), kind))
     elif method and last == "write" and isinstance(call.func.value, ast.Call) \
             and dotted(call.func.value.func) == "open" and call.func.value.args \
             and isinstance(call.func.value.args[0], ast.Constant) \
@@ -667,8 +700,8 @@ def py_iterated(name, node, parents):
 
 
 def py_find_helpers(tree, helpers):
-    """NAME -> index for a lambda or def that hands that parameter to a call
-    taking a pattern."""
+    """NAME -> (index, kind) for a lambda or def that hands that parameter to a
+    call taking a pattern or a raw search."""
     for node in ast.walk(tree):
         fn, name = None, None
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) \
@@ -682,8 +715,8 @@ def py_find_helpers(tree, helpers):
         for inner in ast.walk(fn):
             if isinstance(inner, ast.Call):
                 for e, kind in py_slot_exprs(inner, {}):
-                    if kind == "pattern" and isinstance(e, ast.Name) and e.id in params:
-                        helpers[name] = params.index(e.id)
+                    if kind in ("pattern", "bytes") and isinstance(e, ast.Name) and e.id in params:
+                        helpers[name] = (params.index(e.id), kind)
 
 
 def python_units(text):
@@ -870,6 +903,8 @@ def rust_slot(path, method, imports_parse):
         return 0, "pattern"
     if last in ("parse_with_shapes", "parse_with_inputs"):
         return 0, "pattern"
+    if last == "parse_bytes" and (len(path) == 1 or path[-2] == "trex"):
+        return 0, "bytes"
     return None
 
 
@@ -889,8 +924,8 @@ def rust_arg_strings(toks, arg, calls_by_open):
 
 
 def rust_helpers(toks, calls):
-    """NAME -> index for a closure bound by let, or an fn, that hands that
-    parameter to a call taking a pattern."""
+    """NAME -> (index, kind) for a closure bound by let, or an fn, that hands
+    that parameter to a call taking a pattern or a raw search."""
     helpers = {}
     for k in range(len(toks) - 4):
         name, params = None, []
@@ -933,10 +968,10 @@ def rust_helpers(toks, calls):
             if not (m < open_k < end):
                 continue
             slot = rust_slot(path, method, True)
-            if slot and slot[1] == "pattern" and len(args) > slot[0]:
+            if slot and slot[1] in ("pattern", "bytes") and len(args) > slot[0]:
                 real = [toks[x][3] for x in args[slot[0]] if toks[x][3] != "&"]
                 if len(real) == 1 and real[0] in params:
-                    helpers.setdefault(name, params.index(real[0]))
+                    helpers.setdefault(name, (params.index(real[0]), slot[1]))
                     break
     return helpers
 
@@ -969,7 +1004,7 @@ def rust_slots(text):
     for path, method, args, open_k in calls:
         slot = rust_slot(path, method, imports_parse)
         if slot is None and not method and len(path) == 1 and path[0] in helpers:
-            slot = (helpers[path[0]], "pattern")
+            slot = helpers[path[0]]
         if slot is None and "::".join(path).endswith("fs::write") and len(args) >= 2 and \
                 any(toks[x][0] == "str" and toks[x][3].endswith(".trex") for x in args[0]):
             slot = (1, "decl")
@@ -1138,7 +1173,7 @@ def check_surfaces(trex, manifest):
             if ptype == "SwitchParameter" and pname not in switches and pname not in PS_COMMON_SWITCHES \
                     and pname not in ("Verbose", "Debug"):
                 problems.append(f"{cmdlet} -{pname} is a switch that CMDLETS does not list")
-            if pos >= 0 and positions.get(pos) != pname:
+            if pos >= 0 and positions.get(pos) != PS_SAME_POSITION.get(pname, pname):
                 problems.append(f"{cmdlet} binds -{pname} at position {pos}; CMDLETS has {positions.get(pos)}")
     return sorted(set(problems))
 

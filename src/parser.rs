@@ -20,6 +20,17 @@ pub struct ParseError {
     pub msg: String,
 }
 
+/// How a `\{bytes:...}` atom reads its own pattern, which is what the whole
+/// pattern's reading says. The atom keeps this from its parse, as a raw search
+/// does, since its program is compiled there.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SpanReading {
+    /// Whether `(?U)` is in force from the atom's start.
+    pub(crate) swap_greed: bool,
+    /// How its loops that can run empty read.
+    pub(crate) empty: EmptyLoop,
+}
+
 /// Parse a TREX pattern string into a [`Pattern`].
 ///
 /// # Errors
@@ -50,7 +61,8 @@ pub fn parse(src: &str) -> Result<Pattern, ParseError> {
 /// directive names a reading that does not exist.
 pub fn parse_with_empty_loop(src: &str) -> Result<(Pattern, EmptyLoop), ParseError> {
     let (rest, mode) = split_empty_loop(src)?;
-    Ok((parse_with_shapes(rest, &crate::custom::ShapeSet::new())?, mode))
+    let reading = SpanReading { swap_greed: false, empty: mode };
+    Ok((parse_reading(rest, &crate::custom::ShapeSet::new(), NEST_LIMIT, reading)?, mode))
 }
 
 /// Split a leading `(?empty:...)` directive off the front of a pattern.
@@ -83,7 +95,9 @@ pub(crate) fn split_empty_loop(src: &str) -> Result<(&str, EmptyLoop), ParseErro
 ///
 /// A built-in atom name resolves first, so a shape cannot shadow one; the
 /// shape set refuses such a name at declaration anyway, and this ordering
-/// keeps that true even for a set built another way.
+/// keeps that true even for a set built another way. Against a
+/// [`crate::custom::ShapeSet::raw`] set, `src` is a raw search, read as
+/// [`parse_bytes`] reads one.
 ///
 /// # Errors
 ///
@@ -97,6 +111,35 @@ pub fn parse_with_shapes(
     parse_with_shapes_to_depth(src, shapes, NEST_LIMIT)
 }
 
+/// Parse a raw search: a byte-pattern, as [`crate::bytepat::parse_raw`] reads
+/// one, matched anywhere in the input's bytes rather than over tokens, and
+/// returned as the [`Pattern`] every scan takes.
+///
+/// [`crate::PatternBuilder::bytes`] is the same reading with the builder's
+/// knobs; this is it with every knob at its default.
+///
+/// # Examples
+///
+/// A raw search matches anywhere in the bytes and takes what a token pattern
+/// refuses, a lookbehind and a back-reference among them:
+///
+/// ```
+/// let found = |pat: &str, text: &str| -> Vec<String> {
+///     let p = trex::parse_bytes(pat).expect("valid pattern");
+///     trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
+/// };
+/// assert_eq!(found(r"(?<=\$)\d+", "cost $42, then 7"), ["42"]);
+/// assert_eq!(found(r"\b(\w+) \1\b", "the the cat sat sat on"), ["the the", "sat sat"]);
+/// ```
+///
+/// # Errors
+///
+/// The first construct the reading refuses, or a pattern nesting deeper than
+/// [`NEST_LIMIT`], at the byte where the reading stopped.
+pub fn parse_bytes(src: &str) -> Result<Pattern, ParseError> {
+    crate::byte_search::RawSearch::parse(src, NEST_LIMIT, false, false).map(Pattern::Raw)
+}
+
 /// [`parse_with_shapes`] refusing a pattern that nests deeper than `limit`
 /// groups.
 ///
@@ -108,12 +151,24 @@ pub fn parse_with_shapes_to_depth(
     shapes: &crate::custom::ShapeSet,
     limit: u32,
 ) -> Result<Pattern, ParseError> {
-    parse_full(src, shapes, &[], limit)
+    parse_reading(src, shapes, limit, SpanReading::default())
+}
+
+/// [`parse_with_shapes_to_depth`] with a `\{bytes:...}` atom reading its
+/// pattern as `reading` says.
+pub(crate) fn parse_reading(
+    src: &str,
+    shapes: &crate::custom::ShapeSet,
+    limit: u32,
+    reading: SpanReading,
+) -> Result<Pattern, ParseError> {
+    parse_full(src, shapes, &[], limit, reading)
 }
 
 /// [`parse_with_shapes`] with the second inputs a join anchor may name
 /// (`@echoed:@name`) supplied as bytes under their names, for a caller that
-/// holds them rather than files; a name not in `inputs` is read as a path.
+/// has them in memory rather than in files; a name not in `inputs` is read as
+/// a path.
 ///
 /// # Errors
 ///
@@ -123,7 +178,7 @@ pub fn parse_with_inputs(
     shapes: &crate::custom::ShapeSet,
     inputs: &[(&str, &[u8])],
 ) -> Result<Pattern, ParseError> {
-    parse_full(src, shapes, inputs, NEST_LIMIT)
+    parse_full(src, shapes, inputs, NEST_LIMIT, SpanReading::default())
 }
 
 fn parse_full(
@@ -131,7 +186,11 @@ fn parse_full(
     shapes: &crate::custom::ShapeSet,
     inputs: &[(&str, &[u8])],
     limit: u32,
+    reading: SpanReading,
 ) -> Result<Pattern, ParseError> {
+    if shapes.is_raw() {
+        return crate::byte_search::RawSearch::parse(src, limit, false, false).map(Pattern::Raw);
+    }
     let mut p = Parser {
         s: src.as_bytes(),
         i: 0,
@@ -141,6 +200,7 @@ fn parse_full(
         depth: 0,
         limit,
         orbit: None,
+        reading,
     };
     let pat = p.parse_alt()?;
     p.skip_spaces();
@@ -158,7 +218,8 @@ fn parse_full(
     if pat.mentions_reset_start() && crate::nfa::needs_set_engine(&pat) {
         return Err(p.err(
             "\\K cannot be combined with a balanced group, a field anchor, a property anchor, \
-             a sub-pattern assertion or a whitespace atom",
+             a sub-pattern assertion, a whitespace atom, a byte-pattern with named groups or \
+             a \\{bytes:...} atom",
         ));
     }
     // Collapse nested quantifiers (Kleene identities) so a pattern like
@@ -176,32 +237,59 @@ fn parse_full(
 /// is a `ParseError` a caller can handle.
 ///
 /// The regex crate's `nest_limit` defaults to 250 for the same reason. A limit
-/// only keeps its promise below the depth the stack actually holds, and that
-/// depth is a property of the build as much as of the parser: an unoptimized
+/// only keeps its promise if the stack actually has room for that depth, and
+/// the room is a property of the build as much as of the parser: an unoptimized
 /// frame is several times an optimized one, so one number cannot serve both.
 ///
-/// Measured by `examples/nest_ceiling`, which parses at rising depths in a
-/// child process with the guard raised past anything under test, so what it
-/// reads is the stack rather than the guard:
+/// A byte-pattern between backticks nests on the same stack, so its groups
+/// count toward this limit with the groups around it, and a byte-pattern read
+/// alone ([`crate::bytepat::parse_in`], a shape's definition, a raw search)
+/// takes the same limit.
 ///
-/// | build | first thread, 1 MB | spawned thread, 2 MB |
-/// |---|---|---|
-/// | release | 499 | deeper still |
-/// | debug | 74 | 151 |
+/// Measured by `examples/nest_ceiling`, which reads each kind of pattern at
+/// rising depths in a child process with the guard raised past anything under
+/// test, so what it reads is the stack rather than the guard. The deepest
+/// nesting that did not overflow:
 ///
-/// So 250 holds in release with room to spare and is unreachable in debug on
-/// either kind of thread, which is the build every `cargo test` runs. The
-/// debug figure is also measured on the cheapest shape there is, `((("a")))`,
-/// and a level carrying an alternation or a repetition costs more than a bare
-/// group, so the limit is well under even the 74 rather than just beneath
-/// it. Neither number constrains a pattern anyone writes; nesting past a
-/// handful of groups is already unreadable.
+/// | reading | build | first thread, 1 MB | spawned thread, 2 MB |
+/// |---|---|---|---|
+/// | a token pattern, parsed | release | 541 | 1101 |
+/// | | debug | 77 | 159 |
+/// | a byte-pattern between backticks, parsed and scanned | release | 591 | 1203 |
+/// | | debug | 133 | 273 |
+/// | a raw search, parsed, compiled and run | release | 592 | 1203 |
+/// | | debug | 135 | 275 |
+/// | a raw search of nested lookaheads, parsed, compiled and run | release | 736 | 1498 |
+/// | | debug | 153 | 313 |
+///
+/// So 250 is safe in release with room to spare, and 32 in debug, the build
+/// every plain `cargo test` runs, where 250 would not be. A token level takes
+/// the most stack, so a pattern mixing token and byte-pattern groups is safe
+/// wherever a token pattern is. The debug figures are also measured on the cheapest
+/// shape there is, `((("a")))`, and a level carrying an alternation or a
+/// repetition costs more than a bare group, so the limit is well under even
+/// the 77 rather than just beneath it. Neither number constrains a pattern
+/// anyone writes; nesting past a handful of groups is already unreadable.
 #[cfg(debug_assertions)]
 pub const NEST_LIMIT: u32 = 32;
 
 /// As above.
 #[cfg(not(debug_assertions))]
 pub const NEST_LIMIT: u32 = 250;
+
+/// The words by which a body's error names a unit.
+fn unit_word(unit: crate::ast::UnitUnit) -> &'static str {
+    use crate::ast::UnitUnit;
+    match unit {
+        UnitUnit::None => "a plain number",
+        UnitUnit::Frames => "frames (f)",
+        UnitUnit::Micros => "time (s, ms)",
+        UnitUnit::Hertz => "hertz (Hz)",
+        UnitUnit::Pixels => "pixels (px)",
+        UnitUnit::Decibels => "decibels (dB)",
+        UnitUnit::FullScale => "a fraction of full scale (fs)",
+    }
+}
 
 struct Parser<'a> {
     s: &'a [u8],
@@ -222,6 +310,8 @@ struct Parser<'a> {
     /// the parser can make - by the time [`set_orbit`] walks the tree the two
     /// spellings have become the same atom.
     orbit: Option<crate::orbit::OrbitGroup>,
+    /// How a `\{bytes:...}` atom in this pattern reads its own pattern.
+    reading: SpanReading,
 }
 
 /// Rewrite every literal in `pat` to compare under `group`.
@@ -242,7 +332,10 @@ pub(crate) fn set_orbit(pat: &mut Pattern, group: crate::orbit::OrbitGroup) {
         // a join anchor keys the second input at it.
         Pattern::Anchor(crate::ast::AnchorKind::Echo(_, g)) => *g = group,
         Pattern::Anchor(crate::ast::AnchorKind::Joined { group: g, .. }) => *g = group,
-        Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) => {}
+        // A raw search folds case from its own `(?i)`, which a builder sets
+        // when it reads the search, and a span atom from the `(?i)` it writes,
+        // as a byte-pattern between backticks does.
+        Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Raw(_) | Pattern::ByteSpan(_) => {}
         Pattern::Star(p, _) | Pattern::Plus(p, _) | Pattern::Opt(p, _) | Pattern::Bind(_, _, p) => {
             set_orbit(p, group);
         }
@@ -274,6 +367,14 @@ impl Parser<'_> {
             self.i += 1;
         }
         b
+    }
+
+    /// The character at the cursor, taken whole however many bytes it takes.
+    /// `None` at the end, and where no character starts at the cursor.
+    fn bump_char(&mut self) -> Option<char> {
+        let (c, width) = crate::bytepat::next_char(self.s, self.i)?;
+        self.i += width;
+        Some(c)
     }
 
     fn skip_spaces(&mut self) {
@@ -382,14 +483,15 @@ impl Parser<'_> {
         {
             atom = self.parse_kind_predicate(k)?;
         } else if let Pattern::Atom(Atom::Class(c)) = &atom
-            && Self::is_quantity_class(c)
+            && let Some(read_as) = Self::class_predicate_kind(c)
             && self.peek() == Some(b'{')
             && self.peek_is_kind_predicate()
         {
-            // `\{qty}{>5kg}`: the predicate is read once as a quantity's and
-            // applied to every member kind, each read in its own units.
+            // `\{qty}{>5kg}`, `\{sample}{>1000}`: the predicate is read once
+            // as the class's kind and applied to every member kind, each
+            // read in its own units.
             let class = c.clone();
-            atom = self.parse_class_predicate(class)?;
+            atom = self.parse_class_predicate(class, read_as)?;
         }
         // Quantifier binds tighter than binding.
         let mut possessive = false;
@@ -505,9 +607,13 @@ impl Parser<'_> {
         let body = String::from_utf8_lossy(raw).into_owned();
         let trimmed = body.trim();
         let after_op = trimmed.trim_start_matches(['>', '<', '=']).trim_start();
+        // A sample's value and an atom's are signed, so a sign after the
+        // operator is a value (`\{sample}{<-2000}`, `\{atom}{>-8}`) and only
+        // `mag` names the magnitude.
+        let signed_is_relative = !matches!(kind, TokenKind::Sample(_) | TokenKind::Atom(_));
         let magnitude = trimmed.starts_with("mag")
-            || (trimmed.starts_with(['>', '<']) && after_op.starts_with(['+', '-']));
-        // `\T{>+1h:t}`: this instant read against the one the register holds,
+            || (signed_is_relative && trimmed.starts_with(['>', '<']) && after_op.starts_with(['+', '-']));
+        // `\T{>+1h:t}`: this instant read against the one in the register,
         // which is the last instant bound to it. A written instant carries
         // colons of its own, so only a signed duration reads this way.
         if kind == TokenKind::Timestamp
@@ -523,49 +629,149 @@ impl Parser<'_> {
         }
         match crate::typed::TypedPred::parse_in(kind, trimmed, self.shapes) {
             Ok(pred) => Ok(Pattern::Atom(Atom::KindPred(kind, pred))),
+            // The reference kind shares its name with the xml cut's reference
+            // role, whose fold is read on the role's anchor.
+            Err(msg) if kind == TokenKind::Json(crate::json::ValueKind::Reference) && crate::typed::TypedPred::parse_unit(crate::supertoken::Role::Reference, trimmed, self.shapes).is_ok() => Err(ParseError {
+                pos: start,
+                msg: format!("{msg}; \\{{reference}} is the reference token, and a reference unit's fold is read on its anchor, @super:reference{{{trimmed}}}"),
+            }),
             Err(msg) => Err(ParseError { pos: start, msg }),
         }
     }
 
-    /// Whether a class holds only kinds a quantity predicate reads: the
-    /// quantity, byte-size, duration and percentage kinds and declared or
-    /// library kinds, with no intersection, subtraction or negation.
-    fn is_quantity_class(c: &crate::ast::TokenClass) -> bool {
-        !c.negated
-            && c.all.is_empty()
-            && c.none.is_empty()
-            && c.any.iter().all(|m| {
-                matches!(
-                    m,
-                    Atom::Kind(
-                        TokenKind::Quantity
-                            | TokenKind::ByteSize
-                            | TokenKind::Duration
-                            | TokenKind::Percent
-                            | TokenKind::Custom(_)
-                    )
+    /// The kind a `{...}` body after a class is read as, where the class is
+    /// one that takes a body: the quantity kind for a class holding only
+    /// kinds a quantity predicate reads (the quantity, byte-size, duration
+    /// and percentage kinds and declared or library kinds), a sample kind
+    /// for a class holding only sample forms and a value kind for one
+    /// holding only a mesh file's value forms; each with no intersection,
+    /// subtraction or negation.
+    fn class_predicate_kind(c: &crate::ast::TokenClass) -> Option<TokenKind> {
+        if c.negated || !c.all.is_empty() || !c.none.is_empty() || c.any.is_empty() {
+            return None;
+        }
+        let quantity = c.any.iter().all(|m| {
+            matches!(
+                m,
+                Atom::Kind(
+                    TokenKind::Quantity | TokenKind::ByteSize | TokenKind::Duration | TokenKind::Percent | TokenKind::Custom(_)
                 )
-            })
+            )
+        });
+        if quantity {
+            return Some(TokenKind::Quantity);
+        }
+        let sample = c.any.iter().all(|m| matches!(m, Atom::Kind(TokenKind::Sample(_))));
+        if sample {
+            return Some(TokenKind::Sample(crate::samples::SampleForm::S16LE));
+        }
+        let value = c.any.iter().all(|m| matches!(m, Atom::Kind(TokenKind::Value(_))));
+        if value {
+            return Some(TokenKind::Value(crate::samples::SampleForm::S16LE));
+        }
+        let pixel = c.any.iter().all(|m| matches!(m, Atom::Kind(TokenKind::Pixel(_))));
+        if pixel {
+            return Some(TokenKind::Pixel(crate::pixels::PixelForm::RGB8));
+        }
+        let atom = c.any.iter().all(|m| matches!(m, Atom::Kind(TokenKind::Atom(_))));
+        if atom {
+            return Some(TokenKind::Atom(crate::bits::AtomForm::of(32, true)));
+        }
+        let instruction = c.any.iter().all(|m| matches!(m, Atom::Kind(TokenKind::Instruction(_))));
+        if instruction {
+            return Some(TokenKind::Instruction(crate::instructions::Class::Call));
+        }
+        // A predicate on `\{event}` is read as a note's, whose fields are
+        // the ones every event shares and a note's own.
+        let event = c.any.iter().all(|m| matches!(m, Atom::Kind(TokenKind::Event(_))));
+        if event {
+            return Some(TokenKind::Event(crate::events::Class::NoteOn));
+        }
+        let numeric_cell = c.any.iter().all(|m| matches!(m, Atom::Kind(TokenKind::Cell(crate::rows::Storage::Integer | crate::rows::Storage::Real))));
+        numeric_cell.then_some(TokenKind::Cell(crate::rows::Storage::Integer))
     }
 
-    /// The `{...}` after a quantity class: parsed as a predicate on the
-    /// quantity kind, then placed on every member kind of the class.
+    /// The `{...}` after a class that takes one: parsed as a predicate on
+    /// `read_as`, then placed on every member kind of the class.
     fn parse_class_predicate(
         &mut self,
         mut class: Box<crate::ast::TokenClass>,
+        read_as: TokenKind,
     ) -> Result<Pattern, ParseError> {
-        let on_quantity = self.parse_kind_predicate(TokenKind::Quantity)?;
+        let on_kind = self.parse_kind_predicate(read_as)?;
         for member in &mut class.any {
             let Atom::Kind(k) = *member else {
                 continue;
             };
-            *member = match &on_quantity {
+            *member = match &on_kind {
                 Pattern::Atom(Atom::KindPred(_, pred)) => Atom::KindPred(k, pred.clone()),
                 Pattern::Atom(Atom::KindMag(_, mag)) => Atom::KindMag(k, mag.clone()),
                 _ => continue,
             };
         }
         Ok(Pattern::Atom(Atom::Class(class)))
+    }
+
+    /// The class `\{sample}` names: a sample of every form the samples cut
+    /// makes.
+    fn sample_class() -> crate::ast::TokenClass {
+        let any = crate::samples::SampleForm::ALL.iter().map(|&form| Atom::Kind(TokenKind::Sample(form))).collect();
+        crate::ast::TokenClass { any, all: Vec::new(), none: Vec::new(), negated: false }
+    }
+
+    /// The class `\{value}` names: a value a mesh file writes as a binary
+    /// number, of every form the mesh cut makes.
+    fn value_class() -> crate::ast::TokenClass {
+        let any = crate::samples::SampleForm::ALL.iter().map(|&form| Atom::Kind(TokenKind::Value(form))).collect();
+        crate::ast::TokenClass { any, all: Vec::new(), none: Vec::new(), negated: false }
+    }
+
+    /// The class `\{pixel}` names: a pixel of every form the pixels cut
+    /// makes.
+    fn pixel_class() -> crate::ast::TokenClass {
+        let any = crate::pixels::PixelForm::ALL.iter().map(|&form| Atom::Kind(TokenKind::Pixel(form))).collect();
+        crate::ast::TokenClass { any, all: Vec::new(), none: Vec::new(), negated: false }
+    }
+
+    /// The class `\{atom}` names: an atom of every form the bits cut makes.
+    fn atom_class() -> crate::ast::TokenClass {
+        let any = crate::bits::AtomForm::ALL.iter().map(|&form| Atom::Kind(TokenKind::Atom(form))).collect();
+        crate::ast::TokenClass { any, all: Vec::new(), none: Vec::new(), negated: false }
+    }
+
+    /// The class `\{instruction}` names: an instruction of every class the
+    /// instructions cut makes.
+    fn instruction_class() -> crate::ast::TokenClass {
+        let any = crate::instructions::Class::ALL.iter().map(|&class| Atom::Kind(TokenKind::Instruction(class))).collect();
+        crate::ast::TokenClass { any, all: Vec::new(), none: Vec::new(), negated: false }
+    }
+
+    /// The class `\{event}` names: an event of every class the events cut
+    /// makes.
+    fn event_class() -> crate::ast::TokenClass {
+        let any = crate::events::Class::ALL.iter().map(|&class| Atom::Kind(TokenKind::Event(class))).collect();
+        crate::ast::TokenClass { any, all: Vec::new(), none: Vec::new(), negated: false }
+    }
+
+    /// The class `\{null}` names: a database row's `NULL` cell, and a JSON
+    /// text's `null`.
+    fn null_class() -> crate::ast::TokenClass {
+        let any = vec![
+            Atom::Kind(TokenKind::Cell(crate::rows::Storage::Null)),
+            Atom::Kind(TokenKind::Json(crate::json::ValueKind::Null)),
+        ];
+        crate::ast::TokenClass { any, all: Vec::new(), none: Vec::new(), negated: false }
+    }
+
+    /// The class `\{invalid}` names: bytes that do not decode as an
+    /// instruction of a code section, and bytes that do not decode as an event
+    /// of a MIDI stream.
+    fn invalid_class() -> crate::ast::TokenClass {
+        let any = vec![
+            Atom::Kind(TokenKind::Instruction(crate::instructions::Class::Invalid)),
+            Atom::Kind(TokenKind::Event(crate::events::Class::Invalid)),
+        ];
+        crate::ast::TokenClass { any, all: Vec::new(), none: Vec::new(), negated: false }
     }
 
     /// The class `\{qty}` names: every kind a quantity predicate reads - the
@@ -592,7 +798,7 @@ impl Parser<'_> {
     }
 
     /// The atom `\T{>+1h:t}` writes: an ordering, a signed duration and the
-    /// register whose instant it is measured from.
+    /// register from whose instant it is measured.
     fn since_atom(body: &str, reg: &str) -> Result<Pattern, String> {
         use crate::ast::{Cmp, Signed};
         let body = body.trim();
@@ -648,7 +854,7 @@ impl Parser<'_> {
         match self.peek() {
             Some(b'\\') => {
                 self.bump();
-                let c = self.bump().ok_or_else(|| self.err("dangling backslash"))?;
+                let c = self.bump_char().ok_or_else(|| self.err("dangling backslash"))?;
                 self.atom_from_escape(c)
             }
             Some(b'.') => {
@@ -743,9 +949,10 @@ impl Parser<'_> {
                 //
                 // Read before the orbit groups because every relation is also
                 // a rung of the same name, and the two differ over a
-                // timestamp that writes no year: the relation does not hold
-                // the absent year against a written one and the rung, which
-                // is a key, cannot do that and stay an equivalence. What the
+                // timestamp that writes no year: the relation does not count
+                // the missing year as a difference from a written one, and the
+                // rung, which is a key, cannot do that and stay an
+                // equivalence. What the
                 // author wrote after `=` is a relation, so it is read as one.
                 if let Some(mut relation) = crate::typed::Relation::parse(&first) {
                     let save = self.i;
@@ -770,9 +977,14 @@ impl Parser<'_> {
                 // span under an orbit group instead of byte-for-byte, so the
                 // reference matches every token in the bound token's orbit.
                 // Plain `=x` is exact equality (the Identity orbit), or the
-                // rung of the scope it is in.
-                if let Some(group) = crate::orbit::OrbitGroup::parse(&first) {
+                // rung of the scope it is in. `=case/ascii x` names, after a
+                // slash, the width at which the case rung folds.
+                if let Some(mut group) = crate::orbit::OrbitGroup::parse(&first) {
                     let save = self.i;
+                    if first == "case" && self.peek() == Some(b'/') {
+                        self.bump();
+                        group = self.case_width()?;
+                    }
                     self.skip_spaces();
                     if matches!(self.peek(), Some(c) if c == b'_' || c.is_ascii_alphabetic()) {
                         let name = self.parse_name()?;
@@ -813,7 +1025,10 @@ impl Parser<'_> {
                 }
                 let raw = &self.s[start..self.i];
                 self.bump();
-                match crate::bytepat::parse(raw) {
+                // The byte-pattern's groups nest on the stack the groups
+                // around it already take, so they count toward one limit.
+                match crate::bytepat::parse_within(raw, crate::bytepat::Mode::Token, self.depth, self.limit) {
+                    Ok(bp) if bp.binds() => Ok(Pattern::Atom(Atom::BoundBytes(Box::new(crate::byte_search::BoundBytes::new(bp, self.reading.empty))))),
                     Ok(bp) => Ok(Pattern::Atom(Atom::BytePattern(bp))),
                     Err(msg) => Err(self.err(&msg)),
                 }
@@ -862,10 +1077,10 @@ impl Parser<'_> {
                 self.bump();
                 Ok(Pattern::Anchor(AnchorKind::LineEnd))
             }
-            Some(c) => {
-                self.bump();
-                Ok(Pattern::Atom(Atom::literal(&(c as char).to_string())))
-            }
+            Some(_) => match self.bump_char() {
+                Some(c) => Ok(Pattern::Atom(Atom::literal(&c.to_string()))),
+                None => Err(self.err("expected a pattern atom; no character starts at this byte")),
+            },
             None => Err(self.err("expected a pattern atom")),
         }
     }
@@ -907,39 +1122,40 @@ impl Parser<'_> {
         }
     }
 
-    fn atom_from_escape(&mut self, c: u8) -> Result<Pattern, ParseError> {
+    /// The atom a backslash and the character `c` after it spell.
+    fn atom_from_escape(&mut self, c: char) -> Result<Pattern, ParseError> {
         let kind = match c {
-            b'N' => Some(TokenKind::Number),
-            b'W' => Some(TokenKind::Word),
-            b'Q' => Some(TokenKind::Quoted),
-            b'I' => Some(TokenKind::Ip),
-            b'U' => Some(TokenKind::Url),
-            b'E' => Some(TokenKind::Email),
-            b'T' => Some(TokenKind::Timestamp),
-            b'P' => Some(TokenKind::Punct),
-            b'S' => Some(TokenKind::Whitespace),
-            b'V' => Some(TokenKind::Version),
-            b'H' => Some(TokenKind::HexColor),
-            b'C' => Some(TokenKind::Cidr),
-            b'Z' => Some(TokenKind::ByteSize),
-            b'%' => Some(TokenKind::Percent),
-            b'$' => Some(TokenKind::Money),
-            b'D' => Some(TokenKind::HashDigest),
-            b'R' => Some(TokenKind::Duration),
-            b'L' => Some(TokenKind::Path),
+            'N' => Some(TokenKind::Number),
+            'W' => Some(TokenKind::Word),
+            'Q' => Some(TokenKind::Quoted),
+            'I' => Some(TokenKind::Ip),
+            'U' => Some(TokenKind::Url),
+            'E' => Some(TokenKind::Email),
+            'T' => Some(TokenKind::Timestamp),
+            'P' => Some(TokenKind::Punct),
+            'S' => Some(TokenKind::Whitespace),
+            'V' => Some(TokenKind::Version),
+            'H' => Some(TokenKind::HexColor),
+            'C' => Some(TokenKind::Cidr),
+            'Z' => Some(TokenKind::ByteSize),
+            '%' => Some(TokenKind::Percent),
+            '$' => Some(TokenKind::Money),
+            'D' => Some(TokenKind::HashDigest),
+            'R' => Some(TokenKind::Duration),
+            'L' => Some(TokenKind::Path),
             _ => None,
         };
         if let Some(k) = kind {
             return Ok(Pattern::Atom(Atom::Kind(k)));
         }
         match c {
-            b'B' => self.parse_balanced(),
+            'B' => self.parse_balanced(),
             // The input anchors, spelled as regex spells them. `\A` names the
             // start of the stream; `^` stays the start of a line, which is the
             // reading line-oriented input wants and so keeps the plain glyph.
             // A MAC address is `\{mac}`.
-            b'A' => Ok(Pattern::Anchor(AnchorKind::InputStart)),
-            b'z' => Ok(Pattern::Anchor(AnchorKind::InputEnd)),
+            'A' => Ok(Pattern::Anchor(AnchorKind::InputStart)),
+            'z' => Ok(Pattern::Anchor(AnchorKind::InputEnd)),
             // `\G` says where a match may begin, which is decided when the
             // scan picks its non-overlapping run rather than while matching
             // one. Anywhere but the head of the pattern it would be asking
@@ -947,20 +1163,20 @@ impl Parser<'_> {
             // and for a non-overlapping run that is never true, so the parser
             // refuses it there rather than accepting a construct that can
             // only fail.
-            b'G' => Ok(Pattern::Anchor(AnchorKind::Resume)),
-            b'K' => Ok(Pattern::Anchor(AnchorKind::ResetStart)),
-            b'd' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Digit))),
-            b'w' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Word))),
-            b's' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Space))),
-            b'h' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Hex))),
-            b'a' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Alpha))),
-            b'u' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Upper))),
-            b'l' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Lower))),
-            b'F' => self.parse_spectral(),
-            b'M' => self.parse_magnitude(),
-            b'{' => self.parse_named_atom(),
-            // Any other escaped byte is a literal of that byte.
-            other => Ok(Pattern::Atom(Atom::literal(&(other as char).to_string()))),
+            'G' => Ok(Pattern::Anchor(AnchorKind::Resume)),
+            'K' => Ok(Pattern::Anchor(AnchorKind::ResetStart)),
+            'd' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Digit))),
+            'w' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Word))),
+            's' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Space))),
+            'h' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Hex))),
+            'a' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Alpha))),
+            'u' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Upper))),
+            'l' => Ok(Pattern::Atom(Atom::Byte(ByteClass::Lower))),
+            'F' => self.parse_spectral(),
+            'M' => self.parse_magnitude(),
+            '{' => self.parse_named_atom(),
+            // Any other escaped character is a literal of that character.
+            other => Ok(Pattern::Atom(Atom::literal(&other.to_string()))),
         }
     }
 
@@ -998,17 +1214,28 @@ impl Parser<'_> {
                 "geo" | "coord" => TokenKind::Geo,
                 "phone" | "tel" => TokenKind::Phone,
                 "quantity" => TokenKind::Quantity,
+                "name" => TokenKind::Json(crate::json::ValueKind::Name),
+                "string" => TokenKind::Json(crate::json::ValueKind::Str),
+                "boolean" => TokenKind::Json(crate::json::ValueKind::Bool),
+                "comment" => TokenKind::Json(crate::json::ValueKind::Comment),
+                "endtag" => TokenKind::Json(crate::json::ValueKind::Endtag),
+                "anchor" => TokenKind::Json(crate::json::ValueKind::Anchor),
+                "alias" => TokenKind::Json(crate::json::ValueKind::Alias),
+                "tag" => TokenKind::Json(crate::json::ValueKind::Tag),
+                "reference" => TokenKind::Json(crate::json::ValueKind::Reference),
                 _ => return None,
             })
         }
+        if self.s[self.i..].starts_with(b"bytes:") {
+            return self.parse_byte_span();
+        }
         let start = self.i;
         let mut name = String::new();
-        while let Some(c) = self.peek() {
-            if c == b'}' {
-                break;
+        while self.peek().is_some_and(|b| b != b'}') {
+            match self.bump_char() {
+                Some(c) => name.push(c),
+                None => return Err(self.err("a \\{name} holds a byte that starts no character")),
             }
-            name.push(c as char);
-            self.bump();
         }
         if self.peek() != Some(b'}') {
             return Err(ParseError { pos: start, msg: "unterminated \\{name}".to_string() });
@@ -1019,6 +1246,24 @@ impl Parser<'_> {
         }
         if name == "qty" {
             return Ok(Pattern::Atom(Atom::Class(Box::new(self.quantity_class()))));
+        }
+        if name == "sample" {
+            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::sample_class()))));
+        }
+        if name == "value" {
+            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::value_class()))));
+        }
+        if name == "pixel" {
+            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::pixel_class()))));
+        }
+        if name == "atom" {
+            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::atom_class()))));
+        }
+        if name == "instruction" {
+            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::instruction_class()))));
+        }
+        if name == "event" {
+            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::event_class()))));
         }
         // A declaration first, then the shipped library, so a declaration
         // shadows an entry of its name; the library itself is parsed with a
@@ -1037,12 +1282,148 @@ impl Parser<'_> {
                 return Ok(Pattern::Atom(Atom::Kind(TokenKind::Custom(id))));
             }
         }
+        // Bytes that do not decode, in a code section or an event stream.
+        if name == "invalid" {
+            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::invalid_class()))));
+        }
+        // An instruction class by its name, `\{call}`, `\{ret}`, `\{jump}`,
+        // `\{branch}`, `\{syscall}`, `\{nop}` and the rest, after the
+        // declarations and the library so a declared name of its own keeps
+        // its meaning.
+        if let Some(class) = crate::instructions::Class::parse(&name) {
+            return Ok(Pattern::Atom(Atom::Kind(TokenKind::Instruction(class))));
+        }
+        // An event class by its name, `\{note_on}`, `\{controller}`,
+        // `\{tempo}`, `\{lyric}` and the rest.
+        if let Some(class) = crate::events::Class::parse(&name) {
+            return Ok(Pattern::Atom(Atom::Kind(TokenKind::Event(class))));
+        }
+        // `\{null}` is a class: a database row's NULL cell, and a JSON null.
+        if name == "null" {
+            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::null_class()))));
+        }
+        // The cells of a database row by their storage class, `\{text}`,
+        // `\{integer}`, `\{real}`, `\{blob}`, and the rowid that opens a
+        // row, `\{rowid}`, after the declarations for the same reason.
+        if let Some(storage) = crate::rows::Storage::parse(&name) {
+            return Ok(Pattern::Atom(Atom::Kind(TokenKind::Cell(storage))));
+        }
+        if name == "rowid" {
+            return Ok(Pattern::Atom(Atom::Kind(TokenKind::Rowid)));
+        }
+        // A supertoken role as a unit atom: `\{cell}`, `\{row}`, `\{wave}`,
+        // `\{function}`, the whole unit as one step, with a body on its
+        // fold and its value. The instruction class `call` is named first,
+        // so the text role call is reached by `@super:call`.
+        if let Some(role) = crate::supertoken::Role::parse(&name) {
+            if role == crate::supertoken::Role::Patch {
+                return Err(ParseError { pos: start, msg: "\\{patch} is not a unit to take: the patch is computed at a pixel; read it with @super:patch{...}".to_string() });
+            }
+            if self.peek() != Some(b'{') {
+                return Ok(Pattern::Atom(Atom::Unit(role, crate::typed::TypedPred::unit_only(role))));
+            }
+            self.bump();
+            let body_start = self.i;
+            while !matches!(self.peek(), None | Some(b'}')) {
+                self.bump();
+            }
+            if self.peek() != Some(b'}') {
+                return Err(self.err("unterminated predicate"));
+            }
+            let body = String::from_utf8_lossy(&self.s[body_start..self.i]).into_owned();
+            self.bump();
+            return match crate::typed::TypedPred::parse_unit(role, body.trim(), self.shapes) {
+                Ok(pred) => Ok(Pattern::Atom(Atom::Unit(role, pred))),
+                Err(msg) => Err(ParseError { pos: body_start, msg: format!("\\{{{name}}}{{{}}}: {msg}", body.trim()) }),
+            };
+        }
         Err(ParseError {
             pos: start,
             msg: format!(
-                "unknown named atom \\{{{name}}}; it is neither a built-in, a declared shape, kind or sub-pattern, nor a library entry"
+                "unknown named atom \\{{{name}}}; it is neither a built-in, a declared shape, kind or sub-pattern, a library entry, nor a supertoken role"
             ),
         })
+    }
+
+    /// Parse a `\{bytes:PATTERN}` atom, the `\{` already consumed: a `}` in the
+    /// pattern closes a `{` opened in it or is written `\}`, so the atom ends
+    /// at the first `}` that does neither.
+    fn parse_byte_span(&mut self) -> Result<Pattern, ParseError> {
+        self.i += b"bytes:".len();
+        let start = self.i;
+        let mut open = 0usize;
+        loop {
+            match self.peek() {
+                None => {
+                    return Err(ParseError {
+                        pos: start,
+                        msg: "unterminated \\{bytes:...}; a } in the pattern closes a { opened in it or is written \\}".to_string(),
+                    });
+                }
+                Some(b'}') if open == 0 => break,
+                Some(b'\\') => {
+                    self.bump();
+                    self.bump();
+                }
+                Some(b'{') => {
+                    open += 1;
+                    self.bump();
+                }
+                Some(b'}') => {
+                    open -= 1;
+                    self.bump();
+                }
+                Some(_other) => {
+                    self.bump();
+                }
+            }
+        }
+        if self.i == start {
+            return Err(ParseError { pos: start, msg: "\\{bytes:} names no pattern; a span takes one between the colon and the }".to_string() });
+        }
+        let src = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
+        self.bump();
+        crate::byte_search::ByteSpan::parse(&src, self.depth, self.limit, self.reading.swap_greed, self.reading.empty, false)
+            .map(Pattern::ByteSpan)
+            .map_err(|(pos, msg)| ParseError { pos: start + pos, msg })
+    }
+
+    /// Parse `(?bytes:PATTERN)`, the `(?bytes` consumed: a byte leaf whose
+    /// readings begin and end at any byte, inside a token as at its edges.
+    ///
+    /// The leaf ends at the first `)` before which its pattern parses. A `)`
+    /// closing a group the pattern opened, or inside one of its
+    /// classes, leaves the pattern before it unparsed, so it is read as the
+    /// pattern's own; `\)` is a literal `)`.
+    fn parse_byte_leaf(&mut self) -> Result<Pattern, ParseError> {
+        self.expect(b':')?;
+        let start = self.i;
+        let mut refused = None;
+        let mut at = start;
+        while at < self.s.len() {
+            match self.s[at] {
+                b'\\' => at += 2,
+                b')' if at == start => {
+                    return Err(ParseError { pos: start, msg: "(?bytes:) names no pattern; a leaf takes one between the colon and the )".to_string() });
+                }
+                b')' => {
+                    let src = String::from_utf8_lossy(&self.s[start..at]).into_owned();
+                    match crate::byte_search::ByteSpan::parse(&src, self.depth, self.limit, self.reading.swap_greed, self.reading.empty, true) {
+                        Ok(span) => {
+                            self.i = at + 1;
+                            return Ok(Pattern::ByteSpan(span));
+                        }
+                        Err((pos, msg)) => refused = Some(ParseError { pos: start + pos, msg }),
+                    }
+                    at += 1;
+                }
+                _byte => at += 1,
+            }
+        }
+        match refused {
+            Some(refusal) => Err(refusal),
+            None => Err(ParseError { pos: start, msg: "unterminated (?bytes:...); the leaf ends at the first ) before which its pattern parses".to_string() }),
+        }
     }
 
     /// Parse a spectral atom `\F{ <pred> }`: the token's pooled spectral
@@ -1219,6 +1600,22 @@ impl Parser<'_> {
         Ok(Pattern::Within(atoms, k))
     }
 
+    /// The case rung at the width named at the cursor, the slash of `case/`
+    /// consumed: `ascii`, `full` or `lower`.
+    fn case_width(&mut self) -> Result<crate::orbit::OrbitGroup, ParseError> {
+        let start = self.i;
+        while self.peek().is_some_and(|c| c == b'_' || c.is_ascii_alphanumeric()) {
+            self.bump();
+        }
+        let width = String::from_utf8_lossy(&self.s[start..self.i]);
+        match crate::orbit::CaseFold::parse(&width) {
+            Some(fold) => Ok(crate::orbit::OrbitGroup::Case(fold)),
+            None => Err(self.err(&format!(
+                "the case rung folds at ascii, full or lower after a slash, and by simple case folding with no slash; {width:?} is none of them"
+            ))),
+        }
+    }
+
     /// Parse `(?orbit:G P)`, the `(` consumed and the cursor on `?`.
     ///
     /// Every literal inside `P` is rewritten to compare under `G`, so the
@@ -1237,9 +1634,12 @@ impl Parser<'_> {
             return Ok(Pattern::Atomic(inner.boxed()));
         }
         let name = self.parse_name()?;
+        if name == "bytes" {
+            return self.parse_byte_leaf();
+        }
         if name != "orbit" {
             return Err(self.err(&format!(
-                "unknown group modifier (?{name}...); the modifier axis is `orbit`"
+                "unknown group modifier (?{name}...); the modifiers are `orbit` and `bytes`"
             )));
         }
         self.expect(b':')?;
@@ -1247,17 +1647,22 @@ impl Parser<'_> {
         let Some(mut group) = crate::orbit::OrbitGroup::parse(&group_name) else {
             return Err(self.err(&format!("unknown orbit group {group_name:?}")));
         };
-        // `subnet/24`: the prefix length the rung folds at, written as the
-        // `=subnet/24 x` reference writes it.
+        // `case/ascii`: the width at which the case rung folds. `subnet/24`:
+        // the prefix length at which the rung folds. Each is written as the
+        // `=case/ascii x` and `=subnet/24 x` references write it.
         if self.peek() == Some(b'/') {
             self.bump();
-            let bits = self.parse_number()?;
-            if bits > 128 {
-                return Err(self.err("a prefix length is at most 128"));
+            if group_name == "case" {
+                group = self.case_width()?;
+            } else {
+                let bits = self.parse_number()?;
+                if bits > 128 {
+                    return Err(self.err("a prefix length is at most 128"));
+                }
+                group = group.with_prefix(bits as u8).ok_or_else(|| {
+                    self.err("only the subnet rung takes a prefix length after a slash, and the case rung a width")
+                })?;
             }
-            group = group.with_prefix(bits as u8).ok_or_else(|| {
-                self.err("only the subnet rung takes a prefix length after a slash")
-            })?;
         }
         // One scope at a time. Nested, the outer one would rewrite the inner
         // one's literals on its way past and the inner rung would reach
@@ -1310,7 +1715,7 @@ impl Parser<'_> {
     /// `@novel` / `@echoed`, and with `:@name` after them the same reading
     /// against a second input: the token's content nowhere in it, or
     /// somewhere in it. A bare name ends at whitespace or a closing bracket;
-    /// a quoted one may hold either.
+    /// a quoted one may contain either.
     fn echo_anchor(&mut self, recurs: bool) -> Result<Pattern, ParseError> {
         if self.peek() != Some(b':') {
             return Ok(Pattern::Anchor(if recurs { AnchorKind::Echoed } else { AnchorKind::Novel }));
@@ -1436,6 +1841,9 @@ impl Parser<'_> {
     /// of `k` significant tokens, `#` the balanced group opening at the
     /// position, whose extent the input decides rather than the pattern.
     fn parse_assertion(&mut self, neg: bool) -> Result<Pattern, ParseError> {
+        if self.peek().is_some_and(|byte| byte.is_ascii_lowercase()) {
+            return self.parse_time_assertion(neg);
+        }
         let look = if self.peek() == Some(b'<') {
             self.bump();
             Look::Behind
@@ -1479,6 +1887,9 @@ impl Parser<'_> {
                         "a counted assertion takes a parenthesised sub-pattern; write ~>3{2}(\"lit\"), not ~>3{2}\"lit\"",
                     ));
                 }
+                Look::Time(_) => {
+                    return Err(self.err("a time assertion takes a stream and a sub-pattern; write ~during(@talk.wav: P)"));
+                }
             }
         }
         self.expect(b'(')?;
@@ -1493,6 +1904,120 @@ impl Parser<'_> {
             ));
         }
         Ok(Pattern::Assert(inner.boxed(), neg, look))
+    }
+
+    /// Parse a time assertion after its `~`: a relation's name, an optional
+    /// reach in braces (`{2s}` at most two seconds, `{<2s}` under two), and
+    /// in parentheses the stream after `@`, a colon and the sub-pattern
+    /// matched over that stream: `~during(@talk.wav: @super:silence)`. The
+    /// stream is read now, as a join's second input is, and takes an offset
+    /// and a zone in braces after its name: `@talk.vtt{offset=-1300ms}`,
+    /// `@job.log{zone=+02:00}`.
+    fn parse_time_assertion(&mut self, neg: bool) -> Result<Pattern, ParseError> {
+        let mut name = String::new();
+        while let Some(byte) = self.peek().filter(u8::is_ascii_lowercase) {
+            name.push(char::from(byte));
+            self.bump();
+        }
+        let Some(relation) = crate::timeline::TimeRelation::named(&name) else {
+            let known: Vec<&str> = crate::timeline::TIME_RELATIONS.iter().map(|(_relation, written)| *written).collect();
+            return Err(self.err(&format!("~{name} names no time relation; the relations are {}", known.join(", "))));
+        };
+        let (mut reach, mut strict) = (None, false);
+        if self.peek() == Some(b'{') {
+            self.bump();
+            if self.peek() == Some(b'<') {
+                self.bump();
+                strict = true;
+            }
+            let mut written = String::new();
+            while let Some(byte) = self.peek().filter(|&byte| byte != b'}') {
+                written.push(char::from(byte));
+                self.bump();
+            }
+            self.expect(b'}')?;
+            reach = Some(crate::timeline::duration(&written).map_err(|why| self.err(&why))?);
+        }
+        if reach.is_some() && !matches!(relation, crate::timeline::TimeRelation::Before | crate::timeline::TimeRelation::After | crate::timeline::TimeRelation::Within) {
+            return Err(self.err(&format!("~{name} takes no reach; before, after and within do")));
+        }
+        if relation == crate::timeline::TimeRelation::Within && reach.is_none() {
+            return Err(self.err("~within needs its reach: ~within{1s}(@NAME: P)"));
+        }
+        self.expect(b'(')?;
+        self.skip_spaces();
+        if self.peek() != Some(b'@') {
+            return Err(self.err("a time assertion names its stream after `@`: ~during(@talk.wav: P)"));
+        }
+        self.bump();
+        let name = if self.peek() == Some(b'"') {
+            self.read_quoted()?
+        } else {
+            let start = self.i;
+            while matches!(self.peek(), Some(c) if !c.is_ascii_whitespace() && !matches!(c, b'{' | b':' | b')')) {
+                self.bump();
+            }
+            String::from_utf8_lossy(&self.s[start..self.i]).into_owned()
+        };
+        if name.is_empty() {
+            return Err(self.err("a stream needs a name: ~during(@talk.wav: P)"));
+        }
+        let (mut offset, mut tz_offset) = (None, None);
+        if self.peek() == Some(b'{') {
+            self.bump();
+            loop {
+                self.skip_spaces();
+                let key = self.parse_name()?;
+                self.expect(b'=')?;
+                self.skip_spaces();
+                let start = self.i;
+                while matches!(self.peek(), Some(c) if c != b',' && c != b'}') {
+                    self.bump();
+                }
+                let value = String::from_utf8_lossy(&self.s[start..self.i]).trim().to_string();
+                match key.as_str() {
+                    "offset" => offset = Some(crate::timeline::offset(&value).map_err(|why| self.err(&why))?),
+                    "zone" => {
+                        let Some(zone) = crate::typed::parse_tz_arg(&value) else {
+                            return Err(self.err(&format!("a zone offset such as +02:00, -0530 or Z, not {value:?}")));
+                        };
+                        tz_offset = Some(zone);
+                    }
+                    other => return Err(self.err(&format!("a stream takes offset= and zone=, not {other}="))),
+                }
+                if self.peek() == Some(b',') {
+                    self.bump();
+                    continue;
+                }
+                self.expect(b'}')?;
+                break;
+            }
+        }
+        self.skip_spaces();
+        self.expect(b':')?;
+        self.skip_spaces();
+        let inner = self.parse_alt()?;
+        self.expect(b')')?;
+        let bytes = self.stream_bytes(&name).map_err(|why| self.err(&why))?;
+        let stream = std::sync::Arc::new(crate::timeline::TimeStream { name, bytes, offset, tz_offset });
+        let look = crate::timeline::TimeLook::new(relation, stream, reach, strict);
+        Ok(Pattern::Assert(inner.boxed(), neg, Look::Time(look)))
+    }
+
+    /// The bytes of the stream a time assertion names: bytes the caller
+    /// supplied under that name, else the file at that path, relative to the
+    /// pattern file's directory when there is one, as a join's second input
+    /// is found; read whole and not lexed, since the assertion reads its own
+    /// units from them.
+    fn stream_bytes(&self, name: &str) -> Result<Vec<u8>, String> {
+        if let Some((_name, bytes)) = self.inputs.iter().find(|(supplied, _bytes)| *supplied == name) {
+            return Ok(bytes.to_vec());
+        }
+        let path = match self.shapes.base_dir() {
+            Some(dir) if std::path::Path::new(name).is_relative() => dir.join(name),
+            _ => std::path::PathBuf::from(name),
+        };
+        std::fs::read(&path).map_err(|e| format!("cannot read the stream {}: {e}", path.display()))
     }
 
     /// Read the `{m}`, `{m,}` or `{m,n}` that follows a counting assertion's
@@ -1528,7 +2053,9 @@ impl Parser<'_> {
     /// `[a -- b]` subtracts. Members are ordinary single-token atoms, so a
     /// class composes with every atom the language already has. A literal
     /// hyphen or ampersand must be quoted (`["-"]`), since bare ones read as
-    /// the operators.
+    /// the operators. Union applies first, then the operators from left to
+    /// right: `[a b && c]` is (a or b) and c, and `[a && b && c]` is read as
+    /// `[[a && b] && c]`.
     fn parse_class(&mut self) -> Result<Pattern, ParseError> {
         let mut cls = crate::ast::TokenClass {
             any: Vec::new(),
@@ -1541,7 +2068,8 @@ impl Parser<'_> {
             self.bump();
             cls.negated = true;
         }
-        // Which list the members being read belong to; `&&` and `--` move it.
+        // The list to which the members being read belong; `&&` and `--`
+        // move it.
         let mut target = 0u8;
         loop {
             self.skip_spaces();
@@ -1554,12 +2082,14 @@ impl Parser<'_> {
                 Some(b'&') if self.s.get(self.i + 1) == Some(&b'&') => {
                     self.bump();
                     self.bump();
+                    Self::fold_class(&mut cls);
                     target = 1;
                     continue;
                 }
                 Some(b'-') if self.s.get(self.i + 1) == Some(&b'-') => {
                     self.bump();
                     self.bump();
+                    Self::fold_class(&mut cls);
                     target = 2;
                     continue;
                 }
@@ -1567,6 +2097,12 @@ impl Parser<'_> {
             }
             let at = self.i;
             let member = match self.parse_atom()? {
+                Pattern::Atom(Atom::BoundBytes(_)) => {
+                    return Err(ParseError {
+                        pos: at,
+                        msg: "a token class tests a token and binds nothing, so a byte-pattern in it takes no named group; bind the whole class with :name after it".to_string(),
+                    });
+                }
                 Pattern::Atom(a) => a,
                 other => {
                     return Err(ParseError {
@@ -1587,6 +2123,24 @@ impl Parser<'_> {
             return Err(self.err("a token class needs at least one member before && or --"));
         }
         Ok(Pattern::Atom(Atom::Class(Box::new(cls))))
+    }
+
+    /// Before a class's `&&` or `--`: when an earlier operator already has
+    /// members, the class read so far becomes the single member of `cls`, so
+    /// the next operator applies to all of it. The negation stays on `cls`,
+    /// the whole class. A class with no member before its first operator is
+    /// left for `parse_class` to reject.
+    fn fold_class(cls: &mut crate::ast::TokenClass) {
+        if cls.any.is_empty() || (cls.all.is_empty() && cls.none.is_empty()) {
+            return;
+        }
+        let read = crate::ast::TokenClass {
+            any: std::mem::take(&mut cls.any),
+            all: std::mem::take(&mut cls.all),
+            none: std::mem::take(&mut cls.none),
+            negated: false,
+        };
+        cls.any.push(Atom::Class(Box::new(read)));
     }
 
     fn parse_balanced(&mut self) -> Result<Pattern, ParseError> {
@@ -1711,8 +2265,8 @@ impl Parser<'_> {
                 // the sequence it reads: over 7.34 MB of source the byte grain
                 // spends 1090.222 ms, of which 889.826 is that count, where
                 // everything else in the field together is 138.7. The token
-                // sequence is shorter than the bytes it was cut from and the
-                // count falls with it.
+                // sequence is shorter than the bytes from which it was cut,
+                // and the count falls with it.
                 //
                 // The two do not answer one question, and `@seam:byte` is how
                 // the byte reading is asked for.
@@ -1725,7 +2279,7 @@ impl Parser<'_> {
             }
             // zero-width anchors on the input's pair field: the strain of the
             // unit here against what came before it, or the binding of the cut
-            // before it, held against a percentile of the input's own readings
+            // before it, compared with a percentile of the input's own readings
             // or, with `b` after the number, a value in bits.
             "strain" | "bound" => {
                 use crate::ast::{GravityReading, Level, Real};
@@ -1906,17 +2460,154 @@ impl Parser<'_> {
                 }
                 self.bump();
                 let name = self.parse_name()?;
-                match crate::supertoken::Role::parse(&name) {
-                    Some(role) => Ok(Pattern::Anchor(AnchorKind::SuperRole(role))),
-                    None => Err(self.err(&format!(
-                        "unknown supertoken role {name:?} (use call, assign, kv, list, numeric, plain)"
-                    ))),
+                let Some(role) = crate::supertoken::Role::parse(&name) else {
+                    let roles: Vec<&str> = crate::supertoken::Role::ALL.iter().map(|r| r.label()).collect();
+                    return Err(self.err(&format!("unknown supertoken role {name:?} (use {})", roles.join(", "))));
+                };
+                if self.peek() != Some(b'{') {
+                    return Ok(Pattern::Anchor(AnchorKind::SuperRole(role)));
+                }
+                if role.fields().is_empty() {
+                    return Err(self.err(&format!(
+                        "@super:{name} takes no body; a unit of text carries no fold. A body reads a run of samples or pixels, a wave, a row or a patch"
+                    )));
+                }
+                let body = self.parse_unit_predicate(role)?;
+                Ok(Pattern::Anchor(AnchorKind::SuperRun(role, body)))
+            }
+            // the first sample of a frame of the sample stream the reading's
+            // cut laid out.
+            "frame" => Ok(Pattern::Anchor(AnchorKind::FrameStart)),
+            // the first pixel of a row of the image the reading's cut laid
+            // out.
+            "row" => Ok(Pattern::Anchor(AnchorKind::RowStart)),
+            // a pixel whose largest channel step from the pixel before it in
+            // its row passes the step written.
+            "edge" => {
+                let cmp = match (self.peek(), self.s.get(self.i + 1)) {
+                    (Some(b'>'), Some(b'=')) => {
+                        self.bump();
+                        self.bump();
+                        crate::ast::Cmp::Ge
+                    }
+                    (Some(b'>'), _) => {
+                        self.bump();
+                        crate::ast::Cmp::Gt
+                    }
+                    _ => return Err(self.err("@edge needs a step, e.g. @edge>32 or @edge>=16, 0 to 65535")),
+                };
+                let step = self.parse_number()?;
+                match u32::try_from(step) {
+                    Ok(k) if k <= 65535 => Ok(Pattern::Anchor(AnchorKind::Edge(cmp, k))),
+                    _ => Err(self.err(&format!("@edge{}{step}: a step is 0 to 65535, the largest a channel takes", cmp.glyph()))),
                 }
             }
             other => Err(self.err(&format!(
-                "unknown lens @{other} (use call, block, nesting, string, number, ident, assignment, kv, flag, list, range, seam, nested, ambiguous, novel, echoed, super, phase)"
+                "unknown lens @{other} (use call, block, nesting, string, number, ident, assignment, kv, flag, list, range, seam, nested, ambiguous, novel, echoed, super, frame, row, edge, phase)"
             ))),
         }
+    }
+
+    /// The `{...}` body after `@super:ROLE`: clauses on the unit's fold,
+    /// each a field of the role, an ordering and a value in the field's
+    /// unit, `>1s`, `period>=100f`, `fit>0.9`, `flatness>=6`, `range<16`,
+    /// joined by commas; a clause with no field reads the role's first.
+    fn parse_unit_predicate(&mut self, role: crate::supertoken::Role) -> Result<crate::ast::UnitPred, ParseError> {
+        use crate::ast::{Cmp, Real, UnitClause, UnitField, UnitUnit};
+        let name = role.label();
+        self.expect(b'{')?;
+        let start = self.i;
+        while !matches!(self.peek(), None | Some(b'}')) {
+            self.bump();
+        }
+        if self.peek() != Some(b'}') {
+            return Err(self.err("unterminated body"));
+        }
+        let body = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
+        self.bump();
+        let fields = role.fields();
+        let field_list = || fields.iter().map(|f| f.name()).collect::<Vec<_>>().join(", ");
+        let mut clauses = Vec::new();
+        for raw in body.split(',') {
+            let c = raw.trim();
+            let err = |msg: String| ParseError { pos: start, msg: format!("@super:{name}{{{c}}}: {msg}") };
+            let ident_end = c.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).unwrap_or(c.len());
+            // A field name opens with a letter; a value opens with a digit.
+            let named = ident_end > 0 && c.starts_with(|ch: char| ch.is_ascii_alphabetic());
+            let (field, rest) = if named {
+                let ident = &c[..ident_end];
+                // A database row takes the name of an index on its table, its
+                // rank in that index, which only the reading can check; a
+                // name that is a field of another role is refused as one.
+                let ranked = matches!(role, crate::supertoken::Role::Row | crate::supertoken::Role::Deleted | crate::supertoken::Role::Orphan);
+                let field = match UnitField::parse(ident) {
+                    Some(field) if fields.contains(&field) => field,
+                    None if ranked => UnitField::Named(ident.to_string()),
+                    // A mesh unit's fields are named by its file, a vertex's
+                    // `x` and a PLY record's own properties, which only the
+                    // reading can check.
+                    Some(_) | None if role.is_mesh() => UnitField::Property(ident.to_string()),
+                    Some(_a_field_of_another_role) => return Err(err(format!("no field `{ident}` on a {name}; its fields are {}", field_list()))),
+                    None => return Err(err(format!("no field `{ident}` on a {name}; its fields are {}", field_list()))),
+                };
+                (field, &c[ident_end..])
+            } else {
+                let first = fields[0].clone();
+                if role == crate::supertoken::Role::Patch {
+                    return Err(err(format!("name a field of the patch: {}", field_list())));
+                }
+                (first, c)
+            };
+            let (cmp, rest) = if let Some(r) = rest.strip_prefix(">=") {
+                (Cmp::Ge, r)
+            } else if let Some(r) = rest.strip_prefix("<=") {
+                (Cmp::Le, r)
+            } else if let Some(r) = rest.strip_prefix("!=") {
+                (Cmp::Ne, r)
+            } else if let Some(r) = rest.strip_prefix('>') {
+                (Cmp::Gt, r)
+            } else if let Some(r) = rest.strip_prefix('<') {
+                (Cmp::Lt, r)
+            } else if let Some(r) = rest.strip_prefix('=') {
+                (Cmp::Eq, r)
+            } else {
+                return Err(err("a clause is a field, an ordering and a value, such as >1s, period>=100f or range<16".to_string()));
+            };
+            let (number, unit) = UnitUnit::split(rest);
+            if !field.units().contains(&unit) {
+                return Err(err(format!(
+                    "`{}` takes no {}; its units are {}",
+                    field.name(),
+                    unit_word(unit),
+                    field.units().iter().map(|u| unit_word(*u)).collect::<Vec<_>>().join(", ")
+                )));
+            }
+            if role.is_image() && matches!(unit, UnitUnit::Micros | UnitUnit::Hertz | UnitUnit::Frames) {
+                return Err(err(format!("a {name} takes no time or frames; a length of pixels is written in px")));
+            }
+            if role.is_audio() && unit == UnitUnit::Pixels {
+                return Err(err(format!("a {name} takes no pixels; a length of a sample stream is written in frames (f) or time")));
+            }
+            if role.is_code() && unit != UnitUnit::None {
+                return Err(err(format!(
+                    "a {name} takes no units; its fields are counts: len (instructions), bytes, calls, branches, frame"
+                )));
+            }
+            let Some(value) = crate::typed::Decimal::parse(number).and_then(|d| d.as_f64()) else {
+                return Err(err(format!("{number:?} is not a value")));
+            };
+            // A time is stored in microseconds, whether s or ms wrote it.
+            let value = match unit {
+                UnitUnit::Micros if rest.trim().to_ascii_lowercase().ends_with("ms") => value * 1_000.0,
+                UnitUnit::Micros => value * 1_000_000.0,
+                _ => value,
+            };
+            clauses.push(UnitClause { field, cmp, value: Real::new(value), unit });
+        }
+        if clauses.is_empty() {
+            return Err(ParseError { pos: start, msg: format!("@super:{name}{{}}: an empty body") });
+        }
+        Ok(crate::ast::UnitPred { clauses })
     }
 
     fn expect(&mut self, b: u8) -> Result<(), ParseError> {
@@ -2028,16 +2719,13 @@ impl Parser<'_> {
         self.bump();
         let mut out = String::new();
         loop {
-            match self.bump() {
-                Some(b'\\') => {
-                    if let Some(c) = self.bump() {
-                        out.push(c as char);
-                    } else {
-                        return Err(self.err("dangling backslash in literal"));
-                    }
-                }
-                Some(b'"') => break,
-                Some(c) => out.push(c as char),
+            match self.bump_char() {
+                Some('\\') => match self.bump_char() {
+                    Some(c) => out.push(c),
+                    None => return Err(self.err("dangling backslash in literal")),
+                },
+                Some('"') => break,
+                Some(c) => out.push(c),
                 None => return Err(self.err("unterminated quoted literal")),
             }
         }
@@ -2197,10 +2885,36 @@ mod tests {
                     "a".to_string(),
                     OrbitGroup::Typed(Relation::Domain)
                 )),
-                Pattern::Atom(Atom::RegisterEq("b".to_string(), OrbitGroup::Case)),
+                Pattern::Atom(Atom::RegisterEq("b".to_string(), OrbitGroup::Case(crate::orbit::CaseFold::Simple))),
                 Pattern::Atom(Atom::RegisterRelated("c".to_string(), Relation::Subnet(None))),
             ]
         );
+        // The case rung takes its width after a slash, in a scope and in a
+        // back-reference alike, and a scope's width reaches a plain reference.
+        use crate::orbit::CaseFold;
+        for (width, fold) in [("case", CaseFold::Simple), ("case/ascii", CaseFold::Ascii), ("case/full", CaseFold::Full), ("case/lower", CaseFold::Lower)] {
+            assert_eq!(
+                atoms(&format!("(?orbit:{width} \"Cat\" =a)")),
+                vec![
+                    Pattern::Atom(Atom::Literal("Cat".to_string(), OrbitGroup::Case(fold))),
+                    Pattern::Atom(Atom::RegisterEq("a".to_string(), OrbitGroup::Case(fold))),
+                ],
+                "{width}"
+            );
+            let reference = atoms(&format!("\\W:a ={width} a")).into_iter().find_map(|part| match part {
+                Pattern::Atom(Atom::RegisterEq(name, group)) => Some((name, group)),
+                _another_part => None,
+            });
+            assert_eq!(reference, Some(("a".to_string(), OrbitGroup::Case(fold))), "{width}");
+        }
+        for src in ["(?orbit:case/simple \"a\")", "(?orbit:case/ \"a\")", "(?orbit:case/24 \"a\")", "\\W:a =case/simple a", "\\W:a =case/ a", "\\W:a =case/8 a"] {
+            let refused = parse(src).expect_err(src);
+            assert!(refused.msg.contains("the case rung folds at ascii, full or lower after a slash"), "{src}: {}", refused.msg);
+        }
+        let refused = parse("(?orbit:fold/full \"a\")").expect_err("a width on a rung that takes a number");
+        assert!(refused.msg.contains("expected a number"), "{}", refused.msg);
+        let refused = parse("(?orbit:fold/8 \"a\")").expect_err("a prefix length on a rung that takes none");
+        assert!(refused.msg.contains("only the subnet rung takes a prefix length after a slash, and the case rung a width"), "{}", refused.msg);
         // Outside a scope a plain reference is exact.
         assert_eq!(
             parse("=a").unwrap_or_else(|e| panic!("{e:?}")),
@@ -2260,6 +2974,99 @@ mod tests {
         ] {
             let e = parse(src).unwrap_err();
             assert!(e.msg.contains(said), "{src}: {}", e.msg);
+        }
+    }
+
+    /// A character past ASCII is one character wherever a pattern writes a
+    /// literal: in quotes, after a backslash, bare, in a guard, in a silhouette
+    /// and in a class. An unknown name is reported as it is written.
+    #[test]
+    fn a_literal_holds_each_character_past_ascii_whole() {
+        use crate::orbit::OrbitGroup;
+        let atom = |src: &str| match parse(src).unwrap_or_else(|e| panic!("{src}: {e:?}")) {
+            Pattern::Atom(a) => a,
+            other => panic!("{src}: {other:?}"),
+        };
+        let parts = |src: &str| match parse(src).unwrap_or_else(|e| panic!("{src}: {e:?}")) {
+            Pattern::Concat(parts) => parts,
+            other => panic!("{src}: {other:?}"),
+        };
+        // Two Cyrillic letters, three CJK characters and a four-byte letter.
+        assert_eq!(atom("\"\u{43d}\u{430}\""), Atom::literal("\u{43d}\u{430}"));
+        assert_eq!(atom("\"\u{65e5}\u{672c}\u{8a9e}\""), Atom::literal("\u{65e5}\u{672c}\u{8a9e}"));
+        assert_eq!(atom("\"\u{10428}\""), Atom::literal("\u{10428}"));
+        // A backslash in quotes takes the character after it, however wide.
+        assert_eq!(atom("\"a\\\u{e9}\\\"b\""), Atom::literal("a\u{e9}\"b"));
+        assert_eq!(atom("\u{e9}"), Atom::literal("\u{e9}"));
+        assert_eq!(atom("\\\u{e9}"), Atom::literal("\u{e9}"));
+        assert_eq!(atom("\"caf\u{e9}\"~1"), Atom::LiteralWithin("caf\u{e9}".to_string(), 1, OrbitGroup::Identity));
+        assert_eq!(atom("(?orbit:case \"CAF\u{c9}\")"), Atom::Literal("CAF\u{c9}".to_string(), OrbitGroup::Case(crate::orbit::CaseFold::Simple)));
+        assert_eq!(parts("~\"\u{e9}\" \\W")[0], Pattern::Guard("\u{e9}".to_string(), false));
+        assert_eq!(
+            parts("#\"W\u{2192}W\""),
+            vec![
+                Pattern::Atom(Atom::Kind(TokenKind::Word)),
+                Pattern::Atom(Atom::literal("\u{2192}")),
+                Pattern::Atom(Atom::Kind(TokenKind::Word)),
+            ]
+        );
+        let Atom::Class(class) = atom("[\"\u{e9}\" \\N]") else { panic!("a class") };
+        assert_eq!(class.any, vec![Atom::literal("\u{e9}"), Atom::Kind(TokenKind::Number)]);
+        let e = parse("\\{caf\u{e9}}").unwrap_err();
+        assert!(e.msg.contains("\\{caf\u{e9}}"), "{}", e.msg);
+    }
+
+    /// A literal past ASCII matches the token whose text equals it, and under
+    /// the case orbit the token whose text is the same letters in either case.
+    /// The pattern `escape` writes for a text matches that text.
+    ///
+    /// Each row is a literal, a token's text, whether the two are equal, whether
+    /// they are equal with case folded, and the text's length in UTF-8.
+    #[test]
+    fn a_literal_past_ascii_matches_the_token_with_its_text() {
+        // expected via Python 3.13, for a row's literal `a` and text `b`:
+        //   print(a == b, a.lower() == b.lower(), len(b.encode("utf-8")))
+        // `a.casefold() == b.casefold()` gives the second answer on every row too.
+        let rows: [(&str, &str, bool, bool, usize); 13] = [
+            // Cyrillic: a word against itself, its capitals and another word.
+            ("\u{43d}\u{430}", "\u{43d}\u{430}", true, true, 4),
+            ("\u{43d}\u{430}", "\u{41d}\u{410}", false, true, 4),
+            ("\u{43d}\u{430}", "\u{43d}\u{43e}", false, false, 4),
+            // An accented word against itself, its capitals and its bare letters.
+            ("caf\u{e9}", "caf\u{e9}", true, true, 5),
+            ("caf\u{e9}", "CAF\u{c9}", false, true, 5),
+            ("caf\u{e9}", "cafe", false, false, 4),
+            // Greek, ending in a final sigma, against itself and its capitals.
+            ("\u{3c3}\u{3bf}\u{3c6}\u{3cc}\u{3c2}", "\u{3c3}\u{3bf}\u{3c6}\u{3cc}\u{3c2}", true, true, 10),
+            ("\u{3c3}\u{3bf}\u{3c6}\u{3cc}\u{3c2}", "\u{3a3}\u{39f}\u{3a6}\u{38c}\u{3a3}", false, true, 10),
+            // CJK, which has no case, against itself and a shorter word.
+            ("\u{65e5}\u{672c}\u{8a9e}", "\u{65e5}\u{672c}\u{8a9e}", true, true, 9),
+            ("\u{65e5}\u{672c}\u{8a9e}", "\u{65e5}\u{672c}", false, false, 6),
+            ("na\u{ef}ve", "NA\u{cf}VE", false, true, 6),
+            // A Deseret letter, four bytes, against its capital and itself.
+            ("\u{10428}", "\u{10400}", false, true, 4),
+            ("\u{10428}", "\u{10428}", true, true, 4),
+        ];
+        let found = |pattern: &Pattern, input: &str| -> Vec<(usize, usize)> {
+            crate::scan(pattern, input.as_bytes()).iter().map(|s| (s.start(), s.end())).collect()
+        };
+        for (literal, text, exact, folded, utf8) in rows {
+            let input = format!("x {text} y");
+            let span = vec![(2, 2 + utf8)];
+            for (source, expected) in [(format!("\"{literal}\""), exact), (format!("(?orbit:case \"{literal}\")"), folded)] {
+                let pattern = parse(&source).unwrap_or_else(|e| panic!("{source}: {e:?}"));
+                let want = if expected { span.clone() } else { Vec::new() };
+                assert_eq!(found(&pattern, &input), want, "{source} over {input:?}");
+                let by_engine: Vec<(usize, usize)> = crate::nfa::scan_nfa(&pattern, input.as_bytes())
+                    .expect("the single-pass engine takes a literal")
+                    .iter()
+                    .map(|s| (s.start(), s.end()))
+                    .collect();
+                assert_eq!(by_engine, want, "{source} over {input:?}, by the engine alone");
+            }
+            let escaped = crate::escape(text);
+            let pattern = parse(&escaped).unwrap_or_else(|e| panic!("{escaped}: {e:?}"));
+            assert_eq!(found(&pattern, &input), span, "{escaped} over {input:?}");
         }
     }
 }

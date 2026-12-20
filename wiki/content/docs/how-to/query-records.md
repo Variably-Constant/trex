@@ -42,7 +42,7 @@ let query = Query {
     negatives: Vec::new(),
     unit: RecordUnit::Start(trex::parse(r"^ \T").expect("valid")),
 };
-let kept: Vec<&[u8]> = query.hits(events, &trex::ShapeSet::new(), false).iter().map(|h| &events[h.start..h.end]).collect();
+let kept: Vec<&[u8]> = query.hits(events, &trex::ShapeSet::new(), false).expect("the records read").iter().map(|h| &events[h.start..h.end]).collect();
 assert_eq!(kept, [&b"2026-09-15T10:02:00Z logout\n  user bob@x.com\n"[..]]);
 ```
 {{< /tab >}}
@@ -95,7 +95,7 @@ let query = Query {
     negatives: Vec::new(),
     unit: RecordUnit::Start(trex::parse(r"^ \T").expect("valid")),
 };
-assert_eq!(query.hits(events, &trex::ShapeSet::new(), false).len(), 2);
+assert_eq!(query.hits(events, &trex::ShapeSet::new(), false).expect("the records read").len(), 2);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}

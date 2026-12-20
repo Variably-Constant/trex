@@ -11,8 +11,8 @@
 //! absent from the corpus, the literal cannot occur, and the scan
 //! short-circuits without touching the window again.
 //!
-//! Three filters share the contract, matching the literature they come
-//! from: a Bloom filter (Bloom 1970), a Cuckoo filter (Fan, Andersen,
+//! Three filters share the contract, matching the literature from which
+//! they come: a Bloom filter (Bloom 1970), a Cuckoo filter (Fan, Andersen,
 //! Kaminsky, Mitzenmacher 2014), and an Xor filter (Graf and Lemire
 //! 2020). All three answer membership with no false negatives; they
 //! trade space against false-positive rate and construction cost. The
@@ -27,11 +27,13 @@
 //! A literal that truly occurs in the corpus has every one of its
 //! n-grams in the corpus, so each reads as present, so the literal
 //! reads as "might occur". The reverse, "all n-grams present" implies
-//! "literal occurs", does not hold (the n-grams may come from
-//! different places), which is the permitted false positive: the exact
+//! "literal occurs", is not true (the n-grams may come from
+//! different positions), which is the permitted false positive: the exact
 //! scan resolves it.
 
 use std::collections::HashSet;
+
+use crate::lexer::{char_literal_holds, newline_breaks};
 
 /// The n-gram width. Four bytes is long enough that a random four-byte
 /// window rarely collides across unrelated text, and short enough that
@@ -39,7 +41,7 @@ use std::collections::HashSet;
 pub const NGRAM: usize = 4;
 
 /// A 64-bit hash of a byte slice (SplitMix64 finalizer over a
-/// multiply-accumulate). Deterministic, so a build and a query agree
+/// multiply-accumulate). Deterministic, so a build and a query match
 /// across runs and across machines.
 fn hash_bytes(bytes: &[u8], seed: u64) -> u64 {
     let mut z = seed ^ 0x9E37_79B9_7F4A_7C15;
@@ -467,14 +469,14 @@ pub fn absent_guard_literals(pattern: &crate::ast::Pattern, input: &[u8]) -> Has
     lits.into_iter().filter(|l| !filter.might_contain(l)).collect()
 }
 
-/// Whether `pattern` requires something that `input` does not hold, so no
+/// Whether `pattern` requires something that `input` does not contain, so no
 /// match can exist anywhere and the caller can answer without lexing.
 ///
 /// The lex runs at 217 to 513 MB/s on the corpora measured, and a scan that
 /// cannot match still runs all of it. Two things are answerable from
 /// the bytes alone and both are asked here: a byte string every match must
 /// contain, at a literal search each, and - for the kinds that name no
-/// literal - a run of one byte class every token of the kind must hold.
+/// literal - a run of one byte class every token of the kind must contain.
 #[must_use]
 pub fn requires_absent(pattern: &crate::ast::Pattern, input: &[u8]) -> bool {
     requires_absent_with(pattern, input, None)
@@ -537,8 +539,8 @@ pub fn direct_search_max_literals() -> usize {
 ///
 /// This says the pattern can be answered from the bytes. Whether an
 /// occurrence is the token is settled against the input by the route, which
-/// reads the lexer over the occurrence's run where the bytes alone cannot
-/// say, and declines the input where even that cannot.
+/// reads the lexer over the occurrence's run or its line where the bytes
+/// alone cannot say, and declines the input where even that cannot.
 #[must_use]
 pub fn byte_routable_literal(pattern: &crate::ast::Pattern) -> Option<&str> {
     use crate::ast::{Atom, Pattern};
@@ -559,7 +561,8 @@ pub fn byte_routable_literal(pattern: &crate::ast::Pattern) -> Option<&str> {
 /// at a `$` before the digits; `ByteSize`, `Percent` and `Duration` close on a
 /// letter or `%` after them; `Quantity` opens at a sign before them and closes
 /// on a unit symbol after them or one space after them; `Ip`, `Version`,
-/// `Timestamp`, `Mac` and `Uuid` join runs across `.`, `:` and `-`;
+/// `Timestamp`, `Mac` and `Uuid` join runs across `.`, `:` and `-`; a syslog
+/// `Timestamp` opens at a month one space or two before its day;
 /// `CreditCard` joins four-digit groups across single spaces under a Luhn
 /// check; and the number itself reads on through an exponent, a `0x`, `0b` or
 /// `0o` prefix or a `_` group, each led by a letter, `_` or `.` after the
@@ -583,6 +586,14 @@ pub(crate) fn settles_number(input: &[u8], s: usize, e: usize) -> bool {
     }
     if input.get(e).copied().is_some_and(joins) {
         return false;
+    }
+    // One or two digits one space after a month, or two, are the day of a
+    // syslog timestamp where the lexer's own rule reads one from the month.
+    if e - s <= 2 && s >= 4 && input[s - 1] == b' ' {
+        let month_end = if input[s - 2] == b' ' { s - 2 } else { s - 1 };
+        if month_end >= 3 && crate::lexer::try_syslog(input, month_end - 3).is_some() {
+            return false;
+        }
     }
     // One space then a unit symbol makes the run a quantity's number, by the
     // test the lexer applies there.
@@ -623,9 +634,9 @@ pub fn byte_route_first_number(input: &[u8]) -> Option<Option<crate::engine::Spa
 /// [`byte_route_first_number`] beginning the search at byte `from`.
 ///
 /// An anchored caller wants the leftmost match at or after a position and the
-/// bytes before it hold no such match by definition. A `from` inside a run is
-/// not a special case: the run's own first byte is behind it, so the run
-/// is stepped over by the same test that steps over a digit inside a word.
+/// bytes before it contain no such match by definition. A `from` inside a run
+/// is not a special case: the run's own first byte is behind it, so the run is
+/// stepped over by the same test that steps over a digit inside a word.
 #[must_use]
 pub fn byte_route_first_number_from(
     input: &[u8],
@@ -634,10 +645,10 @@ pub fn byte_route_first_number_from(
     byte_route_first_number_reading(&ByteReader::new(input), from)
 }
 
-/// [`byte_route_first_number_from`] over a reader the caller holds.
+/// [`byte_route_first_number_from`] over a reader the caller keeps.
 ///
 /// A reader's quote scan advances to the position it is asked about and no
-/// further, so one held across a run of anchored asks reads the input once
+/// further, so one kept across a run of anchored asks reads the input once
 /// where one built per ask restarts that scan from byte zero.
 ///
 /// Asks must ascend. A reader carries `unsettled` for its life once its scan
@@ -678,7 +689,17 @@ pub(crate) fn byte_route_first_number_reading(
         while input.get(e).is_some_and(|c| c.is_ascii_digit()) {
             e += 1;
         }
-        if !settles_number(input, s, e) {
+        // The whitespace-free run around the digits. A blob is one token and
+        // contains no number. A byte the reader does not settle may put the
+        // digits inside a longer token, as the backslash of a path, the at
+        // sign of an email and the quote of a char literal do, and so may the
+        // `:/` of a URL.
+        let run = reader.run_of(s, e, true);
+        if run.blob {
+            from = run.end;
+            continue;
+        }
+        if !settled_run(&input[run.start..run.end]) || !settles_number(input, s, e) {
             return None;
         }
         return Some(Some(crate::engine::Span { start: s as u32, end: e as u32 }));
@@ -693,13 +714,18 @@ pub(crate) fn byte_route_first_number_reading(
 /// the first run that could open one is not settled by them.
 ///
 /// The counterpart of [`byte_route_first_number`] and the easier half: the
-/// probe already settles a word run, and [`ByteReader::settles_word`] is the
+/// probe already settles a word run, and `ByteReader::settles_word` is the
 /// gate that refuses a run a dot, slash or colon joins into a typed token, so
 /// the kind it reports is the lexer's for a run it accepts.
 ///
-/// A letter after a word byte is inside that run and opens no token, so it
-/// is stepped over. A run the probe defers to the lexer is not: it may be the
-/// match, and the whole input is handed back rather than the next run reported.
+/// A letter after a letter or an underscore is inside that run and opens no
+/// token, so it is stepped over. A letter after a digit may open a word, as the
+/// `M` of `10M` does, or be inside a measure, as in `20ms`, and the probe
+/// defers that run to the lexer. A run the probe defers is not stepped over:
+/// it may be the match, and the whole input is handed back rather than the next
+/// run reported. A byte past ASCII outside a string hands the input back too,
+/// since a letter of another script opens a word and the bytes here do not
+/// tell it from a symbol.
 #[must_use]
 pub fn byte_route_first_word(input: &[u8]) -> Option<Option<crate::engine::Span>> {
     byte_route_first_word_from(input, 0)
@@ -715,7 +741,7 @@ pub fn byte_route_first_word_from(
     byte_route_first_word_reading(&ByteReader::new(input), from)
 }
 
-/// [`byte_route_first_word_from`] over a reader the caller holds, under the
+/// [`byte_route_first_word_from`] over a reader the caller keeps, under the
 /// ascending-ask constraint [`byte_route_first_number_reading`] states.
 #[must_use]
 pub(crate) fn byte_route_first_word_reading(
@@ -725,7 +751,7 @@ pub(crate) fn byte_route_first_word_reading(
     let input = reader.input;
     let mut from = from.min(input.len());
     while let Some(rel) =
-        input[from..].iter().position(|c| c.is_ascii_alphabetic() || *c == b'_')
+        input[from..].iter().position(|c| c.is_ascii_alphabetic() || *c == b'_' || *c >= 0x80)
     {
         let s = from + rel;
         if reader.string_end(s).is_some() {
@@ -735,7 +761,12 @@ pub(crate) fn byte_route_first_word_reading(
         if reader.unsettled() {
             return None;
         }
-        if s > 0 && (input[s - 1].is_ascii_alphanumeric() || input[s - 1] == b'_') {
+        // A byte past ASCII may open a word, as a letter of another script
+        // does, and the bytes here do not say whether it does.
+        if input[s] >= 0x80 {
+            return None;
+        }
+        if s > 0 && (input[s - 1].is_ascii_alphabetic() || input[s - 1] == b'_') {
             let mut w = s;
             while input.get(w).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
                 w += 1;
@@ -770,7 +801,7 @@ pub(crate) fn byte_route_first_word_reading(
 /// bytes, or `None` where `pattern` is not one of the kinds routed here or the
 /// first candidate is one the bytes cannot settle.
 ///
-/// One place rather than one per ladder. Whether a pattern matches, where it
+/// One function rather than one per ladder. Whether a pattern matches, where it
 /// first matches, and where it first matches at or after a position are three
 /// entry points with three ladders, because they differ in what they may
 /// assume; a bare kind atom answers all three the same way, and this is what
@@ -795,14 +826,14 @@ pub fn byte_route_kind_from(
 /// The scan records strings, which is a smaller set than the quoted tokens.
 /// [`crate::parallel_lex::quoted_spans_where`] exists to say what is inside
 /// one, so a char literal is passed over whole - which stops the quote it may
-/// hold from opening a string - and no span is kept for it. A route reading
+/// contain from opening a string - and no span is kept for it. A route reading
 /// only the scan's spans therefore reports no match on `c = '"' ; d = 'x'`,
 /// where the lexer makes two tokens. So the string branches come from the scan
 /// and the char-literal branch from [`crate::lexer::char_literal_end`], the
 /// same function the scan uses to pass it over.
 ///
 /// All three of the lexer's quote branches emit the same kind, so no second
-/// kind has to be told apart.
+/// kind has to be distinguished.
 ///
 /// A quote byte that does not open its span is inside a string that began
 /// before `from`, so that token is not one an anchored caller asked for and the
@@ -844,11 +875,11 @@ pub(crate) fn byte_route_first_quoted_reading(
             Some((_, b)) => from = b + 1,
             None => {
                 // The scan records strings, not every quoted token: a char
-                // literal is passed over whole so the quote it may hold opens
-                // nothing, and no span is kept for it. So the lexer's own rule
-                // is asked here, which is the same function the scan uses to
-                // pass it over. Inside a blob run the lexer opens neither a string
-                // nor a char literal, taking the run whole.
+                // literal is passed over whole so the quote it may contain
+                // opens nothing, and no span is kept for it. So the lexer's own
+                // rule is asked here, which is the same function the scan uses
+                // to pass it over. Inside a blob run the lexer opens neither a
+                // string nor a char literal, taking the run whole.
                 if !reader.run_of(q, q + 1, false).blob
                     && let Some(end) = crate::lexer::char_literal_end(input, q)
                 {
@@ -864,7 +895,7 @@ pub(crate) fn byte_route_first_quoted_reading(
     Some(None)
 }
 
-/// [`byte_route_kind_from`] over a reader the caller holds, under the
+/// [`byte_route_kind_from`] over a reader the caller keeps, under the
 /// ascending-ask constraint [`byte_route_first_number_reading`] states.
 ///
 /// The reader is made here on the first ask that needs one, so a pattern this
@@ -942,16 +973,21 @@ pub(crate) fn byte_route_first_word_run_reading(
             return Some(None);
         };
         let mut end = first.end as usize;
-        let mut held = 1usize;
-        while held < times {
+        let mut words = 1usize;
+        while words < times {
             let Some(rel) = input[end..].iter().position(|c| !c.is_ascii_whitespace()) else {
                 break;
             };
             let p = end + rel;
+            // A byte past ASCII may open a word, which the bytes here do not
+            // settle.
+            if input[p] >= 0x80 {
+                return None;
+            }
             // [`ByteReader::probe_starting_at`] is written for a letter or
             // underscore that no letter or underscore precedes, which the
-            // whitespace before `p` guarantees. Any other byte opens a token that
-            // is not a word, and the run ends here.
+            // whitespace before `p` guarantees. Any other ASCII byte opens a
+            // token that is not a word, and the run ends here.
             if !(input[p].is_ascii_alphabetic() || input[p] == b'_')
                 || reader.string_end(p).is_some()
             {
@@ -960,17 +996,17 @@ pub(crate) fn byte_route_first_word_run_reading(
             match reader.probe_starting_at(p) {
                 Probe::Settled(Read::TokenEndingAt(crate::token::TokenKind::Word, e)) => {
                     end = e;
-                    held += 1;
+                    words += 1;
                 }
                 Probe::Settled(Read::Unsettled) | Probe::Lex => return None,
                 Probe::Settled(_) => break,
             }
         }
-        if held == times {
+        if words == times {
             return Some(Some(crate::engine::Span { start: first.start, end: end as u32 }));
         }
-        // A match begins at a word token, so the next place one can begin is the
-        // next word at or after this one's end.
+        // A match begins at a word token, so the next position at which one can
+        // begin is the next word at or after this one's end.
         at = first.end as usize;
     }
 }
@@ -994,7 +1030,7 @@ pub fn byte_routable_line_anchored_literal(pattern: &crate::ast::Pattern) -> Opt
 /// an occurrence it reaches.
 ///
 /// [`byte_route_word_literals`] finds every occurrence because a scan must, and
-/// the spans route then filters them by [`leads_its_line`]. Taking that and
+/// the spans route then filters them by `leads_its_line`. Taking that and
 /// discarding the rest reads the whole input to answer about a match that is
 /// often in its first bytes, so this walks the occurrences one at a time and
 /// stops at the first that leads its line.
@@ -1010,7 +1046,7 @@ pub fn byte_route_first_line_anchored_literal(
     byte_route_first_line_anchored_literal_reading(lit, &mut ByteReader::new(input), from)
 }
 
-/// [`byte_route_first_line_anchored_literal`] over a reader the caller holds,
+/// [`byte_route_first_line_anchored_literal`] over a reader the caller keeps,
 /// under the ascending-ask constraint [`byte_route_first_number_reading`]
 /// states.
 ///
@@ -1098,23 +1134,42 @@ pub fn byte_routable_literals(pattern: &crate::ast::Pattern) -> Option<Vec<&str>
 /// The crossing is between the first two rows.
 pub const CUT_ROUTE_THRESHOLD: usize = 160 * 1024;
 
-/// `route` over each chunk of `input` cut at the line boundaries among
-/// [`crate::parallel_lex::safe_boundaries`], on the cores, the spans rebased
+/// Inputs below this take the every-match byte routes in one pass while this
+/// process's pool of workers has not started, where the cut would take the
+/// pool's start as well. The start costs at most 1.3 ms beyond the same work on
+/// one thread (`filled::tests::what_a_processs_first_dispatch_takes`), and by
+/// [`CUT_ROUTE_THRESHOLD`]'s rows the cut saves 0.12 ms at 862 KB and 1.51 ms at
+/// 7.34 MB, the first size of those rows where it saves more than that.
+pub const CUT_ROUTE_THRESHOLD_COLD: usize = 7 << 20;
+
+/// The size from which the every-match byte routes are cut across the cores:
+/// [`CUT_ROUTE_THRESHOLD`] once this process's pool has started, and
+/// [`CUT_ROUTE_THRESHOLD_COLD`] before.
+fn cut_route_from() -> usize {
+    if flynnel::sched::arena::global_local_arena_started() { CUT_ROUTE_THRESHOLD } else { CUT_ROUTE_THRESHOLD_COLD }
+}
+
+/// About how many bytes a route reads in a nanosecond, by the one-pass rows of
+/// [`CUT_ROUTE_THRESHOLD`], which only says how the chunks are shared.
+const ROUTE_BYTES_A_NS: usize = 4;
+
+/// `route` over each chunk of `input` cut at its
+/// [`crate::parallel_lex::line_boundaries`], on the cores, the spans rebased
 /// and joined in chunk order.
 ///
-/// A safe boundary has a significant byte at it and no string across it, and
-/// is either the first significant byte after a newline or, where a division's
-/// search finds no newline, the end of a whitespace run. The lexer may cut at
-/// either. The routes here may not: a route that reads across whitespace - the
-/// three tokens of a literal, a word and punctuation, or the walk back to the
-/// previous newline that says a token leads its line - would find its match
-/// split over two chunks at a whitespace-run cut. So only the boundaries with
-/// a newline before them are kept. Those are line boundaries, and no run, no
-/// string, no literal and no match of these routes crosses a line boundary: a
-/// chunk's reader answers from the chunk's bytes alone, and its spans,
-/// rebased, are the one-pass route's for that stretch. Chunk order is start
-/// order because a chunk owns exactly the occurrences that start inside it.
-/// Input with no newline in a stretch gets fewer chunks there, down to one.
+/// A boundary of the lexer's has a significant byte at it and no string across
+/// it, and is either the first significant byte after a newline or, where a
+/// division's search finds no newline, the end of a whitespace run. The lexer
+/// may cut at either. The routes here may not: a route that reads across
+/// whitespace - the three tokens of a literal, a word and punctuation, or the
+/// walk back to the previous newline that says a token leads its line - would
+/// find its match split over two chunks at a whitespace-run cut. So only the
+/// boundaries right after a newline are taken. Those are line boundaries, and no
+/// run, no string, no literal and no match of these routes crosses a line
+/// boundary: a chunk's reader answers from the chunk's bytes alone, and its
+/// spans, rebased, are the one-pass route's for that stretch. Chunk order is
+/// start order because a chunk owns exactly the occurrences that start inside
+/// it. Input with no newline in a stretch gets fewer chunks there, down to one.
 ///
 /// `None` from any chunk is `None` for the whole. The one-pass route hands the
 /// whole input to the lexer at the first construct the bytes refuse, and a cut
@@ -1123,34 +1178,56 @@ pub const CUT_ROUTE_THRESHOLD: usize = 160 * 1024;
 /// Splitting only the search and walking the probes serially parallelizes the
 /// cheap half; cutting the input puts the reader's quote scan and every probe
 /// on the cores as well, which is where the route's time is.
+///
+/// `route` is given the whole input and a chunk's start and end, and answers
+/// with spans that count from the chunk's start. It reads the chunk through
+/// [`ByteReader::within`], so a blob run at the chunk's start is read with the
+/// bytes before the chunk, as a lex of the whole input reads it.
 fn cut_across_cores<F>(input: &[u8], route: F) -> Option<Vec<crate::engine::Span>>
 where
-    F: Fn(&[u8]) -> Option<Vec<crate::engine::Span>> + Sync,
+    F: Fn(&[u8], usize, usize) -> Option<Vec<crate::engine::Span>> + Sync,
 {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let n = input.len();
-    let mut bounds = crate::parallel_lex::safe_boundaries(input, cores * 4);
-    bounds.retain(|&b| b == 0 || b == n || input[b - 1] == b'\n');
+    cut_by(input, "leaves", &crate::parallel_lex::line_boundaries(input, crate::cores::count() * 4), route)
+}
+
+/// [`cut_across_cores`] for the word-literal route, cut at every newline
+/// ([`word_route_bounds`]), after an indented line's indent as well as right
+/// after a newline. The route reads one token at each occurrence of a literal:
+/// the bytes beside it, which no cut separates from it, since a cut is a
+/// token's first byte after whitespace, and where those do not settle it, a lex
+/// of its run or of its line, which starts at the run, at the newline before
+/// it or at the chunk's start, each a position at which the lexer starts the
+/// same tokens a lex of the whole input starts. So a chunk's spans are the
+/// one-pass route's for its stretch, and text whose lines are indented splits
+/// into chunks as evenly as other text does.
+fn cut_across_cores_at_every_line<F>(input: &[u8], route: F) -> Option<Vec<crate::engine::Span>>
+where
+    F: Fn(&[u8], usize, usize) -> Option<Vec<crate::engine::Span>> + Sync,
+{
+    cut_by(input, "leaves, at every line", &word_route_bounds(input), route)
+}
+
+/// The bounds of the chunks the word-literal route cuts `input` into across
+/// the cores: [`crate::parallel_lex::newline_boundaries`] for four chunks per
+/// core.
+fn word_route_bounds(input: &[u8]) -> Vec<usize> {
+    crate::parallel_lex::newline_boundaries(input, crate::cores::count() * 4)
+}
+
+/// `route` over each chunk of `input` between consecutive `bounds`, on the
+/// cores, the split named `rung` in the trace: [`cut_across_cores`],
+/// [`cut_across_cores_reading_past`] and [`cut_across_cores_at_every_line`].
+fn cut_by<F>(input: &[u8], rung: &'static str, bounds: &[usize], route: F) -> Option<Vec<crate::engine::Span>>
+where
+    F: Fn(&[u8], usize, usize) -> Option<Vec<crate::engine::Span>> + Sync,
+{
     let leaves = bounds.len() - 1;
-    crate::trace::rung("byte route across", "leaves", leaves);
-    let mut found: Vec<Option<Vec<crate::engine::Span>>> = vec![None; leaves];
-    let plan = flynnel::JobPlan::set_profile(
-        0,
-        u32::try_from(leaves).unwrap_or(u32::MAX),
-        flynnel::DispatchProfile::Streaming,
-    );
-    flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf(&plan, &mut found, 1, |base, slots| {
-        for (k, slot) in slots.iter_mut().enumerate() {
-            let lo = bounds[base + k];
-            let hi = bounds[base + k + 1];
-            let rebase = u32::try_from(lo).expect("an input this route takes fits a u32 span");
-            *slot = route(&input[lo..hi]).map(|spans| {
-                spans
-                    .into_iter()
-                    .map(|s| crate::engine::Span { start: s.start + rebase, end: s.end + rebase })
-                    .collect()
-            });
-        }
+    crate::trace::rung("byte route across", rung, leaves);
+    let found = crate::filled::made_taking(leaves, input.len() / leaves.max(1) / ROUTE_BYTES_A_NS, |k| -> Option<Vec<crate::engine::Span>> {
+        let (lo, hi) = (bounds[k], bounds[k + 1]);
+        let rebase = u32::try_from(lo).expect("an input this route takes fits a u32 span");
+        let spans = route(input, lo, hi)?;
+        Some(spans.into_iter().map(|s| crate::engine::Span { start: s.start + rebase, end: s.end + rebase }).collect())
     });
     let mut out: Vec<crate::engine::Span> = Vec::new();
     for leaf in found {
@@ -1162,76 +1239,250 @@ where
 /// [`cut_across_cores`] for a route whose match may run past the chunk that
 /// owns its start.
 ///
-/// `route` is given the input from its chunk's start to the input's end, and
-/// how many of those bytes the chunk owns: it takes the matches whose start
-/// is inside that many and may read past them to finish one. The reader
+/// `route` is given the whole input and a chunk's start and end. It reads from
+/// the chunk's start to the input's end and answers with spans that count
+/// from the chunk's start: it takes the matches whose start is inside the
+/// chunk and may read past the chunk's end to finish one. The reader
 /// it builds scans quotes lazily, so reading past costs the bytes asked for
-/// and not the rest of the input. The chunks are the same line boundaries
-/// [`cut_across_cores`] keeps, so a chunk's reader starts outside every
+/// and not the rest of the input. The chunks are cut at the same line
+/// boundaries as [`cut_across_cores`]'s, so a chunk's reader starts outside every
 /// string, as the one-pass reader would be at that position.
 fn cut_across_cores_reading_past<F>(input: &[u8], route: F) -> Option<Vec<crate::engine::Span>>
 where
-    F: Fn(&[u8], usize) -> Option<Vec<crate::engine::Span>> + Sync,
+    F: Fn(&[u8], usize, usize) -> Option<Vec<crate::engine::Span>> + Sync,
 {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let n = input.len();
-    let mut bounds = crate::parallel_lex::safe_boundaries(input, cores * 4);
-    bounds.retain(|&b| b == 0 || b == n || input[b - 1] == b'\n');
-    let leaves = bounds.len() - 1;
-    crate::trace::rung("byte route across", "leaves, reading past", leaves);
-    let mut found: Vec<Option<Vec<crate::engine::Span>>> = vec![None; leaves];
-    let plan = flynnel::JobPlan::set_profile(
-        0,
-        u32::try_from(leaves).unwrap_or(u32::MAX),
-        flynnel::DispatchProfile::Streaming,
-    );
-    flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf(&plan, &mut found, 1, |base, slots| {
-        for (k, slot) in slots.iter_mut().enumerate() {
-            let lo = bounds[base + k];
-            let hi = bounds[base + k + 1];
-            let rebase = u32::try_from(lo).expect("an input this route takes fits a u32 span");
-            *slot = route(&input[lo..], hi - lo).map(|spans| {
-                spans
-                    .into_iter()
-                    .map(|s| crate::engine::Span { start: s.start + rebase, end: s.end + rebase })
-                    .collect()
-            });
-        }
-    });
-    let mut out: Vec<crate::engine::Span> = Vec::new();
-    for leaf in found {
-        out.extend(leaf?);
-    }
-    Some(out)
+    cut_by(input, "leaves, reading past", &crate::parallel_lex::line_boundaries(input, crate::cores::count() * 4), route)
 }
 
 /// [`byte_route_word_literal`] over several literals, merged in start order,
 /// or `None` when any of them makes the bytes insufficient.
 ///
-/// Cut across the cores from [`CUT_ROUTE_THRESHOLD`], in one pass below it.
+/// Cut across the cores from [`CUT_ROUTE_THRESHOLD`] once the pool is up and
+/// from [`CUT_ROUTE_THRESHOLD_COLD`] before, in one pass below it.
 #[must_use]
 pub fn byte_route_word_literals(lits: &[&str], input: &[u8]) -> Option<Vec<crate::engine::Span>> {
-    if input.len() >= CUT_ROUTE_THRESHOLD {
+    byte_route_word_literals_settling(SettleBy::Lexer, lits, input)
+}
+
+/// [`byte_route_word_literals`] with its readers settling by `settle_by`: the
+/// same spans, or `None` where that form hands the input back. For a timing
+/// round that runs the forms beside each other in one process.
+#[must_use]
+pub fn byte_route_word_literals_settling(
+    settle_by: SettleBy,
+    lits: &[&str],
+    input: &[u8],
+) -> Option<Vec<crate::engine::Span>> {
+    let line_limit = word_literal_line_limit(input.len());
+    if input.len() >= cut_route_from() {
         crate::trace::rung("byte route", "word literals, cut across the cores", input.len());
-        return cut_across_cores(input, |chunk| byte_route_word_literals_one_pass(lits, chunk));
+        return cut_across_cores_at_every_line(input, |whole, lo, hi| {
+            word_literals_reading(ByteReader::within(whole, lo, hi, settle_by).lexing_lines_under(line_limit), lits, &mut Unwatched)
+        });
     }
     crate::trace::rung("byte route", "word literals, one pass", input.len());
-    byte_route_word_literals_one_pass(lits, input)
+    word_literals_reading(ByteReader::settling(input, settle_by).lexing_lines_under(line_limit), lits, &mut Unwatched)
+}
+
+/// How much of its input the word-literal route reads before it prices the
+/// rest: a [`WORD_STRETCH_SHARE`]th of it, and at least [`WORD_STRETCH_MIN`]
+/// bytes. An input under twice that minimum is read whole.
+pub(crate) const WORD_STRETCH_SHARE: usize = 32;
+
+/// The fewest bytes the word-literal route reads before it prices the rest.
+pub(crate) const WORD_STRETCH_MIN: usize = 64 << 10;
+
+/// The first stretch of its input the word-literal route read, and what it did
+/// there, for a caller pricing the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stretch {
+    /// The bytes of the stretch.
+    pub(crate) read: usize,
+    /// The bytes after it.
+    pub(crate) left: usize,
+    /// What the route did over the stretch.
+    pub(crate) counts: WordRouteCounts,
+    /// Whether the rest is read across the cores.
+    pub(crate) across: bool,
+    /// The bytes of the widest piece of the rest: the whole rest in one pass,
+    /// and across the cores the widest piece the cut leaves after the stretch,
+    /// which no core can share.
+    pub(crate) widest: usize,
+}
+
+/// What [`byte_route_word_literals_sampled`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Sampled {
+    /// Every match of the literals in the input.
+    Spans(Vec<crate::engine::Span>),
+    /// The route stopped after its first stretch, its rest priced above what the
+    /// caller would spend on it.
+    Stopped,
+}
+
+/// [`byte_route_word_literals`] that reads the input's first stretch, asks
+/// `go_on` with what it did there whether to read the rest, and stops where
+/// `go_on` says no: every match, or [`Sampled::Stopped`]; `None` where the bytes
+/// cannot settle an occurrence and the route went on, as the route itself
+/// answers.
+///
+/// The stretch ends at the first boundary past its length of the kind
+/// [`cut_across_cores_at_every_line`] cuts at, so the matches of the stretch and
+/// those of the rest together are the route's over the whole input. In one pass
+/// the rest is read after `go_on` answers. Cut across the cores, every piece is
+/// read as the route reads it and the last piece of the stretch to end asks
+/// `go_on`, so a route that goes on costs what it costs without the stretch;
+/// once `go_on` says no, a piece not yet started is not read, and a piece
+/// being read stops at its next look, every [`WORD_STOP_EVERY`] occurrences,
+/// so a piece wider than the rest is not read to its end.
+pub(crate) fn byte_route_word_literals_sampled(
+    lits: &[&str],
+    input: &[u8],
+    go_on: &(dyn Fn(Stretch) -> bool + Sync),
+) -> Option<Sampled> {
+    if input.len() < 2 * WORD_STRETCH_MIN {
+        return byte_route_word_literals(lits, input).map(Sampled::Spans);
+    }
+    let want = (input.len() / WORD_STRETCH_SHARE).max(WORD_STRETCH_MIN);
+    let line_limit = word_literal_line_limit(input.len());
+    if input.len() >= cut_route_from() {
+        return sampled_across_cores(lits, input, want, line_limit, go_on);
+    }
+    let reader = |lo: usize, hi: usize| ByteReader::within(input, lo, hi, SettleBy::Lexer).lexing_lines_under(line_limit);
+    let Some(end) = crate::parallel_lex::newline_cut_in(input, want, input.len()) else {
+        crate::trace::rung("byte route", "word literals, one pass", input.len());
+        return word_literals_reading(reader(0, input.len()), lits, &mut Unwatched).map(Sampled::Spans);
+    };
+    crate::trace::rung("byte route", "word literals, one pass, its first stretch priced", input.len());
+    let mut watch = Watched::new();
+    let mut spans = word_literals_reading(reader(0, end), lits, &mut watch)?;
+    if !go_on(Stretch { read: end, left: input.len() - end, counts: watch.counts, across: false, widest: input.len() - end }) {
+        crate::trace::rung("byte route", "word literals, stopped after the first stretch", input.len());
+        return Some(Sampled::Stopped);
+    }
+    let rebase = u32::try_from(end).expect("an input this route takes fits a u32 span");
+    let rest = word_literals_reading(reader(end, input.len()), lits, &mut Unwatched)?;
+    spans.extend(rest.into_iter().map(|s| crate::engine::Span { start: s.start + rebase, end: s.end + rebase }));
+    Some(Sampled::Spans(spans))
+}
+
+/// [`byte_route_word_literals_sampled`] cut across the cores at the boundaries
+/// [`cut_across_cores_at_every_line`] cuts at, the pieces before the first
+/// boundary at or past `want` bytes the first stretch.
+fn sampled_across_cores(
+    lits: &[&str],
+    input: &[u8],
+    want: usize,
+    line_limit: usize,
+    go_on: &(dyn Fn(Stretch) -> bool + Sync),
+) -> Option<Sampled> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    let bounds = word_route_bounds(input);
+    let leaves = bounds.len() - 1;
+    let first = bounds[1..].iter().position(|&b| b >= want).map_or(leaves, |k| k + 1);
+    if first >= leaves {
+        crate::trace::rung("byte route", "word literals, cut across the cores", input.len());
+        return cut_across_cores_at_every_line(input, |whole, lo, hi| {
+            word_literals_reading(ByteReader::within(whole, lo, hi, SettleBy::Lexer).lexing_lines_under(line_limit), lits, &mut Unwatched)
+        })
+        .map(Sampled::Spans);
+    }
+    crate::trace::rung("byte route", "word literals, cut across the cores, the first stretch priced", input.len());
+    crate::trace::rung("byte route across", "leaves, the first stretch priced", leaves);
+    let widest = bounds[first..].windows(2).map(|piece| piece[1] - piece[0]).max().expect("the rest has a piece");
+    let pending = AtomicUsize::new(first);
+    let stopped = AtomicBool::new(false);
+    let (found, probed, lexed) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let (quoted, strings) = (AtomicU64::new(0), AtomicU64::new(0));
+    let made = crate::filled::made_taking(leaves, input.len() / leaves.max(1) / ROUTE_BYTES_A_NS, |k| -> Option<Vec<crate::engine::Span>> {
+        if k >= first && stopped.load(Ordering::Acquire) {
+            return Some(Vec::new());
+        }
+        let (lo, hi) = (bounds[k], bounds[k + 1]);
+        let reader = ByteReader::within(input, lo, hi, SettleBy::Lexer).lexing_lines_under(line_limit);
+        // A piece of the stretch counts what the route did, for the price; one
+        // past it looks only at the stop, which no piece of the stretch can
+        // see set, since the last of them to end sets it.
+        let spans = if k < first {
+            let mut watch = Watched::new();
+            let spans = word_literals_reading(reader, lits, &mut watch);
+            let counts = watch.counts;
+            found.fetch_add(counts.found, Ordering::Relaxed);
+            probed.fetch_add(counts.probed, Ordering::Relaxed);
+            lexed.fetch_add(counts.lexed, Ordering::Relaxed);
+            quoted.fetch_add(counts.quoted, Ordering::Relaxed);
+            strings.fetch_add(counts.strings, Ordering::Relaxed);
+            // The last piece of the stretch to end reads every piece's counts:
+            // each piece added its own before it counted itself done.
+            if pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let counts = WordRouteCounts {
+                    found: found.load(Ordering::Relaxed),
+                    probed: probed.load(Ordering::Relaxed),
+                    lexed: lexed.load(Ordering::Relaxed),
+                    quoted: quoted.load(Ordering::Relaxed),
+                    strings: strings.load(Ordering::Relaxed),
+                };
+                let read = bounds[first];
+                stopped.store(!go_on(Stretch { read, left: input.len() - read, counts, across: true, widest }), Ordering::Release);
+            }
+            spans
+        } else {
+            word_literals_reading(reader, lits, &mut StopOnly { found: 0, stop: &stopped })
+        };
+        let rebase = u32::try_from(lo).expect("an input this route takes fits a u32 span");
+        Some(spans?.into_iter().map(|s| crate::engine::Span { start: s.start + rebase, end: s.end + rebase }).collect())
+    });
+    if stopped.load(Ordering::Acquire) {
+        crate::trace::rung("byte route", "word literals, stopped after the first stretch", input.len());
+        return Some(Sampled::Stopped);
+    }
+    let mut out: Vec<crate::engine::Span> = Vec::new();
+    for leaf in made {
+        out.extend(leaf?);
+    }
+    Some(Sampled::Spans(out))
+}
+
+/// [`byte_route_word_literals`] as a scan with a kept way runs it where the price
+/// of its rest says go on: its first stretch read and counted, then the rest.
+/// The form a measurement times beside the route for what the pricing costs;
+/// `None` where the bytes cannot settle an occurrence, as the route answers.
+#[doc(hidden)]
+#[must_use]
+pub fn byte_route_word_literals_priced(lits: &[&str], input: &[u8]) -> Option<Vec<crate::engine::Span>> {
+    match byte_route_word_literals_sampled(lits, input, &|_stretch| true)? {
+        Sampled::Spans(spans) => Some(spans),
+        Sampled::Stopped => None,
+    }
+}
+
+/// [`byte_route_word_literals`] in one pass with what the route did: the form a
+/// measurement fits the route's prices by.
+#[doc(hidden)]
+#[must_use]
+pub fn byte_route_word_literals_counted(lits: &[&str], input: &[u8]) -> Option<(Vec<crate::engine::Span>, WordRouteCounts)> {
+    let mut watch = Watched::new();
+    let reader = ByteReader::settling(input, SettleBy::Lexer).lexing_lines_under(word_literal_line_limit(input.len()));
+    let spans = word_literals_reading(reader, lits, &mut watch)?;
+    Some((spans, watch.counts))
 }
 
 /// The matches of `lit` as a whole word token that leads its line, or `None`
 /// when the bytes cannot settle one: `^ "let"`.
 ///
-/// The word-literal route with [`leads_its_line`] applied to each occurrence.
-/// Cut across the cores from [`CUT_ROUTE_THRESHOLD`] with the filter inside
+/// The word-literal route with `leads_its_line` applied to each occurrence.
+/// Cut across the cores from [`CUT_ROUTE_THRESHOLD`] once the pool is up and
+/// from [`CUT_ROUTE_THRESHOLD_COLD`] before, with the filter inside
 /// each chunk, since a safe boundary is the first significant byte after a
 /// newline and so leads its line by construction: the filter reads back to the
 /// previous newline and never crosses a cut.
 #[must_use]
 pub fn byte_route_line_anchored_literal(lit: &str, input: &[u8]) -> Option<Vec<crate::engine::Span>> {
-    if input.len() >= CUT_ROUTE_THRESHOLD {
+    if input.len() >= cut_route_from() {
         crate::trace::rung("byte route", "line-anchored literal, cut across the cores", input.len());
-        return cut_across_cores(input, |chunk| byte_route_line_anchored_literal_one_pass(lit, chunk));
+        return cut_across_cores(input, |whole, lo, hi| {
+            line_anchored_literal_reading(ByteReader::within(whole, lo, hi, SettleBy::Lexer), lit)
+        });
     }
     crate::trace::rung("byte route", "line-anchored literal, one pass", input.len());
     byte_route_line_anchored_literal_one_pass(lit, input)
@@ -1243,7 +1494,14 @@ pub fn byte_route_line_anchored_literal_one_pass(
     lit: &str,
     input: &[u8],
 ) -> Option<Vec<crate::engine::Span>> {
-    let spans = byte_route_word_literals_one_pass(&[lit], input)?;
+    line_anchored_literal_reading(ByteReader::new(input), lit)
+}
+
+/// The matches of `lit` as a whole word token that leads its line, over the
+/// stretch `reader` reads.
+fn line_anchored_literal_reading(reader: ByteReader<'_>, lit: &str) -> Option<Vec<crate::engine::Span>> {
+    let input = reader.input;
+    let spans = word_literals_reading(reader, &[lit], &mut Unwatched)?;
     Some(spans.into_iter().filter(|s| leads_its_line(input, s.start as usize)).collect())
 }
 
@@ -1254,14 +1512,22 @@ pub fn byte_route_word_literals_one_pass(
     lits: &[&str],
     input: &[u8],
 ) -> Option<Vec<crate::engine::Span>> {
-    let mut reader = ByteReader::new(input);
+    word_literals_reading(ByteReader::new(input), lits, &mut Unwatched)
+}
+
+/// The matches of each of `lits` as a whole token over the stretch `reader`
+/// reads, merged in start order, told to `watch` as the route reads them;
+/// `None` where the bytes cannot settle an occurrence, or where `watch` stops
+/// the route.
+fn word_literals_reading<W: RouteWatch>(mut reader: ByteReader<'_>, lits: &[&str], watch: &mut W) -> Option<Vec<crate::engine::Span>> {
     if reader.unsettled() {
         return None;
     }
     let mut out: Vec<crate::engine::Span> = Vec::new();
     for lit in lits {
-        out.extend(route_word_literal(&mut reader, lit)?);
+        out.extend(route_word_literal(&mut reader, lit, watch)?);
     }
+    watch.quote_scan(&reader);
     out.sort_by_key(|s| s.start);
     Some(out)
 }
@@ -1297,8 +1563,8 @@ pub fn byte_route_any_word_literal(lits: &[&str], input: &[u8]) -> Option<bool> 
 /// the difference between reading a few bytes and reading every one of them.
 ///
 /// Each literal is read to its own first confirmation and the earliest of those
-/// wins, because leftmost is a property of the input and not of the order the
-/// pattern names its alternatives.
+/// wins, because leftmost is a property of the input and not of the order in
+/// which the pattern names its alternatives.
 #[must_use]
 pub fn byte_route_first_word_literal(
     lits: &[&str],
@@ -1310,9 +1576,9 @@ pub fn byte_route_first_word_literal(
 /// [`byte_route_first_word_literal`] beginning the search at byte `from`.
 ///
 /// An anchored caller wants the leftmost match at or after a position, and the
-/// bytes before it hold no such match by definition. Starting the scan there
-/// rather than filtering a whole input's worth of matches is what the anchored
-/// form is for.
+/// bytes before it contain no such match by definition. Starting the scan
+/// there rather than filtering a whole input's worth of matches is what the
+/// anchored form is for.
 #[must_use]
 pub fn byte_route_first_word_literal_from(
     lits: &[&str],
@@ -1322,7 +1588,7 @@ pub fn byte_route_first_word_literal_from(
     byte_route_first_word_literal_reading(lits, &mut ByteReader::new(input), from)
 }
 
-/// [`byte_route_first_word_literal_from`] over a reader the caller holds, under
+/// [`byte_route_first_word_literal_from`] over a reader the caller keeps, under
 /// the ascending-ask constraint [`byte_route_first_number_reading`] states.
 #[must_use]
 pub(crate) fn byte_route_first_word_literal_reading(
@@ -1366,11 +1632,8 @@ fn first_word_literal(
         let e = s + pat.len();
         from = s + 1;
         // A word byte after the occurrence: no token ends there. A letter or
-        // underscore before it: the token holding that byte runs on over it.
-        if input.get(e).is_some_and(|&c| word_byte(c)) {
-            continue;
-        }
-        if s > 0 && (input[s - 1].is_ascii_alphabetic() || input[s - 1] == b'_') {
+        // underscore before it: the token containing that byte runs on over it.
+        if longer_token_beside(input, pat, s, e) {
             continue;
         }
         let settled = match reader.probe_ending_at(e) {
@@ -1453,6 +1716,26 @@ const fn word_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
 
+/// Whether the bytes beside the occurrence `s..e` of `pat`, which is not
+/// empty, show that no token is exactly that span.
+///
+/// A word byte after it means the token there runs on, and a letter or an
+/// underscore before it means the token with that byte runs on over it. Two
+/// shapes are left to the reader, since a typed token can end beside an
+/// underscore: an underscore after an occurrence as long as a base64 token, and
+/// a letter before an occurrence that opens with an underscore, as the `B` of
+/// `512KB_x` is.
+#[inline]
+fn longer_token_beside(input: &[u8], pat: &[u8], s: usize, e: usize) -> bool {
+    if let Some(&after) = input.get(e)
+        && word_byte(after)
+        && !(after == b'_' && pat.len() >= crate::lexer::TYPED_WORD_RUN)
+    {
+        return true;
+    }
+    s > 0 && (input[s - 1] == b'_' || (input[s - 1].is_ascii_alphabetic() && pat[0] != b'_'))
+}
+
 /// A punctuation byte that lexes as one token of its own and that no typed
 /// token is joined through.
 const fn plain_punct(c: u8) -> bool {
@@ -1502,40 +1785,119 @@ fn b64_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'/'
 }
 
-/// An input read for the tokens at chosen spans without a lex.
+/// How a reader settles a span that neither the bytes nor a lex of its run
+/// can.
+///
+/// [`SettleBy::Lexer`] is the form every route takes. The other two answer
+/// what it answers or hand the input back, and exist so a timing round can
+/// run all three in one process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettleBy {
+    /// The lexer's own timestamp rule says whether a month before a day opens
+    /// one, and a lex of the span's line settles everything else.
+    Lexer,
+    /// A lex of the span's line settles a month before a day too, and the
+    /// lexer's rule is not called.
+    Lines,
+    /// No line is lexed. The input is handed back, and the token walk answers.
+    Walk,
+}
+
+/// The length from which a line is not lexed to settle a span on it, and the
+/// input is handed back.
+///
+/// A lex of one line is serial, and the token walk lexes across the cores from
+/// this length, [`crate::parallel_lex::active_parallel_threshold`] at its
+/// default. Under it a lex of the line costs less than the walk over the same
+/// line; from it the walk is the cheaper over most text. The timing round
+/// `where_a_line_read_meets_the_walk` reads both at lengths either side of it.
+pub const LINE_READ_LIMIT: usize = 64 * 1024;
+
+/// The share of its whole input under which the word-literal route lexes a line
+/// [`LINE_READ_LIMIT`] bytes long or longer, rather than hand the input to the
+/// walk: a line under a 32nd of its input is lexed.
+///
+/// Handed back, the input is walked whole across the cores, while the line's
+/// lex runs on one core, so what decides is the line's share of the input
+/// rather than its length alone. The timing round
+/// `where_a_long_line_meets_the_walk_of_its_file` reads both over files of 1
+/// to 16 MB, and `where_the_line_bound_meets_its_share` reads this rule beside
+/// the [`LINE_READ_LIMIT`] rule at lengths either side of the share.
+pub const LINE_READ_SHARE: usize = 32;
+
+/// The length from which the word-literal route lexes no line of an input of
+/// `len` bytes: [`LINE_READ_LIMIT`], or a [`LINE_READ_SHARE`]th of the input
+/// where that is longer.
+fn word_literal_line_limit(len: usize) -> usize {
+    LINE_READ_LIMIT.max(len / LINE_READ_SHARE)
+}
+
+/// An input read for the tokens at chosen spans without a lex of the whole.
 ///
 /// The engine matches a literal by text against a token of any kind, so a
 /// route's question is whether the lexer makes a token of exactly a span. The
-/// bytes settle most spans on their own. A word byte after a word run means no
-/// token ends there: a word token runs on through it, and every typed token
-/// that could end before a word byte refuses to. A run of word bytes and plain
-/// punctuation - the non-whitespace around a span - holds no typed token
-/// shorter than [`crate::lexer::TYPED_WORD_RUN`], each punctuation byte in it
-/// is its own token, and the recognizers that step over whitespace do so only
-/// into a digit; so a token starts where a word run does and, short of that
-/// length, it is the word token the lexer's gate reads it as, unless a digit
-/// opens the run: `2alpha` is a number then a word, `2ms` a duration. There,
-/// and wherever another byte in the run could join the span into a wider
-/// token, as `alpha` is joined inside `http://alpha.com`, the lexer decides
-/// over the run alone, which reads as the whole input does but for two
-/// constructs. A string closing inside the run would open one in the run's
-/// own lex, so the lex starts after it; [`crate::parallel_lex::quoted_spans`]
-/// is the lexer's own quote reader, escapes included, and also settles that a
-/// span inside a string is no token. And a phone number spanning a space into
-/// the run's leading digits ends where they do in the whole input's lex, where
-/// the run's own lex may fuse them into what follows; when it has, the answer
-/// is unsettled.
+/// reader answers in three ways, each the lexer's own answer.
+///
+/// The bytes settle most spans. A word byte after a word run means no token
+/// ends there: a word token runs on through it, and every typed token that
+/// could end before a word byte refuses to. A run of word bytes and plain
+/// punctuation, the non-whitespace around a span, has no typed token shorter
+/// than [`crate::lexer::TYPED_WORD_RUN`], and each punctuation byte in it is
+/// its own token. So a word run there that opens with no digit is the word
+/// token the lexer's gate reads it as, unless a token that begins before the
+/// run or reads on past it takes the word. Each such token is tested for. A
+/// month abbreviation before a day and a clock opens a syslog timestamp, and
+/// the lexer's own rule says whether it does. A unit symbol one space after a
+/// number is that quantity's. A month between slashes after two digits is an
+/// Apache timestamp's. A word after a slash that follows a number may be the
+/// second half of a unit such as `km/h`.
+///
+/// Where a digit opens the run, as in `2alpha` and `2ms`, or another byte in
+/// it could join the span into a wider token, as `alpha` is joined inside
+/// `http://alpha.com`, the lexer decides over the run alone. That lex is the
+/// whole input's unless a token that began before the space ahead of the run
+/// reaches into it, or the run ends in a month that reads on. A token reaches
+/// over a space only into a digit or a sign, as a card's and a phone's
+/// groups, a coordinate pair, a clock after its date and a zone after its
+/// clock do, or into a unit symbol after a number; and a char literal can
+/// contain one whitespace byte, which its closing quote follows. This is the
+/// rule the parallel lexer cuts by. The lexer also looks back over that space
+/// in one case, for the comma before which it reads no coordinate pair, so a
+/// run a digit or a sign opens after a comma is not lexed alone either.
+///
+/// In those two cases the lexer reads the span's whole line. No token crosses
+/// a line boundary except a string or a char literal, and the reader tests for
+/// both. A line of [`LINE_READ_LIMIT`] bytes or more is not lexed, except on
+/// the word-literal route, which lexes one under a [`LINE_READ_SHARE`]th of its
+/// input; a line the reader does not lex answers nothing.
+///
+/// A string closing inside a run would open one in the run's own lex, so that
+/// lex starts after it; [`crate::parallel_lex::quoted_spans`] is the lexer's
+/// own quote reader, escapes included, and also settles that a span inside a
+/// string is not a token. A quote right after a single-quoted string's close
+/// opens nothing, being beside a quote, and a lex that started at it could not
+/// see that, so there the line is read.
 ///
 /// A high-entropy run is one token whatever its bytes read as, and the flag
 /// that decides it depends on the sixty-four bytes before each byte and on
 /// nothing else, so the whitespace-free run around a span is read for blobs
 /// on its own, seeded as the whole input's pass is seeded, and a run the
-/// lexer takes whole holds no token but itself. The strings are read as the
+/// lexer takes whole contains no token but itself. The strings are read as the
 /// lexer reads them: a quote inside such a run opens none, nor does the quote
 /// inside a char literal `'"'`; a quote a URL could have taken cannot be
 /// settled from the bytes, and then nothing is answered.
 pub(crate) struct ByteReader<'a> {
     input: &'a [u8],
+    /// The whole input of which `input` is a stretch, and where the stretch
+    /// starts in it. A blob run is read with the bytes before the stretch,
+    /// since the flags at a run's start depend on the bytes before it.
+    whole: &'a [u8],
+    base: usize,
+    /// How a span is settled where the bytes and a lex of its run cannot.
+    settle_by: SettleBy,
+    /// The length from which a line is not lexed: [`LINE_READ_LIMIT`], or the
+    /// longer limit the word-literal route sets for its input.
+    line_limit: usize,
     /// The double-quoted strings, ascending, inclusive of both quote bytes,
     /// read only as far as a position asked about.
     ///
@@ -1584,7 +1946,7 @@ struct RunCache {
 }
 
 impl RunCache {
-    /// The run holding `s..e`, from the cache when it holds it.
+    /// The run containing `s..e`, from the cache when it has it.
     ///
     /// `gap_is_clear` says every byte of `s..e` has a zero [`RUN_BYTE`] entry.
     /// The bound scans do not read that gap, so a caller able to vouch for it
@@ -1593,7 +1955,10 @@ impl RunCache {
     /// for the two ends alone. The caller must justify vouching, and the two
     /// that do justify it differently: over a word run, because no word byte
     /// carries a flag, and over a single byte, by reading that byte's entry.
-    fn run_of(&mut self, input: &[u8], s: usize, e: usize, gap_is_clear: bool) -> RunCache {
+    ///
+    /// `input` is the stretch of `whole` that starts at `base`, and the run is
+    /// read for blobs in `whole`, with the bytes before the stretch.
+    fn run_of(&mut self, input: &[u8], whole: &[u8], base: usize, s: usize, e: usize, gap_is_clear: bool) -> RunCache {
         if !(self.start < self.end && self.start <= s && e <= self.end) {
             let mut seen = 0u8;
             let mut start = s;
@@ -1613,7 +1978,7 @@ impl RunCache {
                 end += 1;
             }
             let blob = end - start >= crate::spectral::BLOB_MIN_LEN
-                && !crate::lexer::blob_runs_in_span(input, start, end).is_empty();
+                && !crate::lexer::blob_runs_in_span(whole, base + start, base + end).is_empty();
             *self = RunCache { start, end, blob, seen, seen_whole: gap_is_clear };
         }
         *self
@@ -1622,8 +1987,34 @@ impl RunCache {
 
 impl<'a> ByteReader<'a> {
     pub(crate) fn new(input: &'a [u8]) -> Self {
+        Self::settling(input, SettleBy::Lexer)
+    }
+
+    /// A reader over `input` that settles by `settle_by` where the bytes and a
+    /// lex of a span's run cannot.
+    pub(crate) fn settling(input: &'a [u8], settle_by: SettleBy) -> Self {
+        Self::within(input, 0, input.len(), settle_by)
+    }
+
+    /// This reader lexing lines shorter than `line_limit` bytes in place of
+    /// [`LINE_READ_LIMIT`].
+    pub(crate) fn lexing_lines_under(mut self, line_limit: usize) -> Self {
+        self.line_limit = line_limit;
+        self
+    }
+
+    /// A reader over `whole[lo..hi]`, its positions counting from `lo`. The
+    /// stretch starts at the first significant byte after a newline that no
+    /// string and no char literal runs over, or at the input's start, and ends
+    /// the same way, so its tokens are the whole input's there.
+    pub(crate) fn within(whole: &'a [u8], lo: usize, hi: usize, settle_by: SettleBy) -> Self {
+        let input = &whole[lo..hi];
         Self {
             input,
+            whole,
+            base: lo,
+            settle_by,
+            line_limit: LINE_READ_LIMIT,
             quotes: std::cell::RefCell::new(crate::parallel_lex::QuoteScan::new(input)),
             quote_cursor: std::cell::Cell::new(0),
             run: std::cell::Cell::new(RunCache::default()),
@@ -1671,16 +2062,16 @@ impl<'a> ByteReader<'a> {
         }
     }
 
-    /// The whitespace-free run holding `s..e`, where `gap_is_clear` says every
-    /// byte of `s..e` has a zero [`RUN_BYTE`] entry.
+    /// The whitespace-free run containing `s..e`, where `gap_is_clear` says
+    /// every byte of `s..e` has a zero [`RUN_BYTE`] entry.
     fn run_of(&self, s: usize, e: usize, gap_is_clear: bool) -> RunCache {
         let mut runs = self.run.get();
-        let run = runs.run_of(self.input, s, e, gap_is_clear);
+        let run = runs.run_of(self.input, self.whole, self.base, s, e, gap_is_clear);
         self.run.set(runs);
         run
     }
 
-    /// The maximal word run holding `p`, a word byte.
+    /// The maximal word run containing `p`, a word byte.
     fn word_run_at(&self, p: usize) -> (usize, usize) {
         let (ws, we) = self.word.get();
         if (ws..we).contains(&p) {
@@ -1693,7 +2084,7 @@ impl<'a> ByteReader<'a> {
         (ws, we)
     }
 
-    /// The closing quote of the string holding `p`.
+    /// The closing quote of the string containing `p`.
     ///
     /// Reads the quote scan up to `p` first, so a caller that never asks about
     /// the far end of the input never scans it.
@@ -1701,7 +2092,7 @@ impl<'a> ByteReader<'a> {
         self.string_span(p).map(|(_, e)| e)
     }
 
-    /// The string holding `p`, opening and closing quote included.
+    /// The string containing `p`, opening and closing quote included.
     ///
     /// [`Self::string_end`] reports where such a string closes, which is all a
     /// caller stepping over one needs. A caller naming the token needs where it
@@ -1726,31 +2117,31 @@ impl<'a> ByteReader<'a> {
     /// Whether the quote scan has met a quote it could not settle.
     ///
     /// Asked after reading rather than at construction, because the scan
-    /// reaches a position only when a caller asks about it: a quote the rule cannot
-    /// settle past the last position asked about has not been met and does not
-    /// spoil an answer that never depended on it.
+    /// reaches a position only when a caller asks about it: a quote the rule
+    /// cannot settle past the last position asked about has not been met and
+    /// does not spoil an answer that never depended on it.
     fn unsettled(&self) -> bool {
         self.unsettled.get()
     }
 
     /// Whether the bytes of `start..end` settle the word run `ws..e` inside
-    /// it as the word token the lexer's gate reads it as: the run holds only
-    /// settled bytes, and no dot, slash or colon in it joins the word run
-    /// into a typed token. A JWT opens with `eyJ`; a measure with its unit
-    /// opens with a digit, then digits, a dot and digits before the unit; a
-    /// version is a dot and a digit after its `v1`; a path opens with a
-    /// slash at the run's start or after an opening bracket, or with `./`; a
-    /// base64 blob is a run of word bytes other than underscore and slashes
-    /// of at least TYPED_WORD_RUN; an address or a MAC is groups of at most
-    /// four hex digits about colons, ending before no word byte. Every other
-    /// token a dot, a slash or a colon joins carries a byte outside the set,
-    /// or the `:/` the set refuses.
+    /// it as the word token the lexer's gate reads it as: the run contains only
+    /// settled bytes, no token from before the run reaches into it, and no
+    /// dot, slash or colon in it joins the word run into a typed token. A JWT
+    /// opens with `eyJ`; a measure with its unit opens with a digit, then
+    /// digits, a dot and digits before the unit; a quantity whose unit has a
+    /// slash opens with a digit before the slash; a version is a dot and a
+    /// digit after its `v1`; a path opens with a slash at the run's start or
+    /// after an opening bracket, or with `./`; a base64 blob is a run of word
+    /// bytes other than underscore and slashes of at least TYPED_WORD_RUN,
+    /// which may end at an underscore inside the word; an address or a MAC is
+    /// groups of at most four hex digits about colons, and a MAC may end
+    /// before an underscore; an Apache timestamp has a month between slashes
+    /// after two digits. Every other token a dot, a slash or a colon joins
+    /// carries a byte outside the set, or the `:/` the set refuses.
     fn settles_word(&self, word: &WordRun, e: usize) -> bool {
         let (start, end, ws) = (word.run_start, word.run_end, word.ws);
         let input = self.input;
-        if self.quantity_reaches(word) != Some(false) {
-            return false;
-        }
         let run = &input[start..end];
         // Both per-byte questions at once, off a table: is every byte settled,
         // and does a dot, a slash or a colon occur. A run with none joins
@@ -1772,6 +2163,12 @@ impl<'a> ByteReader<'a> {
             seen
         });
         if seen & RUN_UNSETTLED != 0 {
+            return false;
+        }
+        // The bytes before the run matter only where every byte of the run
+        // settles. A run with a byte that does not goes to the lexer either
+        // way, and the lex looks at the bytes before the run itself, once.
+        if self.crossed_from_before(start) {
             return false;
         }
         if seen & RUN_JOINS == 0 {
@@ -1804,23 +2201,42 @@ impl<'a> ByteReader<'a> {
         if !joins {
             return true;
         }
-        // Whether the word run before a dot before `ws` opens with a digit, as
-        // a measure's does.
-        let number_before_dot = ws >= 2 && input[ws - 1] == b'.' && {
-            let dot = ws - 1;
-            let before = dot - input[..dot].iter().rev().take_while(|&&c| word_byte(c)).count();
-            before < dot && input[before].is_ascii_digit()
+        // Whether the word run before a dot or a slash before `ws` opens with
+        // a digit, as a measure's does before its unit and a quantity's does
+        // before the second half of a unit such as `km/h`.
+        let number_before_joint = ws >= 2 && matches!(input[ws - 1], b'.' | b'/') && {
+            let joint = ws - 1;
+            let before = joint - input[..joint].iter().rev().take_while(|&&c| word_byte(c)).count();
+            before < joint && input[before].is_ascii_digit()
         };
+        // The hex digits the word opens with are a group of an address or a
+        // MAC where they are the whole word, or where an underscore ends them:
+        // a MAC's last pair ends before an underscore.
+        let hex = input[ws..e].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+        let hex_group = colon && (1..=4).contains(&hex) && (ws + hex == e || input[ws + hex] == b'_');
+        // A month between slashes after two digits, as an Apache timestamp
+        // writes its date.
+        let slashed_month = e - ws == 3
+            && ws >= 3
+            && input[ws - 1] == b'/'
+            && input[ws - 2].is_ascii_digit()
+            && input[ws - 3].is_ascii_digit()
+            && input.get(e) == Some(&b'/');
         if jwt
             || path
-            || number_before_dot
+            || number_before_joint
             || (input.get(e) == Some(&b'.') && input.get(e + 1).is_some_and(u8::is_ascii_digit))
-            || (colon && e - ws <= 4 && input[ws..e].iter().all(u8::is_ascii_hexdigit))
+            || hex_group
+            || slashed_month
         {
             return false;
         }
-        let body = input[..e].iter().rev().take_while(|&&c| b64_byte(c)).count()
-            + input[e..end].iter().take_while(|&&c| b64_byte(c)).count();
+        // A base64 token ends before an underscore, so its body is counted to
+        // the word's first one: back from there, and on past the word only
+        // where the word has none.
+        let head_end = input[ws..e].iter().position(|&c| c == b'_').map_or(e, |k| ws + k);
+        let ahead = if head_end == e { input[e..end].iter().take_while(|&&c| b64_byte(c)).count() } else { 0 };
+        let body = input[..head_end].iter().rev().take_while(|&&c| b64_byte(c)).count() + ahead;
         body < crate::lexer::TYPED_WORD_RUN
     }
 
@@ -1830,7 +2246,7 @@ impl<'a> ByteReader<'a> {
     fn word_run_ending_at(&self, e: usize) -> Option<WordRun> {
         let input = self.input;
         let (ws, _) = self.word_run_at(e - 1);
-        // `ws..e` is inside the maximal word run holding `e - 1`, so every
+        // `ws..e` is inside the maximal word run containing `e - 1`, so every
         // byte of it is a word byte and the bound scans carry the whole run's
         // flags.
         let run = self.run_of(ws, e, true);
@@ -1847,12 +2263,11 @@ impl<'a> ByteReader<'a> {
         })
     }
 
-    /// The lexer over `start..end`, a run holding no blob, read from after
-    /// any string that closes inside it into the scratch buffer unless the
-    /// buffer holds that lex already, returning the offset from which the
-    /// token positions count.
-    fn lex_run(&mut self, start: usize, end: usize) -> usize {
-        let from = self.string_end(start).map_or(start, |close| close + 1);
+    /// The lexer over `from..end`, the part of a run containing no blob that
+    /// comes after any string closing inside it, into the scratch buffer
+    /// unless the buffer has that lex already, returning `from`, the offset
+    /// from which the token positions count.
+    fn lex_run(&mut self, from: usize, end: usize) -> usize {
         if self.lexed != (from, end) {
             crate::lexer::lex_run_into(&self.input[from..end], &mut self.scratch);
             self.lexed = (from, end);
@@ -1891,66 +2306,192 @@ impl<'a> ByteReader<'a> {
         if !carry {
             run.seen = None;
         }
-        if run.digits_end == run.ws
-            && e - run.ws < crate::lexer::TYPED_WORD_RUN
-            && self.settles_word(&run, e)
-        {
+        if run.digits_end != run.ws {
+            return Probe::Lex;
+        }
+        // A month before a day may open a timestamp, and then the month is no
+        // token of its own, wherever the timestamp's token starts.
+        if e - run.ws == 3 && self.day_follows(e) {
+            match self.month_opens(run.ws) {
+                Some(true) => return Probe::Settled(Read::NoToken),
+                Some(false) => {}
+                None => return Probe::Lex,
+            }
+        }
+        if e - run.ws < crate::lexer::TYPED_WORD_RUN && self.settles_word(&run, e) {
             return Probe::Settled(Read::TokenStartingAt(crate::token::TokenKind::Word, run.ws));
         }
         Probe::Lex
     }
 
-    /// What a quantity from the run before does to `run`: `Some(true)` when
-    /// the run is the unit symbol one separator after a number, so the token
-    /// the lexer makes there covers the number and this run together and
-    /// neither the run's own bytes nor its own lex is that token; `Some(false)`
-    /// when no quantity reaches it; `None` when only the lexer can say.
-    ///
-    /// The byte before the run decides almost every call, which is why it is
-    /// asked first: only a separator can come between a quantity's number and
-    /// its unit symbol, and its last byte is a space or a byte of the three
-    /// unicode spaces SI writes.
-    fn quantity_reaches(&self, run: &WordRun) -> Option<bool> {
+    /// Whether a space and then a day follow the byte at `e`: a digit, or one
+    /// more space and a digit, as a syslog timestamp writes a day after its
+    /// month. Two byte reads, made before the month is looked up.
+    fn day_follows(&self, e: usize) -> bool {
         let input = self.input;
-        if run.ws < 2 || !(input[run.ws - 1] == b' ' || input[run.ws - 1] >= 0x80) {
-            return Some(false);
+        input.get(e) == Some(&b' ')
+            && match input.get(e + 1) {
+                Some(d) if d.is_ascii_digit() => true,
+                Some(b' ') => input.get(e + 2).is_some_and(u8::is_ascii_digit),
+                Some(_) | None => false,
+            }
+    }
+
+    /// What the three letters at `ws` open where a day follows them:
+    /// `Some(true)` a timestamp the lexer's own rule reads from them,
+    /// `Some(false)` nothing, and `None` where they are a month and this reader
+    /// does not call that rule, so only a lex can say.
+    fn month_opens(&self, ws: usize) -> Option<bool> {
+        match self.settle_by {
+            SettleBy::Lexer => Some(crate::lexer::try_syslog(self.input, ws).is_some()),
+            SettleBy::Lines | SettleBy::Walk => {
+                crate::typed::month_abbrev(&self.input[ws..]).is_none().then_some(false)
+            }
         }
-        crate::quantity::joins_the_number_before(input, run.ws)
     }
 
-    /// Whether a phone number from the run before reaches into `run`, whose
-    /// lex in the scratch buffer counts positions from `from`. A phone number
-    /// ends its last digit group at the first byte that is not a digit,
-    /// whatever that byte is, and steps over one space to reach the group.
-    /// One reaching into this run covers exactly the run's leading digits in
-    /// the whole input's lex, so a token of the run's own lex that runs on
-    /// past them is not that lex's.
-    fn phone_reaches(&self, run: &WordRun, from: usize) -> bool {
+    /// Whether the bytes before the space ahead of the run at `run_start` may
+    /// bear on how the run lexes: a token that began there may reach into the
+    /// run, or a rule that opens the run looks back past the space.
+    ///
+    /// Every recognizer that steps over whitespace steps over one space, and
+    /// goes on into a digit or a sign or into a unit symbol after a number. A
+    /// digit or a sign is reached from a digit, as a card's and a phone's
+    /// groups, a clock after its date or its day and a zone after its clock
+    /// are; from the comma of a coordinate pair; or from a month, which one
+    /// more space may follow. A char literal can contain one whitespace byte of
+    /// any kind, and then its closing quote opens the run. One rule looks
+    /// back: a coordinate pair is read only where no comma comes before it,
+    /// over a space or none, so a pair that would open the run is not read as
+    /// one after a comma. A path opens at a slash after any whitespace byte as
+    /// at the start of a lex, so no path looks back. A `true` only sends the
+    /// run to a lex of its line, so each test may be true of more than the
+    /// recognizers take.
+    fn crossed_from_before(&self, run_start: usize) -> bool {
         let input = self.input;
-        run.digits_end > run.ws
-            && run.run_start == run.ws
-            && run.run_start >= 2
-            && input[run.run_start - 1] == b' '
-            && input[run.run_start - 2].is_ascii_digit()
-            && self.scratch.first().is_some_and(|t| from + t.end() > run.digits_end)
+        if run_start < 2 {
+            return false;
+        }
+        let first = input[run_start];
+        if first == b'\'' {
+            let closes = |quote: usize| crate::lexer::char_literal_end(input, quote) == Some(run_start + 1);
+            if closes(run_start - 2) || (run_start >= 3 && closes(run_start - 3)) {
+                return true;
+            }
+        }
+        if input[run_start - 1] != b' ' {
+            return false;
+        }
+        let before = input[run_start - 2];
+        if first.is_ascii_digit() || first == b'-' || first == b'+' {
+            // A comma there is a coordinate pair's, reaching in, or the comma
+            // that rule looks back for from a pair that would open the run:
+            // after one it reads no pair, so the run alone would lex otherwise.
+            if before.is_ascii_digit() || before == b',' {
+                return true;
+            }
+            let month_end = if before == b' ' { run_start - 2 } else { run_start - 1 };
+            return month_end >= 3
+                && input[month_end - 1].is_ascii_alphabetic()
+                && self.month_opens(month_end - 3) != Some(false);
+        }
+        if first.is_ascii_alphabetic() || first >= 0x80 || first == b'%' {
+            return before.is_ascii_digit()
+                && crate::quantity::joins_the_number_before(input, run_start) != Some(false);
+        }
+        false
     }
 
-    /// The token ending at `e` as the lexer reads its run, after
-    /// [`Self::probe_ending_at`] found the run had to be lexed.
+    /// Whether the run `run_start..run_end` ends in a month that may read on
+    /// over the space after it, as a syslog timestamp does.
+    fn reads_on_past(&self, run_start: usize, run_end: usize) -> bool {
+        run_end - run_start >= 3
+            && self.input[run_end - 3..run_end].iter().all(u8::is_ascii_alphabetic)
+            && self.day_follows(run_end)
+            && self.month_opens(run_end - 3) != Some(false)
+    }
+
+    /// The lexer around the run `run_start..run_end`, which contains no blob,
+    /// into the scratch buffer: over the run alone where that lex is the whole
+    /// input's, and over the run's line where the bytes before the run bear on
+    /// it or a token may read on past it. Returns the offset from which the
+    /// scratch positions count, or `None` where the line is not lexed.
+    ///
+    /// The close of a string that contains the run's start is read once, for
+    /// the two things that rest on it. The run's own lex starts after that
+    /// close. And a quote right after a single-quoted string's close opens
+    /// nothing, being beside a quote, which a lex starting at it cannot see,
+    /// having no quote before it, so there the line is read.
+    fn lex_around(&mut self, run_start: usize, run_end: usize) -> Option<usize> {
+        let input = self.input;
+        let close = self.string_end(run_start);
+        let quote_follows =
+            close.is_some_and(|close| input.get(close) == Some(&b'\'') && input.get(close + 1) == Some(&b'\''));
+        if quote_follows || self.crossed_from_before(run_start) || self.reads_on_past(run_start, run_end) {
+            return self.lex_line(run_start);
+        }
+        Some(self.lex_run(close.map_or(run_start, |close| close + 1), run_end))
+    }
+
+    /// The lexer over the line of the byte at `at`, into the scratch buffer
+    /// unless the buffer has that lex already, returning the line's start,
+    /// from which the scratch positions count.
+    ///
+    /// `None` where this reader lexes no line, where the line is as long as its
+    /// line limit or longer ([`LINE_READ_LIMIT`] bytes, or the word-literal
+    /// route's limit for its input), and where the newline before it is not a
+    /// token boundary: a char literal contains that newline, or a string runs
+    /// on over it.
+    fn lex_line(&mut self, at: usize) -> Option<usize> {
+        if self.settle_by == SettleBy::Walk {
+            return None;
+        }
+        let input = self.input;
+        let lo = input[..at].iter().rposition(|&c| c == b'\n').map_or(0, |newline| newline + 1);
+        let hi = input[at..].iter().position(|&c| c == b'\n').map_or(input.len(), |rel| at + rel);
+        if hi - lo >= self.line_limit {
+            return None;
+        }
+        if lo > 0 && !self.breaks_at(lo - 1) {
+            return None;
+        }
+        if self.lexed != (lo, hi) {
+            lex_lines_into(self.whole, self.base + lo, self.base + hi, &mut self.scratch);
+            self.lexed = (lo, hi);
+        }
+        Some(lo)
+    }
+
+    /// Whether the newline at `newline` separates two tokens: no char literal
+    /// contains it and no string runs on over it.
+    fn breaks_at(&self, newline: usize) -> bool {
+        !char_literal_holds(self.input, newline) && self.string_end(newline).is_none()
+    }
+
+    /// The token of the scratch lex, whose positions count from `from`, that
+    /// ends at `e`.
+    fn lexed_ending_at(&self, from: usize, e: usize) -> Option<&crate::token::Token> {
+        let at = self.scratch.partition_point(|t| from + t.end() < e);
+        self.scratch.get(at).filter(|t| from + t.end() == e)
+    }
+
+    /// The token of the scratch lex, whose positions count from `from`, that
+    /// starts at `s`.
+    fn lexed_starting_at(&self, from: usize, s: usize) -> Option<&crate::token::Token> {
+        let at = self.scratch.partition_point(|t| from + t.start() < s);
+        self.scratch.get(at).filter(|t| from + t.start() == s)
+    }
+
+    /// The token ending at `e` as the lexer reads it, after
+    /// [`Self::probe_ending_at`] found the bytes could not say.
     fn lex_ending_at(&mut self, e: usize) -> Read {
         let Some(run) = self.word_run_ending_at(e) else {
             return Read::NoToken;
         };
-        match self.quantity_reaches(&run) {
-            Some(true) => return Read::NoToken,
-            None => return Read::Unsettled,
-            Some(false) => {}
-        }
-        let from = self.lex_run(run.run_start, run.run_end);
-        if self.phone_reaches(&run, from) {
+        let Some(from) = self.lex_around(run.run_start, run.run_end) else {
             return Read::Unsettled;
-        }
-        match self.scratch.iter().find(|t| from + t.end() == e) {
+        };
+        match self.lexed_ending_at(from, e) {
             Some(t) => Read::TokenStartingAt(t.kind, from + t.start()),
             None => Read::NoToken,
         }
@@ -1964,8 +2505,8 @@ impl<'a> ByteReader<'a> {
     /// The token starting at `s`, a letter or underscore that no letter or
     /// underscore precedes, as the bytes read it - its kind and its end - or
     /// that the run has to be lexed by [`Self::lex_starting_at`]. A digit
-    /// before `s` may end a number there or hold `s` inside a wider token,
-    /// which the lex tells apart.
+    /// before `s` may end a number there or put `s` inside a wider token,
+    /// which the lex distinguishes.
     fn probe_starting_at(&self, s: usize) -> Probe {
         let quoted = self.string_end(s).is_some();
         if self.unsettled() {
@@ -1979,9 +2520,14 @@ impl<'a> ByteReader<'a> {
             return Probe::Settled(Read::NoToken);
         };
         // `run.ws == s` first, so the run this settles opens where the token
-        // asked about does and its `ws` is the `s` this reads under.
+        // asked about does and its `ws` is the `s` this reads under. A run a
+        // digit opens is a number or a typed token, which a lex distinguishes.
+        // A month before a day may open a timestamp, whose end only a lex
+        // gives.
         if run.ws == s
+            && run.digits_end == run.ws
             && e - s < crate::lexer::TYPED_WORD_RUN
+            && !(e - s == 3 && self.day_follows(e) && self.month_opens(s) != Some(false))
             && self.settles_word(&run, e)
         {
             return Probe::Settled(Read::TokenEndingAt(crate::token::TokenKind::Word, e));
@@ -1989,23 +2535,17 @@ impl<'a> ByteReader<'a> {
         Probe::Lex
     }
 
-    /// The token starting at `s` as the lexer reads its run, its kind and its
-    /// end, after [`Self::probe_starting_at`] found the run had to be lexed.
+    /// The token starting at `s` as the lexer reads it, its kind and its end,
+    /// after [`Self::probe_starting_at`] found the bytes could not say.
     fn lex_starting_at(&mut self, s: usize) -> Read {
         let e = self.word_run_end(s);
         let Some(run) = self.word_run_ending_at(e) else {
             return Read::NoToken;
         };
-        match self.quantity_reaches(&run) {
-            Some(true) => return Read::NoToken,
-            None => return Read::Unsettled,
-            Some(false) => {}
-        }
-        let from = self.lex_run(run.run_start, run.run_end);
-        if self.phone_reaches(&run, from) {
+        let Some(from) = self.lex_around(run.run_start, run.run_end) else {
             return Read::Unsettled;
-        }
-        match self.scratch.iter().find(|t| from + t.start() == s) {
+        };
+        match self.lexed_starting_at(from, s) {
             Some(t) => Read::TokenEndingAt(t.kind, from + t.end()),
             None => Read::NoToken,
         }
@@ -2029,8 +2569,8 @@ impl<'a> ByteReader<'a> {
         if run.blob {
             return Probe::Settled(Read::NoToken);
         }
-        // A run carrying neither flag holds no unsettled byte and no colon, so
-        // it holds no `:/` either and the two passes below are already
+        // A run carrying neither flag contains no unsettled byte and no colon,
+        // so it contains no `:/` either and the two passes below are already
         // answered.
         let settled = (run.seen_whole && run.seen & (RUN_UNSETTLED | RUN_JOINS) == 0)
             || settled_run(&input[run_start..run_end]);
@@ -2051,17 +2591,145 @@ impl<'a> ByteReader<'a> {
         Probe::Lex
     }
 
-    /// The token at the plain punctuation byte at `q` as the lexer reads its
-    /// run, after [`Self::probe_punct_at`] found the run had to be lexed.
+    /// The token at the plain punctuation byte at `q` as the lexer reads it,
+    /// after [`Self::probe_punct_at`] found the bytes could not say.
     fn lex_punct_at(&mut self, q: usize) -> Read {
         let RunCache { start: run_start, end: run_end, .. } =
             self.run_of(q, q + 1, RUN_BYTE[self.input[q] as usize] == 0);
-        let from = self.lex_run(run_start, run_end);
-        match self.scratch.iter().find(|t| from + t.start() == q && from + t.end() == q + 1) {
+        let Some(from) = self.lex_around(run_start, run_end) else {
+            return Read::Unsettled;
+        };
+        match self.lexed_starting_at(from, q).filter(|t| from + t.end() == q + 1) {
             Some(t) => Read::TokenAt(t.kind, q),
             None => Read::NoToken,
         }
     }
+}
+
+/// What [`window_at`] made of the lines around a position.
+enum Window {
+    /// No token starts at the position: the lexer puts its byte inside a
+    /// token that starts before it.
+    NoToken,
+    /// The lines `from..to` are lexed into the [`Lines`] given, their
+    /// positions counting from `from`, and the token at the position is its
+    /// entry `first`.
+    Lexed { from: usize, first: usize, to: usize },
+    /// The lines are not read separately from the rest of the input: they run
+    /// to [`LINE_READ_LIMIT`] bytes.
+    Unsettled,
+}
+
+/// The lexer's tokens over a stretch of whole lines, kept from one window to
+/// the next: two windows on the same lines lex them once, and each lex uses
+/// the room the one before it made.
+#[derive(Default)]
+struct Lines {
+    /// The tokens of the lines last lexed, their positions counting from the
+    /// first line's start.
+    toks: Vec<crate::token::Token>,
+    /// The lines last lexed, as a byte range of the input.
+    lexed: (usize, usize),
+    /// Those lines' blob runs and what their brackets left unpaired, kept
+    /// for their room.
+    blobs: Vec<(usize, usize)>,
+    seams: crate::lexer::Seams,
+}
+
+impl Lines {
+    /// Lexes `input[lo..hi]`, a stretch of whole lines, unless those are the
+    /// lines last lexed. The blob table is the whole input's for that stretch,
+    /// read with the bytes before it, so a high-entropy run reads there as it
+    /// does in a lex of the whole input.
+    fn lex(&mut self, input: &[u8], lo: usize, hi: usize) {
+        if self.lexed == (lo, hi) {
+            return;
+        }
+        self.blobs.clear();
+        self.blobs.extend(crate::lexer::blob_runs_within(input, lo, hi).iter().map(|&(a, b)| (a - lo, b - lo)));
+        self.toks.clear();
+        self.seams.open.clear();
+        self.seams.close.clear();
+        crate::lexer::lex_chunk_into(&input[lo..hi], &self.blobs, &mut self.toks, &mut self.seams);
+        self.lexed = (lo, hi);
+    }
+
+    /// The token of the lines last lexed that starts at `s`, as its index,
+    /// and whether those lines contain `reserve` significant tokens from it
+    /// on. `None` where no token starts at `s`.
+    fn token_from(&self, s: usize, reserve: usize) -> Option<(usize, bool)> {
+        let lo = self.lexed.0;
+        let first = self.toks.partition_point(|t| lo + t.start() < s);
+        if self.toks.get(first).is_none_or(|t| lo + t.start() != s) {
+            return None;
+        }
+        let counted = self.toks[first..].iter().filter(|t| t.is_significant()).take(reserve).count();
+        Some((first, counted == reserve))
+    }
+}
+
+/// The lexer over whole lines around `s`, into `lines`, as far as needed for
+/// `reserve` significant tokens from the token that starts at `s`.
+///
+/// A lexer rule reads on over spaces and never over a line's end that
+/// separates two tokens, so whole lines lex as they do in the whole input. A
+/// stretch cut at any other byte can change a token well before the cut: a
+/// month, a day and a clock cut inside the clock are a word, a number and
+/// more, and a stretch starting at a word reads a path where the byte before
+/// the word lets none open. So the stretch starts at a line's start and ends
+/// at a line's end. It takes the line before too where the newline between
+/// them may be inside a token, the line after where the stretch's last
+/// newline may be, and further lines until the tokens from `s` number
+/// `reserve` or the input ends, a newline counting as inside a token where
+/// [`newline_breaks`] does not pass it. Where the lines last lexed contain
+/// `s` and `reserve` tokens from it, they are the window; where they contain
+/// `s` and too few, the window is read from the line of `s`, so windows that
+/// each need the line after their own do not grow one stretch from the first.
+fn window_at(input: &[u8], s: usize, reserve: usize, lines: &mut Lines) -> Window {
+    let (lo, hi) = lines.lexed;
+    if lo <= s && s < hi {
+        match lines.token_from(s, reserve) {
+            None => return Window::NoToken,
+            Some((first, enough)) if enough || hi == input.len() => return Window::Lexed { from: lo, first, to: hi },
+            Some(_) => {}
+        }
+    }
+    let line_start = |at: usize| input[..at].iter().rposition(|&c| c == b'\n').map_or(0, |newline| newline + 1);
+    let mut lo = line_start(s);
+    while lo > 0 && !newline_breaks(input, lo - 1) {
+        if s - lo >= LINE_READ_LIMIT {
+            return Window::Unsettled;
+        }
+        lo = line_start(lo - 1);
+    }
+    let mut hi = s;
+    loop {
+        hi = crate::byte_simd::find(&input[hi..], b"\n").map_or(input.len(), |rel| hi + rel);
+        if hi - lo >= LINE_READ_LIMIT {
+            return Window::Unsettled;
+        }
+        if hi < input.len() && !newline_breaks(input, hi) {
+            hi += 1;
+            continue;
+        }
+        lines.lex(input, lo, hi);
+        match lines.token_from(s, reserve) {
+            None => return Window::NoToken,
+            Some((first, enough)) if enough || hi == input.len() => return Window::Lexed { from: lo, first, to: hi },
+            Some(_) => hi += 1,
+        }
+    }
+}
+
+/// The lexer over `whole[lo..hi]`, a stretch of whole lines, into `out`,
+/// cleared first, its token positions counting from `lo`. The blob table is
+/// the whole input's for that stretch, read with the bytes before it, so a
+/// high-entropy run reads there as it does in a lex of the whole input.
+fn lex_lines_into(whole: &[u8], lo: usize, hi: usize, out: &mut Vec<crate::token::Token>) {
+    let blobs: Vec<(usize, usize)> =
+        crate::lexer::blob_runs_within(whole, lo, hi).iter().map(|&(a, b)| (a - lo, b - lo)).collect();
+    out.clear();
+    crate::lexer::lex_chunk_into(&whole[lo..hi], &blobs, out, &mut crate::lexer::Seams::default());
 }
 
 /// Remove from `out` the entries marked in `dropped`.
@@ -2073,7 +2741,7 @@ fn drop_marked(out: &mut Vec<crate::engine::Span>, dropped: &[bool]) {
     });
 }
 
-/// The matches of `lit` as a whole token, decided as [`ByteReader`] decides,
+/// The matches of `lit` as a whole token, decided as `ByteReader` decides,
 /// or `None` when the bytes cannot settle one of them and the lexer must run
 /// over the whole input.
 #[must_use]
@@ -2082,14 +2750,14 @@ pub fn byte_route_word_literal(lit: &str, input: &[u8]) -> Option<Vec<crate::eng
     if reader.unsettled() {
         return None;
     }
-    route_word_literal(&mut reader, lit)
+    route_word_literal(&mut reader, lit, &mut Unwatched)
 }
 
 /// [`byte_route_word_literal`] reaching each occurrence when it asks for it,
 /// rather than searching a span of the input ahead.
 ///
-/// The two answer alike and cost differently, and this exists so a bench can
-/// hold both in one process and one rotation. Every decision about an
+/// The two give the same answers and cost differently, and this exists so a
+/// bench can run both in one process and one rotation. Every decision about an
 /// occurrence is shared between them, so the only thing that differs is where
 /// the occurrences come from, and a reading of the two is a reading of that.
 #[must_use]
@@ -2105,7 +2773,7 @@ pub fn byte_route_word_literal_unsplit(
     if pat.is_empty() {
         return None;
     }
-    route_word_literal_over(&mut reader, pat, crate::byte_simd::occurrences_unsplit(input, pat))
+    route_word_literal_over(&mut reader, pat, crate::byte_simd::occurrences_unsplit(input, pat), &mut Unwatched)
 }
 
 /// How many occurrences of `lit` survive the two byte tests, without asking the
@@ -2137,10 +2805,7 @@ pub fn byte_route_word_literal_unprobed(lit: &str, input: &[u8]) -> Option<usize
     let mut kept = 0usize;
     for s in crate::byte_simd::occurrences_unsplit(input, pat) {
         let e = s + pat.len();
-        if input.get(e).is_some_and(|&c| word_byte(c)) {
-            continue;
-        }
-        if s > 0 && (input[s - 1].is_ascii_alphabetic() || input[s - 1] == b'_') {
+        if longer_token_beside(input, pat, s, e) {
             continue;
         }
         kept += 1;
@@ -2172,10 +2837,7 @@ pub fn byte_route_word_literal_quote_only(lit: &str, input: &[u8]) -> Option<usi
     let mut kept = 0usize;
     for s in crate::byte_simd::occurrences_unsplit(input, pat) {
         let e = s + pat.len();
-        if input.get(e).is_some_and(|&c| word_byte(c)) {
-            continue;
-        }
-        if s > 0 && (input[s - 1].is_ascii_alphabetic() || input[s - 1] == b'_') {
+        if longer_token_beside(input, pat, s, e) {
             continue;
         }
         if reader.string_end(e - 1).is_some() || reader.unsettled() {
@@ -2191,7 +2853,7 @@ pub fn byte_route_word_literal_quote_only(lit: &str, input: &[u8]) -> Option<usi
 ///
 /// A cost and never a result, for the same reason and returning a count for the
 /// same reason. It counts the occurrences whose run is not a blob, which is what
-/// [`ByteReader::word_run_ending_at`] answers, so it runs the scans that find
+/// `ByteReader::word_run_ending_at` answers, so it runs the scans that find
 /// the run and not `settles_word`.
 ///
 /// It exists because the run question is forty-eight nanoseconds per
@@ -2200,9 +2862,10 @@ pub fn byte_route_word_literal_quote_only(lit: &str, input: &[u8]) -> Option<usi
 /// nearly all of them because consecutive occurrences of a literal are in
 /// different runs.
 /// Settling it is one table pass over the run, which returns on the first test
-/// for a run holding no dot, slash or colon. Either could be the forty-eight,
-/// and they have nothing in common: the first is answered by asking once per run
-/// instead of once per occurrence, the second by asking a cheaper question.
+/// for a run containing no dot, slash or colon. Either could be the
+/// forty-eight, and they have nothing in common: the first is answered by
+/// asking once per run instead of once per occurrence, the second by asking a
+/// cheaper question.
 #[must_use]
 pub fn byte_route_word_literal_run_only(lit: &str, input: &[u8]) -> Option<usize> {
     let reader = ByteReader::new(input);
@@ -2216,10 +2879,7 @@ pub fn byte_route_word_literal_run_only(lit: &str, input: &[u8]) -> Option<usize
     let mut kept = 0usize;
     for s in crate::byte_simd::occurrences_unsplit(input, pat) {
         let e = s + pat.len();
-        if input.get(e).is_some_and(|&c| word_byte(c)) {
-            continue;
-        }
-        if s > 0 && (input[s - 1].is_ascii_alphabetic() || input[s - 1] == b'_') {
+        if longer_token_beside(input, pat, s, e) {
             continue;
         }
         if reader.string_end(e - 1).is_some() || reader.unsettled() {
@@ -2251,10 +2911,7 @@ fn route_word_literal_priced(input: &[u8], pat: &[u8], carry: bool) -> Option<us
     let mut kept = 0usize;
     for s in crate::byte_simd::occurrences_unsplit(input, pat) {
         let e = s + pat.len();
-        if input.get(e).is_some_and(|&c| word_byte(c)) {
-            continue;
-        }
-        if s > 0 && (input[s - 1].is_ascii_alphabetic() || input[s - 1] == b'_') {
+        if longer_token_beside(input, pat, s, e) {
             continue;
         }
         if let Probe::Settled(Read::TokenStartingAt(_, start)) =
@@ -2267,20 +2924,124 @@ fn route_word_literal_priced(input: &[u8], pat: &[u8], carry: bool) -> Option<us
     Some(kept)
 }
 
-/// [`route_word_literal_priced`] with the bound scan's flags read.
+/// `route_word_literal_priced` with the bound scan's flags read.
 #[must_use]
 pub fn byte_route_word_literal_carried(lit: &str, input: &[u8]) -> Option<usize> {
     route_word_literal_priced(input, lit.as_bytes(), true)
 }
 
-/// [`route_word_literal_priced`] with the settle making its own pass over the
+/// `route_word_literal_priced` with the settle making its own pass over the
 /// run, which is the work the carried flags replace.
 #[must_use]
 pub fn byte_route_word_literal_rescanned(lit: &str, input: &[u8]) -> Option<usize> {
     route_word_literal_priced(input, lit.as_bytes(), false)
 }
 
-fn route_word_literal(reader: &mut ByteReader<'_>, lit: &str) -> Option<Vec<crate::engine::Span>> {
+/// What the word-literal route did over the bytes it read: the occurrences its
+/// search found, those the neighbor test left for the reader's probe, those the
+/// probe left for a lex of the occurrence's run, and what the reader's quote
+/// scan read on the way to the occurrences it was asked about. They are what
+/// its time grows with besides the bytes, so they price the route.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WordRouteCounts {
+    /// Occurrences of a literal's bytes.
+    pub found: u64,
+    /// Occurrences the neighbor test did not rule out.
+    pub probed: u64,
+    /// Occurrences the probe could not settle, read by a lex of their run.
+    pub lexed: u64,
+    /// Bytes the reader's quote scan searched for quotes.
+    pub quoted: u64,
+    /// Strings and char literals the reader's quote scan read.
+    pub strings: u64,
+}
+
+/// What the word-literal route tells as it reads, and whether it stops: a scan
+/// is told nothing and never stops, and a stretch priced for the rest is told
+/// the counts its price reads and looks at a stop.
+trait RouteWatch {
+    /// One more occurrence of a literal found; whether the route stops there.
+    fn found(&mut self) -> bool;
+    /// One more occurrence the neighbor test left for the reader's probe.
+    fn probed(&mut self);
+    /// One more occurrence the probe left for a lex of its run.
+    fn lexed(&mut self);
+    /// What `reader`'s quote scan read, once the route is done with it.
+    fn quote_scan(&mut self, reader: &ByteReader<'_>);
+}
+
+/// The watch of a scan: told nothing, and never stopping, so the route it
+/// watches compiles to the route with no watch at all.
+struct Unwatched;
+
+impl RouteWatch for Unwatched {
+    fn found(&mut self) -> bool {
+        false
+    }
+
+    fn probed(&mut self) {}
+
+    fn lexed(&mut self) {}
+
+    fn quote_scan(&mut self, _reader: &ByteReader<'_>) {}
+}
+
+/// The watch of a priced stretch: what the route did, counted. It never stops
+/// the route, since the stretch is read before the price is.
+struct Watched {
+    counts: WordRouteCounts,
+}
+
+impl Watched {
+    /// A watch with nothing counted yet.
+    fn new() -> Self {
+        Watched { counts: WordRouteCounts::default() }
+    }
+}
+
+/// The watch of a piece read past the priced stretch: told nothing, since no
+/// price reads it, and looking at `stop` every [`WORD_STOP_EVERY`] occurrences.
+struct StopOnly<'s> {
+    found: u64,
+    stop: &'s std::sync::atomic::AtomicBool,
+}
+
+impl RouteWatch for StopOnly<'_> {
+    fn found(&mut self) -> bool {
+        self.found += 1;
+        self.found.is_multiple_of(WORD_STOP_EVERY) && self.stop.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn probed(&mut self) {}
+
+    fn lexed(&mut self) {}
+
+    fn quote_scan(&mut self, _reader: &ByteReader<'_>) {}
+}
+
+impl RouteWatch for Watched {
+    fn found(&mut self) -> bool {
+        self.counts.found += 1;
+        false
+    }
+
+    fn probed(&mut self) {
+        self.counts.probed += 1;
+    }
+
+    fn lexed(&mut self) {
+        self.counts.lexed += 1;
+    }
+
+    fn quote_scan(&mut self, reader: &ByteReader<'_>) {
+        let quotes = reader.quotes.borrow();
+        self.counts.quoted += quotes.searched_to() as u64;
+        self.counts.strings += quotes.spans().len() as u64;
+    }
+}
+
+fn route_word_literal<W: RouteWatch>(reader: &mut ByteReader<'_>, lit: &str, watch: &mut W) -> Option<Vec<crate::engine::Span>> {
     let pat = lit.as_bytes();
     if pat.is_empty() {
         return None;
@@ -2288,21 +3049,28 @@ fn route_word_literal(reader: &mut ByteReader<'_>, lit: &str) -> Option<Vec<crat
     let input = reader.input;
     // Each occurrence reached when this asks for one. Searching a span ahead and
     // splitting it across the cores halves the search and costs more than that
-    // to hold the result: on 7.34 MB the split saves 0.4487 ms and the walk over
+    // to keep the result: on 7.34 MB the split saves 0.4487 ms and the walk over
     // it gives back 0.5318, so the route reads 4.7031 ms against 4.2625 for this
     // form. `byte_route_word_literal_unsplit` is the other arm of that reading.
-    route_word_literal_over(reader, pat, crate::byte_simd::occurrences_unsplit(input, pat))
+    route_word_literal_over(reader, pat, crate::byte_simd::occurrences_unsplit(input, pat), watch)
 }
 
-/// The matches of `pat` as a whole token, decided at each position `at` yields.
+/// How many occurrences the word-literal route decides between two looks at a
+/// stop it is given.
+const WORD_STOP_EVERY: u64 = 8;
+
+/// The matches of `pat` as a whole token, decided at each position `at` yields,
+/// told to `watch`; `None` where the bytes cannot settle one, or where `watch`
+/// stops the route.
 ///
 /// `at` supplies the occurrences of `pat` in ascending order and nothing else.
 /// What is decided about each one lives here, and stays serial: the reader is
 /// asked in ascending order and carries what it has settled between asks.
-fn route_word_literal_over(
+fn route_word_literal_over<W: RouteWatch>(
     reader: &mut ByteReader<'_>,
     pat: &[u8],
     at: impl Iterator<Item = usize>,
+    watch: &mut W,
 ) -> Option<Vec<crate::engine::Span>> {
     let input = reader.input;
     let mut out: Vec<crate::engine::Span> = Vec::new();
@@ -2311,15 +3079,16 @@ fn route_word_literal_over(
     // lexer, and the pass reaches it with no run lexed.
     let mut deferred: Vec<usize> = Vec::new();
     for s in at {
+        if watch.found() {
+            return None;
+        }
         let e = s + pat.len();
         // A word byte after the occurrence: no token ends there. A letter or
-        // underscore before it: the token holding that byte runs on over it.
-        if input.get(e).is_some_and(|&c| word_byte(c)) {
+        // underscore before it: the token containing that byte runs on over it.
+        if longer_token_beside(input, pat, s, e) {
             continue;
         }
-        if s > 0 && (input[s - 1].is_ascii_alphabetic() || input[s - 1] == b'_') {
-            continue;
-        }
+        watch.probed();
         let span = crate::engine::Span { start: s as u32, end: e as u32 };
         match reader.probe_ending_at(e) {
             Probe::Settled(Read::TokenStartingAt(_, start)) if start == s => out.push(span),
@@ -2331,6 +3100,7 @@ fn route_word_literal_over(
             ) => {}
             Probe::Settled(Read::Unsettled) => return None,
             Probe::Lex => {
+                watch.lexed();
                 deferred.push(out.len());
                 out.push(span);
             }
@@ -2356,7 +3126,7 @@ fn route_word_literal_over(
 ///
 /// This is the shape a window around one anchor can answer: every atom consumes
 /// exactly one token, so a match spans exactly as many tokens as there are
-/// atoms and a window holding that many past its anchor holds the whole match.
+/// atoms and a window with that many past its anchor contains the whole match.
 /// A repeat, an assertion, an anchor, a guard and a balanced group each break
 /// that, and each is refused here rather than handled.
 ///
@@ -2380,7 +3150,7 @@ fn flat_atom_sequence(pattern: &crate::ast::Pattern) -> Option<Vec<&crate::ast::
 
 /// Whether an atom's answer depends only on the token being tested.
 ///
-/// A window holds the match's own tokens and no more, so an atom reading
+/// A window contains the match's own tokens and no more, so an atom reading
 /// anything else - a register bound by another match, an axis computed over
 /// the whole stream, a role read from an enclosing supertoken - is asking a
 /// question the window cannot answer, and a window that answered it anyway
@@ -2400,19 +3170,13 @@ fn decides_from_its_own_token(atom: &crate::ast::Atom) -> bool {
     }
 }
 
-/// Whether `at` is inside one of `runs`, which are sorted and disjoint.
-fn inside_a_run(runs: &[(usize, usize)], at: usize) -> bool {
-    let i = runs.partition_point(|&(s, _)| s <= at);
-    i > 0 && runs[i - 1].1 > at
-}
-
 /// The matches of `pattern` found by lexing only around the occurrences of its
 /// opening literal word, or `None` where the bytes cannot settle it and the
 /// lexer must run over the whole input.
 ///
 /// A TREX atom is a whole token and this shape's match spans one token per
 /// atom, so a match cannot begin anywhere but at an occurrence of the opening
-/// literal - and [`route_word_literal`] already reports exactly those, deciding
+/// literal - and `route_word_literal` already reports exactly those, deciding
 /// whole-token-ness from the bytes and deferring to the lexer only over the
 /// runs the bytes cannot settle. What is left is to read a few tokens at each
 /// of them instead of every token in the input.
@@ -2421,10 +3185,10 @@ fn inside_a_run(runs: &[(usize, usize)], at: usize) -> bool {
 /// lex is 3.032 ms for the whole input and the literal search 0.684 for all
 /// 50000 occurrences of `let`.
 ///
-/// Each window is grown until it holds one significant token more than the
-/// pattern can span and the match ends clear of that token, so no answer here
-/// rests on a token the window's edge may have cut short. A window that reaches
-/// the input's end needs no such room: nothing was cut.
+/// Each window is whole lines: the line of the occurrence, and as many after
+/// it as are needed for one significant token more than the pattern can span.
+/// A line's end that separates two tokens cuts none, so no answer here rests on
+/// a token the window's edge cut short.
 #[must_use]
 pub fn scan_by_literal_windows(
     pattern: &crate::ast::Pattern,
@@ -2444,7 +3208,7 @@ pub fn scan_by_literal_windows(
 ///
 /// A resuming scan reports a match that starts exactly at `at`, so the
 /// cursor's comparison has to admit it and the anchor cut has to keep it - both
-/// are `>=`, and `>` at either place would lose the match at the boundary. A
+/// are `>=`, and `>` in either would lose the match at the boundary. A
 /// pattern the route cannot settle still refuses with `None` rather than
 /// reporting no matches, because an empty answer here and a declined route
 /// mean opposite things to the caller.
@@ -2467,13 +3231,6 @@ pub fn scan_by_literal_windows_at(
         return Some(Vec::new());
     }
 
-    // The whole input's blob table, computed once for the same reason the
-    // parallel lexer computes it once: a window-local gate reads a truncated
-    // entropy history and can find a blob where a lex of the whole input finds
-    // none.
-    let tabling = crate::trace::phase("the literal route: the blob table");
-    let blobs = crate::lexer::blob_runs_parallel(input);
-    drop(tabling);
     let reserve = atoms + 1;
     let guarding = crate::trace::phase("the literal route: the absent guards");
     let absent = absent_guard_literals(pattern, input);
@@ -2486,8 +3243,12 @@ pub fn scan_by_literal_windows_at(
     // The span alone: a scan reports where its matches are, and the pattern
     // may bind nothing at all.
     let scanning = crate::trace::phase("the literal route: the windows");
-    let found = windows_matching(input, &starts, &blobs, &compiled, &absent, reserve, start_width(reserve));
+    let found = windows_matching(input, &starts, &compiled, &absent, reserve);
     drop(scanning);
+    let Some(found) = found else {
+        crate::trace::rung("windows", "no: a window's lines cannot be read separately", input.len());
+        return None;
+    };
 
     // Leftmost, non-overlapping, as the scan reports them. Every match begins
     // at an anchor and the anchors are in order, so taking each one that starts
@@ -2507,10 +3268,17 @@ pub fn scan_by_literal_windows_at(
     Some(kept)
 }
 
-/// The matches of `pattern` in `input[..upto]` that the cut at `upto` cannot
-/// have made or broken, and whether that prefix is the whole input.
+/// The matches of `pattern` in a prefix of `input` of at least `upto` bytes
+/// that the prefix's end cannot have made or broken, and whether that prefix
+/// is the whole input.
 ///
-/// For a caller taking matches one at a time from a growing prefix: it holds
+/// The prefix is the whole input where `upto` reaches its end, and otherwise
+/// ends after the last newline before `upto` that `newline_breaks` passes,
+/// so it is whole lines and no longer than was asked for. A prefix cut at any
+/// other byte can read a token the cut split as several, well before the cut,
+/// and settle a match made of them.
+///
+/// For a caller taking matches one at a time from a growing prefix: it keeps
 /// these until they run out, then asks again with a wider prefix, so the prefix
 /// widens once for the whole walk rather than once per request. Calling
 /// [`find_at_by_growing_prefix`] for each request re-lexes from byte zero every
@@ -2528,9 +3296,24 @@ pub fn settled_prefix_matches(
     if !settles_from_a_prefix(pattern) {
         return None;
     }
-    let upto = upto.min(input.len());
-    let whole = upto == input.len();
-    let prefix = &input[..upto];
+    let mut cut = upto.min(input.len());
+    while cut < input.len() {
+        match input[..cut].iter().rposition(|&c| c == b'\n') {
+            Some(newline) if newline_breaks(input, newline) => {
+                cut = newline + 1;
+                break;
+            }
+            // A string or a char literal may contain this newline, so the search
+            // goes on before it.
+            Some(newline) => cut = newline,
+            None => {
+                cut = 0;
+                break;
+            }
+        }
+    }
+    let whole = cut == input.len();
+    let prefix = &input[..cut];
     let toks = crate::lexer::lex(prefix);
     let found = crate::nfa::scan_nfa_over_serial(pattern, prefix, &toks)?;
     if whole {
@@ -2607,112 +3390,99 @@ pub fn first_by_literal_windows_at(
     };
 
     // Nothing here reads the whole input before the first answer. The occurrences
-    // come one at a time from the byte search, whole-token-ness is decided from
-    // the bytes either side, and the entropy table is computed over the region
-    // the window can reach rather than over the input: a blob never holds
-    // whitespace, so a run that touches the window is wholly inside that region
-    // and nothing outside the region can change whether it is a blob.
+    // come one at a time from the byte search, the bytes either side rule out
+    // one inside a longer token, and an occurrence is read by the lines that
+    // contain it, whose blob runs are read from those lines.
     let pat = lit.as_bytes();
     let absent = absent_guard_literals(pattern, input);
     let reserve = atoms.len() + 1;
-    let mut width = 4 * reserve + 8;
-    let mut toks: Vec<crate::token::Token> = Vec::new();
-    let mut seams = crate::lexer::Seams::default();
-    let mut chunk: Vec<(usize, usize)> = Vec::new();
+    let mut lines = Lines::default();
     let mut scratch = crate::nfa::AttemptScratch::for_program(&compiled);
     let mut tried = 0usize;
     let mut from = at.min(input.len());
-    // How far the input has been shown to hold no quote byte. A string encloses
-    // its contents in one token, so an occurrence inside one is not a token at
-    // all and a window there would read a word where the lexer reads a string.
-    // ByteReader settles that by mapping every literal, which is a pass over the
-    // whole input; this route needs only that no string has opened before the
-    // window it is about to read, so it looks at the bytes it has already walked
-    // past and no others.
-    let mut quote_free = 0usize;
+    // The route reads an occurrence only where no quote byte comes before it,
+    // and declines at the first occurrence with one before it, which leaves an
+    // input with a quote before its first match to the routes after this one.
+    // The first quote byte is searched for once, ahead of the occurrences, so
+    // an occurrence costs one comparison with where it is.
+    let mut quotes = FirstQuote::default();
     while let Some(rel) = crate::byte_simd::find(&input[from..], pat) {
         let s = from + rel;
         from = s + 1;
-        if quote_free < s {
-            if input[quote_free..s].iter().any(|&c| c == b'"' || c == b'\'') {
-                crate::trace::rung("first windows", "no: a quote opens before the match", s);
-                return None;
-            }
-            quote_free = s;
-        }
-        // The occurrence is a whole token only where no word byte abuts it: one
-        // after means the token runs on, and a letter or underscore before means
-        // the token holding that byte started earlier. The same two tests
-        // `route_word_literal` makes before it consults the reader.
-        if input.get(s + pat.len()).is_some_and(|&c| word_byte(c)) {
-            continue;
-        }
-        if s > 0 && (input[s - 1].is_ascii_alphabetic() || input[s - 1] == b'_') {
-            continue;
-        }
-        // The entropy table over the region the window can reach, widened at
-        // both ends to the edges of the whitespace-free runs there. A blob never
-        // holds whitespace, so one touching the window is wholly inside this
-        // region, and nothing outside it can change whether it is a blob.
-        let lo = run_start(input, s);
-        let hi = run_end(input, (s + LOCAL_BLOB_REACH).min(input.len()));
-        let local = crate::lexer::blob_runs(&input[lo..hi]);
-        let blobs: Vec<(usize, usize)> = local.iter().map(|&(a, b)| (lo + a, lo + b)).collect();
-        tried += 1;
-        let Some((s, e)) =
-            window_tokens(input, s, &blobs, reserve, &mut width, &mut toks, &mut seams, &mut chunk)
-        else {
-            continue;
-        };
-        if e > hi {
-            // The window outgrew the region the table covers, so a blob beyond
-            // it could be one this lex did not see. Refused rather than
-            // answered: the ladder below reads the whole input and is right.
-            crate::trace::rung("first windows", "no: a window outgrew its blob region", e - s);
+        if quotes.comes_before(input, s) {
+            crate::trace::rung("first windows", "no: a quote opens before the match", s);
             return None;
         }
-        if let Some(sp) =
-            crate::nfa::match_at_first_token(&compiled, &input[s..e], &toks, &mut scratch, &absent)
-        {
-            crate::trace::rung("first windows", "yes: found it", tried);
-            return Some(Some(crate::engine::Span {
-                start: sp.start + s as u32,
-                end: sp.end + s as u32,
-            }));
+        // A word byte after the occurrence, or a letter or underscore before
+        // it, shows a longer token there, and no window is read to say so.
+        // The test `route_word_literal` makes before it consults the reader,
+        // which leaves to the window the shapes the bytes beside cannot say.
+        if longer_token_beside(input, pat, s, s + pat.len()) {
+            continue;
+        }
+        tried += 1;
+        match window_at(input, s, reserve, &mut lines) {
+            Window::NoToken => {}
+            Window::Unsettled => {
+                crate::trace::rung("first windows", "no: a window's lines cannot be read separately", s);
+                return None;
+            }
+            Window::Lexed { from: lo, first, to } => {
+                if let Some(sp) = crate::nfa::match_at_first_token(
+                    &compiled,
+                    &input[lo..to],
+                    &lines.toks[first..],
+                    &mut scratch,
+                    &absent,
+                ) {
+                    crate::trace::rung("first windows", "yes: found it", tried);
+                    return Some(Some(crate::engine::Span { start: sp.start + lo as u32, end: sp.end + lo as u32 }));
+                }
+            }
         }
     }
     crate::trace::rung("first windows", "yes: no match anywhere", tried);
     Some(None)
 }
 
-/// How far past an anchor the first-match route computes its entropy table.
-///
-/// A window starts at about a token's worth of bytes per atom and grows by
-/// doubling, so this covers one that has doubled several times over a
-/// long-token corpus. Past it the route refuses rather than lexing against a
-/// table that may miss a blob inside the window.
-const LOCAL_BLOB_REACH: usize = 4096;
+/// The most bytes [`FirstQuote`] reads past the position it is asked about.
+const QUOTE_SEARCH_CEILING: usize = 4096;
 
-/// The first byte of the whitespace-free run containing `at`.
-fn run_start(input: &[u8], at: usize) -> usize {
-    let mut lo = at.min(input.len());
-    while lo > 0 && !input[lo - 1].is_ascii_whitespace() {
-        lo -= 1;
+/// The first quote byte of either kind in an input, `"` or `'`, as far as the
+/// input has been searched for one. The search runs forward from the start in
+/// one pass over both quote bytes and stops at the first one it finds. Its
+/// first stretch ends at the first position asked about. A later stretch reads
+/// on past what has been searched by as much again, at most
+/// [`QUOTE_SEARCH_CEILING`] bytes, or to the position asked about where that
+/// is farther. A first position that answers costs no byte past it, and many
+/// positions cost few searches that read the input once.
+#[derive(Default)]
+struct FirstQuote {
+    /// The bytes before this contain no quote byte, where `at` is `None`.
+    searched: usize,
+    /// Where the first quote byte is, once the search has found it.
+    at: Option<usize>,
+}
+
+impl FirstQuote {
+    /// Whether a quote byte comes before byte `s` of `input`.
+    fn comes_before(&mut self, input: &[u8], s: usize) -> bool {
+        if self.at.is_none() && self.searched < s {
+            let ahead = self.searched.min(QUOTE_SEARCH_CEILING);
+            let end = s.max(self.searched.saturating_add(ahead)).min(input.len());
+            let first = crate::byte_simd::QuotePositions::new(&input[self.searched..end]).next_at_or_after(0);
+            self.at = first.map(|i| self.searched + i);
+            self.searched = end;
+        }
+        self.at.is_some_and(|q| q < s)
     }
-    lo
 }
 
-/// One past the last byte of the whitespace-free run containing `at`.
-fn run_end(input: &[u8], at: usize) -> usize {
-    let at = at.min(input.len());
-    at + input[at..].iter().take_while(|&&c| !c.is_ascii_whitespace()).count()
-}
-
-/// The anchors where a match of `pattern` can begin, its compiled program, and
-/// how many atoms it spans - or `None` where the window scans refuse it.
+/// The anchors where a match of `pattern` can begin, its compiled program and
+/// how many atoms it spans, or `None` where the window scans refuse it.
 ///
-/// The check both window scans run, kept in one place: two copies of a refusal
-/// could give two different answers to the same question.
+/// The check both window scans run, kept in one function: two copies of a
+/// refusal could give two different answers to the same question.
 fn literal_window_anchors(
     pattern: &crate::ast::Pattern,
     input: &[u8],
@@ -2746,7 +3516,7 @@ fn literal_window_anchors(
     if reader.unsettled() {
         return None;
     }
-    let anchors = route_word_literal(&mut reader, lit)?;
+    let anchors = route_word_literal(&mut reader, lit, &mut Unwatched)?;
     Some((anchors, compiled, atoms.len()))
 }
 
@@ -2763,31 +3533,25 @@ pub fn scan_captures_by_literal_windows(
     input: &[u8],
 ) -> Option<Vec<crate::engine::Match>> {
     let (anchors, compiled, atoms) = literal_window_anchors(pattern, input)?;
-    let blobs = crate::lexer::blob_runs_parallel(input);
     let absent = absent_guard_literals(pattern, input);
     let reserve = atoms + 1;
     let starts: Vec<usize> = anchors.iter().map(|a| a.start as usize).collect();
-    let found =
-        windows_capturing(input, &starts, &blobs, &compiled, &absent, reserve, start_width(reserve));
+    let found = windows_capturing(input, &starts, &compiled, &absent, reserve)?;
     // Leftmost, non-overlapping, as the scan reports them.
     let mut kept: Vec<crate::engine::Match> = Vec::with_capacity(found.len());
     let mut from = 0usize;
-    for (s, mut m) in found.into_iter().flatten() {
-        m.start += s;
-        m.end += s;
-        if m.start < from {
+    for (s, m) in found.into_iter().flatten() {
+        if m.start + s < from {
             continue;
         }
+        let m = m.shifted(s);
         from = m.end;
-        for sp in m.captures_mut() {
-            *sp = crate::engine::Span { start: sp.start + s as u32, end: sp.end + s as u32 };
-        }
         kept.push(m);
     }
     Some(kept)
 }
 
-/// How many tokens the route's windows hold, lexed and never scanned.
+/// How many tokens the route's windows contain, lexed and never scanned.
 ///
 /// A measure of cost, never a result: it returns a token count so nothing can
 /// mistake it for matches. It takes the same anchors and the same dispatch as
@@ -2795,7 +3559,7 @@ pub fn scan_captures_by_literal_windows(
 /// that only counts each window's tokens, so the only difference between the
 /// two is the engine running over each window's tokens.
 ///
-/// There is one window per anchor, each about [`start_width`] bytes, and the
+/// There is one window per anchor, the lines around it, and the
 /// comparison's corpus has fifty thousand of them, so this shows which of the
 /// two costs - lexing that many small windows, or attempting a match in each -
 /// is worth attacking.
@@ -2803,26 +3567,16 @@ pub fn scan_captures_by_literal_windows(
 #[must_use]
 pub fn anchor_windows_unscanned(pattern: &crate::ast::Pattern, input: &[u8]) -> Option<usize> {
     let (anchors, compiled, atoms) = literal_window_anchors(pattern, input)?;
-    let blobs = crate::lexer::blob_runs_parallel(input);
     let absent = absent_guard_literals(pattern, input);
     let reserve = atoms + 1;
     let starts: Vec<usize> = anchors.iter().map(|a| a.start as usize).collect();
-    let found = windows_over(
-        input,
-        &starts,
-        &blobs,
-        &compiled,
-        &absent,
-        reserve,
-        start_width(reserve),
-        |_, _, toks, _, _| Some(toks.len()),
-    );
+    let found = windows_over(input, &starts, &compiled, &absent, reserve, |_, _, toks, _, _| Some(toks.len()))?;
     Some(found.iter().flatten().map(|&(_, n)| n).sum())
 }
 
-/// Every match of `pattern` with its registers held inline, and the register
+/// Every match of `pattern` with its registers kept inline, and the register
 /// names in the same order, or `None` where the bytes cannot settle it or the
-/// program is not the atom-a-token shape.
+/// program is not the atom-per-token shape.
 ///
 /// [`scan_captures_by_literal_windows`] reports the same matches as owned
 /// [`crate::engine::Match`]es, which allocates one vector per match before the
@@ -2835,20 +3589,12 @@ pub fn scan_flat_by_literal_windows(
 ) -> Option<(Vec<crate::nfa::FlatMatch>, std::sync::Arc<[String]>)> {
     let (anchors, compiled, atoms) = literal_window_anchors(pattern, input)?;
     let shape = crate::nfa::flat_shape(&compiled)?;
-    let blobs = crate::lexer::blob_runs_parallel(input);
     let absent = absent_guard_literals(pattern, input);
     let reserve = atoms + 1;
     let starts: Vec<usize> = anchors.iter().map(|a| a.start as usize).collect();
-    let found = windows_over(
-        input,
-        &starts,
-        &blobs,
-        &compiled,
-        &absent,
-        reserve,
-        start_width(reserve),
-        |c, i, t, s, _| crate::nfa::flat_regs_at_first_token(c, &shape, i, t, s),
-    );
+    let found = windows_over(input, &starts, &compiled, &absent, reserve, |c, i, t, s, _| {
+        crate::nfa::flat_regs_at_first_token(c, &shape, i, t, s)
+    })?;
     // Leftmost, non-overlapping, as the scan reports them.
     let mut kept: Vec<crate::nfa::FlatMatch> = Vec::with_capacity(found.len());
     let mut from = 0u32;
@@ -2877,8 +3623,8 @@ pub fn bytes_walk_the_shape(pattern: &crate::ast::Pattern) -> bool {
 }
 
 /// The registers each of `spans` bound, read off the bytes with no lex at all,
-/// or `None` where the pattern's program is not the atom-a-token shape or any
-/// span's atoms do not reconstruct it.
+/// or `None` where the pattern's program is not the atom-per-token shape or
+/// any span's atoms do not reconstruct it.
 ///
 /// The route that found these spans never lexed, and every other resolve here
 /// lexes something to say what they bound - a window per span in
@@ -2900,7 +3646,7 @@ pub fn flat_captures_by_byte_bounds(
     Some((out?, crate::nfa::names_of(&compiled)))
 }
 
-/// The registers each of `spans` bound, held inline, or `None` where no window
+/// The registers each of `spans` bound, kept inline, or `None` where no window
 /// answers for the pattern or a window at any span refuses.
 ///
 /// The inline form of [`captures_by_windows`], for the same caller as
@@ -2918,26 +3664,19 @@ pub fn flat_captures_by_windows(
     let atoms = flat_atom_sequence(pattern)?;
     let compiled = crate::nfa::compile_pattern(pattern)?;
     let shape = crate::nfa::flat_shape(&compiled)?;
-    let blobs = crate::lexer::blob_runs_parallel(input);
     let absent = absent_guard_literals(pattern, input);
     let reserve = atoms.len() + 1;
     let starts: Vec<usize> = spans.iter().map(|s| s.start()).collect();
-    let found = windows_over(
-        input,
-        &starts,
-        &blobs,
-        &compiled,
-        &absent,
-        reserve,
-        start_width(reserve),
-        |c, i, t, s, _| crate::nfa::flat_regs_at_first_token(c, &shape, i, t, s),
-    );
+    let found = windows_over(input, &starts, &compiled, &absent, reserve, |c, i, t, s, _| {
+        crate::nfa::flat_regs_at_first_token(c, &shape, i, t, s)
+    })?;
     // All or none, for the reason `captures_by_windows` gives: a span with no
-    // window means the whole-input path must answer for every span.
+    // window means the whole-input path must answer for every span. A window
+    // whose match is not the span, start and end, is not an answer for the span.
     let out: Option<Vec<crate::nfa::FlatMatch>> =
         found.into_iter().map(|slot| slot.map(|(s, m)| rebased(m, s as u32))).collect();
     let out = out?;
-    (out.len() == spans.len() && out.iter().zip(spans).all(|(m, s)| m.span.start() == s.start()))
+    (out.len() == spans.len() && out.iter().zip(spans).all(|(m, s)| m.span == *s))
         .then_some((out, crate::nfa::names_of(&compiled)))
 }
 
@@ -2958,7 +3697,7 @@ fn rebased(mut m: crate::nfa::FlatMatch, at: u32) -> crate::nfa::FlatMatch {
 ///
 /// The spans are a scan's own matches, and a route found them without lexing
 /// the input; reading a whole lex back to say what they bound costs exactly
-/// what the route saved. A window is about a token's worth of bytes per atom,
+/// what the route saved. A window is the lines that contain a span's tokens,
 /// which bounds the cost per span where settling a region for each would not.
 #[must_use]
 pub fn captures_by_windows(
@@ -2971,139 +3710,79 @@ pub fn captures_by_windows(
     }
     let atoms = flat_atom_sequence(pattern)?;
     let compiled = crate::nfa::compile_pattern(pattern)?;
-    let blobs = crate::lexer::blob_runs_parallel(input);
     let absent = absent_guard_literals(pattern, input);
     let reserve = atoms.len() + 1;
     let starts: Vec<usize> = spans.iter().map(|s| s.start()).collect();
-    let found =
-        windows_capturing(input, &starts, &blobs, &compiled, &absent, reserve, start_width(reserve));
+    let found = windows_capturing(input, &starts, &compiled, &absent, reserve)?;
     // All or none: a span with no window means the whole-input path must answer
     // for every span, rather than this handing back a list to be merged with it.
+    // A window whose match is not the span, start and end, is not an answer for
+    // it.
     let out: Option<Vec<crate::engine::Match>> = found
         .into_iter()
-        .map(|slot| {
-            slot.map(|(s, mut m)| {
-                m.start += s;
-                m.end += s;
-                for sp in m.captures_mut() {
-                    *sp = crate::engine::Span {
-                        start: sp.start + s as u32,
-                        end: sp.end + s as u32,
-                    };
-                }
-                m
-            })
-        })
+        .map(|slot| slot.map(|(s, m)| m.shifted(s)))
         .collect();
     let out = out?;
-    (out.len() == spans.len() && out.iter().zip(spans).all(|(m, s)| m.start == s.start()))
+    (out.len() == spans.len() && out.iter().zip(spans).all(|(m, s)| m.start == s.start() && m.end == s.end()))
         .then_some(out)
 }
 
-/// [`windows_over`] reporting each window's match, taking the atom-a-token
+/// [`windows_over`] reporting each window's match, taking the atom-per-token
 /// attempt where the compiled program is that shape and the simulation
 /// otherwise.
-#[allow(clippy::too_many_arguments)]
 fn windows_matching(
     input: &[u8],
     starts: &[usize],
-    blobs: &[(usize, usize)],
     compiled: &crate::nfa::Compiled,
     absent: &std::collections::HashSet<Vec<u8>>,
     reserve: usize,
-    width: usize,
-) -> Vec<Option<(usize, crate::engine::Span)>> {
+) -> Option<Vec<Option<(usize, crate::engine::Span)>>> {
     match crate::nfa::flat_shape(compiled) {
-        Some(shape) => windows_over(input, starts, blobs, compiled, absent, reserve, width, |c, i, t, s, _| {
+        Some(shape) => windows_over(input, starts, compiled, absent, reserve, |c, i, t, s, _| {
             crate::nfa::flat_match_at_first_token(c, &shape, i, t, s)
         }),
-        None => windows_over(
-            input,
-            starts,
-            blobs,
-            compiled,
-            absent,
-            reserve,
-            width,
-            crate::nfa::match_at_first_token,
-        ),
+        None => windows_over(input, starts, compiled, absent, reserve, crate::nfa::match_at_first_token),
     }
 }
 
 /// [`windows_matching`] reporting what each window's match bound with it.
-#[allow(clippy::too_many_arguments)]
 fn windows_capturing(
     input: &[u8],
     starts: &[usize],
-    blobs: &[(usize, usize)],
     compiled: &crate::nfa::Compiled,
     absent: &std::collections::HashSet<Vec<u8>>,
     reserve: usize,
-    width: usize,
-) -> Vec<Option<(usize, crate::engine::Match)>> {
+) -> Option<Vec<Option<(usize, crate::engine::Match)>>> {
     match crate::nfa::flat_shape(compiled) {
-        Some(shape) => windows_over(input, starts, blobs, compiled, absent, reserve, width, |c, i, t, s, _| {
+        Some(shape) => windows_over(input, starts, compiled, absent, reserve, |c, i, t, s, _| {
             crate::nfa::flat_captures_at_first_token(c, &shape, i, t, s)
         }),
-        None => windows_over(
-            input,
-            starts,
-            blobs,
-            compiled,
-            absent,
-            reserve,
-            width,
-            crate::nfa::captures_at_first_token,
-        ),
+        None => windows_over(input, starts, compiled, absent, reserve, crate::nfa::captures_at_first_token),
     }
 }
 
-/// A window's starting byte width, for a shape whose match spans
-/// `reserve - 1` tokens.
+/// A window at each of `starts`, which ascend, with `attempt` run over each
+/// one's tokens, or `None` where the lines of any one cannot be read
+/// separately from the rest of the input.
 ///
-/// Four bytes per token, plus eight. The windows are lexed serially and their
-/// bytes add up, so a wider start costs more than it saves: fifty thousand
-/// windows of 160 bytes is eight megabytes against a 7.34 MB input, and
-/// measures 27.878 ms against 2.941 for one parallel lex of the whole input. A
-/// window too narrow for its shape doubles, and its leaf carries the settled
-/// width to the next anchor.
-fn start_width(reserve: usize) -> usize {
-    4 * reserve + 8
-}
-
-/// Whether `toks` already holds one significant token past what a match can
-/// read, ending strictly before `edge` bytes into the window.
-///
-/// The confirmation in `windows_over` widens a window until its tokens stop
-/// changing, and this is what lets it stop at the pattern's reach instead of
-/// the input's end. A match reads at most `reserve` significant tokens from the
-/// anchor, and the only token a wider lex can read differently is one the edge
-/// cut, so a whole token past the match's last one, inside the window, settles
-/// every token the match read. A window holding fewer than that answers false
-/// and is widened.
-fn settled_past_the_match(toks: &[crate::token::Token], reserve: usize, edge: usize) -> bool {
-    toks.iter()
-        .filter(|t| t.is_significant())
-        .nth(reserve)
-        .is_some_and(|t| t.end() < edge)
-}
-
-/// A window at each of `starts`, with `attempt` run over each one's tokens,
-/// across the cores: one window is independent of every other, and a leaf's
-/// buffers are made once and reused across its own windows.
+/// A window is whole lines, lexed by [`window_at`], and the attempt is given
+/// the tokens from the one that starts at the anchor. An anchor at which no
+/// token starts has no answer. A window's lines end at newlines that the bytes
+/// beside them show to separate two tokens, so no window reads the input
+/// before its own lines, and the windows are read across the cores, each leaf
+/// with lines of its own. No window and a lone window are answered on the
+/// calling thread, without the scheduler: asking it costs more than reading
+/// one window.
 ///
 /// Each answer comes back with the byte where its window started, because
 /// what the attempt reports is in the window's own offsets and only the caller
 /// knows what it wants rebased.
-#[allow(clippy::too_many_arguments)]
 fn windows_over<T: Send>(
     input: &[u8],
     starts: &[usize],
-    blobs: &[(usize, usize)],
     compiled: &crate::nfa::Compiled,
     absent: &std::collections::HashSet<Vec<u8>>,
     reserve: usize,
-    start_width: usize,
     attempt: impl Fn(
         &crate::nfa::Compiled,
         &[u8],
@@ -3112,229 +3791,67 @@ fn windows_over<T: Send>(
         &std::collections::HashSet<Vec<u8>>,
     ) -> Option<T>
     + Sync,
-) -> Vec<Option<(usize, T)>> {
+) -> Option<Vec<Option<(usize, T)>>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // The window at `s`, read with `lines` and `scratch`: `None` where its
+    // lines are not read separately from the rest of the input, else its answer.
+    let read = |s: usize, lines: &mut Lines, scratch: &mut crate::nfa::AttemptScratch| match window_at(input, s, reserve, lines) {
+        Window::NoToken => Some(None),
+        Window::Unsettled => None,
+        // The slice the lexer saw goes to the attempt, so an atom reading a
+        // token's bytes and a guard reading the forward window both see the
+        // window's lines and not the rest of the input.
+        Window::Lexed { from, first, to } => {
+            Some(attempt(compiled, &input[from..to], &lines.toks[first..], scratch, absent).map(|answer| (from, answer)))
+        }
+    };
     let mut found: Vec<Option<(usize, T)>> = Vec::new();
-    found.resize_with(starts.len(), || None);
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    match starts {
+        [] => return Some(found),
+        [only] => {
+            let mut scratch = crate::nfa::AttemptScratch::for_program(compiled);
+            found.push(read(*only, &mut Lines::default(), &mut scratch)?);
+            return Some(found);
+        }
+        _many => found.resize_with(starts.len(), || None),
+    }
+    let cores = crate::cores::count();
     let min_leaf = found.len().div_ceil(cores * 4).max(64);
+    let unsettled = AtomicBool::new(false);
     let plan = flynnel::JobPlan::new(0, found.len() as u32)
         .with_leaf_shape(flynnel::LeafShape::Streaming)
         .with_estimated_per_item_ns(WINDOW_NS_ESTIMATE);
-    flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf(
-        &plan,
-        &mut found,
-        min_leaf,
-        |base, slots| {
-            let mut width = start_width;
-            let mut toks: Vec<crate::token::Token> = Vec::new();
-            let mut seams = crate::lexer::Seams::default();
-            let mut chunk: Vec<(usize, usize)> = Vec::new();
-            // A second set, for confirming a window that matched against a
-            // wider one. Made once per leaf like the first, and only touched
-            // by the windows that match.
-            let mut wide_toks: Vec<crate::token::Token> = Vec::new();
-            let mut wide_seams = crate::lexer::Seams::default();
-            let mut wide_chunk: Vec<(usize, usize)> = Vec::new();
-            let mut scratch = crate::nfa::AttemptScratch::for_program(compiled);
-            for (i, slot) in slots.iter_mut().enumerate() {
-                let Some((s, e)) = window_tokens(
-                    input,
-                    starts[base + i],
-                    blobs,
-                    reserve,
-                    &mut width,
-                    &mut toks,
-                    &mut seams,
-                    &mut chunk,
-                ) else {
-                    continue;
-                };
-                // The same slice the lexer saw, so an atom reading a token's
-                // bytes and a guard reading the forward window both see the
-                // window and not the rest of the input.
-                let Some(answer) = attempt(compiled, &input[s..e], &toks, &mut scratch, absent)
-                else {
-                    continue;
-                };
-                // A window that matched is confirmed against a wider one
-                // before it is believed. Counting the tokens cannot show that
-                // a window is wide enough: a cut edge can split one token
-                // into two that are both valid, which raises the count while
-                // changing what the match reads. Only a wider lex can say.
-                //
-                // This runs where a window matched, never where it missed, so
-                // a scan runs it once per match rather than once per window.
-                let mut settled = e;
-                while settled < input.len() {
-                    // A match reads at most `reserve` significant tokens from
-                    // the anchor. Once the window holds one past that and it
-                    // ends before the edge, no wider lex can change what the
-                    // match read: widening moves the right edge, and the only
-                    // token a wider lex can read differently is one the edge
-                    // cut. Without this the doubling is bounded by the input
-                    // rather than by the pattern's reach, so one match can lex
-                    // its way out to the whole input - measured at 4753 ms of a
-                    // 4756 ms scan over 7.34 MB, against 1.5 ms to find every
-                    // anchor in it.
-                    if settled_past_the_match(&toks, reserve, settled - s) {
-                        break;
-                    }
-                    let wider = (s + (settled - s) * 2).min(input.len());
-                    lex_window_into(
-                        input,
-                        s,
-                        wider,
-                        blobs,
-                        &mut wide_toks,
-                        &mut wide_seams,
-                        &mut wide_chunk,
-                    );
-                    if same_tokens_within(&toks, &wide_toks, settled - s) {
-                        break;
-                    }
-                    std::mem::swap(&mut toks, &mut wide_toks);
-                    settled = wider;
-                }
-                if settled == e {
-                    *slot = Some((s, answer));
-                    continue;
-                }
-                // The lex changed under a wider window, so the answer taken
-                // from the narrower one is not this input's answer. The carried
-                // width grows to the wider window, since a shape that needed
-                // the room at one anchor needs it at the next.
-                width = width.max(settled - s);
-                *slot = attempt(compiled, &input[s..settled], &toks, &mut scratch, absent)
-                    .map(|t| (s, t));
+    flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf(&plan, &mut found, min_leaf, |base, slots| {
+        let mut lines = Lines::default();
+        let mut scratch = crate::nfa::AttemptScratch::for_program(compiled);
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if unsettled.load(Ordering::Relaxed) {
+                return;
             }
-        },
-    );
-    found
-}
-
-/// The per-item cost estimate the window dispatch hands the scheduler. A window
-/// lexes about a token's worth of bytes per atom and runs one anchored attempt
-/// over them, measured at about 170 ns when its buffers are held.
-///
-/// The measurement itself, not a rounded figure: naming a cost replaces the
-/// scheduler's own probe, so the number has to be a measured one. The lexer's
-/// estimate rounds the other way and says why.
-const WINDOW_NS_ESTIMATE: u32 = 170;
-
-/// Lex `input[s..e]` into `toks`, with the blob runs that are wholly inside it.
-///
-/// The tokens count from the window's start, as [`window_tokens`] produces
-/// them, so the two can be compared token for token.
-fn lex_window_into(
-    input: &[u8],
-    s: usize,
-    e: usize,
-    blobs: &[(usize, usize)],
-    toks: &mut Vec<crate::token::Token>,
-    seams: &mut crate::lexer::Seams,
-    chunk: &mut Vec<(usize, usize)>,
-) {
-    toks.clear();
-    seams.open.clear();
-    seams.close.clear();
-    chunk.clear();
-    let lo = blobs.partition_point(|&(a, _)| a < s);
-    let hi = blobs.partition_point(|&(a, _)| a < e);
-    chunk.extend(blobs[lo..hi].iter().filter(|&&(_, b)| b <= e).map(|&(a, b)| (a - s, b - s)));
-    crate::lexer::lex_chunk_into(&input[s..e], chunk, toks, seams);
-}
-
-/// Whether `narrow` and `wide` agree about every token that is wholly within
-/// the first `upto` bytes, both being lexes of windows that begin at the same
-/// byte.
-///
-/// A token count cannot answer this. A narrow window's edge can end a token
-/// early, and the bytes it left behind then lex as further tokens of their own,
-/// so the narrow window holds one token more than the wide one over the same
-/// bytes while describing them wrongly: the count rises while the tokens are
-/// wrong. Only comparing the tokens themselves catches it.
-fn same_tokens_within(
-    narrow: &[crate::token::Token],
-    wide: &[crate::token::Token],
-    upto: usize,
-) -> bool {
-    let within = |t: &&crate::token::Token| t.end() <= upto;
-    let mut a = narrow.iter().filter(within);
-    let mut b = wide.iter().filter(within);
-    loop {
-        match (a.next(), b.next()) {
-            (None, None) => return true,
-            (Some(x), Some(y))
-                if x.kind == y.kind && x.start() == y.start() && x.end() == y.end() => {}
-            _ => return false,
+            match read(starts[base + i], &mut lines, &mut scratch) {
+                Some(answer) => *slot = answer,
+                None => {
+                    unsettled.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
         }
-    }
+    });
+    (!unsettled.into_inner()).then_some(found)
 }
 
-/// Lex a window at the token starting at byte `s` into `toks`, reporting the
-/// window's own bounds, or `None` where no window there can be trusted.
-///
-/// The window grows until it holds `reserve` significant tokens, which is one
-/// more than the shape's match can span - so the match ends at or before the
-/// last of them and no answer rests on a token the window's edge may have cut
-/// short. A window reaching the input's end needs no such room. `width` is
-/// carried in and out, so a leaf's later anchors start at the width its earlier
-/// ones reached rather than growing again at each.
-#[allow(clippy::too_many_arguments)]
-fn window_tokens(
-    input: &[u8],
-    s: usize,
-    blobs: &[(usize, usize)],
-    reserve: usize,
-    width: &mut usize,
-    toks: &mut Vec<crate::token::Token>,
-    seams: &mut crate::lexer::Seams,
-    chunk: &mut Vec<(usize, usize)>,
-) -> Option<(usize, usize)> {
-    // To a whole lex, an occurrence inside a high-entropy run is part of that
-    // run's single token, and a window starting at it reads a word instead: the
-    // blob slice below keeps only the runs wholly inside the window, so a run
-    // straddling its start is not there to say otherwise.
-    if inside_a_run(blobs, s) {
-        return None;
-    }
-    loop {
-        let e = (s + *width).min(input.len());
-        let whole = e == input.len();
-        // A run straddling the far edge is dropped for the same reason, so the
-        // window grows past it rather than being lexed without it.
-        if !whole && inside_a_run(blobs, e) {
-            *width *= 2;
-            continue;
-        }
-        let slice = &input[s..e];
-        toks.clear();
-        // Cleared rather than replaced: the leaf keeps these across its own
-        // anchors, and assigning a default drops the capacity the last window's
-        // brackets allocated, so the next window with brackets allocates again.
-        seams.open.clear();
-        seams.close.clear();
-        chunk.clear();
-        // The runs of the whole input's table that are wholly inside the
-        // window. Runs ascend and do not overlap, so those starting in it are
-        // one contiguous part of the table and only the last can reach past
-        // the far edge; bisecting for that part keeps a window's cost
-        // independent of how many runs the input holds.
-        let lo = blobs.partition_point(|&(a, _)| a < s);
-        let hi = blobs.partition_point(|&(a, _)| a < e);
-        chunk.extend(blobs[lo..hi].iter().filter(|&&(_, b)| b <= e).map(|&(a, b)| (a - s, b - s)));
-        crate::lexer::lex_chunk_into(slice, chunk, toks, seams);
-        if !whole && toks.iter().filter(|t| t.is_significant()).count() < reserve {
-            *width *= 2;
-            continue;
-        }
-        // The window holds one significant token more than the shape's match
-        // can span, and this shape spans exactly one token per atom, so the
-        // match ends at or before the last token's start whatever it is - which
-        // is what `end_clear_of_the_cut` asks, already answered by the count.
-        return Some((s, e));
-    }
-}
+/// The nanoseconds a window is priced at in the plan its windows are
+/// dispatched under, for the plan's choice of running a batch on the calling
+/// thread. Naming a cost replaces the scheduler's own probe. The timing probe
+/// `prefilter::tests::what_a_window_costs` reads what a whole-line window
+/// costs a leaf that keeps its buffers, the lex of its lines and one anchored
+/// attempt over their tokens. The price is the middle of its rows for a word
+/// that occurs 60 to 300 times in its file, the counts at which the plan's
+/// choice decides how a scan's windows are read: 914 ns over those rows of 27
+/// files on the judged and the native build together, rounded to 910. Over
+/// every anchor of the 31 files a window costs 399 ns on the judged build and
+/// 410 ns on the native.
+const WINDOW_NS_ESTIMATE: u32 = 910;
 
 #[cfg(test)]
 mod literal_window_tests {
@@ -3346,7 +3863,7 @@ mod literal_window_tests {
 
     /// The window path answers what the whole-input scan answers, or refuses.
     /// A wrong answer is the failure; a refusal is not.
-    fn agrees(src: &str, text: &str) {
+    fn matches_the_whole_scan(src: &str, text: &str) {
         let p = crate::parser::parse(src).expect("parses");
         let input = text.as_bytes();
         let Some(got) = scan_by_literal_windows(&p, input) else {
@@ -3384,7 +3901,7 @@ mod literal_window_tests {
             ("\"let\"", ""),
             ("\"let\" \\W \"=\"", "let a = 1 ; let a = 2 ; let a = 3 ;\n"),
         ] {
-            agrees(src, text);
+            matches_the_whole_scan(src, text);
         }
     }
 
@@ -3488,6 +4005,34 @@ mod literal_window_tests {
         }
     }
 
+    /// The first match's windows decline at an occurrence with a quote of
+    /// either kind anywhere before it, near or a long way back, and read one
+    /// whose quotes all come after it.
+    #[test]
+    fn the_first_window_declines_after_a_quote_of_either_kind() {
+        let p = crate::parser::parse("\"let\" \\W").expect("parses");
+        let far = "x ".repeat(100);
+        // A quote or a match far past a first occurrence that opens no match,
+        // which the search for a quote reaches only after that occurrence.
+        let farther = "x ".repeat(3000);
+        for (text, want) in [
+            ("say \"hi\" then let x be ;\n".to_string(), None),
+            ("say 'hi' then let x be ;\n".to_string(), None),
+            (format!("\"\n{far}let y ;\n"), None),
+            (format!("'\n{far}let y ;\n"), None),
+            ("let x be \"hi\" ;\n".to_string(), Some(Some((0, 5)))),
+            ("let x be 'hi' ;\n".to_string(), Some(Some((0, 5)))),
+            (format!("{far}let y \"hi\" ;\n"), Some(Some((200, 205)))),
+            (format!("let ;\n{farther}'\nlet y ;\n"), None),
+            (format!("let ;\n{farther}\"\nlet y ;\n"), None),
+            (format!("let ;\n{farther}let y ;\n'\n"), Some(Some((6006, 6011)))),
+            (format!("let ;\n{farther}let y \"hi\" ' ;\n"), Some(Some((6006, 6011)))),
+        ] {
+            let got = super::first_by_literal_windows(&p, text.as_bytes());
+            assert_eq!(got.map(|first| first.map(|s| (s.start(), s.end()))), want, "{text:?}");
+        }
+    }
+
     /// One pass that matches and resolves together must give what two passes
     /// give: the same spans as the scan, and the same registers as resolving
     /// those spans afterward.
@@ -3585,7 +4130,7 @@ mod literal_window_tests {
     }
 
     #[test]
-    fn it_refuses_what_a_window_cannot_hold() {
+    fn it_refuses_what_a_window_cannot_answer() {
         // Each of these reads something the match's own tokens do not carry, or
         // spans a number of tokens a window cannot bound: a repeat, an
         // assertion, an anchor, a guard, a back-reference, a balanced group,
@@ -3658,7 +4203,7 @@ pub fn byte_route_first_byte_pattern(
 }
 
 /// [`byte_route_first_byte_pattern`] beginning the search at byte `from`, over
-/// a reader the caller holds, under the ascending-ask constraint
+/// a reader the caller keeps, under the ascending-ask constraint
 /// [`byte_route_first_number_reading`] states.
 ///
 /// A match opens with `prefix` and the span starts where that occurrence does,
@@ -3680,9 +4225,11 @@ pub(crate) fn byte_route_first_byte_pattern_reading(
     while let Some(rel) = crate::byte_simd::find(&input[from..], prefix) {
         let s = from + rel;
         from = s + 1;
-        // A letter or underscore before the occurrence: the token holding
-        // that byte runs on over it, so no token opens here.
-        if s > 0 && (input[s - 1].is_ascii_alphabetic() || input[s - 1] == b'_') {
+        // A letter or underscore before the occurrence: the token containing
+        // that byte runs on over it, so no token opens here. A prefix that
+        // opens with an underscore may follow a typed token that ends in a
+        // letter, as in `512KB_x`, which the reader's lex distinguishes.
+        if s > 0 && (input[s - 1] == b'_' || (input[s - 1].is_ascii_alphabetic() && prefix[0] != b'_')) {
             continue;
         }
         let end = match reader.probe_starting_at(s) {
@@ -3707,18 +4254,21 @@ pub(crate) fn byte_route_first_byte_pattern_reading(
 /// The matches of the byte pattern `bp`, each a whole token, or `None` when
 /// the bytes cannot settle one of them. They are found from the occurrences of
 /// `prefix`, the bytes every match opens with, that open a token as
-/// [`ByteReader`] reads tokens.
+/// `ByteReader` reads tokens.
 ///
-/// Cut across the cores from [`CUT_ROUTE_THRESHOLD`], in one pass below it.
+/// Cut across the cores from [`CUT_ROUTE_THRESHOLD`] once the pool is up and
+/// from [`CUT_ROUTE_THRESHOLD_COLD`] before, in one pass below it.
 #[must_use]
 pub fn byte_route_byte_pattern(
     bp: &crate::bytepat::BytePat,
     prefix: &[u8],
     input: &[u8],
 ) -> Option<Vec<crate::engine::Span>> {
-    if input.len() >= CUT_ROUTE_THRESHOLD {
+    if input.len() >= cut_route_from() {
         crate::trace::rung("byte route", "byte pattern, cut across the cores", input.len());
-        return cut_across_cores(input, |chunk| byte_route_byte_pattern_one_pass(bp, prefix, chunk));
+        return cut_across_cores(input, |whole, lo, hi| {
+            byte_pattern_reading(ByteReader::within(whole, lo, hi, SettleBy::Lexer), bp, prefix)
+        });
     }
     crate::trace::rung("byte route", "byte pattern, one pass", input.len());
     byte_route_byte_pattern_one_pass(bp, prefix, input)
@@ -3732,7 +4282,17 @@ pub fn byte_route_byte_pattern_one_pass(
     prefix: &[u8],
     input: &[u8],
 ) -> Option<Vec<crate::engine::Span>> {
-    let mut reader = ByteReader::new(input);
+    byte_pattern_reading(ByteReader::new(input), bp, prefix)
+}
+
+/// The matches of the byte pattern `bp`, each a whole token, over the stretch
+/// `reader` reads.
+fn byte_pattern_reading(
+    mut reader: ByteReader<'_>,
+    bp: &crate::bytepat::BytePat,
+    prefix: &[u8],
+) -> Option<Vec<crate::engine::Span>> {
+    let input = reader.input;
     if reader.unsettled() {
         return None;
     }
@@ -3746,12 +4306,14 @@ pub fn byte_route_byte_pattern_one_pass(
     // ends filled in after the pass.
     let mut deferred: Vec<usize> = Vec::new();
     // Each occurrence is found when this asks for the next one, for the reason
-    // given at `route_word_literal`: holding a span's worth costs more than
+    // given at `route_word_literal`: keeping a span's worth costs more than
     // splitting the search over it saves.
     for s in crate::byte_simd::occurrences_unsplit(input, prefix) {
-        // A letter or underscore before the occurrence: the token holding
-        // that byte runs on over it, so no token opens here.
-        if s > 0 && (input[s - 1].is_ascii_alphabetic() || input[s - 1] == b'_') {
+        // A letter or underscore before the occurrence: the token containing
+        // that byte runs on over it, so no token opens here. A prefix that
+        // opens with an underscore may follow a typed token that ends in a
+        // letter, as in `512KB_x`, which the reader's lex distinguishes.
+        if s > 0 && (input[s - 1] == b'_' || (input[s - 1].is_ascii_alphabetic() && prefix[0] != b'_')) {
             continue;
         }
         match reader.probe_starting_at(s) {
@@ -3834,7 +4396,7 @@ pub fn byte_route_first_word_then_punct(
 }
 
 /// [`byte_route_first_word_then_punct`] beginning the search at byte `from`,
-/// over a reader the caller holds, under the ascending-ask constraint
+/// over a reader the caller keeps, under the ascending-ask constraint
 /// [`byte_route_first_number_reading`] states.
 ///
 /// A match runs from the word's start to past the punctuation, and the search
@@ -3917,7 +4479,7 @@ pub(crate) fn byte_route_first_word_then_punct_reading(
 }
 
 /// The matches of a word token followed by `punct` as a token of its own,
-/// decided as [`ByteReader`] decides, or `None` when the bytes cannot settle
+/// decided as `ByteReader` decides, or `None` when the bytes cannot settle
 /// one of them.
 ///
 /// The token before the punctuation is the one ending at the last
@@ -4037,15 +4599,16 @@ pub fn byte_routable_literal_word_punct(pattern: &crate::ast::Pattern) -> Option
 }
 
 /// The matches of a whole-token `lit`, then a word token, then `punct` as a
-/// token of its own, leftmost and non-overlapping, decided as [`ByteReader`]
+/// token of its own, leftmost and non-overlapping, decided as `ByteReader`
 /// decides - or `None` when the bytes cannot settle one of them.
 ///
-/// Cut across the cores from [`CUT_ROUTE_THRESHOLD`], in one pass below it.
+/// Cut across the cores from [`CUT_ROUTE_THRESHOLD`] once the pool is up and
+/// from [`CUT_ROUTE_THRESHOLD_COLD`] before, in one pass below it.
 ///
-/// A match may span lines: the whitespace between its tokens can hold a
+/// A match may span lines: the whitespace between its tokens can contain a
 /// newline, since the engine skips whitespace. So a chunk owns the
 /// anchors that start inside it and reads past its end for the word and the
-/// punctuation, which is what [`cut_across_cores_reading_past`] provides. No
+/// punctuation, which is what `cut_across_cores_reading_past` provides. No
 /// anchor is owned by two chunks, and a match crossing a cut is counted once:
 /// the next chunk's match from that anchor would need a word where this one
 /// found the punctuation.
@@ -4055,10 +4618,10 @@ pub fn byte_route_literal_word_punct(
     punct: u8,
     input: &[u8],
 ) -> Option<Vec<crate::engine::Span>> {
-    if input.len() >= CUT_ROUTE_THRESHOLD {
+    if input.len() >= cut_route_from() {
         crate::trace::rung("byte route", "literal, word, punctuation, cut across the cores", input.len());
-        return cut_across_cores_reading_past(input, |tail, owns| {
-            byte_route_literal_word_punct_owning(lit, punct, tail, owns)
+        return cut_across_cores_reading_past(input, |whole, lo, hi| {
+            literal_word_punct_reading(ByteReader::within(whole, lo, whole.len(), SettleBy::Lexer), lit, punct, hi - lo)
         });
     }
     crate::trace::rung("byte route", "literal, word, punctuation, one pass", input.len());
@@ -4090,7 +4653,7 @@ pub fn byte_route_literal_word_punct_one_pass(
 /// An anchor at or past `owns` belongs to another chunk and ends the walk. The
 /// word and the punctuation of an owned anchor may be past `owns`, and are
 /// read there. Public so the A/B can cut the route the way the shipped form
-/// cuts it and hold the two equal.
+/// cuts it and check that the two are equal.
 #[must_use]
 pub fn byte_route_literal_word_punct_owning(
     lit: &str,
@@ -4098,8 +4661,19 @@ pub fn byte_route_literal_word_punct_owning(
     input: &[u8],
     owns: usize,
 ) -> Option<Vec<crate::engine::Span>> {
+    literal_word_punct_reading(ByteReader::new(input), lit, punct, owns)
+}
+
+/// The matches of `lit`, a word token and `punct` whose literal starts below
+/// `owns`, over the stretch `reader` reads.
+fn literal_word_punct_reading(
+    mut reader: ByteReader<'_>,
+    lit: &str,
+    punct: u8,
+    owns: usize,
+) -> Option<Vec<crate::engine::Span>> {
     use crate::token::TokenKind;
-    let mut reader = ByteReader::new(input);
+    let input = reader.input;
     if reader.unsettled() {
         return None;
     }
@@ -4145,7 +4719,15 @@ pub fn byte_route_literal_word_punct_owning(
         // The punctuation: the first significant byte after the word is
         // `punct`, as a token of its own.
         let q = we + input[we..].iter().take_while(|c| c.is_ascii_whitespace()).count();
-        if q >= input.len() || input[q] != punct {
+        if q >= input.len() {
+            continue;
+        }
+        // A byte past ASCII there may be whitespace the lexer steps over, as
+        // a no-break space is, and the bytes here do not settle that.
+        if input[q] >= 0x80 {
+            return None;
+        }
+        if input[q] != punct {
             continue;
         }
         match reader.probe_punct_at(q) {
@@ -4188,30 +4770,30 @@ mod literal_word_punct_tests {
     /// Where the route answers, it answers what the windows and the engine
     /// answer; where it declines, the engine still answers and the caller
     /// falls through to it. The cut form equals the one-pass form always.
-    fn holds_on(input: &[u8], src: &str) {
+    fn check_on(input: &[u8], src: &str) {
         let p = crate::parser::parse(src).expect("parses");
         let (lit, punct) = byte_routable_literal_word_punct(&p).expect("the shape is routable");
         let one = byte_route_literal_word_punct_one_pass(lit, punct, input);
-        let cut = cut_across_cores_reading_past(input, |tail, owns| {
-            byte_route_literal_word_punct_owning(lit, punct, tail, owns)
+        let cut = cut_across_cores_reading_past(input, |whole, lo, hi| {
+            literal_word_punct_reading(ByteReader::within(whole, lo, whole.len(), SettleBy::Lexer), lit, punct, hi - lo)
         });
-        assert_eq!(cut, one, "{src}: the cut form disagrees with one pass");
+        assert_eq!(cut, one, "{src}: the cut form differs from one pass");
         let chosen = byte_route_literal_word_punct(lit, punct, input);
-        assert_eq!(chosen, one, "{src}: the shipped route disagrees with one pass");
+        assert_eq!(chosen, one, "{src}: the shipped route differs from one pass");
         if let Some(spans) = one {
             let windows = scan_by_literal_windows(&p, input).expect("the windows take this shape");
-            assert_eq!(spans, windows, "{src}: the byte route disagrees with the windows");
+            assert_eq!(spans, windows, "{src}: the byte route differs from the windows");
             let engine = crate::nfa::scan_nfa(&p, input).expect("the single-pass engine takes this shape");
-            assert_eq!(spans, engine, "{src}: the byte route disagrees with the engine");
+            assert_eq!(spans, engine, "{src}: the byte route differs from the engine");
         }
     }
 
     #[test]
     fn matches_the_windows_and_the_engine_on_the_comparison_corpus() {
         // 8000 statements is 263 KB, past the 160 KB cut threshold.
-        holds_on(&corpus(8000), "\"let\" \\W \"=\"");
-        holds_on(&corpus(8000), "\"alpha\" \\W \")\"");
-        holds_on(&corpus(2000), "\"let\" \\W \"=\"");
+        check_on(&corpus(8000), "\"let\" \\W \"=\"");
+        check_on(&corpus(8000), "\"alpha\" \\W \")\"");
+        check_on(&corpus(2000), "\"let\" \\W \"=\"");
     }
 
     #[test]
@@ -4219,7 +4801,7 @@ mod literal_word_punct_tests {
         // `let let = x`: one match, `let let =`, and the second `let` is
         // inside it, not a second anchor.
         let input = b"let let = x ;\nlet a = 1 ;\nlet let let = 2 ;\n";
-        holds_on(input, "\"let\" \\W \"=\"");
+        check_on(input, "\"let\" \\W \"=\"");
         let p = crate::parser::parse("\"let\" \\W \"=\"").expect("parses");
         let (lit, punct) = byte_routable_literal_word_punct(&p).expect("routable");
         let spans = byte_route_literal_word_punct_one_pass(lit, punct, input).expect("the bytes settle it");
@@ -4245,7 +4827,9 @@ mod literal_word_punct_tests {
             s.push_str(&format!("let v_{i} = {i} ; see http://x/'\"' here\n"));
         }
         let input = s.into_bytes();
-        assert!(input.len() >= CUT_ROUTE_THRESHOLD, "the refusing input must reach the cut form");
+        // With the pool up the cut starts at the bound a warm process reads.
+        flynnel::sched::arena::global_local_arena();
+        assert!(input.len() >= cut_route_from(), "the refusing input must reach the cut form");
         let p = crate::parser::parse("\"let\" \\W \"=\"").expect("parses");
         let (lit, punct) = byte_routable_literal_word_punct(&p).expect("routable");
         assert_eq!(byte_route_literal_word_punct_one_pass(lit, punct, &input), None);
@@ -4265,8 +4849,10 @@ mod literal_word_punct_tests {
             s.push_str(&format!("let\nvalue_{i} = {i} ;\nlet\n  x_{i}\n  = 2 ;\ncall_{i}(a) ;\n"));
         }
         let input = s.into_bytes();
-        assert!(input.len() >= CUT_ROUTE_THRESHOLD);
-        holds_on(&input, "\"let\" \\W \"=\"");
+        // With the pool up the cut starts at the bound a warm process reads.
+        flynnel::sched::arena::global_local_arena();
+        assert!(input.len() >= cut_route_from());
+        check_on(&input, "\"let\" \\W \"=\"");
         let p = crate::parser::parse("\"let\" \\W \"=\"").expect("parses");
         let (lit, punct) = byte_routable_literal_word_punct(&p).expect("routable");
         let spans = byte_route_literal_word_punct(lit, punct, &input).expect("settled");
@@ -4283,10 +4869,12 @@ mod literal_word_punct_tests {
             s.push_str(&format!("let let = {i} ;\n  let a_{i} = 1 ; let b = 2 ;\n"));
         }
         let input = s.into_bytes();
-        assert!(input.len() >= CUT_ROUTE_THRESHOLD);
+        // With the pool up the cut starts at the bound a warm process reads.
+        flynnel::sched::arena::global_local_arena();
+        assert!(input.len() >= cut_route_from());
         let one = byte_route_line_anchored_literal_one_pass("let", &input).expect("settled");
         let cut = byte_route_line_anchored_literal("let", &input).expect("settled");
-        assert_eq!(cut, one, "the cut line-anchored route disagrees with one pass");
+        assert_eq!(cut, one, "the cut line-anchored route differs from one pass");
         assert_eq!(one.len(), 12000, "one leading `let` a line, two lines a block");
         let p = crate::parser::parse("^ \"let\"").expect("parses");
         assert_eq!(one, crate::nfa::scan_nfa(&p, &input).expect("the engine takes it"));
@@ -4298,7 +4886,178 @@ mod literal_word_punct_tests {
         for i in 0..3000 {
             s.push_str(&format!("let a_{i} = \"open {i}\nlet b = 2 ; still in the string\n\" ; let c_{i} = 3 ;\n"));
         }
-        holds_on(&s.into_bytes(), "\"let\" \\W \"=\"");
+        check_on(&s.into_bytes(), "\"let\" \\W \"=\"");
+    }
+}
+
+#[cfg(test)]
+mod sampled_word_route_tests {
+    use super::*;
+
+    /// About `bytes` bytes of lines that contain `the` many times, with a
+    /// string, quotes that open no string because they do not close on their
+    /// line, a URL and a word joined to a number now and then.
+    fn text(bytes: usize) -> Vec<u8> {
+        let mut s = String::new();
+        let mut i = 0usize;
+        while s.len() < bytes {
+            match i % 9 {
+                0 => s.push_str(&format!("the ship_{i} said \"the sea\nand the sky {i}\" to the mate\n")),
+                1 => s.push_str(&format!("  see http://x.org/the/{i} or the_{i} at 10:{:02} today\n", i % 60)),
+                2 => s.push_str(&format!("let s_{i} = \"the line {i}\" ; the end\n")),
+                _ => s.push_str(&format!("the whale and the man {i} sailed on, the end\n")),
+            }
+            i += 1;
+        }
+        s.into_bytes()
+    }
+
+    /// What the sampled route found over `input` with `go_on` answering
+    /// `answer`, and the stretch it asked about, where it asked.
+    fn sampled(lits: &[&str], input: &[u8], answer: bool) -> (Option<Sampled>, Option<Stretch>) {
+        let asked = std::sync::Mutex::new(None);
+        let found = byte_route_word_literals_sampled(lits, input, &|stretch| {
+            *asked.lock().expect("no test thread panics with the stretch locked") = Some(stretch);
+            answer
+        });
+        (found, asked.into_inner().expect("no test thread panics with the stretch locked"))
+    }
+
+    /// Checks that the stretch a sampled route asked about is at least the
+    /// least stretch, with the rest the input's other bytes, and counts that
+    /// only narrow.
+    fn check_stretch(stretch: Stretch, input: &[u8], across: bool) {
+        assert_eq!(stretch.across, across, "the rest is read across the cores where the route cuts");
+        assert!(stretch.read >= WORD_STRETCH_MIN && stretch.read >= input.len() / WORD_STRETCH_SHARE, "the stretch is {} bytes", stretch.read);
+        assert_eq!(stretch.read + stretch.left, input.len(), "the stretch and the rest are the input");
+        assert!(
+            input[..stretch.read].iter().rev().take_while(|byte| byte.is_ascii_whitespace()).any(|&byte| byte == b'\n'),
+            "the stretch ends with a line, and the next line's indent where it has one"
+        );
+        let counts = stretch.counts;
+        assert!(counts.found >= counts.probed && counts.probed >= counts.lexed && counts.probed > 0, "counts {counts:?}");
+        assert!(counts.quoted > 0 && counts.strings > 0, "the stretch's quote scan read its strings: {counts:?}");
+        assert!(stretch.widest > 0 && stretch.widest <= stretch.left, "the widest piece of the rest is in the rest");
+        if !across {
+            assert_eq!(stretch.widest, stretch.left, "in one pass the rest is one piece");
+        }
+    }
+
+    /// In one pass, a route that goes on finds the route's matches, and one
+    /// told to stop stops after its stretch.
+    #[test]
+    fn a_sampled_route_in_one_pass_finds_the_route_s_matches_or_stops() {
+        let input = text(140 << 10);
+        assert!(input.len() >= 2 * WORD_STRETCH_MIN && input.len() < CUT_ROUTE_THRESHOLD, "{} bytes read in one pass with a stretch", input.len());
+        let whole = byte_route_word_literals(&["the"], &input).expect("the bytes settle every occurrence");
+        let (found, asked) = sampled(&["the"], &input, true);
+        assert_eq!(found, Some(Sampled::Spans(whole.clone())));
+        check_stretch(asked.expect("the route asked about its stretch"), &input, false);
+        let (found, asked) = sampled(&["the"], &input, false);
+        assert_eq!(found, Some(Sampled::Stopped));
+        assert!(asked.is_some(), "the route asked before it stopped");
+        let (found, _asked) = sampled(&["the", "whale"], &input, true);
+        let both = byte_route_word_literals(&["the", "whale"], &input).expect("the bytes settle every occurrence");
+        assert_eq!(found, Some(Sampled::Spans(both)), "two literals merge in start order across the stretch's end");
+        assert!(whole.len() > 1000, "the input contains the literal many times");
+    }
+
+    /// Cut across the cores, a route that goes on finds the route's matches,
+    /// and one told to stop stops.
+    #[test]
+    fn a_sampled_route_across_the_cores_finds_the_route_s_matches_or_stops() {
+        let input = text(1 << 20);
+        // With the pool up the cut starts at the bound a warm process reads.
+        flynnel::sched::arena::global_local_arena();
+        assert!(input.len() >= cut_route_from(), "the input reaches the cut form");
+        let whole = byte_route_word_literals(&["the"], &input).expect("the bytes settle every occurrence");
+        let (found, asked) = sampled(&["the"], &input, true);
+        assert_eq!(found, Some(Sampled::Spans(whole)));
+        check_stretch(asked.expect("the route asked about its stretch"), &input, true);
+        let (found, asked) = sampled(&["the"], &input, false);
+        assert_eq!(found, Some(Sampled::Stopped));
+        assert!(asked.is_some(), "the route asked before it stopped");
+    }
+
+    /// An input under twice the least stretch is read whole, and nothing is
+    /// asked.
+    #[test]
+    fn a_sampled_route_reads_a_small_input_whole() {
+        let input = text(WORD_STRETCH_MIN);
+        assert!(input.len() < 2 * WORD_STRETCH_MIN);
+        let whole = byte_route_word_literals(&["the"], &input).expect("the bytes settle every occurrence");
+        let (found, asked) = sampled(&["the"], &input, false);
+        assert_eq!(found, Some(Sampled::Spans(whole)));
+        assert_eq!(asked, None, "a small input is not priced");
+    }
+}
+
+#[cfg(test)]
+mod word_route_cut_tests {
+    use super::*;
+
+    /// A run of 96 base64 characters drawn from `seed` by splitmix64.
+    fn base64_run(seed: usize) -> String {
+        const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut state = (seed as u64) ^ 0x9E37_79B9_7F4A_7C15;
+        (0..96)
+            .map(|_| {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut mixed = state;
+                mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                mixed ^= mixed >> 31;
+                char::from(DIGITS[(mixed & 63) as usize])
+            })
+            .collect()
+    }
+
+    /// About `bytes` bytes of lines that are all indented, by spaces or a tab:
+    /// `the` at a line's start, in a string that closes on its line, in a quote
+    /// with a newline after it, beside char literals, inside longer words, and
+    /// after a base64 run at a line's start.
+    fn indented_text(bytes: usize) -> Vec<u8> {
+        let mut s = String::new();
+        let mut i = 0usize;
+        while s.len() < bytes {
+            match i % 6 {
+                0 => s.push_str(&format!("  the key_{i}: \"the value {i}\" the\n")),
+                1 => s.push_str(&format!("    note: \"the start\n    the middle {i}\" then the end\n")),
+                2 => s.push_str(&format!("\tthe = 't' ; other = 'h' {i}\n")),
+                3 => s.push_str(&format!("      theme there thee {i} the.\n")),
+                4 => s.push_str(&format!("  {} the {i}\n", base64_run(i))),
+                _ => s.push_str(&format!("   - the {i}\n")),
+            }
+            i += 1;
+        }
+        s.into_bytes()
+    }
+
+    /// Text whose lines are all indented has no cut right after a newline, so
+    /// the word-literal route cuts it after the indents, into as many chunks as
+    /// other text, and finds what a scan finds and what one pass finds.
+    #[test]
+    fn indented_lines_cut_the_word_route_into_even_chunks() {
+        // With the pool up the cut starts at the bound a warm process reads.
+        flynnel::sched::arena::global_local_arena();
+        let input = indented_text(600 << 10);
+        assert!(input.len() >= cut_route_from(), "the input reaches the cut form");
+        assert!(!crate::lexer::blob_runs(&input).is_empty(), "the base64 runs are blobs");
+        let cores = crate::cores::count();
+        assert_eq!(crate::parallel_lex::line_boundaries(&input, cores * 4).len(), 2, "no line starts right after its newline");
+        let bounds = word_route_bounds(&input);
+        assert!(bounds.len() > 2 * cores, "{} chunks for {cores} cores", bounds.len() - 1);
+        let widest = bounds.windows(2).map(|chunk| chunk[1] - chunk[0]).max().expect("the input has a chunk");
+        assert!(widest < input.len() / cores, "the widest chunk is {widest} of {} bytes", input.len());
+        for lit in ["the", "then", "key_6", "middle"] {
+            let p = crate::parse(&format!("\"{lit}\"")).expect("the pattern parses");
+            let cut = byte_route_word_literals(&[lit], &input).expect("the bytes settle every occurrence");
+            assert!(!cut.is_empty(), "{lit} is in the text");
+            assert_eq!(cut, crate::engine::scan(&p, &input), "{lit}: the cut route finds what a scan finds");
+            if let Some(one_pass) = byte_route_word_literals_one_pass(&[lit], &input) {
+                assert_eq!(cut, one_pass, "{lit}: the cut route finds what one pass finds");
+            }
+        }
     }
 }
 
@@ -4319,7 +5078,7 @@ const WINDOW_WIDENINGS: usize = 3;
 /// input cost what the whole lex costs.
 ///
 /// `benches/vs_regex`'s lex-ratio sweep measures it per corpus shape, at about
-/// sixteen megabytes each, and the shapes do not agree:
+/// sixteen megabytes each, and the shapes differ:
 ///
 /// ```text
 ///   plain statements          413      two-hundred-byte tokens   491
@@ -4337,7 +5096,7 @@ const WINDOW_LEX_SHARE: usize = 378;
 /// The share of the input, in per mille, that the windows may cover, both as
 /// the literal's hits open them and as they settle onto the lexer's splits.
 /// Past [`WINDOW_LEX_SHARE`] their own lex costs more than the lex they
-/// replace whatever the window count, and the margin holds the route back
+/// replace whatever the window count, and the margin keeps the route back
 /// from the crossover as it does for the count.
 ///
 /// On the windows as they open, nothing in `benches/vs_regex` reaches it:
@@ -4353,7 +5112,7 @@ const WINDOW_COVERAGE_LIMIT: usize = WINDOW_LEX_SHARE / WINDOW_MARGIN;
 /// A window is a fixed cost repeated, and on the corpora `benches/vs_regex`
 /// windows it is the cost that decides, not the bytes inside the windows: at
 /// 19.6 MB the route takes 0.7 ms of whole-input work plus 25 to 33 us per
-/// window, where a thousand windows hold 1.5 MB that a lex reads in 4 ms.
+/// window, where a thousand windows contain 1.5 MB that a lex reads in 4 ms.
 /// Against 32 ms for the whole input the two meet between 1,000 and 2,000
 /// windows, which is 16 kB of input per window.
 const WINDOW_COST_IN_INPUT_BYTES: usize = 16_000;
@@ -4361,9 +5120,9 @@ const WINDOW_COST_IN_INPUT_BYTES: usize = 16_000;
 /// How far ahead the route must be before it is taken, rather than being
 /// taken wherever it ties.
 ///
-/// The cost above is one corpus's, and a corpus whose windows hold longer
+/// The cost above is one corpus's, and a corpus whose windows contain longer
 /// tokens or a blob costs more per window. The two sides of the crossover are
-/// not alike either: past it the route runs 1.6x the scan it replaces at
+/// not the same either: past it the route runs 1.6x the scan it replaces at
 /// 2,000 windows and 5.7x at 3,500, where below it the gain is 0.17x at a
 /// hundred windows and 0.02x at one. So the route gives up the narrow wins
 /// either side of the crossover to keep away from the losses.
@@ -4373,8 +5132,8 @@ const WINDOW_MARGIN: usize = 2;
 /// the regions where a required literal can put a match, or `None` where that
 /// cannot be done or would not be cheaper.
 ///
-/// Every match contains every literal [`collect_required_literals`]
-/// collects, and a match spans at most [`crate::nfa::bounded_max_len`] tokens.
+/// Every match contains every literal `collect_required_literals`
+/// collects, and a match spans at most `crate::nfa::bounded_max_len` tokens.
 /// So a match containing an occurrence of such a literal begins at most that
 /// many tokens before it and ends at most that many after, and no match exists
 /// anywhere else. Finding the occurrences costs one SIMD pass; lexing the
@@ -4393,11 +5152,11 @@ const WINDOW_MARGIN: usize = 2;
 ///
 /// `None`, and the caller runs the whole scan, where: the pattern requires no
 /// literal, so there is nothing to anchor on; its longest match is unbounded,
-/// so no window can hold one; it carries `\G`, whose matches must abut, or
+/// so no window can contain one; it carries `\G`, whose matches must abut, or
 /// `\K`, which moves a match's start off its anchor; it carries `\A` or `\z`,
 /// which read whether any token precedes or follows in the whole stream and
-/// which a window cannot answer; a window will not widen far enough to hold a
-/// match; or the windows, as the literal opens them or as they settle, cover
+/// which a window cannot answer; a window will not widen far enough to contain
+/// a match; or the windows, as the literal opens them or as they settle, cover
 /// so much of the input that lexing them is not cheaper than scanning it.
 #[must_use]
 pub fn scan_required_windows(
@@ -4410,20 +5169,20 @@ pub fn scan_required_windows(
 /// How the window route decides whether its windows are worth taking.
 ///
 /// A window's cost is dominated by the tokens inside it, and token density
-/// varies by about a hundredfold between corpus shapes: a 1,536-byte window
-/// holds some three hundred tokens of statements and some seven of
+/// differs by about a hundredfold between corpus shapes: a 1,536-byte window
+/// contains some three hundred tokens of statements and some seven of
 /// two-hundred-byte text. A gate reading only bytes cannot see that, which is
 /// what these exist to measure against each other.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowGate {
     /// Windows counted against the input's length in bytes, and the share of
-    /// the input they cover held under [`WINDOW_COVERAGE_LIMIT`].
+    /// the input they cover kept under [`WINDOW_COVERAGE_LIMIT`].
     ByteCount,
     /// The coverage share alone, with no bound on the window count.
     CoverageOnly,
     /// The first window settled and lexed, the rest priced from the tokens it
-    /// held: the density is measured on the input rather than assumed.
+    /// contained: the density is measured on the input rather than assumed.
     PricedWindow,
     /// Tokens per byte predicted from how many bytes end a token - whitespace
     /// and punctuation - before anything is lexed.
@@ -4438,17 +5197,17 @@ pub enum WindowGate {
 /// The route lexes a window serially where the scan it replaces lexes across
 /// cores, so a token inside a window is dearer than a token outside one, and
 /// this is that ratio in per mille. It is [`WINDOW_LEX_SHARE`] restated per
-/// token rather than per byte, which is the quantity that holds across corpus
-/// shapes when the byte one does not.
+/// token rather than per byte, which is the quantity that stays the same
+/// across corpus shapes when the byte one does not.
 const WINDOW_TOKEN_SHARE: usize = WINDOW_LEX_SHARE;
 
 /// Bytes of the input a prefix probe lexes before giving up on it.
 ///
 /// A pattern that matches at all usually matches early, and the probe costs
 /// the lex of this much where the scan it replaces costs the lex of
-/// everything. Big enough to hold a match of any bounded pattern many times
-/// over, small enough that reading it and then scanning anyway is a rounding
-/// error against a multi-megabyte lex.
+/// everything. Big enough to contain a match of any bounded pattern many
+/// times over, small enough that reading it and then scanning anyway is a
+/// rounding error against a multi-megabyte lex.
 const PREFIX_PROBE_BYTES: usize = 64 * 1024;
 
 /// Whether `pattern` matches inside a prefix of `input`, or `None` where the
@@ -4477,8 +5236,7 @@ pub fn any_in_prefix(pattern: &crate::ast::Pattern, input: &[u8]) -> Option<bool
         return None;
     }
     let compiled = crate::nfa::compile_pattern(pattern)?;
-    let quotes = crate::parallel_lex::quoted_spans(input);
-    let cut = boundary_at_or_after(input, &quotes, PREFIX_PROBE_BYTES);
+    let cut = boundary_at_or_after(input, PREFIX_PROBE_BYTES);
     if cut == 0 || cut >= input.len() {
         return None;
     }
@@ -4506,7 +5264,7 @@ pub fn any_in_prefix(pattern: &crate::ast::Pattern, input: &[u8]) -> Option<bool
 ///
 /// Widening further wins in the middle of a corpus - 0.20x where one probe
 /// measures 0.61x - and loses at the end: a back-reference over an input
-/// holding no match measures 4.06x. One probe does not have that tail.
+/// containing no match measures 4.06x. One probe does not have that tail.
 const PREFIX_TRIES: usize = 1;
 
 /// The first match of `pattern` in `input`, found by lexing a prefix and
@@ -4652,7 +5410,7 @@ pub fn settle_first_from_a_prefix<T>(
 ///
 /// [`find_by_growing_prefix`] with the selection re-run from `at` rather than
 /// filtered from zero, which is the question [`crate::find_at`] answers: the
-/// leftmost, non-overlapping selection from an offset can hold a match that
+/// leftmost, non-overlapping selection from an offset can contain a match that
 /// overlaps one the selection from zero preferred, so a filter of that
 /// selection is a different answer.
 ///
@@ -4776,8 +5534,8 @@ pub fn shortest_end_by_growing_prefix_from(
 /// significant tokens of `toks`, and so cannot have been cut short by the
 /// prefix's edge.
 ///
-/// The [`settled_clear_of_the_cut`] test for a caller holding one end rather
-/// than a list of spans. `false` for a prefix holding fewer than `reserve`
+/// The [`settled_clear_of_the_cut`] test for a caller with one end rather
+/// than a list of spans. `false` for a prefix with fewer than `reserve`
 /// significant tokens: one that short settles nothing.
 #[must_use]
 fn end_clear_of_the_cut(toks: &[crate::token::Token], end: usize, reserve: usize) -> bool {
@@ -4808,7 +5566,7 @@ pub fn settles_from_a_prefix(pattern: &crate::ast::Pattern) -> bool {
 /// The first of `spans` that ends clear of the last `reserve` significant
 /// tokens of `toks`, and so cannot have been cut short by the prefix's edge.
 ///
-/// `None` where there is no such match, which includes a prefix holding fewer
+/// `None` where there is no such match, which includes a prefix with fewer
 /// than `max_len` significant tokens: one that short settles nothing.
 #[must_use]
 pub fn settled_clear_of_the_cut(
@@ -4828,10 +5586,10 @@ pub fn settled_clear_of_the_cut(
 /// prefix is the whole input there is nothing left to widen to, so the return
 /// is ignored and the walk ends.
 ///
-/// Each cut is a place the chunked lexer would split, so the tokens either
-/// side of it are the tokens a whole-input lex makes and each round appends
-/// to the last rather than redoing it. That is what keeps the lexing linear
-/// in the bytes reached however many rounds it takes.
+/// Each cut is a position at which the chunked lexer would split, so the
+/// tokens either side of it are the tokens a whole-input lex makes and each
+/// round appends to the last rather than redoing it. That is what keeps the
+/// lexing linear in the bytes reached however many rounds it takes.
 ///
 /// The widening is shared rather than written per caller because the callers
 /// that want it - a first match, a set of patterns asked together - differ
@@ -4885,9 +5643,9 @@ pub fn over_widening_prefixes_capped(
 /// lex on a many-core box, so it is a parameter while that is being measured
 /// rather than a property of the path.
 ///
-/// A cut is a place the chunked lexer would split, so the range between two
-/// of them lexes the same whichever lexer reads it: no blob and no quoted
-/// string crosses a cut.
+/// A cut is a position at which the chunked lexer would split, so the range
+/// between two of them lexes the same whichever lexer reads it: no blob and
+/// no quoted string crosses a cut.
 #[doc(hidden)]
 pub fn over_widening_prefixes_lexed(
     input: &[u8],
@@ -4896,7 +5654,6 @@ pub fn over_widening_prefixes_lexed(
     parallel: bool,
     mut round: impl FnMut(&[crate::token::Token], bool) -> bool,
 ) {
-    let quotes = crate::parallel_lex::quoted_spans(input);
     let mut toks: Vec<crate::token::Token> = Vec::new();
     let mut lo = 0usize;
     let mut want = PREFIX_PROBE_BYTES;
@@ -4908,7 +5665,7 @@ pub fn over_widening_prefixes_lexed(
         let cut = if capped || want >= input.len() {
             input.len()
         } else {
-            boundary_at_or_after(input, &quotes, want)
+            boundary_at_or_after(input, want)
         };
         // No cut between here and the end, so the prefix is the whole input
         // and this round is the last one there is.
@@ -4937,8 +5694,8 @@ pub fn over_widening_prefixes_lexed(
 /// Which stage of the window route turned `pattern` over `input` away, or
 /// `"taken"` where none did.
 ///
-/// The route hands back `None` from six places and a caller cannot tell them
-/// apart, so a corpus it refuses reads exactly like a corpus its gate refuses
+/// The route hands back `None` at six points and a caller cannot distinguish
+/// them, so a corpus it refuses reads exactly like a corpus its gate refuses
 /// - and a gate cannot be measured on a route that never reaches it. This says
 /// which.
 #[doc(hidden)]
@@ -4975,22 +5732,18 @@ pub fn required_window_reason(pattern: &crate::ast::Pattern, input: &[u8]) -> St
         return "taken, no hit".into();
     }
     let budget = settled_budget(input.len(), WindowGate::ByteCount);
-    if gather_windows(input, None, &rough, budget).is_none() {
-        return format!("settled past the budget of {budget} bytes before the strings are read");
-    }
-    let quotes = crate::parallel_lex::quoted_spans(input);
-    let Some(gathered) = gather_windows(input, Some(&quotes), &rough, budget) else {
+    let Some(gathered) = gather_windows(input, &rough, budget) else {
         return format!("settled past the budget of {budget} bytes");
     };
-    match settle_gathered(input, &quotes, &gathered, max_len, budget, |_, _, _| false) {
+    match settle_gathered(input, &gathered, max_len, budget, |_, _, _| false) {
         Ok(_) => "taken".into(),
         Err(Unsettled::Widening(report)) => report.to_string(),
         Err(Unsettled::Budget(bytes)) => format!("settling lexed {bytes} bytes, past the budget of {budget}"),
     }
 }
 
-/// What the widest window [`settle_window`] tried actually held, when it gave
-/// up.
+/// What the widest window [`settle_window`] tried actually contained, when it
+/// gave up.
 ///
 /// "The window will not settle" names a stage and not a cause. The settling
 /// wants `enough` significant tokens each side of the span it was handed and
@@ -4999,7 +5752,7 @@ pub fn required_window_reason(pattern: &crate::ast::Pattern, input: &[u8]) -> St
 /// too high or a boundary is in the wrong place.
 ///
 /// It is returned by the settling rather than re-derived beside it: a second
-/// copy of the widening arithmetic can disagree with the first, and then the
+/// copy of the widening arithmetic can differ from the first, and then the
 /// diagnostic describes a window that was never tried.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SettleReport {
@@ -5058,7 +5811,7 @@ pub fn scan_required_windows_ungated(
 }
 
 /// How many bytes of `input` end a token - ASCII whitespace, or punctuation
-/// that is not a word byte - as a stand-in for how many tokens it holds.
+/// that is not a word byte - as a stand-in for how many tokens it contains.
 ///
 /// Read from the first `sample` bytes and scaled, since the question is a
 /// density rather than a count. A token ends at one of these or at the
@@ -5074,7 +5827,7 @@ fn token_enders_per_mille(input: &[u8], sample: usize) -> usize {
 }
 
 /// Whether `pattern` matches anywhere, answered from the windows and stopping
-/// at the first that holds a match, or `None` where
+/// at the first that contains a match, or `None` where
 /// [`scan_required_windows`] hands the input back.
 ///
 /// A caller asking only whether a match exists needs no span past the first
@@ -5088,21 +5841,21 @@ pub fn any_required_window(pattern: &crate::ast::Pattern, input: &[u8]) -> Optio
 }
 
 /// The leftmost match of `pattern`, answered from the windows and stopping at
-/// the first that holds one, or `None` where [`scan_required_windows`] hands
-/// the input back.
+/// the first that contains one, or `None` where [`scan_required_windows`]
+/// hands the input back.
 ///
-/// The first span holding a match holds the leftmost one. Every match holds
-/// one of the required literals, the spans are disjoint and in order, and each
-/// holds `2 * max_len` significant tokens beyond its windows on either side,
-/// so a match from a later span begins after the end of every match an
-/// earlier span can hold.
+/// The first span containing a match contains the leftmost one. Every match
+/// contains one of the required literals, the spans are disjoint and in order,
+/// and each has `2 * max_len` significant tokens beyond its windows on either
+/// side, so a match from a later span begins after the end of every match an
+/// earlier span can contain.
 ///
 /// That count is in tokens because a token long enough can carry a match
 /// further than `reach` bytes from its literal. The settling widens for
 /// exactly that and declines where widening will not reach, so the route hands
 /// the input back rather than answering from a span that cut a match short.
-/// The agreement with the full route over such input is held by a test rather
-/// than by the argument alone.
+/// That this matches the full route over such input is checked by a test
+/// rather than by the argument alone.
 #[must_use]
 pub fn first_required_window(
     pattern: &crate::ast::Pattern,
@@ -5116,7 +5869,7 @@ pub fn first_required_window(
 ///
 /// A caller reading one `None` for all of these cannot tell a pattern the
 /// route can never take from one this input happens to refuse, and a router
-/// needs exactly that: the first is decided once for a pattern and held, the
+/// needs exactly that: the first is decided once for a pattern and kept, the
 /// second is a property of the bytes and has to be asked again.
 #[derive(Debug)]
 pub enum WindowRefusal {
@@ -5131,7 +5884,7 @@ pub enum WindowRefusal {
     /// by count or coverage as the literal opens them, or by the bytes they
     /// settle to on the lexer's splits.
     TooDense,
-    /// Widening stopped before a window held its match whole.
+    /// Widening stopped before a window contained its match whole.
     ///
     /// The report itself stays inside: `SettleReport` is crate-private and
     /// this enum is not, and which refusal was made is the distinction a
@@ -5162,7 +5915,7 @@ impl std::error::Error for WindowRefusal {}
 /// decline it was: a caller routing on the result needs to tell a pattern this
 /// route can never take from one these bytes happen to refuse.
 ///
-/// Every span the windows settle to is visited. A later span can hold a
+/// Every span the windows settle to is visited. A later span can contain a
 /// sooner-ending match, so this cannot stop at the first the way
 /// [`first_required_window`] does, and the answer is the least end any span
 /// reports.
@@ -5175,8 +5928,8 @@ impl std::error::Error for WindowRefusal {}
 ///
 /// A span that cuts a match short does not report it early - its tokens end
 /// before the match completes, so it is not found there at all - and every
-/// match is whole inside the span holding its literal, which is what makes the
-/// least of the spans' ends the true answer.
+/// match is whole inside the span containing its literal, which is what makes
+/// the least of the spans' ends the true answer.
 pub fn shortest_end_in_windows(
     pattern: &crate::ast::Pattern,
     input: &[u8],
@@ -5211,15 +5964,11 @@ pub fn shortest_end_in_windows(
         return Ok(None);
     }
     let budget = settled_budget(input.len(), WindowGate::ByteCount);
-    if gather_windows(input, None, &rough, budget).is_none() {
-        return Err(WindowRefusal::TooDense);
-    }
-    let quotes = crate::parallel_lex::quoted_spans(input);
-    let Some(gathered) = gather_windows(input, Some(&quotes), &rough, budget) else {
+    let Some(gathered) = gather_windows(input, &rough, budget) else {
         return Err(WindowRefusal::TooDense);
     };
     let mut best: Option<usize> = None;
-    let settled = settle_gathered(input, &quotes, &gathered, max_len, budget, |_, _, toks| {
+    let settled = settle_gathered(input, &gathered, max_len, budget, |_, _, toks| {
         if let Some(end) = crate::nfa::shortest_end(pattern, input, toks, 0)
             && best.is_none_or(|b| end < b)
         {
@@ -5251,7 +6000,7 @@ pub(crate) enum RegionRefusal {
     /// The pattern's reach is unbounded or empty, or it reads the whole
     /// stream's ends, so no region of the input answers for it.
     NoRegionForm,
-    /// Widening stopped before the region held the match whole.
+    /// Widening stopped before the region contained the match whole.
     Widening(SettleReport),
 }
 
@@ -5273,16 +6022,11 @@ impl std::fmt::Display for RegionRefusal {
 /// the whole stream, which a slice answers wrongly because its first token
 /// looks like the input's.
 ///
-/// The quote scan reads to the region's far edge and no further. A quote before
-/// a position decides whether that position is inside a string, and one after it
-/// decides nothing, so the scan is bounded by where the settle probes rather
-/// than by the input's end - and a string still open at that edge is carried to
-/// its close, because a position inside an unclosed string is not decided by
-/// knowing where the string began.
-///
+/// The boundaries are the newlines nearest the span that no string crosses, which
+/// the bytes beside each show, so the bytes read are the region's and no more.
 /// That bound is the whole value of this path. A route found this match without
-/// lexing, and scanning megabytes for quotes to settle a few dozen bytes around
-/// it costs back more than the route saved.
+/// lexing, and reading megabytes to settle a few dozen bytes around it costs back
+/// more than the route saved.
 pub(crate) fn tokens_around(
     pattern: &crate::ast::Pattern,
     input: &[u8],
@@ -5298,14 +6042,7 @@ pub(crate) fn tokens_around(
     {
         return Err(RegionRefusal::NoRegionForm);
     }
-    let mut scan = crate::parallel_lex::QuoteScan::new(input);
-    match settle_window(
-        input,
-        &mut Quoting::AsProbed(&mut scan),
-        span.start(),
-        span.end(),
-        max_len,
-    ) {
+    match settle_window(input, span.start(), span.end(), max_len) {
         Ok((_, _, toks)) => Ok(toks),
         Err(report) => Err(RegionRefusal::Widening(report)),
     }
@@ -5335,7 +6072,7 @@ fn required_window_spans_gated(
     {
         return None;
     }
-    // A pattern holding no literal anchors nothing, and it is handed back
+    // A pattern containing no literal anchors nothing, and it is handed back
     // before the program is built: the scan's ladder tries this route ahead
     // of the ones that lex the whole input, so a pattern of bare kinds costs
     // only this walk of its own tree here.
@@ -5355,6 +6092,24 @@ fn required_window_spans_gated(
     // than one per hit.
     let reach = max_len.saturating_mul(WINDOW_BYTES_PER_TOKEN);
     let rough = windows_under_limit(input, &mut lits, reach, gate)?;
+    spans_in_windows(pattern, input, &compiled, max_len, &rough, gate, first_only)
+}
+
+/// The matches of `pattern` in `input` inside `rough`, windows that between
+/// them contain every match: each settled onto splits where the lexer matches
+/// a whole-input lex and widened to twice `max_len` tokens past its edges,
+/// then lexed once and scanned by `compiled`. `None` where the windows settle
+/// past the budget `gate` sets or a window will not settle. A caller asking
+/// `first_only` has its answer at the first match.
+fn spans_in_windows(
+    pattern: &crate::ast::Pattern,
+    input: &[u8],
+    compiled: &crate::nfa::Compiled,
+    max_len: usize,
+    rough: &[(usize, usize)],
+    gate: WindowGate,
+    first_only: bool,
+) -> Option<Vec<crate::engine::Span>> {
     if rough.is_empty() {
         return Some(Vec::new());
     }
@@ -5376,29 +6131,25 @@ fn required_window_spans_gated(
     }
 
     let budget = settled_budget(input.len(), gate);
-    // With every newline before a significant byte read as a split, the spans
-    // are inside the lexer's settled spans, so a total already past the budget
-    // there is declined before the strings are read.
-    if gate != WindowGate::Open && gather_windows(input, None, &rough, budget).is_none() {
+    let Some(gathered) = gather_windows(input, rough, budget) else {
         if crate::trace::on() {
             crate::trace::rung(
                 "windows",
-                &format!("declining: the windows settle past the budget of {budget} bytes before the strings are read"),
+                &format!("declining: the windows settle past the budget of {budget} bytes"),
                 input.len(),
             );
         }
         return None;
-    }
-    let quotes = crate::parallel_lex::quoted_spans(input);
+    };
     // Priced from one window rather than predicted from the bytes: settle and
     // lex the first, count the significant tokens in it, and read the share
     // of the input's tokens all the windows would carry from that. A window's
-    // cost is its tokens, and how many a window holds is a property of the
+    // cost is its tokens, and how many a window contains is a property of the
     // corpus that no count of bytes reports.
     if gate == WindowGate::PricedWindow {
         let &(a, b) = rough.first().expect("the windows are not empty here");
         let (lo, hi, toks) =
-            match settle_window(input, &mut Quoting::Scanned(&quotes), a, b, max_len) {
+            match settle_window(input, a, b, max_len) {
                 Ok(settled) => settled,
                 Err(report) => {
                     debug_assert!(report.widest > 0, "a window was refused unwidened: {report}");
@@ -5420,16 +6171,6 @@ fn required_window_spans_gated(
             return None;
         }
     }
-    let Some(gathered) = gather_windows(input, Some(&quotes), &rough, budget) else {
-        if crate::trace::on() {
-            crate::trace::rung(
-                "windows",
-                &format!("declining: the windows settle past the budget of {budget} bytes"),
-                input.len(),
-            );
-        }
-        return None;
-    };
     if crate::trace::on() {
         let spans: usize = gathered.iter().map(|g| g.hi - g.lo).sum();
         crate::trace::rung(
@@ -5444,7 +6185,7 @@ fn required_window_spans_gated(
     }
 
     let mut out: Vec<crate::engine::Span> = Vec::new();
-    let settled = settle_gathered(input, &quotes, &gathered, max_len, budget, |lo, hi, toks| {
+    let settled = settle_gathered(input, &gathered, max_len, budget, |lo, hi, toks| {
         if crate::trace::on() {
             crate::trace::rung(
                 "windows",
@@ -5452,7 +6193,7 @@ fn required_window_spans_gated(
                 input.len(),
             );
         }
-        let spans = crate::nfa::scan_nfa_over_compiled(&compiled, pattern, input, toks);
+        let spans = crate::nfa::scan_nfa_over_compiled(compiled, pattern, input, toks);
         // A match ending within a match's length of the span's end may have
         // been cut short there. The input's own end cuts nothing short.
         if hi == input.len() {
@@ -5504,15 +6245,15 @@ fn required_window_spans_gated(
     Some(out)
 }
 
-/// The merged windows around the occurrences of one of `lits`, which hold
+/// The merged windows around the occurrences of one of `lits`, which contain
 /// every match of the pattern, for the first literal whose windows cover at
 /// most [`WINDOW_COVERAGE_LIMIT`] of `input`, and `None` where none of them
 /// does.
 ///
-/// Every match holds every one of these literals inside its own span, so any
-/// one of them is a sound anchor and the first that fits is taken. They are
-/// tried longest first, since a longer needle is more often the rarer one.
-/// `lits` is left sorted by that order.
+/// Every match contains every one of these literals inside its own span, so
+/// any one of them is a sound anchor and the first that fits is taken. They
+/// are tried longest first, since a longer needle is more often the rarer
+/// one. `lits` is left sorted by that order.
 fn windows_under_limit(
     input: &[u8],
     lits: &mut [Vec<u8>],
@@ -5539,28 +6280,7 @@ fn windows_of_literal(
     reach: usize,
     gate: WindowGate,
 ) -> Option<Vec<(usize, usize)>> {
-    // The count bound is the one that reads bytes and cannot see token
-    // density; the coverage bound is the one every gate but `Open` keeps.
-    // `PredictedDensity` scales the coverage it allows by how token-dense the
-    // input looks, so a corpus whose windows hold few tokens is allowed more
-    // of them - which is the quantity the byte bound cannot see.
-    let (most, share) = match gate {
-        WindowGate::ByteCount => (
-            input.len() / (WINDOW_COST_IN_INPUT_BYTES * WINDOW_MARGIN),
-            WINDOW_COVERAGE_LIMIT,
-        ),
-        WindowGate::CoverageOnly | WindowGate::PricedWindow => {
-            (usize::MAX, WINDOW_COVERAGE_LIMIT)
-        }
-        WindowGate::PredictedDensity => {
-            // Statements end a token about every four bytes; two-hundred-byte
-            // text about every two hundred. The allowance rises with the
-            // second over the first, capped at the whole input.
-            let enders = token_enders_per_mille(input, 1 << 16).max(1);
-            (usize::MAX, (WINDOW_COVERAGE_LIMIT * 250 / enders).min(1000))
-        }
-        WindowGate::Open => (usize::MAX, usize::MAX),
-    };
+    let (most, share) = window_bounds(input, gate);
     let mut out: Vec<(usize, usize)> = Vec::new();
     let mut covered = 0usize;
     let mut from = 0usize;
@@ -5590,8 +6310,120 @@ fn windows_of_literal(
     Some(out)
 }
 
+/// The most windows over `input` the window route takes under `gate`, and the
+/// most of the input, per mille, they may cover.
+fn window_bounds(input: &[u8], gate: WindowGate) -> (usize, usize) {
+    // The count bound is the one that reads bytes and cannot see token
+    // density; the coverage bound is the one every gate but `Open` keeps.
+    // `PredictedDensity` scales the coverage it allows by how token-dense the
+    // input looks, so a corpus whose windows contain few tokens is allowed
+    // more of them - which is the quantity the byte bound cannot see.
+    match gate {
+        WindowGate::ByteCount => (
+            input.len() / (WINDOW_COST_IN_INPUT_BYTES * WINDOW_MARGIN),
+            WINDOW_COVERAGE_LIMIT,
+        ),
+        WindowGate::CoverageOnly | WindowGate::PricedWindow => {
+            (usize::MAX, WINDOW_COVERAGE_LIMIT)
+        }
+        WindowGate::PredictedDensity => {
+            // Statements end a token about every four bytes; two-hundred-byte
+            // text about every two hundred. The allowance rises with the
+            // second over the first, capped at the whole input.
+            let enders = token_enders_per_mille(input, 1 << 16).max(1);
+            (usize::MAX, (WINDOW_COVERAGE_LIMIT * 250 / enders).min(1000))
+        }
+        WindowGate::Open => (usize::MAX, usize::MAX),
+    }
+}
+
+/// The merged windows around each chunk in `kept`, ascending chunks of a token
+/// reading that may contain a token every match contains, `reach` bytes past
+/// each side, or `None` past the bounds `gate` sets, as [`windows_of_literal`]
+/// keeps them.
+fn windows_of_chunks(input: &[u8], kept: &[usize], reach: usize, gate: WindowGate) -> Option<Vec<(usize, usize)>> {
+    let (most, share) = window_bounds(input, gate);
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut covered = 0usize;
+    for &k in kept {
+        let start = (k * crate::lattice::CHUNK).min(input.len());
+        let end = ((k + 1) * crate::lattice::CHUNK).min(input.len());
+        let (a, b) = (start.saturating_sub(reach), end.saturating_add(reach).min(input.len()));
+        match out.last_mut() {
+            Some(last) if a <= last.1 => {
+                if b > last.1 {
+                    covered += b - last.1;
+                    last.1 = b;
+                }
+            }
+            _ => {
+                covered += b - a;
+                out.push((a, b));
+            }
+        }
+        if out.len() > most || covered * 1000 / input.len().max(1) > share {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// The matches of `pattern` in `input` found through `reading`, the input's
+/// token reading as [`crate::lattice::tokens::scan_reading`] reads it, for a
+/// scan that lexes `input` with no declared shapes: none at all where a token
+/// every match contains is in no chunk, else the matches inside windows around
+/// the chunks that may contain the required token kept in the fewest, read as
+/// the literal window route reads the windows around a literal's occurrences,
+/// for a pattern containing no literal of its own that route could anchor on.
+/// `None` where the pattern requires no token a reading can rule out or reads
+/// library kinds, where a required token may be in some chunk and the pattern
+/// contains such a literal, where its matches are not bounded in tokens or it
+/// anchors on the stream, where `reading` was read from an input of another
+/// length, and where the windows cover more of the input than that route
+/// lexes.
+#[must_use]
+pub fn reading_window_spans(
+    pattern: &crate::ast::Pattern,
+    input: &[u8],
+    reading: &crate::lattice::Pyramid<crate::lattice::tokens::TokenPresence>,
+    first_only: bool,
+) -> Option<Vec<crate::engine::Span>> {
+    if !pattern.library_kinds().is_empty() || reading.chunks() != input.len().div_ceil(crate::lattice::CHUNK) {
+        return None;
+    }
+    let required = crate::lattice::tokens::RequiredTokens::of(pattern);
+    let mut fewest: Option<Vec<usize>> = None;
+    for clause in required.clauses() {
+        let kept = reading.chunks_where(|read| clause.iter().any(|token| token.may_be_in(read)));
+        if kept.is_empty() {
+            return Some(Vec::new());
+        }
+        if fewest.as_ref().is_none_or(|least| kept.len() < least.len()) {
+            fewest = Some(kept);
+        }
+    }
+    let kept = fewest?;
+    // A literal every match contains anchors the literal window route on its
+    // own occurrences, which a byte search finds and which are finer than
+    // chunks, so the reading's windows are for a pattern that contains none: a
+    // case-folded literal, or kinds with no literal of their own.
+    let mut lits: Vec<Vec<u8>> = Vec::new();
+    collect_contained_literals(pattern, &mut lits);
+    if !lits.iter().all(Vec::is_empty) {
+        return None;
+    }
+    let max_len = crate::nfa::bounded_max_len(pattern)?;
+    if max_len == 0 || pattern.starts_with_resume() || pattern.mentions_reset_start() || pattern.mentions_stream_end_anchor() {
+        return None;
+    }
+    let compiled = crate::nfa::compile_pattern(pattern)?;
+    let reach = max_len.saturating_mul(WINDOW_BYTES_PER_TOKEN);
+    let rough = windows_of_chunks(input, &kept, reach, WindowGate::ByteCount)?;
+    spans_in_windows(pattern, input, &compiled, max_len, &rough, WindowGate::ByteCount, first_only)
+}
+
 /// The byte span `a..b` settled onto boundaries where the chunked lexer would
-/// cut, widened until it holds twice the longest match in tokens beyond each
+/// cut, widened until it has twice the longest match in tokens beyond each
 /// edge of `a..b`. `None` where widening will not reach.
 ///
 /// The check is in tokens because a match is bounded in tokens and a token is
@@ -5600,7 +6432,6 @@ fn windows_of_literal(
 /// to six bytes, so the first try is generous by an order of magnitude.
 fn settle_window(
     input: &[u8],
-    quoting: &mut Quoting<'_, '_>,
     a: usize,
     b: usize,
     max_len: usize,
@@ -5617,21 +6448,8 @@ fn settle_window(
         widest: 0,
     };
     for _ in 0..WINDOW_WIDENINGS {
-        let (lo, hi) = match quoting {
-            Quoting::Scanned(quotes) => (
-                boundary_at_or_before(input, quotes, a.saturating_sub(out)),
-                boundary_at_or_after(input, quotes, (b + out).min(input.len())),
-            ),
-            Quoting::AsProbed(scan) => {
-                // Every position the backward walk probes is at or before the
-                // span's start, so one ask settles all of them; the forward walk
-                // asks as it goes, because where it stops is what it is finding.
-                scan.ensure(a, &mut |_| Some(true));
-                let lo = boundary_at_or_before(input, scan.spans(), a.saturating_sub(out));
-                let hi = boundary_at_or_after_scanned(input, scan, (b + out).min(input.len()));
-                (lo, hi)
-            }
-        };
+        let lo = boundary_at_or_before(input, a.saturating_sub(out));
+        let hi = boundary_at_or_after(input, (b + out).min(input.len()));
         let toks = lex_window(input, lo, hi);
         let before = toks.iter().filter(|t| t.is_significant() && t.end() <= a).count();
         let after = toks.iter().filter(|t| t.is_significant() && t.start() >= b).count();
@@ -5658,7 +6476,7 @@ fn settled_budget(input_len: usize, gate: WindowGate) -> usize {
 }
 
 /// Rough windows gathered into one span of the input: `lo..hi` on splits the
-/// chunked lexer takes, holding every rough window from `a` to `b`.
+/// chunked lexer takes, containing every rough window from `a` to `b`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Gathered {
     lo: usize,
@@ -5675,16 +6493,7 @@ struct Gathered {
 /// A walk back stops at the span before it and a walk forward starts past
 /// that span's end, so no byte is walked twice, and neither walks further than
 /// the budget left.
-///
-/// Without `quotes` every newline before a significant byte is a split. That
-/// puts each split at or nearer than the one the lexer takes, so the spans are
-/// inside the true ones and their total bounds the true total from below.
-fn gather_windows(
-    input: &[u8],
-    quotes: Option<&[(usize, usize)]>,
-    rough: &[(usize, usize)],
-    budget: usize,
-) -> Option<Vec<Gathered>> {
+fn gather_windows(input: &[u8], rough: &[(usize, usize)], budget: usize) -> Option<Vec<Gathered>> {
     let mut out: Vec<Gathered> = Vec::new();
     let mut covered = 0usize;
     for &(a, b) in rough {
@@ -5694,8 +6503,8 @@ fn gather_windows(
             None => 0,
         };
         let reach = a.saturating_sub(left).max(floor);
-        if let Some(lo) = cut_back(input, quotes, a, reach) {
-            let hi = cut_forward(input, quotes, b, lo.saturating_add(left))?;
+        if let Some(lo) = cut_back(input, a, reach) {
+            let hi = cut_forward(input, b, lo.saturating_add(left))?;
             covered += hi - lo;
             out.push(Gathered { lo, hi, a, b });
             continue;
@@ -5708,14 +6517,14 @@ fn gather_windows(
         match out.last_mut() {
             Some(last) => {
                 if b > last.hi {
-                    let hi = cut_forward(input, quotes, b, last.hi.saturating_add(left))?;
+                    let hi = cut_forward(input, b, last.hi.saturating_add(left))?;
                     covered += hi - last.hi;
                     last.hi = hi;
                 }
                 last.b = b;
             }
             None => {
-                let hi = cut_forward(input, quotes, b, left)?;
+                let hi = cut_forward(input, b, left)?;
                 covered += hi;
                 out.push(Gathered { lo: 0, hi, a, b });
             }
@@ -5745,14 +6554,14 @@ impl SettledSpans {
 
 /// Why gathered windows did not settle.
 enum Unsettled {
-    /// A side would not widen far enough to hold its matches whole.
+    /// A side would not widen far enough to contain its matches whole.
     Widening(SettleReport),
     /// The bytes lexed passed the budget, having reached this many.
     Budget(usize),
 }
 
 /// A span being settled: its bounds, the first and last rough window it
-/// holds, and the tokens lexed in it so far.
+/// contains, and the tokens lexed in it so far.
 struct OpenSpan {
     lo: usize,
     hi: usize,
@@ -5807,7 +6616,6 @@ impl BudgetLexer<'_> {
 /// reaches `next`, the start of the span after it, which the caller joins.
 fn widen_forward(
     open: &mut OpenSpan,
-    quotes: &[(usize, usize)],
     enough: usize,
     max_len: usize,
     next: usize,
@@ -5820,7 +6628,7 @@ fn widen_forward(
             return Ok(false);
         }
         out = if out == 0 { max_len * WINDOW_BYTES_PER_TOKEN } else { out.saturating_mul(2) };
-        let hi = boundary_at_or_after(lexer.input, quotes, open.b.saturating_add(out).min(n));
+        let hi = boundary_at_or_after(lexer.input, open.b.saturating_add(out).min(n));
         if hi >= next {
             return Ok(true);
         }
@@ -5841,7 +6649,6 @@ fn widen_forward(
 /// it, which the caller joins; the first span has none.
 fn widen_back(
     open: &mut OpenSpan,
-    quotes: &[(usize, usize)],
     enough: usize,
     max_len: usize,
     prev: Option<usize>,
@@ -5853,7 +6660,7 @@ fn widen_back(
             return Ok(false);
         }
         out = if out == 0 { max_len * WINDOW_BYTES_PER_TOKEN } else { out.saturating_mul(2) };
-        let lo = boundary_at_or_before(lexer.input, quotes, open.a.saturating_sub(out));
+        let lo = boundary_at_or_before(lexer.input, open.a.saturating_sub(out));
         if prev.is_some_and(|p| lo <= p) {
             return Ok(true);
         }
@@ -5874,7 +6681,7 @@ fn widen_back(
 /// and tokens, in order, until `each` returns `true`.
 ///
 /// A span wants `2 * max_len` significant tokens between each edge and the
-/// windows it holds, as [`settle_window`] does, and a side short of them
+/// windows it contains, as [`settle_window`] does, and a side short of them
 /// widens as it widens there. A widening that reaches the neighboring span
 /// joins the two: the bytes between are lexed and the runs laid end to end,
 /// which relies on a span cut at a chunked-lexer split lexing alone exactly as
@@ -5883,7 +6690,6 @@ fn widen_back(
 /// can no longer join it.
 fn settle_gathered(
     input: &[u8],
-    quotes: &[(usize, usize)],
     gathered: &[Gathered],
     max_len: usize,
     budget: usize,
@@ -5897,10 +6703,10 @@ fn settle_gathered(
         let mut next = OpenSpan { lo: g.lo, hi: g.hi, a: g.a, b: g.b, toks: lexer.lex(g.lo, g.hi)? };
         let join = match open.as_mut() {
             Some(cur) => {
-                widen_forward(cur, quotes, enough, max_len, next.lo, &mut lexer)?
-                    || widen_back(&mut next, quotes, enough, max_len, Some(cur.hi), &mut lexer)?
+                widen_forward(cur, enough, max_len, next.lo, &mut lexer)?
+                    || widen_back(&mut next, enough, max_len, Some(cur.hi), &mut lexer)?
             }
-            None => widen_back(&mut next, quotes, enough, max_len, None, &mut lexer)?,
+            None => widen_back(&mut next, enough, max_len, None, &mut lexer)?,
         };
         if join {
             let cur = open.as_mut().expect("only a span with one before it joins");
@@ -5918,7 +6724,7 @@ fn settle_gathered(
         }
     }
     if let Some(mut last) = open {
-        let joined = widen_forward(&mut last, quotes, enough, max_len, usize::MAX, &mut lexer)?;
+        let joined = widen_forward(&mut last, enough, max_len, usize::MAX, &mut lexer)?;
         debug_assert!(!joined, "no span follows the last for it to join");
         settled.add(last.lo, last.hi);
         each(last.lo, last.hi, &last.toks);
@@ -5927,58 +6733,30 @@ fn settle_gathered(
     Ok(settled)
 }
 
-/// Where a settle reads quoting from.
-///
-/// The two differ in what they are settling. A caller settling windows all over
-/// the input scans it once for all of them, and the scan is a fraction of what
-/// the windows themselves cost. A caller settling a single region has no such
-/// amortization: a route found that match without lexing, and a whole-input
-/// quote scan to settle thirty bytes around it costs back more than the route
-/// saved. Only quotes at or before a position decide it, so that caller reads
-/// the input as far as it probes and no further.
-enum Quoting<'q, 'i> {
-    /// Spans for the whole input, scanned once and shared by many settles.
-    Scanned(&'q [(usize, usize)]),
-    /// A scan carried forward only as far as this settle probes.
-    AsProbed(&'q mut crate::parallel_lex::QuoteScan<'i>),
-}
-
-/// Whether byte `p` is inside a string, read off spans that decide every
-/// position at or before it.
-fn quote_holds(quotes: &[(usize, usize)], p: usize) -> bool {
-    let k = quotes.partition_point(|&(open, _)| open <= p);
-    k > 0 && quotes[k - 1].1 >= p
-}
-
 /// The nearest position at or before `at` where the chunked lexer would split:
-/// a significant byte right after a newline, with neither inside a string.
-/// Falls back to the input's start.
-fn boundary_at_or_before(input: &[u8], quotes: &[(usize, usize)], at: usize) -> usize {
-    cut_back(input, Some(quotes), at, 0).unwrap_or(0)
+/// a significant byte right after a newline that no string crosses. Falls back
+/// to the input's start.
+fn boundary_at_or_before(input: &[u8], at: usize) -> usize {
+    cut_back(input, at, 0).unwrap_or(0)
 }
 
 /// The mirror of [`boundary_at_or_before`], falling back to the input's end.
-fn boundary_at_or_after(input: &[u8], quotes: &[(usize, usize)], at: usize) -> usize {
-    cut_forward(input, Some(quotes), at, input.len()).unwrap_or(input.len())
+fn boundary_at_or_after(input: &[u8], at: usize) -> usize {
+    cut_forward(input, at, input.len()).unwrap_or(input.len())
 }
 
 /// Whether the chunked lexer may split before byte `i`: a significant byte
-/// right after a newline and, where `quotes` are given, with neither it nor
-/// the newline inside a string. Without them every such byte counts.
-fn cuts_at(input: &[u8], quotes: Option<&[(usize, usize)]>, i: usize) -> bool {
-    i > 0
-        && i < input.len()
-        && input[i - 1] == b'\n'
-        && !input[i].is_ascii_whitespace()
-        && quotes.is_none_or(|q| !quote_holds(q, i - 1) && !quote_holds(q, i))
+/// right after a newline that no string crosses ([`newline_breaks`]).
+fn cuts_at(input: &[u8], i: usize) -> bool {
+    i > 0 && i < input.len() && input[i - 1] == b'\n' && !input[i].is_ascii_whitespace() && newline_breaks(input, i - 1)
 }
 
 /// The nearest split in `floor + 1..=at`, or `None` where there is none. Only
 /// a byte after a newline can be one, so the walk steps between newlines.
-fn cut_back(input: &[u8], quotes: Option<&[(usize, usize)]>, at: usize, floor: usize) -> Option<usize> {
+fn cut_back(input: &[u8], at: usize, floor: usize) -> Option<usize> {
     let mut i = at.min(input.len());
     while i > floor {
-        if cuts_at(input, quotes, i) {
+        if cuts_at(input, i) {
             return Some(i);
         }
         i = floor + input[floor..i - 1].iter().rposition(|&c| c == b'\n')? + 1;
@@ -5988,11 +6766,11 @@ fn cut_back(input: &[u8], quotes: Option<&[(usize, usize)]>, at: usize, floor: u
 
 /// The nearest split in `at..=limit`, the input's end counting as one, or
 /// `None` where neither is within `limit`.
-fn cut_forward(input: &[u8], quotes: Option<&[(usize, usize)]>, at: usize, limit: usize) -> Option<usize> {
+fn cut_forward(input: &[u8], at: usize, limit: usize) -> Option<usize> {
     let n = input.len();
     let mut i = at.min(n);
     while i <= limit {
-        if i == n || cuts_at(input, quotes, i) {
+        if i == n || cuts_at(input, i) {
             return Some(i);
         }
         i = match crate::byte_simd::find(&input[i..], b"\n") {
@@ -6001,34 +6779,6 @@ fn cut_forward(input: &[u8], quotes: Option<&[(usize, usize)]>, at: usize, limit
         };
     }
     None
-}
-
-/// [`boundary_at_or_after`] reading a scan that is carried forward only as far
-/// as the walk actually probes.
-///
-/// The walk asks about quoting at the positions where a newline is followed by
-/// a significant byte, and nowhere else, so the scan advances at those and not
-/// a byte sooner. A region near the start of a large input therefore costs a
-/// search of its own neighborhood rather than of the whole input, which is the
-/// whole point of settling a region instead of lexing everything.
-fn boundary_at_or_after_scanned(
-    input: &[u8],
-    scan: &mut crate::parallel_lex::QuoteScan<'_>,
-    at: usize,
-) -> usize {
-    let n = input.len();
-    let mut i = at.min(n);
-    while i < n {
-        if i > 0 && input[i - 1] == b'\n' && !input[i].is_ascii_whitespace() {
-            scan.ensure(i, &mut |_| Some(true));
-            let quotes = scan.spans();
-            if !quote_holds(quotes, i - 1) && !quote_holds(quotes, i) {
-                return i;
-            }
-        }
-        i += 1;
-    }
-    n
 }
 
 /// [`lex_window`] for a probe outside the crate: `input[lo..hi]` lexed as a
@@ -6046,9 +6796,9 @@ pub fn lex_span_as_a_window(input: &[u8], lo: usize, hi: usize) -> Vec<crate::to
 ///
 /// The blob table is the window's own, each whitespace-free span inside the
 /// window judged on its own bytes and seeded from the bytes before it, so a
-/// high-entropy run reads here as it reads in a whole-input lex; a blob holds
-/// no whitespace and a window edge is a significant byte after a newline, so
-/// no blob crosses one.
+/// high-entropy run reads here as it reads in a whole-input lex; a blob
+/// contains no whitespace and a window edge is a significant byte after a
+/// newline, so no blob crosses one.
 fn lex_window(input: &[u8], lo: usize, hi: usize) -> Vec<crate::token::Token> {
     let blobs = crate::lexer::blob_runs_within(input, lo, hi);
     let local: Vec<(usize, usize)> = blobs.iter().map(|&(a, b)| (a - lo, b - lo)).collect();
@@ -6064,27 +6814,27 @@ fn lex_window(input: &[u8], lo: usize, hi: usize) -> Vec<crate::token::Token> {
     toks
 }
 
-/// The byte strings every match of `pattern` must hold inside its own span.
+/// The byte strings every match of `pattern` must contain inside its own span.
 ///
-/// [`collect_required_literals`] collects what an input must hold for a match
-/// to exist anywhere in it, which is a weaker claim and a different one: a
-/// positive guard's literal need only be at or after the match, and a positive
-/// assertion is zero width, so neither is inside the span. A caller reasoning
-/// about where a match can be needs this one; a caller asking only whether a
-/// match can exist wants the other.
+/// [`collect_required_literals`] collects what an input must contain for a
+/// match to exist anywhere in it, which is a weaker claim and a different one:
+/// a positive guard's literal need only be at or after the match, and a
+/// positive assertion is zero width, so neither is inside the span. A caller
+/// reasoning about where a match can be needs this one; a caller asking only
+/// whether a match can exist wants the other.
 ///
 /// Soundness runs one way only, as it does there: a literal named here must be
 /// inside every match, so naming too few costs an optimization and naming one
 /// too many silently loses matches.
-fn collect_contained_literals(pattern: &crate::ast::Pattern, out: &mut Vec<Vec<u8>>) {
+pub(crate) fn collect_contained_literals(pattern: &crate::ast::Pattern, out: &mut Vec<Vec<u8>>) {
     use crate::ast::{Atom, Pattern};
     use crate::orbit::OrbitGroup;
     match pattern {
         Pattern::Atom(Atom::Literal(lit, OrbitGroup::Identity)) if !lit.is_empty() => {
             out.push(lit.as_bytes().to_vec());
         }
-        // A typed token holds its recognizer's required literal inside its own
-        // bytes, so a match of the atom does too.
+        // A typed token contains its recognizer's required literal inside its
+        // own bytes, so a match of the atom does too.
         Pattern::Atom(Atom::Kind(kind)) => {
             if let Some(lit) = kind_required_literal(*kind) {
                 out.push(lit.to_vec());
@@ -6095,9 +6845,9 @@ fn collect_contained_literals(pattern: &crate::ast::Pattern, out: &mut Vec<Vec<u
         | Pattern::Balanced(_, inner)
         | Pattern::Field(_, inner)
         | Pattern::Atomic(inner) => collect_contained_literals(inner, out),
-        // A repeat that must run at least once holds its body's literals in
-        // every match, read the same way as `Plus`; one that may run no times
-        // holds nothing.
+        // A repeat that must run at least once contains its body's literals
+        // in every match, read the same way as `Plus`; one that may run no
+        // times contains nothing.
         Pattern::Repeat(inner, min, _, _) if *min >= 1 => {
             collect_contained_literals(inner, out);
         }
@@ -6106,7 +6856,7 @@ fn collect_contained_literals(pattern: &crate::ast::Pattern, out: &mut Vec<Vec<u
                 collect_contained_literals(p, out);
             }
         }
-        // The alternation holds only the literals common to every branch.
+        // The alternation contains only the literals common to every branch.
         Pattern::Alt(v, _) => {
             let Some((first, rest)) = v.split_first() else { return };
             let mut common: Vec<Vec<u8>> = Vec::new();
@@ -6122,7 +6872,8 @@ fn collect_contained_literals(pattern: &crate::ast::Pattern, out: &mut Vec<Vec<u
         // be any distance from it, and an assertion consumes nothing: neither
         // puts bytes inside the span. An edit-distance group's alignment may
         // leave any of its atoms out, so none of its literals is in every
-        // match of the group.
+        // match of the group. A raw search and a span atom name none, which
+        // costs only the optimization.
         Pattern::Guard(..)
         | Pattern::Assert(..)
         | Pattern::Atom(_)
@@ -6131,7 +6882,9 @@ fn collect_contained_literals(pattern: &crate::ast::Pattern, out: &mut Vec<Vec<u
         | Pattern::Opt(..)
         | Pattern::Repeat(..)
         | Pattern::Empty
-        | Pattern::Anchor(_) => {}
+        | Pattern::Anchor(_)
+        | Pattern::Raw(_)
+        | Pattern::ByteSpan(_) => {}
     }
 }
 
@@ -6147,30 +6900,30 @@ mod contained_literal_tests {
     }
 
     #[test]
-    fn a_repeat_holds_its_body_only_when_it_must_run() {
-        assert_eq!(contained("\"alpha\"{1,2}"), ["alpha"], "one or two hold one");
-        assert_eq!(contained("\"alpha\"{2,4}"), ["alpha"], "two or more hold one");
-        assert_eq!(contained("\"alpha\"{3}"), ["alpha"], "an exact count holds one");
-        assert!(contained("\"alpha\"{0,2}").is_empty(), "none or two hold none");
-        assert!(contained("\"alpha\"*").is_empty(), "a star holds none");
-        assert!(contained("\"alpha\"?").is_empty(), "an option holds none");
-        assert_eq!(contained("\"alpha\"+"), ["alpha"], "a plus holds one");
+    fn a_repeat_contains_its_body_only_when_it_must_run() {
+        assert_eq!(contained("\"alpha\"{1,2}"), ["alpha"], "one or two contain one");
+        assert_eq!(contained("\"alpha\"{2,4}"), ["alpha"], "two or more contain one");
+        assert_eq!(contained("\"alpha\"{3}"), ["alpha"], "an exact count contains one");
+        assert!(contained("\"alpha\"{0,2}").is_empty(), "none or two contain none");
+        assert!(contained("\"alpha\"*").is_empty(), "a star contains none");
+        assert!(contained("\"alpha\"?").is_empty(), "an option contains none");
+        assert_eq!(contained("\"alpha\"+"), ["alpha"], "a plus contains one");
     }
 
     #[test]
-    fn a_typed_atom_holds_its_kinds_required_literal() {
+    fn a_typed_atom_contains_its_kinds_required_literal() {
         assert_eq!(contained("\\E"), ["@"]);
         assert_eq!(contained("\\U"), ["://"]);
-        assert_eq!(contained("\\E \\W"), ["@"], "a sequence holds each atom's");
+        assert_eq!(contained("\\E \\W"), ["@"], "a sequence contains each atom's");
         assert!(contained("(\\E | \\U)").is_empty(), "the two branches share no literal");
-        assert!(contained("\\E?").is_empty(), "an optional atom holds none");
+        assert!(contained("\\E?").is_empty(), "an optional atom contains none");
         assert!(contained("\\I").is_empty(), "an address has two forms and requires neither");
     }
 
     /// The window route relies on this containment, read off the lexer: every
-    /// token of a kind holds its required literal inside its own span.
+    /// token of a kind contains its required literal inside its own span.
     #[test]
-    fn every_token_of_a_kind_holds_its_literal_inside_its_span() {
+    fn every_token_of_a_kind_contains_its_literal_inside_its_span() {
         use crate::token::TokenKind;
         let samples: [(TokenKind, &str); 10] = [
             (TokenKind::Email, "write to ops.team+alerts@example.co.uk today"),
@@ -6192,7 +6945,7 @@ mod contained_literal_tests {
                 let span = &text.as_bytes()[t.start as usize..t.end as usize];
                 assert!(
                     span.windows(lit.len()).any(|w| w == lit),
-                    "{kind:?} token {:?} does not hold {:?}",
+                    "{kind:?} token {:?} does not contain {:?}",
                     String::from_utf8_lossy(span),
                     String::from_utf8_lossy(lit)
                 );
@@ -6215,15 +6968,16 @@ mod contained_literal_tests {
 /// requires none of them singly. An `Ip` is v4 with dots or v6 with colons, a
 /// `Mac` takes either separator, a `Path` takes either slash, a `Phone` is
 /// `+`-led or hyphenated, and a `Timestamp` is dated or clocked. Naming one
-/// literal for any of these refuses an input holding the other form. They need
-/// every alternative absent, which is a different question from this one.
+/// literal for any of these refuses an input containing the other form. They
+/// need every alternative absent, which is a different question from this
+/// one.
 ///
 /// How common a literal is, is not a reason to leave its kind out. The search
 /// this feeds is [`crate::byte_simd::contains`], which stops at the first
 /// occurrence: a literal on the corpus's first line costs that line, and a
 /// literal the corpus lacks saves the whole lex. A dot is cheap to look for
 /// because it is everywhere.
-fn kind_required_literal(kind: crate::token::TokenKind) -> Option<&'static [u8]> {
+pub(crate) fn kind_required_literal(kind: crate::token::TokenKind) -> Option<&'static [u8]> {
     use crate::token::TokenKind;
     match kind {
         // `try_email` returns None unless the byte ending the local part is
@@ -6241,7 +6995,7 @@ fn kind_required_literal(kind: crate::token::TokenKind) -> Option<&'static [u8]>
         TokenKind::Percent => Some(b"%"),
         TokenKind::HexColor => Some(b"#"),
         // `try_semver` reads exactly three dotted numeric parts, so a version
-        // string holds a `.`. `try_cidr` requires the byte after the address
+        // string contains a `.`. `try_cidr` requires the byte after the address
         // to be `/`; `try_uuid` requires a `-` closing each of its first four
         // groups; `try_money` opens by requiring `$`; and `try_geo` requires
         // the `,` between its two degrees.
@@ -6277,8 +7031,8 @@ fn kind_required_run(kind: crate::token::TokenKind) -> Option<(crate::byte_nfa::
         // `try_base64` measures a length that includes up to two bytes of `=`
         // padding and refuses below sixteen, so the run of alphabet bytes
         // alone can be as short as fourteen. Sixteen - the number the refusal
-        // states - would refuse an input holding a fourteen-byte body with its
-        // padding.
+        // states - would refuse an input containing a fourteen-byte body with
+        // its padding.
         TokenKind::Base64 => Some((
             digits
                 .union(ByteClass::range(b'a', b'z'))
@@ -6303,7 +7057,7 @@ fn kind_required_run(kind: crate::token::TokenKind) -> Option<(crate::byte_nfa::
         // copies of one separator, which is `:` or `-` and the same one
         // throughout, so a Mac token is always seventeen bytes and every one
         // of them is a hex digit or a separator. The class admits both
-        // separators where the token holds only one, and admits runs no Mac
+        // separators where the token has only one, and admits runs no Mac
         // could be - a UUID is thirty-six bytes of the class - which is the
         // safe direction for a necessary condition to err.
         //
@@ -6325,14 +7079,13 @@ fn kind_required_run(kind: crate::token::TokenKind) -> Option<(crate::byte_nfa::
 }
 
 /// Whether `pattern` is a bare typed atom whose kind must be a run of one byte
-/// class, and `input` holds no run of that class long enough, so no match can
-/// exist and the caller can answer without lexing.
+/// class, and `input` contains no run of that class long enough, so no match
+/// can exist and the caller can answer without lexing.
 ///
 /// Only a bare atom. A run condition is necessary for the kind rather than for
 /// the pattern, and carrying it through a sequence or an alternation would
-/// need the same case analysis [`collect_required_literals`] does; until that
-/// is written, a pattern that is anything else is admitted rather than read
-/// wrongly.
+/// need the same case analysis `collect_required_literals` does, so a pattern
+/// that is anything else is admitted rather than read wrongly.
 ///
 /// The scan costs one pass at about 0.15 to 0.41 ns per byte through
 /// [`crate::byte_simd::ClassTables`], against a parallel lex of 1.16 to 4.11,
@@ -6353,14 +7106,14 @@ pub fn requires_absent_run(pattern: &crate::ast::Pattern, input: &[u8]) -> bool 
     !tables.has_run_of(input, least)
 }
 
-/// The byte strings an input must hold for `pattern` to match anywhere in it.
+/// The byte strings an input must contain to have any match of `pattern`.
 ///
 /// Soundness runs one way only: a literal named here must appear in any input
 /// with a match, so naming too few costs a skipped optimization and naming one
 /// too many silently loses matches. Every case that is not certain contributes
 /// nothing.
 ///
-/// This says the input holds the literal, not that a match does: a positive
+/// This says the input contains the literal, not that a match does: a positive
 /// guard's literal can be far past the match it admits. A caller reasoning
 /// about where a match can be wants [`collect_contained_literals`].
 ///
@@ -6380,17 +7133,17 @@ fn collect_required_literals(pattern: &crate::ast::Pattern, out: &mut Vec<Vec<u8
             out.push(lit.as_bytes().to_vec());
         }
         // A typed atom carries no literal of its own, so what it requires is
-        // read off its recognizer: `\E` over a corpus holding no `@` is
+        // read off its recognizer: `\E` over a corpus containing no `@` is
         // refused from the bytes rather than lexed to the end to say so.
         Pattern::Atom(Atom::Kind(kind)) => {
             if let Some(lit) = kind_required_literal(*kind) {
                 out.push(lit.to_vec());
             }
         }
-        // A positive assertion must hold at its own position, so what it requires
-        // the whole pattern requires. A count whose floor is zero is the
-        // exception: absence satisfies it, so it requires nothing, and treating
-        // its literal as required would refuse an input that matches.
+        // A positive assertion must be true at its own position, so what it
+        // requires the whole pattern requires. A count whose floor is zero is
+        // the exception: absence satisfies it, so it requires nothing, and
+        // treating its literal as required would refuse an input that matches.
         Pattern::Assert(inner, false, look) => {
             if !look.satisfied_by_absence() {
                 collect_required_literals(inner, out);
@@ -6426,7 +7179,9 @@ fn collect_required_literals(pattern: &crate::ast::Pattern, out: &mut Vec<Vec<u8
         | Pattern::Opt(..)
         | Pattern::Repeat(..)
         | Pattern::Empty
-        | Pattern::Anchor(_) => {}
+        | Pattern::Anchor(_)
+        | Pattern::Raw(_)
+        | Pattern::ByteSpan(_) => {}
     }
 }
 
@@ -6434,16 +7189,17 @@ fn collect_guard_literals(pattern: &crate::ast::Pattern, out: &mut Vec<Vec<u8>>)
     use crate::ast::Pattern;
     match pattern {
         Pattern::Guard(lit, _) => out.push(lit.as_bytes().to_vec()),
-        // A guard under a count whose floor is zero need not hold at all, so
-        // its literal's absence prunes nothing and collecting it would kill
+        // A guard under a count whose floor is zero need not be true at all,
+        // so its literal's absence prunes nothing and collecting it would kill
         // threads that were going to match.
         Pattern::Assert(p, _, look) => {
             if !look.satisfied_by_absence() {
                 collect_guard_literals(p, out);
             }
         }
-        // An edit-distance group holds single-token atoms and no guard.
-        Pattern::Empty | Pattern::Atom(_) | Pattern::Within(..) | Pattern::Anchor(_) => {}
+        // An edit-distance group contains single-token atoms and no guard, and
+        // a raw search and a span atom no guard either.
+        Pattern::Empty | Pattern::Atom(_) | Pattern::Within(..) | Pattern::Anchor(_) | Pattern::Raw(_) | Pattern::ByteSpan(_) => {}
         Pattern::Star(p, _) | Pattern::Plus(p, _) | Pattern::Opt(p, _) | Pattern::Bind(_, _, p) => {
             collect_guard_literals(p, out);
         }
@@ -6516,110 +7272,8 @@ mod tests {
         }
     }
 
-    /// A settle reading quoting as it probes reaches the same region as one
-    /// reading a scan of the whole input, at every region of an input whose
-    /// strings are before, around and after them.
-    ///
-    /// The case that decides it is a string opening before a region and closing
-    /// after it. A scan bounded at the region's edge meets the open and not the
-    /// close, and a reading that stopped there would call every later position
-    /// quoted; the scan has to carry an open string to its close, which is what
-    /// `QuoteScan::ensure` promises and what this holds it to.
-    ///
-    /// A refusal is compared by the report it carries, not only by whether it
-    /// happened:
-    /// the two readings must refuse for the same reason, which is a stronger
-    /// statement than both refusing.
-    #[test]
-    fn a_probed_quote_scan_settles_what_a_whole_scan_settles() {
-        let mut text = String::new();
-        for i in 0..40u32 {
-            match i % 4 {
-                // A string that closes on its own line.
-                0 => text.push_str(&format!("let a{i} = \"s{i}\" ;\n")),
-                // A string holding a newline, so it opens on one line and closes
-                // several lines later: the straddling case.
-                1 => text.push_str(&format!("let b{i} = \"open{i}\nstill in it\nclose{i}\" ;\n")),
-                // No quote at all.
-                2 => text.push_str(&format!("let c{i} = {} ;\n", i * 37)),
-                // A quote the lexer takes inside a word rather than as an opener.
-                _ => text.push_str(&format!("let d{i} = don't_{i} ;\n")),
-            }
-        }
-        let input = text.as_bytes();
-        let n = input.len();
-        let quotes = crate::parallel_lex::quoted_spans(input);
-        let read = |r: Result<(usize, usize, Vec<crate::token::Token>), SettleReport>| match r {
-            Ok((lo, hi, toks)) => Ok((lo, hi, toks.len())),
-            Err(report) => Err(report.to_string()),
-        };
-        // Every region an eighth of the way along, plus both edges, at three
-        // widths and three match lengths.
-        for k in 0..=8usize {
-            for width in [1usize, 9, 40] {
-                let a = (n * k / 8).min(n.saturating_sub(width));
-                let b = (a + width).min(n);
-                for max_len in [1usize, 2, 4] {
-                    let whole =
-                        read(settle_window(input, &mut Quoting::Scanned(&quotes), a, b, max_len));
-                    let mut scan = crate::parallel_lex::QuoteScan::new(input);
-                    let probed = read(settle_window(
-                        input,
-                        &mut Quoting::AsProbed(&mut scan),
-                        a,
-                        b,
-                        max_len,
-                    ));
-                    assert_eq!(
-                        whole, probed,
-                        "region {a}..{b} at max_len {max_len} over {n} bytes"
-                    );
-                }
-            }
-        }
-    }
-
-    /// A settle reads the input as far as it probes, on an input that has a
-    /// bound to find.
-    ///
-    /// Every string here closes on its own line, so the far edge of a region is
-    /// where the reading stops. Whether a bound exists at all is a property of
-    /// the input and not of the reading: a string that never closes has to be
-    /// carried to the input's end, because a position inside an unclosed string
-    /// is not decided by knowing where the string began. That case is held for
-    /// agreement by the test above and cannot be held for a bound here.
-    #[test]
-    fn a_probed_quote_scan_reads_no_further_than_it_probes() {
-        let mut text = String::new();
-        for i in 0..4000u32 {
-            if i % 3 == 0 {
-                text.push_str(&format!("let a{i} = \"s{i}\" ;\n"));
-            } else {
-                text.push_str(&format!("let c{i} = {} ;\n", i * 37));
-            }
-        }
-        let input = text.as_bytes();
-        let n = input.len();
-        assert!(n > 60_000, "the input must be large enough for a bound to show ({n} bytes)");
-        for (a, b) in [(0usize, 9usize), (200, 240), (1_000, 1_040)] {
-            for max_len in [1usize, 2, 4] {
-                let mut scan = crate::parallel_lex::QuoteScan::new(input);
-                let settled =
-                    settle_window(input, &mut Quoting::AsProbed(&mut scan), a, b, max_len);
-                assert!(settled.is_ok(), "region {a}..{b} at max_len {max_len} did not settle");
-                // Proportional to where the region is, not to how long the
-                // input happens to be.
-                assert!(
-                    scan.searched_to() < b + 4096,
-                    "region {a}..{b} at max_len {max_len} searched to {} of {n}",
-                    scan.searched_to()
-                );
-            }
-        }
-    }
-
-    /// The byte table says of every one of the 256 bytes exactly what the
-    /// predicates it stands in for say. A table that disagreed about one byte
+    /// The byte table says about every one of the 256 bytes exactly what the
+    /// predicates it stands in for say. A table that differed about one byte
     /// would settle a run the reader must decline, or decline one it settles.
     #[test]
     fn the_run_byte_table_is_the_predicates_it_replaces() {
@@ -6666,7 +7320,8 @@ mod tests {
             assert_eq!(names.as_ref(), want[0].names(), "{src} names");
             for (g, w) in got.iter().zip(&want) {
                 assert_eq!((g.span.start(), g.span.end()), (w.start, w.end), "{src} span");
-                assert_eq!(&g.regs[..names.len()], w.captures(), "{src} registers");
+                let narrow: Vec<crate::WideSpan> = g.regs[..names.len()].iter().copied().map(crate::WideSpan::from).collect();
+                assert_eq!(narrow, w.captures(), "{src} registers");
             }
         }
         // A byte-pattern atom is a shape the walk does not read, so it refuses
@@ -6696,10 +7351,11 @@ mod tests {
     /// word tokens at or after the offset, which is what the lexed tokens say
     /// it is. Asked from every byte of each text, for runs of two and three.
     ///
-    /// A refusal is not a failure and a wrong span is: the last two texts hold
-    /// an unclosed quote and an address, which the bytes may decline to settle.
+    /// A refusal is not a failure and a wrong span is: the last two texts
+    /// contain an unclosed quote and an address, which the bytes may decline to
+    /// settle.
     #[test]
-    fn the_word_run_route_reports_the_run_the_tokens_hold() {
+    fn the_word_run_route_reports_the_run_the_tokens_show() {
         use crate::token::TokenKind;
         for text in [
             "",
@@ -6804,7 +7460,7 @@ mod tests {
     #[test]
     fn the_byte_route_answers_what_the_engine_answers() {
         // Every input the route accepts must give the engine's spans exactly.
-        // A disagreement here is the failure this route can have that does not
+        // A difference here is the failure this route can have that does not
         // announce itself: wrong matches rather than an error.
         let p = crate::parse("\"alpha\"").expect("pattern parses");
         let inputs: &[&[u8]] = &[
@@ -6831,8 +7487,9 @@ mod tests {
             // quote closes.
             b"say \"x y\"alpha and \"z\"alpha too",
             b"\"open alpha",
-            // Single-quoted strings, which hold the occurrence or close before
-            // it, and the quotes that open none: a lifetime, a contraction.
+            // Single-quoted strings, which contain the occurrence or close
+            // before it, and the quotes that open none: a lifetime, a
+            // contraction.
             b"say 'alpha beta' and 'x'alpha and alpha",
             b"fn f<'alpha>(x: &'alpha str) -> &'alpha str",
             b"don'talpha alpha don't",
@@ -6842,8 +7499,8 @@ mod tests {
             // measure or a version could be at hand.
             b"obj.alpha alpha.len() a.alpha.b x.alpha.y. .alpha alpha. 2.5alpha x.5alpha",
             b"eyJhbGciOi.alpha.c v1.2.3 item_1.alpha x1.alpha 1.alpha 1x.alpha 1_.alpha",
-            // Colons, which the bytes settle for a word that is no hex group
-            // of four, and hand to the lexer before a slash.
+            // Colons, which the bytes settle for a word that is not a hex
+            // group of four, and hand to the lexer before a slash.
             b"std::alpha alpha::beta x:alpha alpha:80 ::alpha a:b:alpha 12:30alpha",
             b"http://alpha.com/x C:/dir/alpha a::alpha alpha::1",
             // Slashes, which the bytes settle unless a path or a base64 blob
@@ -6880,10 +7537,10 @@ mod tests {
     }
 
     #[test]
-    fn a_long_run_is_read_by_its_own_lex_and_a_blob_holds_no_token() {
+    fn a_long_run_is_read_by_its_own_lex_and_a_blob_contains_no_token() {
         // A run of dots is long but low in entropy, so the lexer makes tokens
         // of it and the occurrence among them is a word; a run of high
-        // entropy is one blob token to the lexer, whatever bytes it holds.
+        // entropy is one blob token to the lexer, whatever bytes it contains.
         // The reader reads each run for blobs on its own and answers both as
         // the engine does.
         let p = crate::parse("\"alpha\"").expect("pattern parses");
@@ -6929,7 +7586,7 @@ mod tests {
     fn a_digit_before_the_occurrence_is_the_lexers_call() {
         // In a run of word bytes and plain punctuation the neighbors decide,
         // except after a digit: `2ms` is one duration token and `2alpha` a
-        // number then a word, and only the lexer tells them apart.
+        // number then a word, and only the lexer distinguishes them.
         let cases: &[(&str, &[u8])] = &[
             ("ms", b"took 15ms and 3h20m then ms alone" as &[u8]),
             // A unit symbol one space after a number is that quantity's, so
@@ -6955,15 +7612,17 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_number_reaching_into_the_run_hands_the_input_back() {
+    fn a_phone_number_reaching_into_the_run_is_read_by_its_line() {
         // A phone number ends its last group at the first non-digit and steps
         // over a space to reach the group, so in the whole input `2671ms` is
         // the end of the number and then a word, where the run alone reads as
-        // a duration. The route cannot tell from the run and declines.
+        // a duration. The reader lexes the line and answers as the engine
+        // does, and a reader that lexes no line hands the input back.
         let p = crate::parse("\"ms\"").expect("pattern parses");
         let input = b"call +1 415 555 2671ms now";
         assert_eq!(engine(&p, input).len(), 1, "the engine sees the word after the number");
-        assert_eq!(byte_route_word_literal("ms", input), None);
+        assert_eq!(byte_route_word_literal("ms", input), Some(engine(&p, input)));
+        assert_eq!(byte_route_word_literals_settling(SettleBy::Walk, &["ms"], input), None);
         // With no digits before the space nothing reaches in, and the run's
         // duration is the whole input's.
         let input = b"call x 2671ms now";
@@ -7011,7 +7670,8 @@ mod tests {
         // Each `=` is its own token or not, and the token before it is a
         // word or not; every combination the bytes settle is here, with the
         // number, the duration, the string, the bracket and the base64
-        // padding that make a byte before `=` no word and a `=` no token.
+        // padding that keep a byte before `=` from being a word and a `=`
+        // from being a token.
         let p = crate::parse("\\W \"=\"").expect("pattern parses");
         let inputs: &[&[u8]] = &[
             b"a = b == c; x=1; y =2; (z) = 3; \"q\" = 4; 42 = x; 2alpha = 1; 2ms = 5",
@@ -7034,14 +7694,15 @@ mod tests {
 
     #[test]
     fn the_word_then_punctuation_route_declines_what_the_bytes_cannot_settle() {
-        // A phone number reaching into the word's run, a letter beyond ASCII
-        // ending the word, and whitespace beyond ASCII before the byte: each
-        // has a match the bytes cannot see, and the route hands the input to
-        // the lexer rather than miss it. A long run is read by its own lex.
+        // A phone number reaching into the word's run is read by a lex of its
+        // line. A letter beyond ASCII ending the word, and whitespace beyond
+        // ASCII before the byte: each has a match the bytes cannot see, and
+        // the route hands the input to the lexer rather than miss it. A long
+        // run is read by its own lex.
         let p = crate::parse("\\W \"=\"").expect("pattern parses");
         let phone = b"+1 415 555 2671ms = 3";
         assert_eq!(engine(&p, phone).len(), 1, "the word after the number then `=`");
-        assert_eq!(byte_route_word_then_punct(b'=', phone), None);
+        assert_eq!(byte_route_word_then_punct(b'=', phone), Some(engine(&p, phone)));
         let accented = "caf\u{e9} = 1".as_bytes();
         assert_eq!(engine(&p, accented).len(), 1, "the accented word then `=`");
         assert_eq!(byte_route_word_then_punct(b'=', accented), None);
@@ -7092,17 +7753,17 @@ mod tests {
     }
 
     #[test]
-    fn the_byte_pattern_route_declines_what_the_bytes_cannot_settle() {
-        // A phone number reaching into the run before the token. A long run
-        // is read by its own lex, and a blob holds no token.
+    fn the_byte_pattern_route_reads_what_the_bytes_cannot_settle() {
+        // A phone number reaching into the run before the token is read by a
+        // lex of its line. A long run is read by its own lex, and a blob
+        // contains no token.
         let p = crate::parse("`ms`").expect("pattern parses");
         let (bp, prefix) = byte_routable_byte_pattern(&p).expect("routable");
-        let phone = b"call +1 415 555 2671ms now";
-        assert_eq!(crate::nfa::scan_nfa(&p, phone).expect("engine").len(), 1);
-        assert_eq!(byte_route_byte_pattern(bp, &prefix, phone), None);
+        let phone = "call +1 415 555 2671ms now".to_string();
+        assert_eq!(crate::nfa::scan_nfa(&p, phone.as_bytes()).expect("engine").len(), 1);
         let long = format!("{}.ms.{}", "a".repeat(30), "b".repeat(30));
         let blob = format!("x {} ms", blob_around(".ms."));
-        for input in [long, blob] {
+        for input in [phone, long, blob] {
             let input = input.as_bytes();
             let engine = crate::nfa::scan_nfa(&p, input).expect("engine");
             assert_eq!(byte_route_byte_pattern(bp, &prefix, input), Some(engine), "on {input:?}");
@@ -7167,18 +7828,18 @@ mod tests {
     }
 
     #[test]
-    fn the_first_window_holding_a_match_holds_the_leftmost_one() {
-        // A caller wanting one match stops at the first window that holds one;
-        // a caller wanting all of them lexes every window. The two must name
-        // the same match, or one rung of the ladder answers one question two
-        // ways.
+    fn the_first_window_containing_a_match_contains_the_leftmost_one() {
+        // A caller wanting one match stops at the first window that contains
+        // one; a caller wanting all of them lexes every window. The two must
+        // name the same match, or one rung of the ladder answers one question
+        // two ways.
         //
-        // Three corpora, each of a kind where the early exit could disagree
-        // with the full route.
+        // Three corpora, each of a kind where the early exit could differ
+        // from the full route.
         // Hits far enough apart that their windows do not merge, so a later
-        // window could give a wrong answer. An input holding the literal that
-        // the pattern never matches, so every window is lexed and the answer
-        // is still no match. And tokens longer than the 512 bytes a two-token
+        // window could give a wrong answer. An input containing the literal
+        // that the pattern never matches, so every window is lexed and the
+        // answer is still no match. And tokens longer than the 512 bytes a two-token
         // window reaches, which puts a match's start outside the window its
         // own literal opened - the one case the leftmost argument does not
         // cover, and the reason this is a test and not a comment.
@@ -7230,16 +7891,17 @@ mod tests {
     }
 
     /// The splits `cuts_at` finds, one byte at a time, so the walks that step
-    /// between newlines are held to the byte walk.
-    fn every_split(input: &[u8], quotes: Option<&[(usize, usize)]>) -> Vec<usize> {
-        (0..=input.len()).filter(|&i| cuts_at(input, quotes, i)).collect()
+    /// between newlines are checked against the byte walk.
+    fn every_split(input: &[u8]) -> Vec<usize> {
+        (0..=input.len()).filter(|&i| cuts_at(input, i)).collect()
     }
 
     #[test]
     fn the_split_walks_find_the_split_the_byte_walk_finds() {
         // Strings carried across a line by a backslash, indented lines, blank
         // lines, a char literal and a tail with no newline: a candidate is
-        // refused for each reason there is, with and without the strings read.
+        // refused for each reason there is, and every split is a position at
+        // which the serial lex starts a token.
         let mut text = String::new();
         for i in 0..400u32 {
             match i % 7 {
@@ -7253,25 +7915,65 @@ mod tests {
         text.push_str("tail with no newline");
         let input = text.as_bytes();
         let n = input.len();
-        let quotes = crate::parallel_lex::quoted_spans(input);
-        for q in [None, Some(quotes.as_slice())] {
-            let splits = every_split(input, q);
-            assert!(splits.len() > 100, "the corpus holds {} splits, too few to walk", splits.len());
-            for at in (0..=n).step_by(7) {
-                for floor in [0usize, at / 2, at.saturating_sub(40)] {
-                    let want = splits.iter().rev().find(|&&s| s > floor && s <= at).copied();
-                    assert_eq!(cut_back(input, q, at, floor), want, "back from {at} over {floor}");
-                }
-                for limit in [n, at + 30, (at + n) / 2] {
-                    let want = (at..=limit.min(n)).find(|&i| i == n || splits.binary_search(&i).is_ok());
-                    assert_eq!(cut_forward(input, q, at, limit), want, "forward from {at} to {limit}");
+        let splits = every_split(input);
+        assert!(splits.len() > 100, "the corpus has {} splits, too few to walk", splits.len());
+        for at in (0..=n).step_by(7) {
+            for floor in [0usize, at / 2, at.saturating_sub(40)] {
+                let want = splits.iter().rev().find(|&&s| s > floor && s <= at).copied();
+                assert_eq!(cut_back(input, at, floor), want, "back from {at} over {floor}");
+            }
+            for limit in [n, at + 30, (at + n) / 2] {
+                let want = (at..=limit.min(n)).find(|&i| i == n || splits.binary_search(&i).is_ok());
+                assert_eq!(cut_forward(input, at, limit), want, "forward from {at} to {limit}");
+            }
+        }
+        let starts: Vec<usize> = crate::lexer::lex(input).iter().map(crate::token::Token::start).collect();
+        assert!(splits.iter().all(|s| starts.binary_search(s).is_ok()), "a split the serial lex starts no token at");
+        let carried = input.windows(2).filter(|w| w == b"\\\n").count();
+        assert!(carried > 50 && splits.len() + carried < input.iter().filter(|&&b| b == b'\n').count(), "no string hid a split");
+    }
+
+    /// A token reading finds, through windows around the chunks it keeps, every
+    /// match the lexing engine finds over the whole input, and answers that there
+    /// is none where a required token is in no chunk: literals rare and absent,
+    /// one under the case orbit, kinds, sequences and alternations, over code and
+    /// prose.
+    #[test]
+    fn a_token_reading_finds_the_matches_a_whole_input_scan_finds() {
+        let code = corpus_with_joining_spans();
+        let mut prose = String::new();
+        for i in 0..40_000u32 {
+            let word = ["whale", "ship", "sea", "Ahab", "harpoon", "Bildad"][(i % 6) as usize];
+            prose.push_str(&format!("The {word} sailed on day {i}, said the mate.\n"));
+            if i % 9_000 == 4_500 {
+                prose.push_str("Bulkington wrote to amy@x.com about it.\n");
+            }
+        }
+        let sources = [
+            "\"alpha\" \"=\"",
+            "\"alpha\"",
+            "\"value_17\"",
+            "\"xyzzy\"",
+            "(?orbit:case \"ALPHA\")",
+            "\"Bulkington\"",
+            "\\E",
+            "(\"Bulkington\")|(\"xyzzy\")",
+            "\"said\" \"the\"",
+            "\\N \",\"",
+            "(?orbit:case \"bulkington\")",
+        ];
+        let mut served = 0;
+        for input in [code.as_slice(), prose.as_bytes()] {
+            let reading = crate::lattice::tokens::scan_reading(input);
+            for src in sources {
+                let p = crate::parse(src).expect("pattern parses");
+                if let Some(spans) = reading_window_spans(&p, input, &reading, false) {
+                    served += 1;
+                    assert_eq!(spans, engine(&p, input), "{src}");
                 }
             }
         }
-        let bare = every_split(input, None);
-        let read = every_split(input, Some(&quotes));
-        assert!(read.iter().all(|s| bare.binary_search(s).is_ok()), "a split read with the strings is one without");
-        assert!(read.len() < bare.len(), "no string hid a split, so the two readings were not told apart");
+        assert!(served >= 8, "the reading served {served} of the searches, too few to have checked anything");
     }
 
     /// Hits with lines of one long token between them, at two spacings. Four
@@ -7306,14 +8008,13 @@ mod tests {
         let reach = max_len * WINDOW_BYTES_PER_TOKEN;
         let rough = windows_under_limit(input, &mut lits, reach, WindowGate::Open).expect("the gate is open");
         assert_eq!(rough.len(), 10, "each hit opens a window of its own");
-        let quotes = crate::parallel_lex::quoted_spans(input);
-        let gathered = gather_windows(input, Some(&quotes), &rough, usize::MAX).expect("no budget to pass");
-        // Every span ends on splits, holds its windows, and is separate from
+        let gathered = gather_windows(input, &rough, usize::MAX).expect("no budget to pass");
+        // Every span ends on splits, contains its windows, and is separate from
         // the next; every window is in one.
         for g in &gathered {
-            assert!(g.lo == 0 || cuts_at(input, Some(&quotes), g.lo), "{g:?} opens off a split");
-            assert!(g.hi == input.len() || cuts_at(input, Some(&quotes), g.hi), "{g:?} closes off a split");
-            assert!(g.lo <= g.a && g.b <= g.hi, "{g:?} does not hold its windows");
+            assert!(g.lo == 0 || cuts_at(input, g.lo), "{g:?} opens off a split");
+            assert!(g.hi == input.len() || cuts_at(input, g.hi), "{g:?} closes off a split");
+            assert!(g.lo <= g.a && g.b <= g.hi, "{g:?} does not contain its windows");
         }
         for w in gathered.windows(2) {
             assert!(w[0].hi < w[1].lo, "spans touch or overlap: {w:?}");
@@ -7328,12 +8029,12 @@ mod tests {
         let key = |t: &crate::token::Token| (t.kind, t.start, t.end);
         let whole: Vec<_> = crate::parallel_lex::lex_parallel(input).iter().map(key).collect();
         let mut handed: Vec<(usize, usize)> = Vec::new();
-        let settled = settle_gathered(input, &quotes, &gathered, max_len, usize::MAX, |lo, hi, toks| {
+        let settled = settle_gathered(input, &gathered, max_len, usize::MAX, |lo, hi, toks| {
             handed.push((lo, hi));
             let mine: Vec<_> = toks.iter().map(key).collect();
             let theirs: Vec<_> =
                 whole.iter().filter(|t| t.1 as usize >= lo && t.2 as usize <= hi).copied().collect();
-            assert_eq!(mine, theirs, "span {lo}..{hi} lexes apart from the whole input");
+            assert_eq!(mine, theirs, "span {lo}..{hi} lexes differently from the whole input");
             false
         });
         let settled = match settled {
@@ -7357,12 +8058,11 @@ mod tests {
         assert_eq!(crate::scan(&p, input), want, "through the scan's own route");
     }
 
+    /// A gather takes a budget its spans' total fits and declines a budget one
+    /// byte under it, over strings a backslash carries across a line, which
+    /// hide splits.
     #[test]
-    fn a_gather_reading_no_strings_is_inside_the_one_that_does() {
-        // Strings carried across a line by a backslash hide splits from the
-        // settling; without them every candidate is a split, so the spans can
-        // only be narrower, and a total past the budget without the strings
-        // is past it with them.
+    fn a_gather_declines_a_budget_under_its_total() {
         let mut text = String::new();
         for i in 0..20_000u32 {
             text.push_str(&format!("let value_{i} = \"open {i} \\\nx = 1 ; still in the string\" ;\n"));
@@ -7377,21 +8077,60 @@ mod tests {
         collect_contained_literals(&p, &mut lits);
         let rough = windows_under_limit(input, &mut lits, max_len * WINDOW_BYTES_PER_TOKEN, WindowGate::Open)
             .expect("the gate is open");
-        let quotes = crate::parallel_lex::quoted_spans(input);
-        let bare = gather_windows(input, None, &rough, usize::MAX).expect("no budget to pass");
-        let read = gather_windows(input, Some(&quotes), &rough, usize::MAX).expect("no budget to pass");
-        for g in &bare {
-            assert!(read.iter().any(|r| r.lo <= g.lo && g.hi <= r.hi), "{g:?} is in no span read with the strings");
+        let gathered = gather_windows(input, &rough, usize::MAX).expect("no budget to pass");
+        let total = gathered.iter().map(|g| g.hi - g.lo).sum::<usize>();
+        let carried = gathered.iter().any(|g| input[g.lo..g.hi].windows(2).any(|w| w == b"\\\n"));
+        assert!(gathered.len() > 3 && carried, "the strings hide no split of {gathered:?}");
+        for budget in [total / 4, total - 1] {
+            assert!(gather_windows(input, &rough, budget).is_none(), "{budget} bytes of {total}");
         }
-        let total = |gs: &[Gathered]| gs.iter().map(|g| g.hi - g.lo).sum::<usize>();
-        assert!(total(&bare) < total(&read), "the strings hid no split, so this checked nothing");
-        for budget in [total(&bare) / 4, total(&bare) - 1, total(&bare), total(&read) - 1, total(&read)] {
-            if gather_windows(input, None, &rough, budget).is_none() {
-                assert!(gather_windows(input, Some(&quotes), &rough, budget).is_none(), "budget {budget}");
+        assert!(gather_windows(input, &rough, total).is_some(), "its total is within budget");
+    }
+
+    /// A settled region lexes as the whole input does there, wherever the
+    /// strings before, around and after it open and close: strings carried over
+    /// lines by a backslash, quotes inside words, blobs and URLs, and quotes the
+    /// line never closes. A region refused has too few tokens on a side.
+    #[test]
+    fn a_settled_region_lexes_as_the_whole_input_does() {
+        let blob: String = (0..300u32).map(|i| char::from(((i * 167 + i / 7) % 94 + 33) as u8)).collect();
+        let mut text = String::new();
+        for i in 0..60u32 {
+            match i % 6 {
+                0 => text.push_str(&format!("let a{i} = \"s{i}\" ;\n")),
+                1 => text.push_str(&format!("let b{i} = \"open{i} \\\nstill in it \\\nclose{i}\" ;\n")),
+                2 => text.push_str(&format!("{blob}\"' x{i} = \"one two {i}\" \\\n")),
+                3 => text.push_str(&format!("let c{i} = don't_{i} ;\n")),
+                4 => text.push_str(&format!("see http://a.b/it's_{i} and 'four five' ;\n")),
+                _ => text.push_str(&format!("q{i} = \"never closed\n")),
             }
         }
-        assert!(gather_windows(input, None, &rough, total(&bare) - 1).is_none(), "a byte under its total declines");
-        assert!(gather_windows(input, Some(&quotes), &rough, total(&read)).is_some(), "its total is within budget");
+        let input = text.as_bytes();
+        let n = input.len();
+        let key = |t: &crate::token::Token| (t.kind, t.start, t.end);
+        let whole: Vec<_> = crate::lexer::lex(input).iter().map(key).collect();
+        let mut settled = 0;
+        for k in 0..=64usize {
+            for width in [1usize, 9, 40] {
+                let a = (n * k / 64).min(n.saturating_sub(width));
+                let b = (a + width).min(n);
+                for max_len in [1usize, 2, 4] {
+                    match settle_window(input, a, b, max_len) {
+                        Ok((lo, hi, toks)) => {
+                            settled += 1;
+                            let mine: Vec<_> = toks.iter().map(key).collect();
+                            let theirs: Vec<_> = whole.iter().filter(|t| t.1 as usize >= lo && t.2 as usize <= hi).copied().collect();
+                            assert_eq!(mine, theirs, "region {a}..{b} at max_len {max_len}, settled to {lo}..{hi}");
+                        }
+                        Err(report) => {
+                            let short = report.before < report.enough || report.after < report.enough;
+                            assert!(short, "region {a}..{b} at max_len {max_len}, refused with enough on both sides: {report}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(settled > 300, "{settled} regions settled");
     }
 
     /// A deterministic run of `n` base64-alphabet bytes, high in entropy.
@@ -7407,9 +8146,9 @@ mod tests {
     }
 
     #[test]
-    fn a_window_holding_a_blob_line_lexes_as_the_whole_input_does() {
+    fn a_window_containing_a_blob_line_lexes_as_the_whole_input_does() {
         // Lines of statements, one line whose run the entropy pass reads as a
-        // blob, then lines holding URLs. A window read as one whitespace-free
+        // blob, then lines with URLs. A window read as one whitespace-free
         // span would be qualified whole by that one run and the URLs after it
         // would vanish into a single token.
         let run = dense_run(200);
@@ -7495,11 +8234,11 @@ mod tests {
     }
 
     #[test]
-    fn asking_whether_a_kind_matches_agrees_with_the_scan() {
+    fn asking_whether_a_kind_matches_answers_as_the_scan_does() {
         // is_match carries its own ladder, so a route reaching find says
-        // nothing about whether it reaches this. Inputs that match, that hold
-        // the kind only inside a token the lexer names something else, and
-        // that hold nothing at all.
+        // nothing about whether it reaches this. Inputs that match, that
+        // contain the kind only inside a token the lexer names something else,
+        // and that contain nothing at all.
         for text in [
             "let value_0 = 41 ;\n",
             "only_ident_0 and_1 no_number\n",
@@ -7540,12 +8279,12 @@ mod tests {
     }
 
     #[test]
-    fn the_word_route_agrees_with_the_lexer_on_every_typed_near_miss() {
+    fn the_word_route_matches_the_lexer_on_every_typed_near_miss() {
         // A letter run is a Word only once the typed recognizers decline, and
         // those open on a letter too: an email, a URL, a JWT, a hostname, a
         // version behind a `v`, a byte size behind its digits. Each is here
-        // with a plain word, a word behind an identifier holding digits, a
-        // quoted one, and an input holding no letter at all.
+        // with a plain word, a word behind an identifier with digits, a
+        // quoted one, and an input with no letter at all.
         for text in [
             "value = 42 ;\n",
             "a@b.com sent it\n",
@@ -7571,7 +8310,7 @@ mod tests {
     }
 
     #[test]
-    fn the_number_route_agrees_with_the_lexer_on_every_typed_near_miss() {
+    fn the_number_route_matches_the_lexer_on_every_typed_near_miss() {
         // A digit run is a Number only once every typed recognizer has
         // declined, and those reach outside the run: Money opens before it,
         // ByteSize and Percent and Duration close after it, Quantity opens at
@@ -7579,7 +8318,7 @@ mod tests {
         // after it, Ip and Version and Timestamp and Mac and Uuid join across
         // punctuation, and CreditCard joins four-digit groups across single
         // spaces. Each of those is here, with a plain number, a quoted one
-        // and an input holding none.
+        // and an input with none.
         for text in [
             "value = 42 ;\n",
             "ip 1.2.3.4 here\n",
@@ -7624,7 +8363,7 @@ mod tests {
 
     #[test]
     fn a_line_anchored_literal_reads_from_the_bytes_as_the_engine_reads_it() {
-        // The four places an occurrence of "let" can be: leading its line,
+        // The four positions an occurrence of "let" can take: leading its line,
         // leading it behind indentation, inside a longer word, and on a line
         // some other token leads. Only the first two are matches, and an
         // indented one is the case a test for a newline directly before the
@@ -7678,7 +8417,7 @@ mod tests {
                 Ok(end) => end,
                 Err(why) => {
                     // A declined pattern is not a failure here - this asserts
-                    // the windows agree with the whole lex wherever they
+                    // the windows match the whole lex wherever they
                     // answer - but the reason is printed so that a run where
                     // every pattern declines says why, rather than only that
                     // the assertion below checked nothing.
@@ -7739,14 +8478,14 @@ mod tests {
         let input = text.as_bytes();
         let p = crate::parse("\"value\" \"@\" \\N").expect("pattern parses");
         let want = engine(&p, input);
-        assert_eq!(want.len(), 1, "the corpus holds the match once");
+        assert_eq!(want.len(), 1, "the corpus contains the match once");
         let got = scan_required_windows(&p, input);
         assert_eq!(got.as_ref(), Some(&want), "the rarer literal anchors the windows");
         assert_eq!(crate::scan(&p, input), want, "and through the scan's own route");
     }
 
     #[test]
-    fn asking_only_whether_a_match_exists_agrees_with_the_scan() {
+    fn asking_only_whether_a_match_exists_answers_as_the_scan_does() {
         // The short circuit must answer what the scan answers on every route
         // it can take: refused before the lex, answered from the first window,
         // and handed to the scan. The corpus is long enough that the window
@@ -7803,10 +8542,10 @@ mod tests {
     }
 
     #[test]
-    fn the_reason_the_route_declines_agrees_with_whether_it_declines() {
+    fn the_reason_the_route_declines_matches_whether_it_declines() {
         // A second implementation of the route's own refusals drifts from it
         // silently, and a wrong reason is worse than none: it sends the next
-        // reader to the wrong stage. So the two are held together - "taken"
+        // reader to the wrong stage. So the two are checked together - "taken"
         // exactly where the route answers.
         let mut text = String::new();
         text.push_str("alpha = 1 ;\n");
@@ -7897,7 +8636,7 @@ mod tests {
 
     #[test]
     fn the_window_route_declines_what_it_cannot_answer() {
-        // Each of these has a reason the windows cannot hold it, and the
+        // Each of these has a reason the windows cannot answer it, and the
         // route hands the input back rather than answering wrongly.
         let input = b"alpha = 1 ; beta = 2 ; alpha = 3 ;" as &[u8];
         for src in [
@@ -7915,7 +8654,7 @@ mod tests {
             "\"alpha\" \"=\" \\N \";\" \\z",
             // A guard's literal is satisfied by an occurrence at or after the
             // match, at any distance, so it anchors nothing; this pattern
-            // holds no literal of its own either.
+            // contains no literal of its own either.
             "\\W \\N ~\"alpha\"",
             // A positive assertion consumes nothing, so its literal is beside
             // the match rather than inside it.
@@ -7934,12 +8673,13 @@ mod tests {
         let guarded = crate::parse("\\W \\N ~\"alpha\"").expect("pattern parses");
         let mut required: Vec<Vec<u8>> = Vec::new();
         collect_required_literals(&guarded, &mut required);
-        assert_eq!(required, vec![b"alpha".to_vec()], "the input must hold it");
+        assert_eq!(required, vec![b"alpha".to_vec()], "the input must contain it");
         let mut contained: Vec<Vec<u8>> = Vec::new();
         collect_contained_literals(&guarded, &mut contained);
-        assert!(contained.is_empty(), "no match holds it inside its own span");
-        // With a literal of its own beside the guard, the match holds that one
-        // and the windows anchor on it; the guard's literal is still not held.
+        assert!(contained.is_empty(), "no match contains it inside its own span");
+        // With a literal of its own beside the guard, the match contains that
+        // one and the windows anchor on it; the guard's literal is still not
+        // contained.
         let both = crate::parse("\\W \"=\" \\N ~\"alpha\"").expect("pattern parses");
         let mut required: Vec<Vec<u8>> = Vec::new();
         collect_required_literals(&both, &mut required);
@@ -7947,7 +8687,7 @@ mod tests {
         let mut contained: Vec<Vec<u8>> = Vec::new();
         collect_contained_literals(&both, &mut contained);
         assert_eq!(contained, vec![b"=".to_vec()]);
-        // A literal atom is held by the match, and both collectors name it.
+        // A literal atom is contained in the match, and both collectors name it.
         let plain = crate::parse("\"alpha\" \"=\"").expect("pattern parses");
         let mut contained: Vec<Vec<u8>> = Vec::new();
         collect_contained_literals(&plain, &mut contained);
@@ -8016,9 +8756,10 @@ mod tests {
     #[test]
     fn a_typed_atom_short_circuits_on_the_marker_its_recognizer_requires() {
         // `try_email` refuses without an `@` and `try_url` without a `://`,
-        // so an input holding neither holds no token of that kind and the
-        // whole lex is skipped. Without this a `\E` over a megabyte of log
-        // would tokenize every byte of it to report that it holds no address.
+        // so an input containing neither contains no token of that kind and
+        // the whole lex is skipped. Without this a `\E` over a megabyte of log
+        // would tokenize every byte of it to report that it contains no
+        // address.
         let cases: &[(&str, &[u8])] = &[
             ("\\E", b"no address here, only words and 12 numbers" as &[u8]),
             ("\\U", b"http and https are named but no scheme separator is"),
@@ -8040,7 +8781,7 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_atom_keeps_an_input_that_holds_its_marker() {
+    fn a_typed_atom_keeps_an_input_that_contains_its_marker() {
         // The false-negative side, which is the one that loses matches. The
         // alternation is the case to watch: only a literal that each branch
         // requires is required of the whole, so a branch matching without
@@ -8069,7 +8810,7 @@ mod tests {
         // An Ip is v4 with dots or v6 with colons, a Mac takes either
         // separator, a Path either slash, a Phone is `+`-led or hyphenated,
         // and a Timestamp is dated or clocked. No single literal is required
-        // of any of them, and naming one would refuse an input holding the
+        // of any of them, and naming one would refuse an input containing the
         // other form. A Word and a Number require no bytes at all.
         for src in ["\\I", "\\T", "\\A", "\\L", "\\{phone}", "\\W", "\\N"] {
             let p = crate::parse(src).expect("pattern parses");
@@ -8107,9 +8848,9 @@ mod tests {
     #[test]
     fn the_run_a_hash_digest_needs_is_thirty_two() {
         let p = crate::parse("\\D").expect("pattern parses");
-        let held: &[u8] = b"sum d41d8cd98f00b204e9800998ecf8427e end";
-        assert!(!engine(&p, held).is_empty(), "an md5 is a digest");
-        assert!(!requires_absent_run(&p, held));
+        let long_enough: &[u8] = b"sum d41d8cd98f00b204e9800998ecf8427e end";
+        assert!(!engine(&p, long_enough).is_empty(), "an md5 is a digest");
+        assert!(!requires_absent_run(&p, long_enough));
 
         // Thirty-one hex bytes: no digest can be there.
         let short: &[u8] = b"sum d41d8cd98f00b204e9800998ecf842 end";
@@ -8122,9 +8863,9 @@ mod tests {
     #[test]
     fn the_run_a_hex_run_needs_is_thirty_three() {
         let p = crate::parse("\\{hex}").expect("pattern parses");
-        let held: &[u8] = b"key d41d8cd98f00b204e9800998ecf8427e0 end";
-        assert!(!engine(&p, held).is_empty(), "thirty-three hex digits are a hex run");
-        assert!(!requires_absent_run(&p, held), "so the filter must not refuse it");
+        let long_enough: &[u8] = b"key d41d8cd98f00b204e9800998ecf8427e0 end";
+        assert!(!engine(&p, long_enough).is_empty(), "thirty-three hex digits are a hex run");
+        assert!(!requires_absent_run(&p, long_enough), "so the filter must not refuse it");
 
         // Thirty-two hex bytes: a digest, and no hex run can be there.
         let digest: &[u8] = b"sum d41d8cd98f00b204e9800998ecf8427e end";
@@ -8144,7 +8885,7 @@ mod tests {
         assert!(!engine(&p, colons).is_empty(), "that is a mac");
         assert!(!requires_absent_run(&p, colons), "so the filter must not refuse it");
 
-        // The class admits both separators where a token holds only one, which
+        // The class admits both separators where a token has only one, which
         // is the safe direction for a necessary condition to err.
         let dashes: &[u8] = b"host 01-23-45-67-89-ab up";
         assert!(!engine(&p, dashes).is_empty(), "the hyphen form is a mac too");
@@ -8238,5 +8979,1836 @@ mod tests {
         let pattern2 = crate::parser::parse(". ~\"ERROR\"").unwrap();
         let absent2 = absent_guard_literals(&pattern2, CORPUS);
         assert!(absent2.is_empty(), "ERROR is present, so nothing is absent");
+    }
+
+    /// The words a timing round reads over one file, each with its class: the
+    /// most common word of three ASCII letters or more among the first 256 KiB,
+    /// a word that occurs 60 to 300 times in the whole file where one does, the
+    /// word seen once there that occurs least often in the whole file, a word
+    /// no file has, and the month abbreviation that occurs most often in the
+    /// first 256 KiB, `Jul` where none does.
+    fn timed_words(bytes: &[u8]) -> Vec<(&'static str, String)> {
+        let cut = bytes.len().min(256 * 1024);
+        let head = match bytes[..cut].iter().rposition(|&c| c == b'\n') {
+            Some(newline) => &bytes[..=newline],
+            None => &bytes[..cut],
+        };
+        let tokens = crate::lexer::lex(head);
+        let mut counts: std::collections::HashMap<&[u8], usize> = std::collections::HashMap::new();
+        for token in tokens.iter().filter(|token| token.kind == crate::token::TokenKind::Word) {
+            let text = &head[token.start()..token.end()];
+            if text.len() >= 3 && text.iter().all(u8::is_ascii_alphabetic) {
+                *counts.entry(text).or_insert(0) += 1;
+            }
+        }
+        let mut by_count: Vec<(&[u8], usize)> = counts.into_iter().collect();
+        by_count.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let occurrences = |text: &[u8]| crate::byte_simd::occurrences_unsplit(bytes, text).count();
+        let common = by_count.first().map(|(text, _count)| *text);
+        let rare = by_count
+            .iter()
+            .filter(|(_text, count)| *count == 1)
+            .take(8)
+            .map(|(text, _count)| *text)
+            .min_by_key(|text| (occurrences(text), *text));
+        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let month = months
+            .iter()
+            .map(|name| (crate::byte_simd::occurrences_unsplit(head, name.as_bytes()).count(), *name))
+            .filter(|(count, _name)| *count > 0)
+            .max_by_key(|(count, _name)| *count)
+            .map_or("Jul", |(_count, name)| name);
+        // A word that occurs 60 to 300 times in the whole file, the band in
+        // which the price a window is given decides whether its windows are
+        // read on the calling thread or across the cores. The head's count
+        // scaled to the whole file picks the twenty words nearest 150, and the
+        // whole file's count is read for those alone.
+        let scale = bytes.len() as f64 / head.len().max(1) as f64;
+        let mut near: Vec<(&[u8], f64)> = by_count.iter().map(|&(text, count)| (text, (count as f64 * scale - 150.0).abs())).collect();
+        near.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(b.0)));
+        let band = near
+            .iter()
+            .take(20)
+            .map(|&(text, _off)| (occurrences(text), text))
+            .filter(|(count, _text)| (60..=300).contains(count))
+            .min_by_key(|&(count, text)| (count.abs_diff(150), text))
+            .map(|(_count, text)| text);
+        let mut words = Vec::new();
+        if let Some(text) = common {
+            words.push(("common", String::from_utf8_lossy(text).into_owned()));
+        }
+        if let Some(text) = band {
+            words.push(("band", String::from_utf8_lossy(text).into_owned()));
+        }
+        if let Some(text) = rare {
+            words.push(("rare", String::from_utf8_lossy(text).into_owned()));
+        }
+        words.push(("absent", "zqxjkvwyzq".to_string()));
+        words.push(("month", month.to_string()));
+        words
+    }
+
+    /// One arm of a timing round: its label, how many calls it is timed over,
+    /// and the call, which gives the spans found and whether the route
+    /// declined.
+    type TimedArm<'a> = (&'static str, usize, Box<dyn Fn() -> (usize, bool) + 'a>);
+
+    /// The arms a timing round runs for the lone quoted word `word` over
+    /// `bytes`: the scan a lone word gets, which is the route and then the
+    /// walk where the route declines; the walk alone; and the same scan with
+    /// the route's readers settling in each of the two other ways, a month's
+    /// line lexed and every such span left to the walk.
+    fn timed_arms<'a>(word: &'a str, pattern: &'a crate::ast::Pattern, bytes: &'a [u8]) -> Vec<TimedArm<'a>> {
+        let settling = move |settle_by: SettleBy| match byte_route_word_literals_settling(settle_by, &[word], bytes) {
+            Some(spans) => (spans.len(), false),
+            None => (engine(pattern, bytes).len(), true),
+        };
+        vec![
+            (
+                "the route, then the walk where it declines",
+                5,
+                Box::new(move || match byte_route_word_literals(&[word], bytes) {
+                    Some(spans) => (spans.len(), false),
+                    None => (engine(pattern, bytes).len(), true),
+                }),
+            ),
+            ("the walk", 3, Box::new(move || (engine(pattern, bytes).len(), false))),
+            ("the route with a month's line lexed, then the walk where it declines", 5, Box::new(move || settling(SettleBy::Lines))),
+            ("the route with every such span left to the walk", 5, Box::new(move || settling(SettleBy::Walk))),
+        ]
+    }
+
+    /// Where a lone quoted word spends its time over real files, for rounds of
+    /// timing: the files `TREX_ROUTE_FIXTURES` names, separated by `;`, and
+    /// for each the words `timed_words` reads off it. Each arm of `timed_arms`
+    /// is called its count of times and the median call is printed, the arms
+    /// in an order the round `TREX_ROUND` names rotates. `TREX_ROUTE_ARMS`
+    /// keeps the first that many arms where it is set, so a binary with more
+    /// arms runs the arms, and the order, of one with fewer. A line beside
+    /// each time gives the spans the arm found and whether the route declined.
+    #[test]
+    #[ignore = "a timing round, run by name with TREX_ROUTE_FIXTURES naming the files and TREX_ROUND the round"]
+    fn where_a_lone_word_spends_its_time() {
+        let fixtures = match std::env::var("TREX_ROUTE_FIXTURES") {
+            Ok(fixtures) => fixtures,
+            Err(why) => panic!("TREX_ROUTE_FIXTURES names the files to time: {why}"),
+        };
+        let round: usize = match std::env::var("TREX_ROUND") {
+            Ok(round) => match round.parse() {
+                Ok(round) => round,
+                Err(why) => panic!("TREX_ROUND is a count, not {round:?}: {why}"),
+            },
+            Err(why) => panic!("TREX_ROUND names the round: {why}"),
+        };
+        for path in fixtures.split(';').filter(|path| !path.is_empty()) {
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(why) => panic!("{path}: {why}"),
+            };
+            let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+            for (class, word) in timed_words(&bytes) {
+                let pattern = crate::parse(&format!("\"{word}\"")).expect("a quoted word parses");
+                let arms = timed_arms(&word, &pattern, &bytes);
+                let kept = count_from("TREX_ROUTE_ARMS", arms.len()).clamp(1, arms.len());
+                for k in 0..kept {
+                    let (label, calls, arm) = &arms[(round + k) % kept];
+                    let mut times = Vec::with_capacity(*calls);
+                    let mut found = (0, false);
+                    for _call in 0..*calls {
+                        let clock = std::time::Instant::now();
+                        found = std::hint::black_box(arm());
+                        times.push(clock.elapsed().as_secs_f64() * 1e3);
+                    }
+                    times.sort_by(f64::total_cmp);
+                    println!("arm\t{label}: {class} word, {name}\t{:.6}", times[times.len() / 2]);
+                    let declined = if found.1 { ", the route declined" } else { "" };
+                    println!("found\t{label}: {class} word {word:?}, {name}\t{} spans{declined}", found.0);
+                }
+            }
+        }
+    }
+
+    /// The significant tokens of `input`, each as its kind and its span.
+    fn kinds_and_spans(input: &[u8]) -> Vec<(crate::token::TokenKind, usize, usize)> {
+        crate::lexer::lex(input).iter().filter(|t| t.is_significant()).map(|t| (t.kind, t.start(), t.end())).collect()
+    }
+
+    /// The span `start..end`.
+    fn span(start: usize, end: usize) -> crate::engine::Span {
+        crate::engine::Span { start: start as u32, end: end as u32 }
+    }
+
+    #[test]
+    fn a_month_that_opens_a_timestamp_is_no_token_of_its_own() {
+        use crate::token::TokenKind;
+        // The lexer reads the month, the day and the clock as one timestamp,
+        // so no token's text is the month. A lone quoted month matches
+        // nothing, alone and before another atom, and the word after the
+        // timestamp is still found.
+        let input = b"Jul  1 09:00:55 calvisitor";
+        assert_eq!(kinds_and_spans(input), vec![(TokenKind::Timestamp, 0, 15), (TokenKind::Word, 16, 26)]);
+        let lone = crate::parse("\"Jul\"").expect("pattern parses");
+        assert_eq!(byte_route_word_literals(&["Jul"], input), Some(Vec::new()));
+        assert_eq!(crate::engine::scan(&lone, input), Vec::new());
+        assert!(!crate::engine::is_match(&lone, input));
+        assert_eq!(crate::cursor::find(&lone, input), None);
+        let then_any = crate::parse("\"Jul\" .").expect("pattern parses");
+        assert_eq!(crate::engine::scan(&then_any, input), Vec::new());
+        let word = crate::parse("\"calvisitor\"").expect("pattern parses");
+        assert_eq!(crate::engine::scan(&word, input), vec![span(16, 26)]);
+        let input = b"Dec 10 06:55:46 LabSZ sshd[24200]: fail";
+        assert_eq!(kinds_and_spans(input)[0], (TokenKind::Timestamp, 0, 15));
+        let lone = crate::parse("\"Dec\"").expect("pattern parses");
+        assert_eq!(crate::engine::scan(&lone, input), Vec::new());
+        // A month and a day with no clock after them are a word and a number.
+        let input = b"Jul 14 hello";
+        let lone = crate::parse("\"Jul\"").expect("pattern parses");
+        assert_eq!(kinds_and_spans(input)[0], (TokenKind::Word, 0, 3));
+        assert_eq!(crate::engine::scan(&lone, input), vec![span(0, 3)]);
+    }
+
+    /// A word and a line for each lexer rule whose token starts at a word
+    /// character and reads on past a byte that is none, where the word is in
+    /// such a token or beside one.
+    fn words_beside_tokens_that_read_on() -> Vec<(&'static str, &'static str)> {
+        vec![
+            // A syslog timestamp: the month at the input's start, after a
+            // bracket, an equals sign, a colon and a digit.
+            ("Jul", "Jul  1 09:00:55 calvisitor"),
+            ("Dec", "Dec 10 06:55:46 LabSZ sshd[24200]: fail"),
+            ("Sep", "[Sep 14 18:50:53] up"),
+            ("Oct", "t=Oct 3 12:00:00 x"),
+            ("Nov", "host:Nov 14 18:50:53 y"),
+            ("Jul", "10Jul 14 18:50:53 z"),
+            // A month with no clock after its day, and one with a day past 31,
+            // are words.
+            ("Jul", "Jul 14 hello and Jul 32 10:00:00 and Jul"),
+            // An Apache timestamp: the month between its slashes.
+            ("Oct", "[10/Oct/2000:13:55:36 -0700] GET"),
+            ("Oct", "10/Oct/2000:13:55:36 next and x10/Oct/2000:13:55:36 and 10/Oct/2000"),
+            // A quantity whose unit has a slash: each half of the unit,
+            // attached to the number and one space after it.
+            ("h", "speed 100km/h now and at 5 km/h today and h"),
+            ("s", "load 3req/s high, rate 10 MB/s ok, took 3 ops/s, link 1 bit/s, 5m/s and s"),
+            ("km", "at 5 km/h today and km and 100km/h"),
+            // A unit word one space after digits that an earlier token has: a
+            // card, a phone number and a coordinate pair, then a quantity.
+            ("kg", "4111 1111 1111 1111 kg and +44 20 7946 0958 kg and 12.3456, 45.6789 kg and 5 kg"),
+            // A MAC and a base64 token each end before an underscore.
+            ("ff_x", "aa:bb:cc:dd:ee:ff_x up and ff_x"),
+            ("xyz_tail", "ABCDabcd1234/xyz_tail ok and xyz_tail"),
+            // Words after a timestamp whose clock runs on into colon and hex
+            // pairs, which alone would read as a MAC.
+            ("ab", "Jul  1 09:00:55:ab:cd:ef ok"),
+            ("ef", "Jul  1 09:00:55:ab:cd:ef ok"),
+            // A word after a phone number's last group, which alone would
+            // read as a duration.
+            ("ms", "call +1 415 555 2671ms now"),
+            // A word after a char literal with a space or a tab in it, whose
+            // closing quote alone would open another literal.
+            ("a", "'x y' 'a' and ' 'a' and '\t'a' and a"),
+            // A base64 token that ends before an underscore is the whole word.
+            ("QUJDREVGR0hJSktM", "QUJDREVGR0hJSktM_d41d8cd98f00b204e9800998ecf8427e, QUJDREVGR0hJSktM"),
+            // A word that opens with an underscore after a token that ends in
+            // a letter: a byte size, a duration, a MAC and a char literal's
+            // neighbor, and inside a longer word, where it is not a token.
+            ("_", "512KB_'a'_("),
+            ("_x", "512KB_x and 20ms_x and aa:bb:cc:dd:ee:ff_x and foo_x and _x"),
+            // A coordinate pair is not read as one after a comma, so the unit
+            // after its second number is that number's there, and a word after
+            // a pair that is one.
+            ("C", "x, 12.3456,45.6789\u{b0}C and 12.3456,45.6789\u{b0}C and C"),
+            // A quote right after a single-quoted string's close opens
+            // nothing, so the word after it is a word, where the same bytes
+            // alone are a string.
+            ("ms", "'x y''ms' and 'ms' and ms"),
+            ("_9f", "'-=''_9f' and _9f"),
+            // A slash after a form feed opens a path as after a space, so the
+            // names after it are a path's, and only the last word is one.
+            ("usr", "\u{c}/usr/bin and /usr/bin and usr"),
+        ]
+    }
+
+    #[test]
+    fn a_word_beside_a_token_that_reads_on_is_what_the_lexer_reads() {
+        for (word, line) in words_beside_tokens_that_read_on() {
+            let p = crate::parse(&format!("\"{word}\"")).expect("pattern parses");
+            let input = line.as_bytes();
+            let walk = engine(&p, input);
+            assert_eq!(byte_route_word_literal(word, input), Some(walk.clone()), "{word:?} over {line:?}");
+            assert_eq!(byte_route_any_word_literal(&[word], input), Some(!walk.is_empty()), "whether {word:?} is in {line:?}");
+            assert_eq!(byte_route_first_word_literal(&[word], input), Some(walk.first().copied()), "the first {word:?} of {line:?}");
+            assert_eq!(crate::engine::scan(&p, input), walk, "a scan for {word:?} over {line:?}");
+            // A month's line lexed gives the same spans, and a reader that
+            // lexes no line gives them or hands the input back.
+            assert_eq!(byte_route_word_literals_settling(SettleBy::Lines, &[word], input), Some(walk.clone()), "{word:?} over {line:?}, by lines");
+            let left = byte_route_word_literals_settling(SettleBy::Walk, &[word], input);
+            assert!(left.as_ref().is_none_or(|spans| *spans == walk), "{word:?} over {line:?}, left to the walk: {left:?}");
+        }
+        // The answers themselves, as the token listing of each line gives
+        // them: no token is the month, the half of a unit or the word across
+        // an underscore, and the unit after a card and the pair after a
+        // clock are words.
+        let found = |word: &str, line: &str| byte_route_word_literal(word, line.as_bytes()).expect("the reader settles it");
+        assert_eq!(found("Oct", "[10/Oct/2000:13:55:36 -0700] GET"), Vec::new());
+        assert_eq!(found("h", "speed 100km/h now"), Vec::new());
+        assert_eq!(found("s", "rate 10 MB/s ok"), Vec::new());
+        assert_eq!(found("ff_x", "aa:bb:cc:dd:ee:ff_x up"), Vec::new());
+        assert_eq!(found("xyz_tail", "ABCDabcd1234/xyz_tail ok"), Vec::new());
+        assert_eq!(found("kg", "4111 1111 1111 1111 kg"), vec![span(20, 22)]);
+        assert_eq!(found("ab", "Jul  1 09:00:55:ab:cd:ef ok"), vec![span(16, 18)]);
+    }
+
+    #[test]
+    fn the_other_routes_that_ask_the_reader_read_those_tokens_as_the_lexer_does() {
+        // A word then a punctuation byte: the half of a unit, a month and the
+        // tail of a MAC are not word tokens.
+        let p = crate::parse("\\W \"=\"").expect("pattern parses");
+        for line in [
+            "speed 100km/h = 3",
+            "at 5 km/h = 3",
+            "x Jul = 1 and Jul  1 09:00:55 = x",
+            "10/Oct/2000:13:55:36 = y and Oct = 1",
+            "aa:bb:cc:dd:ee:ff_x = 1",
+            "4111 1111 1111 1111 kg = 2",
+        ] {
+            let input = line.as_bytes();
+            assert_eq!(byte_route_word_then_punct(b'=', input), Some(engine(&p, input)), "{line:?}");
+            assert_eq!(crate::engine::scan(&p, input), engine(&p, input), "a scan of {line:?}");
+        }
+        // The first word and the first number, each from the bytes or left
+        // to the lex: a month that opens a timestamp is not a word, and its
+        // day is not a number.
+        for line in [
+            "Jul  1 09:00:55 calvisitor up 42",
+            "Dec 10 06:55:46 LabSZ 7",
+            "[10/Oct/2000:13:55:36 -0700] GET 200",
+            "5 km/h today 3",
+            "Jul 14 hello",
+            // A word after a number with nothing between them, and a
+            // measure, where the letters are not a word.
+            "42alpha beta",
+            "10M files",
+            "20ms then",
+            // A word written in letters past ASCII, before the first ASCII
+            // word and between two of them.
+            "\u{e9}t\u{e9} x 7",
+            "alpha \u{e9} x y",
+            "\u{3b1}\u{3b2} = 1 then",
+        ] {
+            let input = line.as_bytes();
+            for src in ["\\W", "\\N", "\\W \\W"] {
+                let p = crate::parse(src).expect("pattern parses");
+                let walk = engine(&p, input);
+                assert_eq!(crate::cursor::find(&p, input), walk.first().copied(), "{src} first in {line:?}");
+                assert_eq!(crate::engine::is_match(&p, input), !walk.is_empty(), "{src} in {line:?}");
+                assert_eq!(crate::engine::scan(&p, input), walk, "{src} over {line:?}");
+            }
+        }
+        // A literal and then another atom takes its windows from the reader's
+        // spans, and a whole-token byte pattern its tokens: the month of an
+        // Apache timestamp opens no window, and a pattern for the whole
+        // timestamp matches it from its month.
+        for (src, line) in [
+            ("\"Oct\" .", "[10/Oct/2000:13:55:36 -0700] GET"),
+            ("\"Jul\" \\N", "Jul 14 hello and Jul  1 09:00:55 calvisitor"),
+            ("^ \"Jul\"", "Jul  1 09:00:55 calvisitor\nJul 14 hello\n"),
+            ("`Jul[ 0-9:]+`", "Jul  1 09:00:55 calvisitor and Jul"),
+            ("`_x[0-9]`", "512KB_x9 and 20ms_x1 and foo_x2 and _x3"),
+            // A literal, a word and punctuation: a number between the two is
+            // not a word, and a unit after a number is the quantity's.
+            ("\"let\" \\W \"=\"", "let 42 = x ; let v = 2 ; let 5 kg = w ; let 2nd = y"),
+            ("\"let\" \\W \"=\"", "let \u{e9}t\u{e9} = 1 ; let v = 2"),
+        ] {
+            let p = crate::parse(src).expect("pattern parses");
+            let input = line.as_bytes();
+            let toks = crate::lexer::lex(input);
+            let walk = crate::engine::scan_tokens_from(&p, input, &toks, 0);
+            assert_eq!(crate::engine::scan(&p, input), walk, "{src} over {line:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_as_long_as_the_limit_is_left_to_the_walk() {
+        // The unit after a card is settled by a lex of its line. A line under
+        // the limit is lexed; one at the limit is not, and the scan answers
+        // through the walk.
+        let p = crate::parse("\"kg\"").expect("pattern parses");
+        let short = format!("{}4111 1111 1111 1111 kg\n", "pad ".repeat(64));
+        let long = format!("{}4111 1111 1111 1111 kg\n", "pad ".repeat(LINE_READ_LIMIT / 4));
+        assert_eq!(engine(&p, short.as_bytes()).len(), 1, "the unit after the card is a word");
+        assert_eq!(byte_route_word_literal("kg", short.as_bytes()), Some(engine(&p, short.as_bytes())));
+        assert_eq!(byte_route_word_literal("kg", long.as_bytes()), None);
+        assert_eq!(crate::engine::scan(&p, long.as_bytes()), engine(&p, long.as_bytes()));
+        // A line that starts inside a char literal starts at no token
+        // boundary, so it is not lexed either.
+        let in_literal = b"c = '\n' ; 4111 1111 1111 1111 kg";
+        assert_eq!(engine(&p, in_literal).len(), 1, "the unit after the card is a word there too");
+        assert_eq!(byte_route_word_literal("kg", in_literal), None);
+    }
+
+    #[test]
+    fn the_word_literal_route_lexes_a_long_line_under_a_share_of_its_input() {
+        // A line of 100 KiB, past the limit, with the card's unit in it, in the
+        // middle of lines of prose. In 4 MiB it is under a 32nd of the input and
+        // is lexed, and the route's spans are the walk's; in 1 MiB a 32nd is
+        // under the limit, so the limit applies and the input is handed back.
+        let p = crate::parse("\"kg\"").expect("pattern parses");
+        let long = format!("{}4111 1111 1111 1111 kg\n", "pad ".repeat(100 * 1024 / 4));
+        let around = |total: usize| {
+            let mut text = String::with_capacity(total + long.len());
+            while text.len() + long.len() < total / 2 {
+                text.push_str("the whale sailed on at dawn\n");
+            }
+            text.push_str(&long);
+            while text.len() < total {
+                text.push_str("the whale sailed on at dawn\n");
+            }
+            text
+        };
+        let large = around(4 << 20);
+        let small = around(1 << 20);
+        assert!(long.len() > LINE_READ_LIMIT && long.len() < large.len() / LINE_READ_SHARE, "the line is past the limit and under the share");
+        assert_eq!(engine(&p, large.as_bytes()).len(), 1, "the unit after the card is a word");
+        assert_eq!(byte_route_word_literals(&["kg"], large.as_bytes()), Some(engine(&p, large.as_bytes())));
+        assert_eq!(byte_route_word_literals(&["kg"], small.as_bytes()), None);
+        assert_eq!(crate::engine::scan(&p, small.as_bytes()), engine(&p, small.as_bytes()));
+    }
+
+    #[test]
+    fn a_blob_at_a_chunks_start_is_read_with_the_bytes_before_the_chunk() {
+        // Lines of sixty bytes that cycle through the printable bytes, so a
+        // window of sixty-four bytes contains close to sixty-four different ones,
+        // each line with `(Q)` in its middle. A line's first bytes read as
+        // high in entropy only with the line before them, so each line after
+        // the first is one blob token and `Q` is not a token there. The route cut
+        // across the cores reads each chunk with the bytes before it and finds
+        // what the engine finds; the same lines read from a line's start with
+        // nothing before them show a `Q` the whole input does not have.
+        let symbols: Vec<u8> =
+            (b'!'..=b'~').filter(|c| !matches!(c, b'"' | b'\'' | b'\\' | b'(' | b')' | b'Q')).collect();
+        let mut next = 0usize;
+        let mut text = String::new();
+        let mut starts = Vec::new();
+        for _line in 0..3_000 {
+            starts.push(text.len());
+            for at in 0..60 {
+                match at {
+                    28 => text.push('('),
+                    29 => text.push('Q'),
+                    30 => text.push(')'),
+                    _ => {
+                        text.push(symbols[next % symbols.len()] as char);
+                        next += 1;
+                    }
+                }
+            }
+            text.push('\n');
+        }
+        let input = text.as_bytes();
+        // With the pool up the cut starts at the bound a warm process reads.
+        flynnel::sched::arena::global_local_arena();
+        assert!(input.len() >= cut_route_from(), "{} bytes take the cut route", input.len());
+        let p = crate::parse("\"Q\"").expect("pattern parses");
+        let walk = engine(&p, input);
+        let middle = starts[1_500];
+        assert!(walk.iter().all(|s| s.start() != middle + 29), "the line in the middle is a blob, so its Q is not a token");
+        assert_eq!(byte_route_word_literals(&["Q"], input), Some(walk.clone()));
+        assert_eq!(byte_route_word_literals_one_pass(&["Q"], input), Some(walk));
+        let alone = engine(&p, &input[middle..]);
+        assert!(alone.iter().any(|s| s.start() == 29), "read with nothing before it, the line's Q is a word");
+        assert_eq!(byte_route_word_literals_one_pass(&["Q"], &input[middle..]), Some(alone));
+    }
+
+    /// The spans of the significant tokens of `tokens` whose text is `word`:
+    /// what the token walk answers for the lone quoted word.
+    fn tokens_with_text(input: &[u8], tokens: &[crate::token::Token], word: &[u8]) -> Vec<crate::engine::Span> {
+        tokens
+            .iter()
+            .filter(|t| t.is_significant() && &input[t.start()..t.end()] == word)
+            .map(|t| span(t.start(), t.end()))
+            .collect()
+    }
+
+    /// Every word a lone quoted word can name, read off `input`: an ASCII
+    /// letter or underscore with the word bytes after it to the end of their
+    /// run, from every start but a letter after a letter. So a word is read
+    /// from an underscore inside a longer word and from the letter after one
+    /// too, where a typed token may end. Each once, in order.
+    fn routable_words(input: &[u8]) -> Vec<&[u8]> {
+        let mut words: Vec<&[u8]> = Vec::new();
+        for s in 0..input.len() {
+            let opens = input[s].is_ascii_alphabetic() || input[s] == b'_';
+            let joined = s > 0 && input[s - 1].is_ascii_alphabetic() && input[s].is_ascii_alphabetic();
+            if !opens || joined {
+                continue;
+            }
+            let e = s + input[s..].iter().take_while(|&&c| word_byte(c)).count();
+            if !words.contains(&&input[s..e]) {
+                words.push(&input[s..e]);
+            }
+        }
+        words
+    }
+
+    /// Text the lexer reads by one of its rules, one or more for each rule,
+    /// beside the words, numbers and punctuation the rules are made of.
+    const RULE_FRAGMENTS: &[&str] = &[
+        // Words, and numbers a word can follow.
+        "alpha", "be_ta", "_x9", "_tail", "__x", "x_", "x86", "Jul", "Oct", "may", "kg", "ms", "h", "s", "km", "ab", "ff", "T", "Z", "e5",
+        "eyJ", "v1", "42", "1", "14", "09", "2000", "0958", "3.14", "1e5", "1e-5", "0x1F", "0x1.fp3", "1_000", "10M", "2nd",
+        // Timestamps.
+        "Jul  1 09:00:55", "Dec 10 06:55:46", "Sep 14", "Jan 32 10:00:00", "Mar 5 10:00",
+        "10/Oct/2000:13:55:36 -0700", "10/Oct/2000:13:55:36", "10/Oct/2000",
+        "2026-11-10", "2026-11-10T09:00:55Z", "2026-11-10 09:00:55,123", "2026/11/10", "11/10/2026",
+        "09:00:55", "12:30", "09:00:55Z", "09:00:55+05:30", "09:00:55.123",
+        // Quantities and the other measures.
+        "5kg", "5 kg", "100km/h", "5 km/h", "10 MB/s", "3req/s", "1 bit/s", "5m/s", "5 m/s", "20ms", "3h20m",
+        "1.5GiB", "512KB", "10MB/s", "40 %", "50%", "5\u{a0}kg", "-40\u{b0}C", "5 m", "5 in", "5 items", "3.2 GHz",
+        // Addresses, paths and identifiers.
+        "http://alpha.com/x_y?q=ab", "https://a.b/c.", "ftp://h", "user.name@example.com", "a@b.co",
+        "/usr/local/bin", "./rel/path.rs", "../up", "C:\\dir\\f.txt", "C:/dir/f", "~/x", "a/b", "src/byte_route/mod.rs",
+        "123e4567-e89b-12d3-a456-426614174000", "deadbeef-dead-beef-dead-beefdeadbeef",
+        "aa:bb:cc:dd:ee:ff", "aa-bb-cc-dd-ee-ff", "01:23:45:67:89:ab", "fe80::1ff:fe23:4567:890a", "::ffff", "a::b",
+        "1.2.3.4", "10.0.0.0/8", "v1.2.3", "1.2.3-rc1", "v1.2.3-beta.1+build.5", "1.2.3.alpha",
+        "eyJhbGciOi.eyJzdWIiOi.SflKxwRJ", "QUJDREVGR0hJSktM", "ABCDabcd1234/xyz", "abcd/efgh/ijkl/mnop/", "AlphaBetaGamm0==",
+        "d41d8cd98f00b204e9800998ecf8427e",
+        // Numbers that read on over spaces, and signs.
+        "4111 1111 1111 1111", "+44 20 7946 0958", "+1 555 123 4567", "555-123-4567", "12.3456, 45.6789", "12.3456,45.6789",
+        "$1,234.56", "$5", "#fff", "#a1b2c3",
+        // Quotes.
+        "\"foo bar\"", "'x y'", "'\"'", "'a'", "don't", "\"", "'", "'x y''ms'", "''",
+        // A pair that is none after a comma, with a unit on its second number.
+        "12.3456,45.6789\u{b0}C", "-12.3456,45.6789\u{b5}m",
+        // Punctuation.
+        "(", ")", "[", "]", "{", "}", "=", ",", ";", ":", ".", "/", "-", "+", "_", "!", "<", ">", "%", "$", "#", "@", "\\", "&", "*", "?", "|", "~",
+    ];
+
+    /// What two fragments of a line are joined by.
+    const JOINTS: &[&str] =
+        &[" ", "  ", "", "/", ":", ".", ",", "_", "-", "=", "(", ")", "\t", "\n", ", ", ": ", " - ", "\u{a0}", "\"", "'", "\u{c}", "\r\n"];
+
+    /// What the routes made of the lines checked so far.
+    #[derive(Default)]
+    struct Checked {
+        lines: usize,
+        words: usize,
+        answered: usize,
+        left: usize,
+        differing: Vec<String>,
+    }
+
+    impl Checked {
+        /// Counts `other`'s lines among these.
+        fn add(&mut self, other: Checked) {
+            self.lines += other.lines;
+            self.words += other.words;
+            self.answered += other.answered;
+            self.left += other.left;
+            self.differing.extend(other.differing);
+        }
+    }
+
+    /// Checks every route that asks the reader against the lexer over `line`:
+    /// each lone word the line can name, as every match and as the first
+    /// match; the first word token, the first number token and the first two
+    /// words in a row; a word then an equals sign; and each lone word, a word
+    /// and an equals sign. An answer must be the tokens' own. A lone word left
+    /// to the walk is counted, and is a difference where the line has no
+    /// quote, since only a quote the reader cannot settle hands a short line
+    /// back.
+    fn check_line_against_the_lexer(line: &[u8], checked: &mut Checked) {
+        use crate::token::TokenKind;
+        let tokens = crate::lexer::lex(line);
+        let shown = String::from_utf8_lossy(line);
+        let quoted = line.iter().any(|&c| c == b'"' || c == b'\'');
+        let significant: Vec<&crate::token::Token> = tokens.iter().filter(|t| t.is_significant()).collect();
+        let text_of = |t: &crate::token::Token| &line[t.start()..t.end()];
+        checked.lines += 1;
+        for word in routable_words(line) {
+            let text = std::str::from_utf8(word).expect("a routable word is ASCII");
+            let walk = tokens_with_text(line, &tokens, word);
+            checked.words += 1;
+            // The word, a word token and an equals sign, leftmost and not
+            // overlapping, as a scan selects them.
+            if line.contains(&b'=') {
+                let mut triples = Vec::new();
+                let mut at = 0;
+                while at + 2 < significant.len() {
+                    let (lit, middle, sign) = (significant[at], significant[at + 1], significant[at + 2]);
+                    if text_of(lit) == word && middle.kind == TokenKind::Word && text_of(sign) == b"=" {
+                        triples.push(span(lit.start(), sign.end()));
+                        at += 3;
+                    } else {
+                        at += 1;
+                    }
+                }
+                if let Some(found) = byte_route_literal_word_punct_one_pass(text, b'=', line)
+                    && found != triples
+                {
+                    checked.differing.push(format!("{text:?}, a word and = over {shown:?}: the route {found:?}, the tokens {triples:?}"));
+                }
+            }
+            match byte_route_word_literals_one_pass(&[text], line) {
+                Some(spans) => {
+                    checked.answered += 1;
+                    if spans != walk {
+                        checked.differing.push(format!("{text:?} over {shown:?}: the route {spans:?}, the tokens {walk:?}"));
+                    }
+                }
+                None => {
+                    checked.left += 1;
+                    if !quoted {
+                        checked.differing.push(format!("{text:?} over {shown:?}: left to the walk with no quote on the line"));
+                    }
+                }
+            }
+            if let Some(first) = byte_route_first_word_literal(&[text], line)
+                && first != walk.first().copied()
+            {
+                checked.differing.push(format!("the first {text:?} of {shown:?}: the route {first:?}, the tokens {:?}", walk.first()));
+            }
+        }
+        let first_word = tokens.iter().find(|t| t.kind == TokenKind::Word).map(|t| span(t.start(), t.end()));
+        if let Some(first) = byte_route_first_word(line)
+            && first != first_word
+        {
+            checked.differing.push(format!("the first word of {shown:?}: the route {first:?}, the tokens {first_word:?}"));
+        }
+        let pairs: Vec<crate::engine::Span> = significant
+            .windows(2)
+            .filter(|pair| pair[0].kind == TokenKind::Word && line[pair[1].start()..pair[1].end()] == *b"=")
+            .map(|pair| span(pair[0].start(), pair[1].end()))
+            .collect();
+        if let Some(found) = byte_route_word_then_punct(b'=', line)
+            && found != pairs
+        {
+            checked.differing.push(format!("a word then = over {shown:?}: the route {found:?}, the tokens {pairs:?}"));
+        }
+        let first_number = tokens.iter().find(|t| t.kind == TokenKind::Number).map(|t| span(t.start(), t.end()));
+        if let Some(first) = byte_route_first_number(line)
+            && first != first_number
+        {
+            checked.differing.push(format!("the first number of {shown:?}: the route {first:?}, the tokens {first_number:?}"));
+        }
+        let two_words = significant
+            .windows(2)
+            .find(|pair| pair[0].kind == TokenKind::Word && pair[1].kind == TokenKind::Word)
+            .map(|pair| span(pair[0].start(), pair[1].end()));
+        if let Some(first) = byte_route_first_word_run_reading(&ByteReader::new(line), 2, 0)
+            && first != two_words
+        {
+            checked.differing.push(format!("the first two words of {shown:?}: the route {first:?}, the tokens {two_words:?}"));
+        }
+    }
+
+    #[test]
+    fn every_word_of_every_joined_rule_is_what_the_lexer_reads() {
+        // Each fragment alone, every two joined by every joint, and a spread
+        // of threes, each line checked against its own lex. A rule that reads
+        // on past a byte the reader does not account for shows here as a word
+        // the route reports and no token has, or a token the route misses.
+        let mut checked = Checked::default();
+        let mut line = String::new();
+        for first in RULE_FRAGMENTS {
+            check_line_against_the_lexer(first.as_bytes(), &mut checked);
+            for joint in JOINTS {
+                for second in RULE_FRAGMENTS {
+                    line.clear();
+                    line.push_str(first);
+                    line.push_str(joint);
+                    line.push_str(second);
+                    check_line_against_the_lexer(line.as_bytes(), &mut checked);
+                }
+            }
+        }
+        let mut state: u32 = 0x9e37_79b9;
+        let mut pick = |from: &[&'static str]| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            from[state as usize % from.len()]
+        };
+        for _line in 0..60_000 {
+            line.clear();
+            line.push_str(pick(RULE_FRAGMENTS));
+            line.push_str(pick(JOINTS));
+            line.push_str(pick(RULE_FRAGMENTS));
+            line.push_str(pick(JOINTS));
+            line.push_str(pick(RULE_FRAGMENTS));
+            check_line_against_the_lexer(line.as_bytes(), &mut checked);
+        }
+        for difference in &checked.differing {
+            println!("{difference}");
+        }
+        println!(
+            "{} lines, {} lone words, {} answered by the route, {} left to the walk, {} differing",
+            checked.lines,
+            checked.words,
+            checked.answered,
+            checked.left,
+            checked.differing.len()
+        );
+        assert!(checked.lines > 300_000 && checked.answered > checked.left * 20, "{} lines, {} answered, {} left", checked.lines, checked.answered, checked.left);
+        assert!(
+            checked.differing.is_empty(),
+            "{} differing:\n{}",
+            checked.differing.len(),
+            checked.differing.iter().take(60).cloned().collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    /// The bytes and the short words the lexer's rules are made of, with no
+    /// rule written out among them.
+    const MIXED_PIECES: &[&str] = &[
+        "a", "b", "e", "f", "h", "k", "m", "s", "x", "T", "Z", "_", "_", "0", "1", "2", "5", "9", "12", "09", "2026",
+        " ", " ", " ", " ", "  ", "\t", "\n", ":", ":", "/", "/", ".", ".", ",", "-", "+", "=", "%", "'", "\"", "(", ")",
+        "[", "]", "#", "$", "@", "\\", "<", ">", "Jul", "Dec", "May", "Oct", "kg", "ms", "km", "MB", "0x", "eyJ", "http", "://",
+        "\u{a0}", "\u{b0}", "\u{e9}", "{", "}", ";", "!", "&", "*", "?", "|", "~", "`", "^", "\u{c}", "\r\n", "''", ", ",
+    ];
+
+    /// Checks `lines` lines of mixed pieces against the lexer: each line three
+    /// to sixteen pieces drawn in any order by a draw `seed` starts, which is
+    /// not zero, and checked against its own lex.
+    fn check_mixed_lines(lines: usize, seed: u32) -> Checked {
+        assert_ne!(seed, 0, "a draw seeded with zero draws only zeros");
+        let mut checked = Checked::default();
+        let mut state = seed;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize
+        };
+        let mut line = String::new();
+        for _line in 0..lines {
+            line.clear();
+            let pieces = 3 + next() % 14;
+            for _piece in 0..pieces {
+                line.push_str(MIXED_PIECES[next() % MIXED_PIECES.len()]);
+            }
+            check_line_against_the_lexer(line.as_bytes(), &mut checked);
+            if checked.differing.len() > DIFFERING_ROWS_KEPT {
+                break;
+            }
+        }
+        checked
+    }
+
+    /// The differing rows past which a draw of generated lines stops, so a
+    /// fault every line shows does not fill memory with its rows.
+    const DIFFERING_ROWS_KEPT: usize = 10_000;
+
+    /// Checks `lines` lines of joined rules against the lexer: each line three
+    /// to five of the rule fragments with a joint between each two, drawn in
+    /// any order by a draw `seed` starts, which is not zero.
+    fn check_joined_lines(lines: usize, seed: u32) -> Checked {
+        assert_ne!(seed, 0, "a draw seeded with zero draws only zeros");
+        let mut checked = Checked::default();
+        let mut state = seed;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize
+        };
+        let mut line = String::new();
+        for _line in 0..lines {
+            line.clear();
+            line.push_str(RULE_FRAGMENTS[next() % RULE_FRAGMENTS.len()]);
+            for _more in 0..2 + next() % 3 {
+                line.push_str(JOINTS[next() % JOINTS.len()]);
+                line.push_str(RULE_FRAGMENTS[next() % RULE_FRAGMENTS.len()]);
+            }
+            check_line_against_the_lexer(line.as_bytes(), &mut checked);
+            if checked.differing.len() > DIFFERING_ROWS_KEPT {
+                break;
+            }
+        }
+        checked
+    }
+
+    /// The count the variable `name` is set to, or `unset` where it is not set.
+    fn count_from(name: &str, unset: usize) -> usize {
+        match std::env::var(name) {
+            Ok(text) => match text.parse() {
+                Ok(count) => count,
+                Err(why) => panic!("{name} is a count, not {text:?}: {why}"),
+            },
+            Err(std::env::VarError::NotPresent) => unset,
+            Err(why) => panic!("{name} is set and is not text: {why}"),
+        }
+    }
+
+    /// Prints each row `checked` differs by and its counts in one line, and
+    /// fails where there is such a row.
+    fn nothing_differs(checked: &Checked) {
+        for difference in &checked.differing {
+            println!("{difference}");
+        }
+        println!(
+            "{} lines, {} lone words, {} answered by the route, {} left to the walk, {} differing",
+            checked.lines,
+            checked.words,
+            checked.answered,
+            checked.left,
+            checked.differing.len()
+        );
+        assert!(
+            checked.differing.is_empty(),
+            "{} differing:\n{}",
+            checked.differing.len(),
+            checked.differing.iter().take(60).cloned().collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    /// The atoms a window test puts after a line's word: any token, a word, a
+    /// number, a timestamp, and two tokens of any kind.
+    const AFTER_THE_WORD: &[&str] = &[".", "\\W", "\\N", "\\T", ". ."];
+
+    /// Checks the routes that read windows of lines against the token walk
+    /// over `line`: for each word the line can name and each of
+    /// [`AFTER_THE_WORD`], the pattern's every match, its first match, its
+    /// matches with what they bound, the registers a window resolves at the
+    /// walk's own spans, and the matches a prefix of the line settles. An
+    /// answer must be the walk's; a route that declines is counted as left.
+    fn check_line_against_the_windows(line: &[u8], checked: &mut Checked) {
+        let shown = String::from_utf8_lossy(line);
+        checked.lines += 1;
+        for word in routable_words(line) {
+            let text = std::str::from_utf8(word).expect("a routable word is ASCII");
+            for after in AFTER_THE_WORD {
+                let src = format!("\"{text}\" {after}");
+                let p = crate::parser::parse(&src).expect("a quoted word and plain atoms parse");
+                let walk = engine(&p, line);
+                checked.words += 1;
+                match scan_by_literal_windows(&p, line) {
+                    Some(found) => {
+                        checked.answered += 1;
+                        if found != walk {
+                            checked.differing.push(format!("{src} over {shown:?}: the windows {found:?}, the walk {walk:?}"));
+                        }
+                    }
+                    None => checked.left += 1,
+                }
+                if let Some(first) = first_by_literal_windows(&p, line)
+                    && first != walk.first().copied()
+                {
+                    checked.differing.push(format!("the first {src} over {shown:?}: the windows {first:?}, the walk {:?}", walk.first()));
+                }
+                if let Some(found) = scan_captures_by_literal_windows(&p, line) {
+                    let spans: Vec<crate::engine::Span> = found.iter().map(|m| span(m.start, m.end)).collect();
+                    if spans != walk {
+                        checked.differing.push(format!("{src} with its registers over {shown:?}: the windows {spans:?}, the walk {walk:?}"));
+                    }
+                }
+                for upto in [line.len() / 3, line.len() / 2, line.len() - line.len() / 4] {
+                    if let Some((settled, _whole)) = settled_prefix_matches(&p, line, upto)
+                        && !walk.starts_with(&settled)
+                    {
+                        checked.differing.push(format!("{src} over {shown:?} cut at {upto}: the prefix settles {settled:?}, the walk {walk:?}"));
+                    }
+                }
+            }
+        }
+        for src in ["\\N:n", "\\W:w \\N:n", "\\T:t", "\\W:w ."] {
+            let p = crate::parser::parse(src).expect("a bound atom parses");
+            let walk = engine(&p, line);
+            if walk.is_empty() {
+                continue;
+            }
+            checked.words += 1;
+            let Some(got) = captures_by_windows(&p, line, &walk) else {
+                checked.left += 1;
+                continue;
+            };
+            checked.answered += 1;
+            let want = crate::nfa::captures_over_parts(&p, line, &walk).expect("the single-pass engine takes these patterns");
+            let same = got.len() == want.len()
+                && got.iter().zip(&want).all(|(g, w)| (g.start, g.end) == (w.start, w.end) && g.captures() == w.captures());
+            if !same {
+                let bound = |ms: &[crate::engine::Match]| ms.iter().map(|m| (m.start, m.end, m.captures().to_vec())).collect::<Vec<_>>();
+                checked.differing.push(format!("{src} at the walk's spans over {shown:?}: the windows {:?}, the walk {:?}", bound(&got), bound(&want)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_reads_whole_lines_so_a_token_that_reads_on_is_not_cut() {
+        // A timestamp after the literal reads on over spaces: a stretch from
+        // the literal that ends inside the clock lexes as a word, a number and
+        // more, and one that ends at the line's end as the timestamp. The
+        // windows answer as the walk does, a match and no match.
+        for (src, text, want) in [
+            ("\"match\" \\T", "match Jul  1 09:00:55 x", vec![(0usize, 21usize)]),
+            ("\"matching\" \\T", "matching Jul  1 09:00:55 x and more words here", vec![(0, 24)]),
+            ("\"at\" \\T", "at Jul  1 09:00:55 x", vec![(0, 18)]),
+            ("\"match\" \\W", "match Jul  1 09:00:55 x", vec![]),
+            ("\"match\" \\W \\N", "match Jul  1 09:00:55 x", vec![]),
+        ] {
+            let p = crate::parser::parse(src).expect("parses");
+            let input = text.as_bytes();
+            let walk: Vec<(usize, usize)> = engine(&p, input).iter().map(|s| (s.start(), s.end())).collect();
+            assert_eq!(walk, want, "{src}: the walk");
+            let windows = scan_by_literal_windows(&p, input).expect("the windows take this shape");
+            assert_eq!(windows.iter().map(|s| (s.start(), s.end())).collect::<Vec<_>>(), want, "{src}: every match");
+            let first = first_by_literal_windows(&p, input).expect("the first window takes this shape");
+            assert_eq!(first.map(|s| (s.start(), s.end())), want.first().copied(), "{src}: the first match");
+        }
+        // The literal inside a URL is not a token, and a word after a comma is
+        // one where the same bytes at a line's start would open a path.
+        let mut checked = Checked::default();
+        for text in ["see http://alpha.com now", "x,usr/bin y and usr/bin z", "a 5 kg b kg c", "'x y''ms' ms 1"] {
+            check_line_against_the_windows(text.as_bytes(), &mut checked);
+        }
+        nothing_differs(&checked);
+    }
+
+    #[test]
+    fn a_bound_number_is_the_whole_token_at_every_input_size() {
+        // A hex float is one token of twenty bytes, and a stretch that ends
+        // inside its fraction lexes a shorter number. The registers a window
+        // resolves are the walk's, at one copy of the line and at many.
+        let line = "#define TwoOverSqrtPiMinusOne 0x1.06eba8214db69p-3\n";
+        for copies in [1usize, 8, 64] {
+            let text = line.repeat(copies);
+            let input = text.as_bytes();
+            for src in ["\\N:n", "\\W:w \\N:n"] {
+                let p = crate::parser::parse(src).expect("parses");
+                let walk = engine(&p, input);
+                assert_eq!(walk.len(), copies, "{src} over {copies} copies: the walk");
+                let got = captures_by_windows(&p, input, &walk).expect("a window answers these");
+                let want = crate::nfa::captures_over_parts(&p, input, &walk).expect("the single-pass engine takes these");
+                assert_eq!(got.len(), want.len(), "{src} over {copies} copies");
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!((g.start, g.end), (w.start, w.end), "{src} over {copies} copies: a different span");
+                    assert_eq!(g.captures(), w.captures(), "{src} over {copies} copies: different registers at {}", g.start);
+                }
+                assert!(
+                    got[0].captures().iter().any(|bound| &input[bound.start()..bound.end()] == b"0x1.06eba8214db69p-3"),
+                    "{src} over {copies} copies: no register binds the whole number"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_newline_inside_a_char_literal_ends_no_prefix_and_no_window() {
+        // A quote, a newline and a quote are one token to the lexer. The
+        // newline is the byte the first prefix would end after, so a cut there
+        // would lex the closing quote as the opener of a string that swallows
+        // the words after it.
+        let mut text = String::from("abc\n");
+        while text.len() < PREFIX_PROBE_BYTES - 4 {
+            text.push_str("filler \n");
+        }
+        assert_eq!(text.len(), PREFIX_PROBE_BYTES - 4);
+        text.push_str("x '\n' y z 'w' end\n");
+        for i in 0..2000 {
+            text.push_str(&format!("more {i} lines\n"));
+        }
+        let input = text.as_bytes();
+        let newline = PREFIX_PROBE_BYTES - 1;
+        assert_eq!(&input[newline - 1..=newline + 1], b"'\n'");
+        let tokens = crate::lexer::lex(input);
+        assert!(
+            tokens.iter().any(|t| t.start() == newline - 1 && t.end() == newline + 2),
+            "the lexer reads the quote, the newline and the quote as one token"
+        );
+        assert!(!cuts_at(input, newline + 1), "no split after a newline inside a char literal");
+        for src in ["\"y\" \"z\"", "\"y\" \\W", "\"end\" \\W", "\\W \"z\""] {
+            let p = crate::parser::parse(src).expect("parses");
+            let walk = engine(&p, input);
+            assert!(!walk.is_empty(), "{src}: the walk finds it");
+            if let Some(first) = find_by_growing_prefix(&p, input) {
+                assert_eq!(first, walk.first().copied(), "{src}: the first match by a growing prefix");
+            }
+            if let Some((settled, _whole)) = settled_prefix_matches(&p, input, PREFIX_PROBE_BYTES) {
+                assert!(walk.starts_with(&settled), "{src}: a prefix settles {settled:?}, the walk {walk:?}");
+            }
+            if let Some(found) = scan_by_literal_windows(&p, input) {
+                assert_eq!(found, walk, "{src}: every match by the windows");
+            }
+            if let Some(first) = first_by_literal_windows(&p, input) {
+                assert_eq!(first, walk.first().copied(), "{src}: the first match by the windows");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_is_read_from_the_line_of_its_token() {
+        // Each line ends with the token a window opens at, so each window
+        // needs the line after its own. Each is read from its own token's
+        // line, so the lines lexed for a run of such windows do not grow one
+        // stretch from the first of them.
+        let input = b"a 1\nb 2\nc 3\nd 4\n";
+        let mut lines = Lines::default();
+        for (s, line, to) in [(2usize, 0usize, 7usize), (6, 4, 11), (10, 8, 15), (14, 12, 16)] {
+            match window_at(input, s, 2, &mut lines) {
+                Window::Lexed { from, to: end, .. } => assert_eq!((from, end), (line, to), "the window at {s}"),
+                Window::NoToken | Window::Unsettled => panic!("the window at {s} is not read"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_takes_in_the_line_a_backslash_carries_on_from() {
+        // The first `foo` is inside a string a backslash carries over the end
+        // of the line before, so its window reads from that line and finds the
+        // string, not a word. The second follows a line that ends in a
+        // backslash outside any string, and its window reads from that line
+        // too, which lexes as the whole input does. The third's line follows a
+        // newline with no backslash before it and is read alone.
+        let input = b"s = \"one \\\nfoo two\"\nt \\\nfoo three\nfoo four\n";
+        let mut lines = Lines::default();
+        assert!(matches!(window_at(input, 11, 2, &mut lines), Window::NoToken), "the window inside the string");
+        for (s, line, to) in [(24usize, 20usize, 33usize), (34, 34, 42)] {
+            match window_at(input, s, 2, &mut lines) {
+                Window::Lexed { from, to: end, .. } => assert_eq!((from, end), (line, to), "the window at {s}"),
+                Window::NoToken | Window::Unsettled => panic!("the window at {s} is not read"),
+            }
+        }
+        let p = crate::parser::parse("\"foo\" \\W").expect("a quoted word and a word parse");
+        let walk = engine(&p, input);
+        assert_eq!(walk.iter().map(|s| (s.start(), s.end())).collect::<Vec<_>>(), [(24, 33), (34, 42)], "the walk");
+        assert_eq!(scan_by_literal_windows(&p, input), Some(walk.clone()), "every match by the windows");
+        let got = captures_by_windows(&p, input, &walk).expect("a window answers at each of the walk's spans");
+        assert_eq!(got.iter().map(|m| (m.start, m.end)).collect::<Vec<_>>(), [(24, 33), (34, 42)], "the registers' spans");
+    }
+
+    /// Checks `lines` lines against the windows: each line three of the rule
+    /// fragments with a joint between each two, or five to ten mixed pieces,
+    /// turn about, drawn by a draw `seed` starts, which is not zero.
+    fn check_lines_against_the_windows(lines: usize, seed: u32) -> Checked {
+        assert_ne!(seed, 0, "a draw seeded with zero draws only zeros");
+        let mut checked = Checked::default();
+        let mut state = seed;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize
+        };
+        let mut line = String::new();
+        for at in 0..lines {
+            line.clear();
+            if at % 2 == 0 {
+                line.push_str(RULE_FRAGMENTS[next() % RULE_FRAGMENTS.len()]);
+                for _more in 0..2 {
+                    line.push_str(JOINTS[next() % JOINTS.len()]);
+                    line.push_str(RULE_FRAGMENTS[next() % RULE_FRAGMENTS.len()]);
+                }
+            } else {
+                for _piece in 0..5 + next() % 6 {
+                    line.push_str(MIXED_PIECES[next() % MIXED_PIECES.len()]);
+                }
+            }
+            check_line_against_the_windows(line.as_bytes(), &mut checked);
+            if checked.differing.len() > DIFFERING_ROWS_KEPT {
+                break;
+            }
+        }
+        checked
+    }
+
+    #[test]
+    fn every_window_over_generated_lines_is_what_the_walk_reads() {
+        let checked = check_lines_against_the_windows(40_000, 0x2545_f491);
+        assert!(checked.answered > checked.left, "{} patterns answered, {} left to the walk", checked.answered, checked.left);
+        nothing_differs(&checked);
+    }
+
+    /// [`check_lines_against_the_windows`] on every core, each core's draw
+    /// seeded differently from every other: `TREX_CHECKED_LINES` lines per
+    /// core, 400,000 where it is not set, and the draws of round
+    /// `TREX_ROUND`, round 0 where it is not set.
+    #[test]
+    #[ignore = "generated lines on every core; run by name, with TREX_CHECKED_LINES setting the lines per core and TREX_ROUND the draws"]
+    fn every_window_over_many_more_generated_lines_is_what_the_walk_reads() {
+        let lines = count_from("TREX_CHECKED_LINES", 400_000);
+        let round = count_from("TREX_ROUND", 0) as u32;
+        let threads = match std::thread::available_parallelism() {
+            Ok(count) => count.get(),
+            Err(why) => panic!("the cores this host has: {why}"),
+        };
+        let total = std::thread::scope(|scope| {
+            let workers: Vec<_> = (1u32..)
+                .take(threads)
+                .map(|core| scope.spawn(move || check_lines_against_the_windows(lines, 0x9e37_79b9 ^ core.wrapping_mul(0x85eb_ca6b) ^ round.wrapping_mul(0xc2b2_ae35))))
+                .collect();
+            let mut total = Checked::default();
+            for worker in workers {
+                match worker.join() {
+                    Ok(checked) => total.add(checked),
+                    Err(why) => std::panic::resume_unwind(why),
+                }
+            }
+            total
+        });
+        nothing_differs(&total);
+    }
+
+    #[test]
+    fn every_word_of_lines_of_mixed_bytes_is_what_the_lexer_reads() {
+        // No rule was written into these lines, so a rule the list of
+        // fragments leaves out can still show here.
+        let checked = check_mixed_lines(400_000, 0x6d2b_79f5);
+        assert!(checked.words > checked.lines, "{} lines, {} lone words", checked.lines, checked.words);
+        nothing_differs(&checked);
+    }
+
+    /// Lines of mixed bytes and lines of joined rules on every core, each
+    /// core's two draws seeded differently from every other:
+    /// `TREX_CHECKED_LINES` lines of each kind per core, a million where it is
+    /// not set, and the draws of round `TREX_ROUND`, round 0 where it is not
+    /// set.
+    #[test]
+    #[ignore = "millions of generated lines on every core; run by name, with TREX_CHECKED_LINES setting the lines per core and TREX_ROUND the draws"]
+    fn every_word_of_many_more_generated_lines_is_what_the_lexer_reads() {
+        let lines = count_from("TREX_CHECKED_LINES", 1_000_000);
+        let round = count_from("TREX_ROUND", 0) as u32;
+        let threads = match std::thread::available_parallelism() {
+            Ok(count) => count.get(),
+            Err(why) => panic!("the cores this host has: {why}"),
+        };
+        let total = std::thread::scope(|scope| {
+            let workers: Vec<_> = (1u32..)
+                .take(threads)
+                .map(|core| {
+                    scope.spawn(move || {
+                        // The low bit keeps a seed from being zero.
+                        let seed = (0x9e37_79b9 ^ core.wrapping_mul(0x85eb_ca6b) ^ round.wrapping_mul(0xc2b2_ae35)) | 1;
+                        let mut checked = check_mixed_lines(lines, seed);
+                        checked.add(check_joined_lines(lines, seed.rotate_left(16) | 1));
+                        checked
+                    })
+                })
+                .collect();
+            let mut total = Checked::default();
+            for worker in workers {
+                match worker.join() {
+                    Ok(checked) => total.add(checked),
+                    Err(why) => std::panic::resume_unwind(why),
+                }
+            }
+            total
+        });
+        nothing_differs(&total);
+    }
+
+    /// Every file tools/corpus.tsv lists in its text category.
+    fn corpus_text_files() -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for line in include_str!("../tools/corpus.tsv").lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if let [source, path, _format, "text", ..] = fields.as_slice() {
+                files.push(crate::oracle::source_dir(source).join(path));
+            }
+        }
+        files
+    }
+
+    /// Whether a lone quoted word can name `text`: an ASCII identifier that
+    /// opens with no digit.
+    fn names_a_lone_word(text: &[u8]) -> bool {
+        text.first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') && text.iter().all(|&c| word_byte(c))
+    }
+
+    /// The lone words a sweep reads over one file. Off its word tokens: among
+    /// the most common, from the middle of the list by count, and seen once.
+    /// Off the insides of its longer tokens, for each kind of token: the six
+    /// words most often inside one and the two least often. With them the
+    /// twelve month abbreviations and a word no file has.
+    fn swept_words(bytes: &[u8], tokens: &[crate::token::Token]) -> Vec<String> {
+        use std::collections::HashMap;
+        let mut whole: HashMap<&[u8], usize> = HashMap::new();
+        let mut inside: HashMap<u32, HashMap<&[u8], usize>> = HashMap::new();
+        for token in tokens.iter().filter(|token| token.is_significant()) {
+            let text = &bytes[token.start()..token.end()];
+            if token.kind == crate::token::TokenKind::Word {
+                if names_a_lone_word(text) {
+                    *whole.entry(text).or_insert(0) += 1;
+                }
+                continue;
+            }
+            let of_kind = inside.entry(token.kind.code()).or_default();
+            for s in token.start()..token.end() {
+                let opens = bytes[s].is_ascii_alphabetic() || bytes[s] == b'_';
+                let joined = s > 0 && (bytes[s - 1].is_ascii_alphabetic() || bytes[s - 1] == b'_');
+                if opens && !joined {
+                    let e = s + bytes[s..].iter().take_while(|&&c| word_byte(c)).count();
+                    *of_kind.entry(&bytes[s..e]).or_insert(0) += 1;
+                }
+            }
+        }
+        fn by_count(counts: HashMap<&[u8], usize>) -> Vec<(&[u8], usize)> {
+            let mut list: Vec<(&[u8], usize)> = counts.into_iter().collect();
+            list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            list
+        }
+        let mut picked: Vec<&[u8]> = Vec::new();
+        let words = by_count(whole);
+        let once = words.iter().find(|(_text, count)| *count == 1);
+        picked.extend([words.first(), words.get(words.len() / 2), once].into_iter().flatten().map(|(text, _count)| *text));
+        for (_kind, counts) in inside {
+            let list = by_count(counts);
+            picked.extend(list.iter().take(6).map(|(text, _count)| *text));
+            picked.extend(list.iter().rev().take(2).map(|(text, _count)| *text));
+        }
+        let mut swept: Vec<String> = picked.into_iter().map(|text| String::from_utf8_lossy(text).into_owned()).collect();
+        swept.extend(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "zqxjkvwyzq"].map(str::to_string));
+        swept.sort();
+        swept.dedup();
+        swept
+    }
+
+    /// What a sweep of lone words found over some files, and every way the
+    /// route and the token walk differed.
+    #[derive(Default)]
+    struct WordSweep {
+        files: usize,
+        words: usize,
+        answered: usize,
+        left: usize,
+        spans: usize,
+        differing: Vec<String>,
+    }
+
+    impl WordSweep {
+        fn add(&mut self, other: WordSweep) {
+            self.files += other.files;
+            self.words += other.words;
+            self.answered += other.answered;
+            self.left += other.left;
+            self.spans += other.spans;
+            self.differing.extend(other.differing);
+        }
+    }
+
+    /// Where the route's spans and the walk's first differ over `bytes`: which
+    /// of the two has a span the other lacks, and the bytes around that span.
+    /// Both lists ascend.
+    fn first_difference(bytes: &[u8], route: &[crate::engine::Span], walk: &[crate::engine::Span]) -> String {
+        let same = route.iter().zip(walk).take_while(|(r, w)| r == w).count();
+        let (whose, at) = match (route.get(same), walk.get(same)) {
+            (Some(r), Some(w)) if w.start < r.start => ("the walk alone", *w),
+            (Some(r), _) => ("the route alone", *r),
+            (None, Some(w)) => ("the walk alone", *w),
+            (None, None) => return "no span differs".to_string(),
+        };
+        let lo = at.start().saturating_sub(40);
+        let hi = (at.end() + 40).min(bytes.len());
+        format!("{whose} has {}..{} in {:?}", at.start(), at.end(), bytes[lo..hi].escape_ascii().to_string())
+    }
+
+    /// The lone words `swept_words` reads over the file at `path`, each
+    /// checked against the token walk: the single-pass engine over the file's
+    /// lex, with no route asked. The route's every match and its first match
+    /// must be the walk's wherever the route answers, and a word it hands back
+    /// is counted.
+    fn sweep_file(path: &std::path::Path) -> WordSweep {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(why) => panic!("{}: {why}", path.display()),
+        };
+        let tokens = crate::lexer::lex(&bytes);
+        let mut sweep = WordSweep { files: 1, ..WordSweep::default() };
+        for word in swept_words(&bytes, &tokens) {
+            let pattern = crate::parse(&format!("\"{word}\"")).expect("a quoted word parses");
+            let walk = crate::nfa::scan_nfa_over_serial(&pattern, &bytes, &tokens).expect("the single-pass engine takes a lone word");
+            sweep.words += 1;
+            sweep.spans += walk.len();
+            match byte_route_word_literals(&[&word], &bytes) {
+                Some(spans) => {
+                    sweep.answered += 1;
+                    if spans != walk {
+                        sweep.differing.push(format!(
+                            "{word:?} over {}: the route {} spans, the walk {}; {}",
+                            path.display(),
+                            spans.len(),
+                            walk.len(),
+                            first_difference(&bytes, &spans, &walk)
+                        ));
+                    }
+                }
+                None => sweep.left += 1,
+            }
+            if let Some(first) = byte_route_first_word_literal(&[&word], &bytes)
+                && first != walk.first().copied()
+            {
+                sweep.differing.push(format!("the first {word:?} of {}: the route {first:?}, the walk {:?}", path.display(), walk.first()));
+            }
+        }
+        if bytes.len() >= 1 << 20 {
+            println!(
+                "{}: {} lone words, {} answered by the route, {} left to the walk, {} spans, {} differing",
+                path.display(),
+                sweep.words,
+                sweep.answered,
+                sweep.left,
+                sweep.spans,
+                sweep.differing.len()
+            );
+        }
+        sweep
+    }
+
+    /// The quoted words `swept_words` reads over the file at `path`, each
+    /// followed by each of [`AFTER_THE_WORD`], checked against the token walk:
+    /// the single-pass engine over the file's lex, with no route asked. The
+    /// windows' every match, first match and bound matches must be the walk's
+    /// wherever the windows answer, and a pattern they hand back is counted.
+    /// With them: what a prefix of half the file settles for the first word,
+    /// and the registers a window resolves at the walk's own spans of a bound
+    /// number, a bound word and number, and a bound timestamp.
+    fn sweep_file_windows(path: &std::path::Path) -> WordSweep {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(why) => panic!("{}: {why}", path.display()),
+        };
+        let tokens = crate::lexer::lex(&bytes);
+        let shown = path.display();
+        let mut sweep = WordSweep { files: 1, ..WordSweep::default() };
+        for (at, word) in swept_words(&bytes, &tokens).iter().enumerate() {
+            for after in AFTER_THE_WORD {
+                let src = format!("\"{word}\" {after}");
+                let pattern = crate::parse(&src).expect("a quoted word and plain atoms parse");
+                let walk =
+                    crate::nfa::scan_nfa_over_serial(&pattern, &bytes, &tokens).expect("the single-pass engine takes these patterns");
+                sweep.words += 1;
+                sweep.spans += walk.len();
+                match scan_by_literal_windows(&pattern, &bytes) {
+                    Some(spans) => {
+                        sweep.answered += 1;
+                        if spans != walk {
+                            sweep.differing.push(format!(
+                                "{src} over {shown}: the windows {} spans, the walk {}; {}",
+                                spans.len(),
+                                walk.len(),
+                                first_difference(&bytes, &spans, &walk)
+                            ));
+                        }
+                    }
+                    None => sweep.left += 1,
+                }
+                if let Some(first) = first_by_literal_windows(&pattern, &bytes)
+                    && first != walk.first().copied()
+                {
+                    sweep.differing.push(format!("the first {src} of {shown}: the windows {first:?}, the walk {:?}", walk.first()));
+                }
+                if let Some(found) = scan_captures_by_literal_windows(&pattern, &bytes) {
+                    let spans: Vec<crate::engine::Span> = found.iter().map(|m| span(m.start, m.end)).collect();
+                    if spans != walk {
+                        sweep.differing.push(format!(
+                            "{src} with its registers over {shown}: the windows {} spans, the walk {}; {}",
+                            spans.len(),
+                            walk.len(),
+                            first_difference(&bytes, &spans, &walk)
+                        ));
+                    }
+                }
+                if at == 0
+                    && let Some((settled, _whole)) = settled_prefix_matches(&pattern, &bytes, bytes.len() / 2)
+                    && !walk.starts_with(&settled)
+                {
+                    sweep.differing.push(format!(
+                        "{src} over half of {shown}: the prefix settles {} spans; {}",
+                        settled.len(),
+                        first_difference(&bytes, &settled, &walk[..settled.len().min(walk.len())])
+                    ));
+                }
+            }
+        }
+        for src in ["\\N:n", "\\W:w \\N:n", "\\T:t"] {
+            let pattern = crate::parse(src).expect("a bound atom parses");
+            let walk = crate::nfa::scan_nfa_over_serial(&pattern, &bytes, &tokens).expect("the single-pass engine takes these patterns");
+            if walk.is_empty() {
+                continue;
+            }
+            sweep.words += 1;
+            sweep.spans += walk.len();
+            let Some(got) = captures_by_windows(&pattern, &bytes, &walk) else {
+                sweep.left += 1;
+                continue;
+            };
+            sweep.answered += 1;
+            let want = crate::nfa::captures_over_parts(&pattern, &bytes, &walk).expect("the single-pass engine takes these patterns");
+            let wrong = got.iter().zip(&want).position(|(g, w)| (g.start, g.end) != (w.start, w.end) || g.captures() != w.captures());
+            if got.len() != want.len() || wrong.is_some() {
+                sweep.differing.push(format!(
+                    "{src} at the walk's spans over {shown}: {} matches by the windows, {} by the walk, the first that differs at {:?}",
+                    got.len(),
+                    want.len(),
+                    wrong.map(|i| (walk[i].start(), walk[i].end()))
+                ));
+            }
+        }
+        if bytes.len() >= 1 << 20 {
+            println!(
+                "{shown}: {} patterns, {} answered by the windows, {} left to the walk, {} spans, {} differing",
+                sweep.words,
+                sweep.answered,
+                sweep.left,
+                sweep.spans,
+                sweep.differing.len()
+            );
+        }
+        sweep
+    }
+
+    /// `sweep` over every text file of the corpus, the sixteen Loghub logs
+    /// among them, and each file `TREX_ROUTE_FIXTURES` names where it is set,
+    /// the files shared across the cores, with the counts over them all in a
+    /// closing line that calls what was swept `what`. Fails where a row
+    /// differs.
+    fn sweep_the_corpora(sweep: fn(&std::path::Path) -> WordSweep, what: &str) {
+        let mut files = corpus_text_files();
+        assert!(files.len() > 2_000, "{} text files in the corpus manifest", files.len());
+        let logs = files.iter().filter(|path| path.to_string_lossy().ends_with("_2k.log")).count();
+        assert_eq!(logs, 16, "the Loghub logs in the corpus manifest");
+        match std::env::var("TREX_ROUTE_FIXTURES") {
+            Ok(fixtures) => files.extend(fixtures.split(';').filter(|path| !path.is_empty()).map(std::path::PathBuf::from)),
+            Err(std::env::VarError::NotPresent) => {}
+            Err(why) => panic!("TREX_ROUTE_FIXTURES is set and is not text: {why}"),
+        }
+        let threads = match std::thread::available_parallelism() {
+            Ok(count) => count.get(),
+            Err(why) => panic!("the cores this host has: {why}"),
+        };
+        let total = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|first| {
+                    let files = &files;
+                    scope.spawn(move || {
+                        let mut swept = WordSweep::default();
+                        for path in files.iter().skip(first).step_by(threads) {
+                            swept.add(sweep(path));
+                        }
+                        swept
+                    })
+                })
+                .collect();
+            let mut total = WordSweep::default();
+            for worker in workers {
+                match worker.join() {
+                    Ok(swept) => total.add(swept),
+                    Err(why) => std::panic::resume_unwind(why),
+                }
+            }
+            total
+        });
+        println!(
+            "{} files, {} {what}, {} answered by the route, {} left to the walk, {} spans, {} differing",
+            total.files,
+            total.words,
+            total.answered,
+            total.left,
+            total.spans,
+            total.differing.len()
+        );
+        assert_eq!(total.files, files.len());
+        assert!(total.differing.is_empty(), "{} differing:\n{}", total.differing.len(), total.differing.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+    }
+
+    /// A lone quoted word finds what the token walk finds, over every text
+    /// file of the corpus and each file `TREX_ROUTE_FIXTURES` names:
+    /// `sweep_file` over each. It prints a line for each file of a mebibyte
+    /// or more and the counts over them all.
+    #[test]
+    #[ignore = "reads every text file of the corpus and the files TREX_ROUTE_FIXTURES names; run by name"]
+    fn a_lone_word_finds_what_the_token_walk_finds_over_the_corpora() {
+        sweep_the_corpora(sweep_file, "lone words");
+    }
+
+    /// A quoted word and the atoms after it find by windows what the token
+    /// walk finds, over every text file of the corpus and each file
+    /// `TREX_ROUTE_FIXTURES` names: `sweep_file_windows` over each.
+    #[test]
+    #[ignore = "reads every text file of the corpus and the files TREX_ROUTE_FIXTURES names; run by name"]
+    fn a_window_finds_what_the_token_walk_finds_over_the_corpora() {
+        sweep_the_corpora(sweep_file_windows, "patterns");
+    }
+
+    /// Where a lex of one line meets the walk, for rounds of timing. For each
+    /// file `TREX_ROUTE_FIXTURES` names and each of a list of lengths, the
+    /// file's first bytes with every line break written as a space, so the
+    /// input is one line. Two arms, in an order the round `TREX_ROUND` names
+    /// rotates, each the median of five calls: the lex the reader makes of a
+    /// line, and the walk for a word no file has.
+    #[test]
+    #[ignore = "a timing round, run by name with TREX_ROUTE_FIXTURES naming the files and TREX_ROUND the round"]
+    fn where_a_line_read_meets_the_walk() {
+        let fixtures = match std::env::var("TREX_ROUTE_FIXTURES") {
+            Ok(fixtures) => fixtures,
+            Err(why) => panic!("TREX_ROUTE_FIXTURES names the files to time: {why}"),
+        };
+        let round: usize = match std::env::var("TREX_ROUND") {
+            Ok(round) => match round.parse() {
+                Ok(round) => round,
+                Err(why) => panic!("TREX_ROUND is a count, not {round:?}: {why}"),
+            },
+            Err(why) => panic!("TREX_ROUND names the round: {why}"),
+        };
+        let pattern = crate::parse("\"zqxjkvwyzq\"").expect("a quoted word parses");
+        for path in fixtures.split(';').filter(|path| !path.is_empty()) {
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(why) => panic!("{path}: {why}"),
+            };
+            let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+            for kib in [4usize, 16, 32, 40, 48, 56, 64, 96, 128, 256, 1024] {
+                if bytes.len() < kib * 1024 {
+                    continue;
+                }
+                let line: Vec<u8> = bytes[..kib * 1024].iter().map(|&c| if c == b'\n' || c == b'\r' { b' ' } else { c }).collect();
+                let mut scratch: Vec<crate::token::Token> = Vec::new();
+                for k in 0..2 {
+                    let lexes = (round + k).is_multiple_of(2);
+                    let mut times = Vec::with_capacity(5);
+                    for _call in 0..5 {
+                        let clock = std::time::Instant::now();
+                        if lexes {
+                            lex_lines_into(&line, 0, line.len(), &mut scratch);
+                            std::hint::black_box(scratch.len());
+                        } else {
+                            std::hint::black_box(engine(&pattern, &line).len());
+                        }
+                        times.push(clock.elapsed().as_secs_f64() * 1e3);
+                    }
+                    times.sort_by(f64::total_cmp);
+                    let label = if lexes { "a lex of the line" } else { "the walk" };
+                    println!("arm\t{label}: one line of {kib} KiB, {name}\t{:.6}", times[times.len() / 2]);
+                }
+            }
+        }
+    }
+
+    /// The round a timing round names in `TREX_ROUND`, and the files it names
+    /// in `TREX_ROUTE_FIXTURES`, separated by semicolons.
+    fn round_and_fixtures() -> (usize, Vec<String>) {
+        let fixtures = match std::env::var("TREX_ROUTE_FIXTURES") {
+            Ok(fixtures) => fixtures,
+            Err(why) => panic!("TREX_ROUTE_FIXTURES names the files to time: {why}"),
+        };
+        let round: usize = match std::env::var("TREX_ROUND") {
+            Ok(round) => match round.parse() {
+                Ok(round) => round,
+                Err(why) => panic!("TREX_ROUND is a count, not {round:?}: {why}"),
+            },
+            Err(why) => panic!("TREX_ROUND names the round: {why}"),
+        };
+        (round, fixtures.split(';').filter(|path| !path.is_empty()).map(str::to_string).collect())
+    }
+
+    /// `bytes` with `len` of its middle bytes written as one line, every line
+    /// break in them a space, and a card number with the word `kg` after it put
+    /// in that line's middle, after a space, so it opens no word with the bytes
+    /// before it and splits no character. The unit after the card is reached
+    /// over a space, which sends the word-literal route to the line.
+    fn with_a_long_line(bytes: &[u8], len: usize) -> Vec<u8> {
+        let from = (bytes.len() - len) / 2;
+        let mut input = bytes.to_vec();
+        for c in &mut input[from..from + len] {
+            if *c == b'\n' || *c == b'\r' {
+                *c = b' ';
+            }
+        }
+        let middle = from + len / 2;
+        let at = middle + input[middle..from + len].iter().position(|&c| c == b' ').map_or(0, |rel| rel + 1);
+        input.splice(at..at, b"4111 1111 1111 1111 kg ".iter().copied());
+        input
+    }
+
+    /// The word-literal route for `"kg"` over `input` with its readers lexing
+    /// lines under `line_limit`, cut across the cores as the route itself is.
+    fn kg_route_lexing_under(input: &[u8], line_limit: usize) -> Option<Vec<crate::engine::Span>> {
+        if input.len() >= cut_route_from() {
+            cut_across_cores_at_every_line(input, |whole, lo, hi| {
+                word_literals_reading(ByteReader::within(whole, lo, hi, SettleBy::Lexer).lexing_lines_under(line_limit), &["kg"], &mut Unwatched)
+            })
+        } else {
+            word_literals_reading(ByteReader::new(input).lexing_lines_under(line_limit), &["kg"], &mut Unwatched)
+        }
+    }
+
+    /// An arm of a timing round: its label, and the call it times, which answers
+    /// `None` where it hands the input back.
+    type RouteArm<'a> = (&'a str, &'a dyn Fn() -> Option<Vec<crate::engine::Span>>);
+
+    /// Times `arms` over an input in an order `round` rotates, each the median
+    /// of five calls, printing for each its time and what it found under its
+    /// label with `about`, the input's description, after it.
+    fn time_route_arms(round: usize, about: &str, arms: &[RouteArm<'_>]) {
+        for k in 0..arms.len() {
+            let (label, arm) = arms[(round + k) % arms.len()];
+            let mut times = Vec::with_capacity(5);
+            let mut found: Option<Vec<crate::engine::Span>> = None;
+            for _call in 0..5 {
+                let clock = std::time::Instant::now();
+                let spans = arm();
+                times.push(clock.elapsed().as_secs_f64() * 1e3);
+                found = std::hint::black_box(spans);
+            }
+            times.sort_by(f64::total_cmp);
+            let said = match &found {
+                Some(spans) => format!("{} spans", spans.len()),
+                None => "handed back".to_string(),
+            };
+            println!("found\t{label}: {about}\t{said}");
+            println!("arm\t{label}: {about}\t{:.6}", times[times.len() / 2]);
+        }
+    }
+
+    /// Where a lex of one long line meets the walk of the whole file that
+    /// contains it, for rounds of timing. For each file `TREX_ROUTE_FIXTURES`
+    /// names and each of a list of lengths, the file [`with_a_long_line`] of
+    /// that length. Three arms, in an order the round `TREX_ROUND` names
+    /// rotates: the route for `"kg"` lexing a line of any length, the walk
+    /// alone, and the route under the [`LINE_READ_LIMIT`] rule with the walk
+    /// where it hands the input back.
+    #[test]
+    #[ignore = "a timing round, run by name with TREX_ROUTE_FIXTURES naming the files and TREX_ROUND the round"]
+    fn where_a_long_line_meets_the_walk_of_its_file() {
+        let (round, fixtures) = round_and_fixtures();
+        let pattern = crate::parse("\"kg\"").expect("a quoted word parses");
+        for path in &fixtures {
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(why) => panic!("{path}: {why}"),
+            };
+            let name = std::path::Path::new(path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+            for kib in [64usize, 128, 256, 1024] {
+                if bytes.len() < 2 * kib * 1024 {
+                    continue;
+                }
+                let input = with_a_long_line(&bytes, kib * 1024);
+                let lexed = || kg_route_lexing_under(&input, usize::MAX);
+                let walk = || Some(engine(&pattern, &input));
+                let limited = || match kg_route_lexing_under(&input, LINE_READ_LIMIT) {
+                    Some(spans) => Some(spans),
+                    None => Some(engine(&pattern, &input)),
+                };
+                time_route_arms(
+                    round,
+                    &format!("one line of {kib} KiB, {name}"),
+                    &[
+                        ("the route with the long line lexed", &lexed),
+                        ("the walk", &walk),
+                        ("the route under the 64 KiB rule, then the walk where it declines", &limited),
+                    ],
+                );
+            }
+        }
+    }
+
+    /// Where the word-literal route's line bound, a [`LINE_READ_SHARE`]th of its
+    /// input past [`LINE_READ_LIMIT`], meets the [`LINE_READ_LIMIT`] rule alone,
+    /// for rounds of timing. For each file `TREX_ROUTE_FIXTURES` names, the file
+    /// [`with_a_long_line`] at lengths either side of a [`LINE_READ_SHARE`]th of
+    /// its length (under 2 MiB, where the share is under the limit, at 64 and
+    /// 96 KiB). Two arms, in an order the round `TREX_ROUND` names rotates, each
+    /// with the walk where it hands the input back: the route under the
+    /// [`LINE_READ_LIMIT`] rule, and the route as it ships.
+    #[test]
+    #[ignore = "a timing round, run by name with TREX_ROUTE_FIXTURES naming the files and TREX_ROUND the round"]
+    fn where_the_line_bound_meets_its_share() {
+        let (round, fixtures) = round_and_fixtures();
+        let pattern = crate::parse("\"kg\"").expect("a quoted word parses");
+        for path in &fixtures {
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(why) => panic!("{path}: {why}"),
+            };
+            let name = std::path::Path::new(path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+            let share = bytes.len() / LINE_READ_SHARE;
+            let lengths: Vec<usize> = if share > LINE_READ_LIMIT {
+                vec![share * 3 / 4, share * 15 / 16, share * 17 / 16, share * 5 / 4]
+            } else {
+                vec![LINE_READ_LIMIT, LINE_READ_LIMIT * 3 / 2]
+            };
+            for len in lengths {
+                let input = with_a_long_line(&bytes, len);
+                let limited = || match kg_route_lexing_under(&input, LINE_READ_LIMIT) {
+                    Some(spans) => Some(spans),
+                    None => Some(engine(&pattern, &input)),
+                };
+                let ships = || match byte_route_word_literals(&["kg"], &input) {
+                    Some(spans) => Some(spans),
+                    None => Some(engine(&pattern, &input)),
+                };
+                let verdict = match byte_route_word_literals(&["kg"], &input) {
+                    Some(_) => "the route as it ships answers",
+                    None => "the route as it ships declines",
+                };
+                time_route_arms(
+                    round,
+                    &format!("one line of {} KiB, 1/{} of {name}, {verdict}", len / 1024, bytes.len() / len.max(1)),
+                    &[
+                        ("the route under the 64 KiB rule, then the walk where it declines", &limited),
+                        ("the route as it ships, then the walk where it declines", &ships),
+                    ],
+                );
+            }
+        }
+    }
+
+    /// Where the routes that read windows spend their time over real files,
+    /// for rounds of timing: the files `TREX_ROUTE_FIXTURES` names and, for
+    /// each, the words `timed_words` reads off it, each as a quoted word with
+    /// a word token after it and with any token after it. `TREX_WINDOW_FORM`
+    /// names the call timed as the route: `scan`, every match by the windows,
+    /// which it is where the variable is not set; `first`, the first match;
+    /// `bound`, every match with the token after the word bound; `registers`,
+    /// a bound number alone, its registers resolved by a window at each of
+    /// the walk's spans. Where the call declines, the walk answers inside the
+    /// same reading. The walk alone is the other arm, in an order the round
+    /// `TREX_ROUND` rotates, and each arm prints the median of its calls and
+    /// what it found.
+    #[test]
+    #[ignore = "a timing round, run by name with TREX_ROUTE_FIXTURES naming the files and TREX_ROUND the round"]
+    fn where_a_window_spends_its_time() {
+        let fixtures = match std::env::var("TREX_ROUTE_FIXTURES") {
+            Ok(fixtures) => fixtures,
+            Err(why) => panic!("TREX_ROUTE_FIXTURES names the files to time: {why}"),
+        };
+        let round = count_from("TREX_ROUND", 0);
+        let form = match std::env::var("TREX_WINDOW_FORM") {
+            Ok(form) => form,
+            Err(std::env::VarError::NotPresent) => "scan".to_string(),
+            Err(why) => panic!("TREX_WINDOW_FORM is set and is not text: {why}"),
+        };
+        assert!(
+            ["scan", "first", "bound", "registers"].contains(&form.as_str()),
+            "TREX_WINDOW_FORM is scan, first, bound or registers, not {form:?}"
+        );
+        for path in fixtures.split(';').filter(|path| !path.is_empty()) {
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(why) => panic!("{path}: {why}"),
+            };
+            let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+            // Each row's name and its pattern's source.
+            let mut shapes: Vec<(String, String)> = Vec::new();
+            if form == "registers" {
+                shapes.push(("a bound number".to_string(), "\\N:n".to_string()));
+            } else {
+                for (class, word) in timed_words(&bytes) {
+                    for (after, atom) in [("a word", "\\W"), ("any token", ".")] {
+                        let bind = if form == "bound" { ":v" } else { "" };
+                        shapes.push((format!("{class} word then {after}"), format!("\"{word}\" {atom}{bind}")));
+                    }
+                }
+            }
+            for (row, src) in shapes {
+                let pattern = crate::parse(&src).expect("a quoted word and a plain atom parse");
+                let spans = if form == "registers" { engine(&pattern, &bytes) } else { Vec::new() };
+                let registers =
+                    || crate::nfa::captures_over_parts(&pattern, &bytes, &spans).expect("the single-pass engine takes these patterns").len();
+                let route = || match form.as_str() {
+                    "first" => match first_by_literal_windows(&pattern, &bytes) {
+                        Some(first) => (usize::from(first.is_some()), false),
+                        None => (usize::from(!engine(&pattern, &bytes).is_empty()), true),
+                    },
+                    "bound" => match scan_captures_by_literal_windows(&pattern, &bytes) {
+                        Some(found) => (found.len(), false),
+                        None => (engine(&pattern, &bytes).len(), true),
+                    },
+                    "registers" => match captures_by_windows(&pattern, &bytes, &spans) {
+                        Some(found) => (found.len(), false),
+                        None => (registers(), true),
+                    },
+                    _ => match scan_by_literal_windows(&pattern, &bytes) {
+                        Some(found) => (found.len(), false),
+                        None => (engine(&pattern, &bytes).len(), true),
+                    },
+                };
+                let walk = || match form.as_str() {
+                    "first" => (usize::from(!engine(&pattern, &bytes).is_empty()), false),
+                    "registers" => (registers(), false),
+                    _ => (engine(&pattern, &bytes).len(), false),
+                };
+                for k in 0..2 {
+                    let routed = (round + k).is_multiple_of(2);
+                    let (label, calls) = if routed { ("the route, then the walk where it declines", 5) } else { ("the walk", 3) };
+                    let mut times = Vec::with_capacity(calls);
+                    let mut found = (0, false);
+                    for _call in 0..calls {
+                        let clock = std::time::Instant::now();
+                        found = std::hint::black_box(if routed { route() } else { walk() });
+                        times.push(clock.elapsed().as_secs_f64() * 1e3);
+                    }
+                    times.sort_by(f64::total_cmp);
+                    println!("arm\t{label}: {row}, {name}\t{:.6}", times[times.len() / 2]);
+                    let declined = if found.1 { ", the route declined" } else { "" };
+                    println!("found\t{label}: {row} {src}, {name}\t{} spans{declined}", found.0);
+                }
+            }
+        }
+    }
+
+    /// What one window costs, for the price the window dispatch hands the
+    /// scheduler: for each file `TREX_ROUTE_FIXTURES` names and each quoted
+    /// word `timed_words` reads off it with a word token after it, the
+    /// anchors the route finds, and then every window read and attempted on
+    /// one thread with its buffers kept, as a leaf of `windows_over` reads
+    /// them. An `arm` line gives the nanoseconds per window, by the median of
+    /// five passes over the anchors; the line beside it gives the anchors, the
+    /// windows that matched and the bytes of lines a pass lexed.
+    #[test]
+    #[ignore = "a timing probe, run by name with TREX_ROUTE_FIXTURES naming the files"]
+    fn what_a_window_costs() {
+        let fixtures = match std::env::var("TREX_ROUTE_FIXTURES") {
+            Ok(fixtures) => fixtures,
+            Err(why) => panic!("TREX_ROUTE_FIXTURES names the files to time: {why}"),
+        };
+        for path in fixtures.split(';').filter(|path| !path.is_empty()) {
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(why) => panic!("{path}: {why}"),
+            };
+            let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+            for (class, word) in timed_words(&bytes) {
+                let src = format!("\"{word}\" \\W");
+                let row = format!("{class} word then a word, {name}");
+                let pattern = crate::parse(&src).expect("a quoted word and a word parse");
+                let Some((anchors, compiled, atoms)) = literal_window_anchors(&pattern, &bytes) else {
+                    println!("found\ta window: {row} {src}\tthe route declines");
+                    continue;
+                };
+                if anchors.is_empty() {
+                    println!("found\ta window: {row} {src}\tno anchor");
+                    continue;
+                }
+                let absent = absent_guard_literals(&pattern, &bytes);
+                let reserve = atoms + 1;
+                let shape = crate::nfa::flat_shape(&compiled);
+                let mut times = Vec::with_capacity(5);
+                let (mut matched, mut lexed) = (0usize, 0usize);
+                for _pass in 0..5 {
+                    let mut lines = Lines::default();
+                    let mut scratch = crate::nfa::AttemptScratch::for_program(&compiled);
+                    (matched, lexed) = (0, 0);
+                    let clock = std::time::Instant::now();
+                    for anchor in &anchors {
+                        let before = lines.lexed;
+                        if let Window::Lexed { from, first, to } = window_at(&bytes, anchor.start(), reserve, &mut lines) {
+                            let toks = &lines.toks[first..];
+                            let hit = match &shape {
+                                Some(shape) => crate::nfa::flat_match_at_first_token(&compiled, shape, &bytes[from..to], toks, &mut scratch),
+                                None => crate::nfa::match_at_first_token(&compiled, &bytes[from..to], toks, &mut scratch, &absent),
+                            };
+                            matched += usize::from(hit.is_some());
+                            if lines.lexed != before {
+                                lexed += to - from;
+                            }
+                        }
+                    }
+                    times.push(clock.elapsed().as_secs_f64() * 1e9 / anchors.len() as f64);
+                }
+                times.sort_by(f64::total_cmp);
+                println!("arm\ta window, in nanoseconds: {row}\t{:.1}", times[times.len() / 2]);
+                println!("found\ta window: {row} {src}\t{} anchors, {matched} matched, {lexed} bytes of lines lexed", anchors.len());
+            }
+        }
     }
 }

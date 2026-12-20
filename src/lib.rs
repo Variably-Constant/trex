@@ -31,46 +31,75 @@
 //! returns the matches [`scan`] returns. See
 //! `wiki/content/docs/explanation/architecture.md` for the architecture.
 
-// Crate-wide: no unsafe, with two deliberate exceptions, both under the
-// same runtime-feature-detection safety contract. The hand-rolled SIMD
-// byte search in `byte_simd` carries a module-scoped
-// `#![allow(unsafe_code)]`; the entropy flag pass in `spectral` carries
-// an item-scoped one on its dispatcher and its gated body. Calling a
-// `#[target_feature]` function on a CPU without that feature is
-// undefined behavior, and in both places an `is_x86_feature_detected!`
-// probe immediately before the call is what discharges it. `deny` (not
-// `forbid`) is what lets those opt in.
+// Crate-wide: no unsafe. A module or an item that needs it opts in with
+// `allow(unsafe_code)` and states there the contract that makes it sound:
+// the SIMD bodies, each called only behind the feature probe that discharges
+// its `#[target_feature]` precondition; the calls into the operating system
+// and the device; the parallel lexer's writes to disjoint parts; a vector's
+// length set once its runs have filled it; the decoders' writer, which appends
+// within capacity reserved ahead, reads back what it wrote and sets a vector's
+// length to it; a vector made of zeroed memory the allocator gave, so that a
+// refusal of it is said in words; the mapped files read in place; and the
+// pointer a set-once cell keeps its value behind.
+// `deny` (not `forbid`) is what lets those opt in.
 #![deny(unsafe_code)]
 
 pub mod action;
 pub mod aggregate;
+pub(crate) mod ahead;
+pub mod archive;
+pub mod bits;
+pub mod bmp;
+pub mod sections;
 pub mod ast;
 pub mod byte_dfa;
 pub mod byte_lex;
 pub mod byte_nfa;
+pub mod byte_search;
 pub mod byte_simd;
 pub mod bytepat;
 pub mod bpe;
 pub mod builder;
+pub mod candump;
 pub mod canon;
 pub mod captures;
+pub(crate) mod casefold;
+pub mod cfb;
 mod checksum;
 pub mod context;
+pub mod cores;
 pub mod cursor;
 pub mod curvature;
 pub mod decoded;
 pub mod custom;
 pub mod declarations;
+pub mod dependence;
+pub mod detect;
+pub mod dicom;
 pub mod dual_grain;
 pub mod e8;
 pub mod echo;
 pub mod edit;
 pub mod encoding;
 pub mod ends_simd;
+pub(crate) mod adler_simd;
+pub(crate) mod base64_simd;
+pub(crate) mod crc_simd;
+pub(crate) mod cut_simd;
+pub(crate) mod fft_simd;
+pub(crate) mod period_simd;
+pub(crate) mod png_simd;
+pub(crate) mod span_simd;
+pub(crate) mod utf16_simd;
+pub(crate) mod utf8_simd;
 pub mod entanglement;
+pub mod event_time;
+pub mod exact;
 pub mod files;
+pub(crate) mod filled;
 pub mod flow;
 pub mod follow;
+pub mod fp128;
 mod fxhash;
 pub mod gauge;
 pub mod engine;
@@ -79,49 +108,126 @@ pub mod geodesic;
 pub mod grammar;
 pub mod gravity;
 pub mod holography;
+pub mod host;
 pub mod isa;
 pub mod kind_route;
+pub mod lattice;
+pub mod lens;
 pub mod lexer;
 pub mod library;
 pub mod magnitude;
+pub mod nesting;
+pub mod measured;
+pub mod mesh;
 pub mod nfa;
+pub mod nifti;
 pub mod observation;
 pub mod orbit;
+pub mod pairing;
 pub mod paint;
+pub(crate) mod palette;
+pub mod planar;
+pub mod ply;
+pub mod raster;
 pub mod parallel_lex;
 pub mod parser;
+pub mod pattern_reading;
+pub(crate) mod pool;
 pub mod pattern_set;
+pub mod pixels;
+pub mod png;
+pub mod gif;
+pub mod gltf;
+pub mod jpeg;
+pub mod tiff;
+pub mod lzw;
+pub mod ccitt;
+pub mod lzma;
+pub mod lzip;
+pub mod xz;
+pub mod sevenzip;
+pub mod bzip2;
+pub mod zstd;
+pub mod brotli;
+pub mod compress_z;
+pub mod aiff;
+pub mod flac;
+pub mod mp3;
+pub mod ebml;
+pub mod avi;
+pub mod flv;
+pub mod mpegts;
+pub mod elementary;
+pub mod mp4;
+pub mod ogg;
+pub mod csv;
+pub mod json;
+pub(crate) mod names;
+pub mod numbers;
+#[cfg(test)]
+pub(crate) mod oracle;
+pub mod paths;
+pub mod posix;
 pub mod prefilter;
 #[cfg(feature = "compress")]
 pub mod prior_cache;
 pub mod profile;
+pub mod pronom;
+pub mod selfref;
 pub mod explain;
 pub mod index;
 pub mod infer;
+pub mod inflate;
+pub mod instructions;
+pub mod rows;
+pub mod sqlite;
+pub mod events;
+pub mod message;
+pub mod midi;
 pub mod quantity;
+pub mod record_orbit;
 pub mod records;
 pub mod templates;
+pub mod redundancy;
+pub mod surprisal;
 pub mod relation;
+pub mod repeats;
 pub mod report;
+pub mod resident;
 pub mod resonator;
 pub mod review;
 pub mod rewrite;
+#[doc(hidden)]
+pub mod route_table;
 pub mod rule_scan;
+pub mod samples;
 pub mod seam;
+pub mod set_once;
 pub mod shape;
+pub mod siblings;
+mod sorted;
 pub mod spectral;
+pub mod spill;
+pub mod split;
 pub mod stats;
+#[doc(hidden)]
+pub mod steps;
+pub mod stl;
 pub mod streaming;
 pub mod stress;
 pub mod supertoken;
 #[cfg(feature = "tandem")]
 pub mod tandem;
+pub mod timeline;
 pub mod token;
 pub mod tokutil;
 pub mod topology;
 pub mod trace;
 pub mod typed;
+pub mod volume;
 pub mod window;
+pub mod xml;
+pub mod yaml;
 
 /// Where the notes of the scheduler TREX runs its parallel work on go: a
 /// calibration it measured, a lever it read. A program embedding TREX
@@ -131,7 +237,7 @@ pub use flynnel::notice;
 
 pub use context::{
     Agreement, ContextConfig, ContextField, RelationContext, RelationReading, Window,
-    WindowProfile,
+    WindowProfile, WindowReading,
 };
 pub use captures::{
     CaptureSlots, SlotCursor, captures_read, captures_read_at, captures_read_iter,
@@ -146,15 +252,19 @@ pub use curvature::{Curvature, EdgeCurvature};
 pub use dual_grain::{GrainTiming, scan_dual_grain};
 pub use echo::{EchoConfig, EchoField, EchoFrame, SuperEcho};
 pub use entanglement::Entanglement;
-pub use custom::{LibTest, Precedence, Rule, Severity, ShapeError, ShapeSet, TestFailure, TokenShape};
+pub use custom::{
+    DeclaredLens, LensTest, LibTest, Precedence, Rule, Severity, ShapeError, ShapeSet, TestFailure, TestLine,
+    TokenShape,
+};
 pub use declarations::Declarations;
 pub use ast::EmptyLoop;
 pub use builder::PatternBuilder;
 pub use pattern_set::{PatternSet, SetMatches};
 pub use engine::{
-    INLINE_REGS, Match, Regs, Span, captures, captures_over, captures_over_with_lists, captures_with_empty_loop,
-    captures_with_lists, captures_with_shapes, captures_with_shapes_and_lists, is_match, scan,
-    scan_with_empty_loop, scan_with_shapes,
+    INLINE_REGS, Match, Regs, Span, WideSpan, captures, captures_over, captures_over_with_lists, captures_with_empty_loop,
+    captures_with_lists, captures_with_shapes, captures_with_shapes_and_lists, is_match, longest_end,
+    longest_end_with_empty_loop, longest_end_with_shapes, longest_ends, longest_ends_with_empty_loop,
+    longest_ends_with_shapes, scan, scan_in, scan_with_empty_loop, scan_with_shapes,
 };
 pub use parser::parse_with_empty_loop;
 pub use flow::{
@@ -162,15 +272,16 @@ pub use flow::{
     analytic_signal,
 };
 pub use gpu::{
-    Backend, BackendUsed, Engine, Ran, device_available, gpu_eligible, scan_engine, scan_gpu, scan_with_backend,
+    Backend, BackendUsed, Engine, Ran, device_available, gpu_eligible, scan_engine, scan_engine_entries, scan_gpu,
+    scan_with_backend,
 };
 pub use geodesic::Geodesic;
 pub use grammar::{Grammar, GrammarError, Node};
 pub use holography::Holography;
 pub use magnitude::{MagnitudeConfig, MagnitudeField, MagnitudeFrame};
 pub use observation::{ObservationConfig, ObservationField, ObservationFrame};
-pub use orbit::{OrbitGroup, OrbitToken, canonical, same_orbit, tokenize};
-pub use parser::{ParseError, parse, parse_with_inputs};
+pub use orbit::{CaseFold, OrbitGroup, OrbitToken, canonical, same_orbit, tokenize};
+pub use parser::{ParseError, parse, parse_bytes, parse_with_inputs};
 pub use typed::{
     Clock, date_order_day_first, now_override, set_date_order_day_first, set_now, set_tz_offset,
 };
@@ -178,12 +289,12 @@ pub use profile::{
     AxisCtx, AxisProfile, EchoProfile, MagnitudeProfile, Profile, ShapeProfile, SpectralProfile,
     StressProfile, fold_profiles, fold_tokens,
 };
-pub use relation::{Chord, Edge, RelationField, RelationFrame, RelationKind};
+pub use relation::{Chord, Edge, MinimalCut, RelationField, RelationFrame, RelationKind, RelationReport};
 pub use resonator::{
     Spectrum, analyze_symbols, over_byte_values, over_bytes, over_supertokens, over_tokens,
 };
 pub use rewrite::{
-    Field, Keep, Mask, Matched, Reference, ReportAt, ReportField, ReportRule, Spanned, Template,
+    Field, Keep, Longest, Mask, Matched, Reference, ReportAt, ReportField, ReportRule, Spanned, Template,
     TemplateError, redactions, redactions_with_shapes, rewrite, rewrite_first, rewrite_n, rewrite_n_with,
     rewrite_with, rewrite_with_backend,
 };
@@ -250,6 +361,10 @@ mod wiki_aggregates {}
 mod wiki_records {}
 
 #[cfg(doctest)]
+#[doc = include_str!("../wiki/content/docs/reference/detection.md")]
+mod wiki_detection {}
+
+#[cfg(doctest)]
 #[doc = include_str!("../wiki/content/docs/reference/building-patterns.md")]
 mod wiki_building_patterns {}
 
@@ -278,6 +393,10 @@ mod wiki_axis_stress {}
 mod wiki_axis_flow {}
 
 #[cfg(doctest)]
+#[doc = include_str!("../wiki/content/docs/reference/axes/clock.md")]
+mod wiki_axis_clock {}
+
+#[cfg(doctest)]
 #[doc = include_str!("../wiki/content/docs/reference/axes/observation.md")]
 mod wiki_axis_observation {}
 
@@ -302,12 +421,28 @@ mod wiki_axis_spectral {}
 mod wiki_axis_seam {}
 
 #[cfg(doctest)]
+#[doc = include_str!("../wiki/content/docs/reference/axes/redundancy.md")]
+mod wiki_axis_redundancy {}
+
+#[cfg(doctest)]
 #[doc = include_str!("../wiki/content/docs/reference/axes/relation.md")]
 mod wiki_axis_relation {}
 
 #[cfg(doctest)]
 #[doc = include_str!("../wiki/content/docs/reference/axes/gravity.md")]
 mod wiki_axis_gravity {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../wiki/content/docs/reference/axes/memory.md")]
+mod wiki_axis_memory {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../wiki/content/docs/reference/axes/siblings.md")]
+mod wiki_axis_siblings {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../wiki/content/docs/reference/axes/units.md")]
+mod wiki_axis_units {}
 
 #[cfg(doctest)]
 #[doc = include_str!("../wiki/content/docs/how-to/extract-fields.md")]
@@ -446,6 +581,10 @@ mod wiki_howto_find_repeated_or_new_content {}
 mod wiki_howto_find_rare_lines_and_out_of_order_times {}
 
 #[cfg(doctest)]
+#[doc = include_str!("../wiki/content/docs/how-to/join-inputs-in-time.md")]
+mod wiki_howto_join_inputs_in_time {}
+
+#[cfg(doctest)]
 #[doc = include_str!("../wiki/content/docs/how-to/find-where-text-changes-kind.md")]
 mod wiki_howto_find_where_text_changes_kind {}
 
@@ -472,6 +611,18 @@ mod wiki_tutorial_axes_and_tools {}
 #[cfg(doctest)]
 #[doc = include_str!("../wiki/content/docs/tutorial/beyond-regex.md")]
 mod wiki_tutorial_beyond_regex {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../wiki/content/docs/explanation/trex-and-regex.md")]
+mod wiki_explanation_trex_and_regex {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../wiki/content/docs/tutorial/your-own-atoms.md")]
+mod wiki_tutorial_your_own_atoms {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../wiki/content/docs/how-to/custom-atom-recipes.md")]
+mod wiki_howto_custom_atom_recipes {}
 
 #[cfg(test)]
 mod tests {

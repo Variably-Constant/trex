@@ -89,7 +89,7 @@
 //!   supertokens  the unit's structure and the role before it; depth; length;
 //!                whether its structure recurs; the unit seam's cut; the kind it
 //!                opens with; the entanglement between units at its start; and
-//!                the unit rung's windowed readings
+//!                the unit grain's windowed readings
 //!
 //! A token's windowed readings are the rolling context's folds over the tokens
 //! before it - scale, depth, entropy, novelty, observer dependence, seam cuts
@@ -176,7 +176,7 @@ const BANDS: [(usize, usize, &str); BAND_COUNT] = [
     (3, 3, "punctuation over 128 bytes"),
     (3, 4, "other bytes over 128 bytes"),
 ];
-/// The names of a window's folds, at the token rung, at the unit rung, and of a
+/// The names of a window's folds, at the token grain, at the unit grain, and of a
 /// unit's own.
 const WINDOW_NAMES: [&str; 7] = [
     "window scale",
@@ -1380,24 +1380,20 @@ struct Context {
 
 /// A window's fold as the numbers the held-out models read: scale, depth,
 /// entropy, novelty, observer dependence, seam cuts and reversals.
-fn folds(w: &trex::context::WindowProfile) -> [f64; 7] {
+fn folds(w: &trex::context::WindowReading) -> [f64; 7] {
     [
         f64::from(w.magnitude.mean()),
         f64::from(w.stress.mean_depth()),
         f64::from(w.spectral.mean_entropy()),
         share(w.echo.novel, w.echo.count),
-        if w.observation.count == 0 {
-            0.0
-        } else {
-            f64::from(w.observation.disagreement_sum) / f64::from(w.observation.count)
-        },
+        f64::from(w.observation.mean_disagreement()),
         f64::from(w.seam.cuts),
         f64::from(w.flow.reversals),
     ]
 }
 
 /// Each fold of every window, cut at its own quantiles, under `names`.
-fn fold_readings(windows: &[trex::context::WindowProfile], names: [&'static str; 7]) -> Vec<(&'static str, Vec<u32>)> {
+fn fold_readings(windows: &[trex::context::WindowReading], names: [&'static str; 7]) -> Vec<(&'static str, Vec<u32>)> {
     let all: Vec<[f64; 7]> = windows.iter().map(folds).collect();
     names
         .iter()
@@ -1417,11 +1413,11 @@ fn context_of(bytes: &[u8], toks: &[Token]) -> Context {
     let flow = trex::flow::analyze(toks, bytes, trex::flow::Signal::Magnitude);
     let ctx = trex::profile::AxisCtx {
         spectral: Some(&spectral),
-        stress: Some(&stress),
+        stress: Some((&stress, toks)),
         echo: Some(&echo),
         observation: Some(&observation),
         seam: Some(&seam),
-        flow: Some(&flow),
+        flow: Some((&flow, toks)),
         ..trex::profile::AxisCtx::new(bytes)
     };
     let related =
@@ -1430,7 +1426,7 @@ fn context_of(bytes: &[u8], toks: &[Token]) -> Context {
     assert_eq!(related.value_history.len(), toks.len(), "the value history reads one fold a token");
     let mut at_token = fold_readings(&window.at_token, WINDOW_NAMES);
     let r = &related.at_token;
-    let scale_of = |w: &trex::context::WindowProfile| f64::from(w.magnitude.mean());
+    let scale_of = |w: &trex::context::WindowReading| f64::from(w.magnitude.mean());
     at_token.push(("earlier occurrences", r.iter().map(|x| octave(x.echoing.magnitude.count)).collect()));
     at_token.push(("tokens since the regime changed", r.iter().map(|x| octave(x.regime.magnitude.count)).collect()));
     at_token.push(("phase scale", quantiled(&r.iter().map(|x| scale_of(&x.phase)).collect::<Vec<f64>>())));
@@ -1750,7 +1746,7 @@ fn token_grain(bytes: &[u8], toks: &[Token], context: &Context) -> Grain {
     }
     let echoed =
         per_sig(&echo.frames.iter().map(|f| if f.novel() { 1 } else if f.echoed() { 2 } else { 0 }).collect::<Vec<u32>>());
-    let lag = per_sig(&echo.frames.iter().map(|f| f.back_lag.map_or(0, |l| 1 + l.get().ilog2())).collect::<Vec<u32>>());
+    let lag = per_sig(&echo.frames.iter().map(|f| f.back_lag.map_or(0, |l| 1 + l.ilog2())).collect::<Vec<u32>>());
     let shape_class = per_sig(&shape.frames.iter().map(|f| f.class).collect::<Vec<u32>>());
     let shape_novelty = per_sig(&shape.frames.iter().map(|f| bin01(f.novelty, 4)).collect::<Vec<u32>>());
     let shape_period = per_sig(&shape.frames.iter().map(|f| u32::from(f.period)).collect::<Vec<u32>>());
@@ -1892,7 +1888,8 @@ fn unit_grain(bytes: &[u8], toks: &[Token], context: &Context) -> Grain {
     let (seq, types, names) = dense_types(&keys);
     let roles: Vec<u32> = units.iter().map(|u| u.role.code()).collect();
     let role_before: Vec<u32> = (0..n).map(|u| if u >= 1 { roles[u - 1] } else { u32::MAX }).collect();
-    let depth: Vec<u32> = units.iter().map(|u| u.depth).collect();
+    // A depth past a u32's range reads as the largest one, one value of the axis.
+    let depth: Vec<u32> = units.iter().map(|u| u.depth.min(u64::from(u32::MAX)) as u32).collect();
     let seam_cuts: HashSet<usize> =
         trex::seam::analyze_supertokens(&units, &trex::seam::SeamConfig::default()).into_iter().collect();
     let seam: Vec<bool> = units.iter().map(|u| seam_cuts.contains(&u.start)).collect();

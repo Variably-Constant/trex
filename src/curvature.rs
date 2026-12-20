@@ -59,7 +59,7 @@ impl Curvature {
         if self.edges.is_empty() {
             return 0.0;
         }
-        self.edges.iter().map(|e| e.ricci).sum::<i32>() as f32 / self.edges.len() as f32
+        self.edges.iter().map(|e| i64::from(e.ricci)).sum::<i64>() as f32 / self.edges.len() as f32
     }
 
     /// The number of bridge edges (strictly negative curvature).
@@ -127,8 +127,13 @@ fn adjacency(field: &RelationField) -> Vec<Vec<usize>> {
 /// Read the curvature of an already-lexed stream.
 #[must_use]
 pub fn analyze(toks: &[Token], bytes: &[u8]) -> Curvature {
-    let field = relation::analyze(toks, bytes);
-    curvature_of(&adjacency(&field))
+    of_field(&relation::analyze(toks, bytes))
+}
+
+/// [`analyze`] over `field`, the relation field of the stream.
+#[must_use]
+pub fn of_field(field: &RelationField) -> Curvature {
+    curvature_of(&adjacency(field))
 }
 
 /// Read the curvature of the relation graph contracted onto `map`'s nodes.

@@ -22,10 +22,10 @@
 //!
 //! The phases, in the order the lex runs them:
 //!
-//!   boundaries    `safe_boundaries`, whose quoted-span prescan reads the whole
-//!                 input before a chunk is dispatched
-//!   blobs         `blob_runs_parallel`, the entropy prescan, likewise
-//!                 whole-input, timed beside its serial form because the serial
+//!   boundaries    `safe_boundaries`, which searches each division of the input
+//!                 for a cut before a chunk is dispatched
+//!   blobs         `blob_runs_parallel`, the entropy prescan, over the whole
+//!                 input, timed beside its serial form because the serial
 //!                 lexer runs one too and only the difference is a cost the
 //!                 parallel route uniquely carries
 //!   leaves        the dispatched `lex_chunk_significant_into` over the chunks,

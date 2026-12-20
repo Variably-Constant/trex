@@ -274,6 +274,23 @@ fn under(dir: &Path, prefix: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The file-type fixtures of the corpus TREX_CORPUS names, else the one under
+/// `root/target/corpus`, where tools/fetch_corpus.py has fetched them; `None`
+/// where it has not, which leaves the commands naming them counted as
+/// unrunnable, by name.
+fn corpus_fixtures(root: &Path) -> Option<std::path::PathBuf> {
+    let corpus = std::env::var_os("TREX_CORPUS").map_or_else(|| root.join("target").join("corpus"), std::path::PathBuf::from);
+    if !corpus.is_dir() {
+        return None;
+    }
+    std::fs::read_dir(&corpus)
+        .unwrap_or_else(|e| panic!("read {}: {e}", corpus.display()))
+        .map(|entry| entry.unwrap_or_else(|e| panic!("read an entry of {}: {e}", corpus.display())).path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("file-type-")))
+        .map(|p| p.join("fixture"))
+        .find(|p| p.is_dir())
+}
+
 /// Put the files under `from` that `examples` name into `to`, and say how
 /// many were placed.
 ///
@@ -283,7 +300,9 @@ fn under(dir: &Path, prefix: &Path, out: &mut Vec<PathBuf>) {
 /// which keeps a page that reads none of them from carrying Moby Dick.
 ///
 /// Placed before the page's own `$ cat` blocks are written, so a page that
-/// shows a file of that name still answers for itself.
+/// shows a file of that name still answers for itself. A name after `@`
+/// inside a word names a file too, as `~during(@talk.wav: P)` names the
+/// stream a pattern reads.
 fn seed(from: &Path, to: &Path, examples: &[Example]) -> usize {
     let mut rel = Vec::new();
     under(from, Path::new(""), &mut rel);
@@ -292,7 +311,7 @@ fn seed(from: &Path, to: &Path, examples: &[Example]) -> usize {
         let named = r.to_string_lossy().replace('\\', "/");
         let leaf = r.file_name().expect("a path from the walk names a file").to_string_lossy();
         let wanted = examples.iter().any(|ex| {
-            ex.words.iter().any(|w| {
+            ex.words.iter().flat_map(|w| named_in(w)).any(|w| {
                 let w = w.trim_end_matches('/');
                 w == named || w == leaf || named.starts_with(&format!("{w}/"))
             })
@@ -310,6 +329,13 @@ fn seed(from: &Path, to: &Path, examples: &[Example]) -> usize {
         placed += 1;
     }
     placed
+}
+
+/// The names a file can be named by in `word`: the word, and each name after
+/// an `@` in it, up to a space, a quote, a colon, a brace or a bracket.
+fn named_in(word: &str) -> impl Iterator<Item = &str> {
+    let ends = |c: char| c.is_whitespace() || matches!(c, ':' | '{' | '}' | '(' | ')' | '"' | '\'');
+    std::iter::once(word).chain(word.split('@').skip(1).filter_map(move |after| after.split(ends).next()))
 }
 
 /// Every markdown file under `dir`, recursively. A directory or entry that
@@ -785,6 +811,12 @@ fn every_documented_command_prints_what_the_document_shows() {
         let dir = base.join(format!("page-{k}"));
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
         seeded += seed(&root.join("tests").join("documented"), &dir, &examples);
+        // The detection page reads real files, a Word document, an MP3, a
+        // WebM, from the corpus tools/fetch_corpus.py fetches under
+        // target/corpus, so those are placed from there.
+        if let Some(fixtures) = corpus_fixtures(root) {
+            seeded += seed(&fixtures, &dir, &examples);
+        }
         let mut written = 0usize;
         for ex in &examples {
             // The files a reader has been shown by the time they reach this

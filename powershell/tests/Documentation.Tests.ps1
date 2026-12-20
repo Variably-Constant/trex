@@ -54,3 +54,26 @@ Describe 'Documented examples' -Skip:(-not ($PSVersionTable.PSEdition -eq 'Core'
         }
     }
 }
+
+Describe 'Help links' {
+    It 'opens the section of the reference that documents each cmdlet' {
+        $repo = [System.IO.Path]::GetFullPath((Join-Path (Join-Path $PSScriptRoot '..') '..'))
+        $reference = Join-Path (Join-Path (Join-Path (Join-Path (Join-Path $repo 'wiki') 'content') 'docs') 'reference') 'powershell'
+        $site = 'https://wiki.variablyconstant.com/trex/reference/powershell/'
+        $cmdlets = @(Get-Command -Module Trex -CommandType Cmdlet)
+        $cmdlets.Count | Should -BeGreaterOrEqual 55
+        $wrong = foreach ($cmdlet in $cmdlets) {
+            $section = "/#$($cmdlet.Name.ToLowerInvariant())"
+            $uri = [string] $cmdlet.HelpUri
+            if (-not ($uri.StartsWith($site) -and $uri.EndsWith($section))) {
+                "$($cmdlet.Name): $uri"
+                continue
+            }
+            $page = Join-Path $reference ($uri.Substring($site.Length, $uri.Length - $site.Length - $section.Length) + '.md')
+            if (-not (Select-String -LiteralPath $page -Pattern "^## $($cmdlet.Name)$" -CaseSensitive -Quiet)) {
+                "$($cmdlet.Name): no heading in $page"
+            }
+        }
+        @($wrong) | Should -BeNullOrEmpty
+    }
+}

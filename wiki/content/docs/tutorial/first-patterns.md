@@ -13,11 +13,11 @@ Each atom matches one token of a kind:
 
 | Atom | Matches | Atom | Matches |
 |---|---|---|---|
-| `\N` | a number | `\U` | a URL |
-| `\W` | a word or identifier | `\T` | a timestamp or date |
-| `\Q` | a quoted string | `\P` | a punctuation token |
-| `\I` | an IP address | `.` | any one token |
-| `\E` | an email address | `"lit"` | a token equal to `lit` |
+| `\N` | A number. | `\U` | A URL. |
+| `\W` | A word or identifier. | `\T` | A timestamp or date. |
+| `\Q` | A quoted string. | `\P` | A punctuation token. |
+| `\I` | An IP address. | `.` | Any one token. |
+| `\E` | An email address. | `"lit"` | A token equal to `lit`. |
 
 The [pattern syntax](../../reference/pattern-syntax/#token-atoms) lists versions, UUIDs, money,
 durations and the rest. An email is one token, so `\E` matches it whole.

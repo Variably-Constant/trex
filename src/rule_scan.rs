@@ -24,8 +24,35 @@ pub struct Finding {
     pub start: usize,
     pub end: usize,
     pub m: crate::Match,
+    /// The byte offset just past the longest reading of `m`, where the scan
+    /// found it: [`RuleScan::with_longest_ends`] asks for it, and a message or
+    /// a fix writing it asks for its own rule's.
+    pub longest_end: Option<usize>,
     pub message: String,
     pub fix: Option<String>,
+}
+
+impl Finding {
+    /// `template` rendered at the match as a report writes it, `at` being the
+    /// match's position, through [`crate::Longest`] where the finding holds
+    /// its longest end.
+    #[must_use]
+    pub fn render_report_bytes(&self, template: &crate::Template, input: &[u8], at: &crate::ReportAt<'_>) -> Vec<u8> {
+        match self.longest_end {
+            Some(end) => template.render_report_bytes(&crate::Longest { m: &self.m, end }, input, at),
+            None => template.render_report_bytes(&self.m, input, at),
+        }
+    }
+
+    /// [`Self::render_report_bytes`] as text, as
+    /// [`crate::Template::render_report`] gives it.
+    #[must_use]
+    pub fn render_report(&self, template: &crate::Template, input: &[u8], at: &crate::ReportAt<'_>) -> String {
+        match self.longest_end {
+            Some(end) => template.render_report(&crate::Longest { m: &self.m, end }, input, at),
+            None => template.render_report(&self.m, input, at),
+        }
+    }
 }
 
 /// A span's position: its first line and column and the line and column
@@ -98,6 +125,9 @@ struct Group {
     /// Whether the set's matches carry every binding under a repetition,
     /// because a message or a fix reads one by index.
     lists: bool,
+    /// Whether the set's matches need their longest ends, because a message
+    /// or a fix writes one.
+    longest: bool,
     /// The rules firing on records.
     records: Vec<usize>,
 }
@@ -113,7 +143,15 @@ impl Group {
             }
             Some(builder.build().map_err(|e| format!("files globs: {e}"))?)
         };
-        Ok(Group { files: files.to_vec(), accepts, plain: Vec::new(), set: None, lists: false, records: Vec::new() })
+        Ok(Group {
+            files: files.to_vec(),
+            accepts,
+            plain: Vec::new(),
+            set: None,
+            lists: false,
+            longest: false,
+            records: Vec::new(),
+        })
     }
 
     /// Whether the group reads the input named `name`: every input where it
@@ -136,6 +174,8 @@ pub struct RuleScan {
     fixes: Vec<Option<crate::Template>>,
     queries: Vec<Option<Query>>,
     groups: Vec<Group>,
+    /// Whether every finding carries its longest end, whatever its rule writes.
+    longest: bool,
 }
 
 impl RuleScan {
@@ -194,8 +234,29 @@ impl RuleScan {
             let names = group.plain.iter().map(|&i| rules[i].name.clone()).collect();
             group.set = Some(crate::PatternSet::named(pats, names).under(shapes.clone()));
             group.lists = group.plain.iter().any(|&i| reads_lists(rules, &messages, &fixes, i));
+            group.longest = group.plain.iter().any(|&i| rule_reads_longest(&messages, &fixes, i));
         }
-        Ok(RuleScan { shapes, messages, fixes, queries, groups })
+        Ok(RuleScan { shapes, messages, fixes, queries, groups, longest: false })
+    }
+
+    /// This scan with every finding carrying its longest end, for a report
+    /// that writes it whatever the rule's message and fix read.
+    #[must_use]
+    pub fn with_longest_ends(mut self) -> Self {
+        self.longest = true;
+        self
+    }
+
+    /// Whether a rule's message or fix writes its match's longest end, which
+    /// a stream does not find: see [`Self::stream`].
+    #[must_use]
+    pub fn reads_longest(&self) -> bool {
+        (0..self.messages.len()).any(|i| rule_reads_longest(&self.messages, &self.fixes, i))
+    }
+
+    /// Whether rule `i`'s findings carry their longest ends.
+    fn asks_longest(&self, i: usize) -> bool {
+        self.longest || rule_reads_longest(&self.messages, &self.fixes, i)
     }
 
     /// The rules, in declaration order; a finding's `rule` indexes them.
@@ -237,17 +298,25 @@ impl RuleScan {
 
     /// Every finding over `input`, named `name` where it has a name, in
     /// position order, then by rule; the first `cap` where one is given.
-    #[must_use]
-    pub fn findings(&self, name: Option<&str>, input: &[u8], index: &LineIndex, cap: Option<usize>) -> Vec<Finding> {
+    ///
+    /// # Errors
+    ///
+    /// What the record unit of a rule's record query reports: see
+    /// [`crate::records::RecordUnit::records`].
+    pub fn findings(&self, name: Option<&str>, input: &[u8], index: &LineIndex, cap: Option<usize>) -> Result<Vec<Finding>, String> {
         let mut out = Vec::new();
         for group in &self.groups {
             if !group.reads(name) {
                 continue;
             }
             if let Some(set) = &group.set {
-                for (k, m) in set.scan_matches(input, group.lists) {
+                let (members, matches): (Vec<usize>, Vec<crate::Match>) =
+                    set.scan_matches(input, group.lists).into_iter().unzip();
+                let ends = (self.longest || group.longest).then(|| set.longest_ends(input, &members, &matches));
+                for (place, (k, m)) in members.into_iter().zip(matches).enumerate() {
                     let i = group.plain[k];
-                    out.push(self.finding(i, m.start, m.end, m, name, input, index));
+                    let longest_end = ends.as_ref().filter(|_| self.asks_longest(i)).map(|ends| ends[place]);
+                    out.push(self.finding(i, m.start, m.end, m, longest_end, name, input, index));
                 }
             }
             for &i in &group.records {
@@ -255,7 +324,8 @@ impl RuleScan {
                     continue;
                 };
                 let lists = reads_lists(self.rules(), &self.messages, &self.fixes, i);
-                for hit in query.hits(input, &self.shapes, true) {
+                let ends = self.asks_longest(i).then(|| ends_by_span(&self.rules()[i].pattern, input, &self.shapes));
+                for hit in query.hits(input, &self.shapes, true)? {
                     // The message and the fix read the rule's first match in
                     // the record.
                     let Some(&(s, e)) = hit.spans.first() else {
@@ -272,7 +342,10 @@ impl RuleScan {
                     let Some(m) = resolved.into_iter().next() else {
                         continue;
                     };
-                    out.push(self.finding(i, hit.start, hit.end, m, name, input, index));
+                    let longest_end = ends.as_ref().map(|ends| {
+                        *ends.get(&(s, e)).expect("a record's first match is one a scan of its pattern reports")
+                    });
+                    out.push(self.finding(i, hit.start, hit.end, m, longest_end, name, input, index));
                 }
             }
         }
@@ -280,11 +353,12 @@ impl RuleScan {
         if let Some(n) = cap {
             out.truncate(n);
         }
-        out
+        Ok(out)
     }
 
     /// One finding of rule `i` covering `start..end`, its message and fix
-    /// rendered from the match `m`.
+    /// rendered from the match `m`, whose longest end is `longest_end` where
+    /// the scan found it.
     #[allow(clippy::too_many_arguments)]
     fn finding(
         &self,
@@ -292,24 +366,31 @@ impl RuleScan {
         start: usize,
         end: usize,
         m: crate::Match,
+        longest_end: Option<usize>,
         name: Option<&str>,
         input: &[u8],
         index: &LineIndex,
     ) -> Finding {
         let rule = &self.rules()[i];
-        let message = &self.messages[i];
-        let (line, col) = if message.reads_place() { index.line_col(input, m.start) } else { (0, 0) };
+        let template = &self.messages[i];
+        let (line, col) = if template.reads_place() { index.line_col(input, m.start) } else { (0, 0) };
         let place = crate::ReportAt {
             path: name.unwrap_or(""),
             line,
             col,
-            offsets: if message.reads_offsets() { index.offsets(input, m.start, m.end) } else { None },
+            offsets: if template.reads_offsets() { index.offsets(input, m.start, m.end) } else { None },
+            longest_end: longest_end.and_then(|end| index.offsets(input, end, end)).map(|(_, end)| end),
             pattern: Some(&rule.name),
             rule: Some(crate::ReportRule { name: &rule.name, severity: rule.severity.name(), message: "", fix: "" }),
         };
-        let message = message.render_report(&m, input, &place);
-        let fix = self.fixes[i].as_ref().map(|t| t.render(&m, input));
-        Finding { rule: i, start, end, m, message, fix }
+        let (message, fix) = match longest_end {
+            Some(end) => {
+                let held = crate::Longest { m: &m, end };
+                (template.render_report(&held, input, &place), self.fixes[i].as_ref().map(|t| t.render(&held, input)))
+            }
+            None => (template.render_report(&m, input, &place), self.fixes[i].as_ref().map(|t| t.render(&m, input))),
+        };
+        Finding { rule: i, start, end, m, longest_end, message, fix }
     }
 
     /// The rules that fire on records, by name: a stream scans none of them,
@@ -325,6 +406,11 @@ impl RuleScan {
     /// of files' rules scanned as one set. `units_before` is, for a surface
     /// counting offsets in a unit other than bytes, that unit and how many of
     /// it come before `origin`, which a message writing an offset counts in.
+    ///
+    /// # Panics
+    ///
+    /// A rule's message or fix writes its match's longest end, which a stream
+    /// does not find; a surface checks [`Self::reads_longest`] first.
     #[must_use]
     pub fn stream(
         &self,
@@ -363,7 +449,7 @@ impl RuleScan {
                 crate::captures_with_shapes(pattern, held, &self.shapes, &spans)
             };
             for m in resolved {
-                out.push(self.finding(i, m.start, m.end, m, name, held, index));
+                out.push(self.finding(i, m.start, m.end, m, None, name, held, index));
             }
         }
         out.sort_by_key(|f| (f.start, f.end, f.rule));
@@ -374,13 +460,19 @@ impl RuleScan {
     /// fix in its match's place, in position order, and the fixes left out
     /// for overlapping an earlier one, each placed by `index`, the line
     /// index of `input`.
-    #[must_use]
-    pub fn fix_edits(&self, name: &str, input: &[u8], index: &LineIndex) -> (Vec<Edit>, Vec<SkippedFix>) {
+    ///
+    /// # Errors
+    ///
+    /// What [`RuleScan::findings`] reports.
+    pub fn fix_edits(&self, name: &str, input: &[u8], index: &LineIndex) -> Result<(Vec<Edit>, Vec<SkippedFix>), String> {
         let mut edits = Vec::new();
         let mut skipped = Vec::new();
         let mut last_end = 0usize;
-        for f in self.findings(Some(name), input, index, None) {
-            let Some(fix) = f.fix else {
+        for f in self.findings(Some(name), input, index, None)? {
+            // The edit takes the bytes the fix renders, which keep a matched
+            // byte that is not UTF-8 as it is; `Finding::fix` is the same fix
+            // as text.
+            let Some(fix) = &self.fixes[f.rule] else {
                 continue;
             };
             if f.m.start < last_end {
@@ -389,15 +481,27 @@ impl RuleScan {
                 continue;
             }
             last_end = f.m.end;
-            edits.push(Edit { start: f.m.start, end: f.m.end, replacement: fix.into_bytes() });
+            let replacement = match f.longest_end {
+                Some(end) => fix.render_bytes(&crate::Longest { m: &f.m, end }, input),
+                None => fix.render_bytes(&f.m, input),
+            };
+            edits.push(Edit { start: f.m.start, end: f.m.end, replacement });
         }
-        (edits, skipped)
+        Ok((edits, skipped))
     }
 
     /// Every input's findings as one SARIF 2.1.0 document.
     #[must_use]
     pub fn sarif(&self, found: &[Found]) -> String {
-        let rules: Vec<SarifRule> = self.rules().iter().map(SarifRule::of).collect();
+        self.sarif_of(&self.sarif_results(found))
+    }
+
+    /// Each finding of `found` as the result a SARIF document lists, built
+    /// from its input's bytes. A report over many inputs can gather the
+    /// results one input at a time and drop each input once its results are
+    /// made.
+    #[must_use]
+    pub fn sarif_results(&self, found: &[Found]) -> Vec<SarifResult> {
         let mut results: Vec<SarifResult> = Vec::new();
         for one in found {
             let index = one.index();
@@ -414,7 +518,15 @@ impl RuleScan {
                 });
             }
         }
-        sarif(&rules, &results)
+        results
+    }
+
+    /// The SARIF 2.1.0 document holding `results`, with the scan's rules
+    /// listed.
+    #[must_use]
+    pub fn sarif_of(&self, results: &[SarifResult]) -> String {
+        let rules: Vec<SarifRule> = self.rules().iter().map(SarifRule::of).collect();
+        sarif(&rules, results)
     }
 
     /// One finding as a GitHub workflow annotation: `::LEVEL
@@ -434,7 +546,9 @@ impl RuleScan {
 
     /// One finding as the JSON object `scan --rules --json` writes: its rule,
     /// severity and message, its path where the input has a name, its
-    /// position, its text and captures, its fix and the rule's metadata.
+    /// position, its text and captures, its match's longest end where
+    /// [`Self::with_longest_ends`] asked for it, its fix and the rule's
+    /// metadata.
     #[must_use]
     pub fn finding_json(&self, name: Option<&str>, input: &[u8], index: &LineIndex, f: &Finding) -> String {
         use crate::report::{captures_json, json_escape};
@@ -450,19 +564,22 @@ impl RuleScan {
             out.push_str(&format!(",\"path\":\"{}\"", json_escape(n)));
         }
         out.push_str(&format!(
-            ",\"line\":{},\"col\":{},\"end_line\":{},\"end_col\":{},\"start\":{},\"end\":{},\"text\":\"{}\",\"captures\":{}",
+            ",\"line\":{},\"col\":{},\"end_line\":{},\"end_col\":{},\"start\":{},\"end\":{},{},\"captures\":{}",
             place.line,
             place.col,
             place.end_line,
             place.end_col,
             index.offset(f.start),
             index.offset(f.end),
-            json_escape(&String::from_utf8_lossy(&input[f.start..f.end])),
+            crate::report::text_members("text", &input[f.start..f.end]),
             // A rule finding reports its captures as text. The rule file
             // names the kinds, not the caller, so there is no choice of value
             // spelling to read here.
             captures_json(input, &f.m, "", None, None)
         ));
+        if let Some(end) = f.longest_end.filter(|_| self.longest) {
+            out.push_str(&format!(",\"longest_end\":{}", index.offset(end)));
+        }
         if let Some(fix) = &f.fix {
             out.push_str(&format!(",\"fix\":\"{}\"", json_escape(fix)));
         }
@@ -518,6 +635,10 @@ pub struct SharedRuleStream {
 
 impl SharedRuleStream {
     /// A stream over `scan`, as [`RuleScan::stream`] begins one.
+    ///
+    /// # Panics
+    ///
+    /// As [`RuleScan::stream`].
     #[must_use]
     pub fn new(
         scan: std::sync::Arc<RuleScan>,
@@ -573,6 +694,7 @@ impl Streams {
         lines_before: Option<usize>,
         units_before: Option<(OffsetUnit, usize)>,
     ) -> Streams {
+        assert!(!scan.reads_longest(), "a stream finds no longest end, and a rule's message or fix writes one");
         let groups = scan
             .groups
             .iter()
@@ -656,6 +778,27 @@ impl Streams {
 fn reads_lists(rules: &[Rule], messages: &[crate::Template], fixes: &[Option<crate::Template>], i: usize) -> bool {
     rules[i].pattern.has_list_registers()
         && (messages[i].reads_lists() || fixes[i].as_ref().is_some_and(crate::Template::reads_lists))
+}
+
+/// Whether rule `i`'s message or fix writes its match's longest end.
+fn rule_reads_longest(messages: &[crate::Template], fixes: &[Option<crate::Template>], i: usize) -> bool {
+    messages[i].reads_longest() || fixes[i].as_ref().is_some_and(crate::Template::reads_longest)
+}
+
+/// The longest end of every match of `pattern` over `input` under `shapes`,
+/// by the match's span. A record's first match is one of them, and records
+/// that nest can hand the same match over twice or go back to an earlier one,
+/// which a pattern with `\K` does not take: its matches come in the order a
+/// scan reports them.
+fn ends_by_span(
+    pattern: &crate::ast::Pattern,
+    input: &[u8],
+    shapes: &ShapeSet,
+) -> std::collections::HashMap<(usize, usize), usize> {
+    let spans = crate::scan_with_shapes(pattern, input, shapes);
+    let matches = crate::captures_with_shapes(pattern, input, shapes, &spans);
+    let ends = crate::longest_ends_with_shapes(pattern, input, shapes, &matches);
+    matches.iter().map(|m| (m.start, m.end)).zip(ends).collect()
 }
 
 /// The rule files `paths` name, in order: a file as it is, a directory as
@@ -846,7 +989,7 @@ mod tests {
     fn a_message_places_its_match_in_the_index_unit() {
         let scan = placing_scan();
         let text = "\u{E9}\u{1F600} abc\n".as_bytes();
-        let message = |index: &LineIndex| scan.findings(None, text, index, None)[0].message.clone();
+        let message = |index: &LineIndex| scan.findings(None, text, index, None).expect("the findings read")[0].message.clone();
         assert_eq!(message(&LineIndex::new(text)), "abc at 7..10");
         assert_eq!(message(&LineIndex::new(text).counting(text, OffsetUnit::CodePoints, Some(0))), "abc at 3..6");
         assert_eq!(message(&LineIndex::new(text).counting(text, OffsetUnit::Utf16, Some(0))), "abc at 4..7");
@@ -884,10 +1027,87 @@ mod tests {
         let scan = placing_scan();
         let text = b"x abc\n".to_vec();
         let index = LineIndex::new(&text);
-        let findings = scan.findings(Some("f.txt"), &text, &index, None);
+        let findings = scan.findings(Some("f.txt"), &text, &index, None).expect("the findings read");
         let found = [Found { name: Some("f.txt".into()), input: text, byte_base: Some(0), line_base: Some(0), findings }];
         let doc = scan.sarif(&found);
         assert!(doc.contains("]}},\"columnKind\":\"unicodeCodePoints\",\"results\":[{"), "{doc}");
         assert!(sarif(&[], &[]).contains("\"columnKind\":\"unicodeCodePoints\",\"results\":[]"));
+    }
+
+    /// A fix's edit keeps the matched bytes its template references as they
+    /// are, a byte that is not UTF-8 included, while the finding's fix is the
+    /// same fix as text.
+    #[test]
+    fn a_fix_edit_keeps_the_bytes_it_references() {
+        let mut shapes = ShapeSet::new();
+        shapes.declare_text("rule wrapped note \"wrap\" = .\nfix wrapped = [${0}]\n").expect("the rule declares");
+        let scan = RuleScan::new(shapes).expect("the rule scans");
+        let text: &[u8] = b"a \xff\xfe b\n";
+        let index = LineIndex::new(text);
+        let (edits, skipped) = scan.fix_edits("f.txt", text, &index).expect("the fixes read");
+        assert!(skipped.is_empty());
+        let spans = crate::scan(&crate::parse(".").expect("parses"), text);
+        let want: Vec<Edit> =
+            spans.iter().map(|s| Edit { start: s.start(), end: s.end(), replacement: [b"[", &text[s.range()], b"]"].concat() }).collect();
+        assert_eq!(edits, want);
+        assert!(edits.iter().any(|e| e.replacement.contains(&0xff)), "a fix over the stray bytes is among them");
+        let findings = scan.findings(Some("f.txt"), text, &index, None).expect("the findings read");
+        assert!(findings.iter().any(|f| f.fix.as_deref().is_some_and(|fix| fix.contains('\u{FFFD}'))), "the text form reads them as U+FFFD");
+    }
+
+    /// The scan over `text` of the rules `declared` declares.
+    fn findings_of(declared: &str, text: &[u8]) -> (RuleScan, Vec<Finding>) {
+        let mut shapes = ShapeSet::new();
+        shapes.declare_text(declared).expect("the rules declare");
+        let scan = RuleScan::new(shapes).expect("the rules scan");
+        let found = scan.findings(Some("f.txt"), text, &LineIndex::new(text), None).expect("the findings read");
+        (scan, found)
+    }
+
+    /// A message and a fix each ask for the longest end by writing it, and
+    /// each rule's own findings alone carry one.
+    #[test]
+    fn a_message_or_a_fix_writing_the_longest_end_finds_it() {
+        let declared = "rule said note \"to ${longest_end}: ${0:longest}\" = \"a\" | \"a\" \"b\"\n\
+                        rule fixed note \"plain\" = \"c\" | \"c\" \"d\"\n\
+                        fix fixed = <${0:longest}>\n\
+                        rule neither note \"none\" = \"e\"\n";
+        let text = b"a b c d e\n";
+        let (scan, found) = findings_of(declared, text);
+        assert!(scan.reads_longest());
+        let seen: Vec<(&str, Option<usize>, Option<&str>)> =
+            found.iter().map(|f| (f.message.as_str(), f.longest_end, f.fix.as_deref())).collect();
+        assert_eq!(seen, [
+            ("to 3: a b", Some(3), None),
+            ("plain", Some(7), Some("<c d>")),
+            ("none", None, None),
+        ]);
+        let (edits, _) = scan.fix_edits("f.txt", text, &LineIndex::new(text)).expect("the fixes read");
+        assert_eq!(edits, [Edit { start: 4, end: 5, replacement: b"<c d>".to_vec() }]);
+        let (quiet, _) = findings_of("rule plain note \"none\" = \"e\"\n", text);
+        assert!(!quiet.reads_longest());
+    }
+
+    /// Asked for them, every finding carries its end, a record's first match
+    /// among them.
+    #[test]
+    fn every_finding_carries_its_longest_end_when_the_scan_asks() {
+        let declared = "rule plain note \"p\" = \"a\" | \"a\" \"b\"\n\
+                        rule held note \"r\" = \"k\" \\K \\W+?\n\
+                        record held = paragraph\n";
+        let text = b"a b\nk x k y z\n";
+        let mut shapes = ShapeSet::new();
+        shapes.declare_text(declared).expect("the rules declare");
+        let scan = RuleScan::new(shapes).expect("the rules scan").with_longest_ends();
+        let index = LineIndex::new(text);
+        let found = scan.findings(Some("f.txt"), text, &index, None).expect("the findings read");
+        let ends: Vec<(usize, usize, Option<usize>)> = found.iter().map(|f| (f.m.start, f.m.end, f.longest_end)).collect();
+        let held = crate::parse(r#""k" \K \W+?"#).expect("parses");
+        let every = crate::captures(&held, text, &crate::scan(&held, text));
+        let reached = crate::longest_ends(&held, text, &every);
+        assert_eq!(ends[0], (0, 1, Some(3)));
+        assert_eq!(ends[1], (every[0].start, every[0].end, Some(reached[0])));
+        let object = scan.finding_json(Some("f.txt"), text, &index, &found[0]);
+        assert!(object.contains(r#","captures":{},"longest_end":3"#), "{object}");
     }
 }

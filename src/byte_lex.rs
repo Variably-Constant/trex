@@ -90,9 +90,9 @@ pub mod id {
 /// A number: the plain shape, digits then at most one decimal point between
 /// digits, which any byte may follow; or a longer shape, which no letter,
 /// digit, underscore or non-ASCII byte may follow - `0x`, `0b` or `0o` and
-/// digits of that radix with one `_` allowed between two of them, or decimal
-/// digits with `_` before each further group of three, then a fraction and an
-/// exponent.
+/// digits of that radix with one `_` allowed between two of them, a
+/// hexadecimal floating literal, or decimal digits with `_` before each
+/// further group of three, then a fraction and an exponent.
 ///
 /// The lexer's own scanner reads the same shapes and, where several fit,
 /// takes the longest. A point with nothing after it is not part of the plain
@@ -117,16 +117,58 @@ fn number_branches(b: &mut Builder) -> Piece {
     b.or(plain, further)
 }
 
-/// The shapes a number takes past the plain one: a radix literal, or decimal
-/// digits with `_` groups of three, an exponent, or both.
+/// The shapes a number takes past the plain one: a radix literal, a
+/// hexadecimal floating literal, or decimal digits with `_` groups of three,
+/// an exponent, or both.
 fn further_number_piece(b: &mut Builder) -> Piece {
     let hex = radix_piece(b, b"xX", hex_digit());
     let binary = radix_piece(b, b"bB", ByteClass::range(b'0', b'1'));
     let octal = radix_piece(b, b"oO", ByteClass::range(b'0', b'7'));
     let radix = b.or(hex, binary);
     let radix = b.or(radix, octal);
+    let hex_float = hex_float_piece(b);
+    let radix = b.or(radix, hex_float);
     let decimal = grouped_or_exponent_piece(b);
     b.or(radix, decimal)
+}
+
+/// `0x` or `0X`, hex digits with a point among or after them, or a point
+/// and hex digits, then `p` or `P`, a sign or none, and decimal digits: a
+/// hexadecimal floating literal, as C, Java and Go write one.
+fn hex_float_piece(b: &mut Builder) -> Piece {
+    let zero = b.class(ByteClass::just(b'0'));
+    let prefix = b.class(ByteClass::just(b'x').union(ByteClass::just(b'X')));
+    let head = b.then(zero, prefix);
+    let whole = hex_run_piece(b);
+    let point = b.class(ByteClass::just(b'.'));
+    let after = hex_run_piece(b);
+    let after = b.maybe(after);
+    let fraction = b.then(point, after);
+    let fraction = b.maybe(fraction);
+    let led = b.then(whole, fraction);
+    let point = b.class(ByteClass::just(b'.'));
+    let after = hex_run_piece(b);
+    let bare = b.then(point, after);
+    let mantissa = b.or(led, bare);
+    let mark = b.class(ByteClass::just(b'p').union(ByteClass::just(b'P')));
+    let sign = b.class(ByteClass::just(b'+').union(ByteClass::just(b'-')));
+    let sign = b.maybe(sign);
+    let digits = decimal_digits(b);
+    let exponent = b.then(mark, sign);
+    let exponent = b.then(exponent, digits);
+    let body = b.then(head, mantissa);
+    b.then(body, exponent)
+}
+
+/// One or more hex digits with one `_` allowed between two of them.
+fn hex_run_piece(b: &mut Builder) -> Piece {
+    let first = b.class(hex_digit());
+    let under = b.class(ByteClass::just(b'_'));
+    let under = b.maybe(under);
+    let next = b.class(hex_digit());
+    let step = b.then(under, next);
+    let rest = b.star(step);
+    b.then(first, rest)
 }
 
 /// `0`, one of the prefix `letters`, then `digit` bytes with one `_` allowed
@@ -293,17 +335,30 @@ fn scheme_byte() -> ByteClass {
         .union(ByteClass::just(b'-'))
 }
 
-/// What a URL's body runs over: every byte but the ones that end it.
-///
-/// The five ASCII whitespace bytes, the double quote and the two angle
-/// brackets end it, and everything else continues it - including the bytes
-/// above ASCII, which are not whitespace and so are body.
-fn url_body_byte() -> ByteClass {
+/// The bytes that end a URL's body: the five ASCII whitespace bytes, the
+/// double quote and the two angle brackets.
+fn url_stop() -> ByteClass {
     let mut stop = ByteClass::none();
     for b in b" \t\n\x0c\r\"<>" {
         stop.add(*b);
     }
-    stop.negate()
+    stop
+}
+
+/// What a URL's body runs over: every byte but the ones that end it,
+/// including the bytes above ASCII, which are not whitespace and so are body.
+fn url_body_byte() -> ByteClass {
+    url_stop().negate()
+}
+
+/// What a URL can end on without a bracket's help: a body byte but the
+/// punctuation that closes the text around the URL.
+fn url_last_byte() -> ByteClass {
+    let mut closing = url_stop();
+    for b in b".,;:!?`)]}" {
+        closing.add(*b);
+    }
+    closing.negate()
 }
 
 /// The base64url alphabet, in which a token's segments are spelled: letters,
@@ -543,7 +598,10 @@ fn mac_separators() -> ByteClass {
 /// The shape `lexer::try_mac` has. The scanner fixes the separator from the
 /// byte after the first pair and then requires it at every joint, so the two
 /// spellings are separate branches here rather than one branch over a class of
-/// both - a class would admit `aa:bb-cc:dd-ee:ff`, which the lexer refuses.
+/// both - a class would admit `aa:bb-cc:dd-ee:ff`, which the lexer refuses. The
+/// scanner also takes a separator with no letter or digit after it as the
+/// text's punctuation. That needs the second byte past the address, and a
+/// trailing condition here reads one, so this refuses every separator there.
 #[must_use]
 pub fn mac() -> ByteNfa {
     let mut b = Builder::new();
@@ -684,9 +742,11 @@ fn percent_piece(b: &mut Builder) -> Piece {
 /// word before a colon is a word and then a colon. The body must take at least
 /// one byte, so a scheme and its marker alone are not a URL.
 ///
-/// It carries no trailing condition. The body runs to the byte that ends it and
-/// there is no longer reading to refuse, which is what a trailing condition is
-/// for.
+/// It carries no trailing condition. The body stops at its last byte that can
+/// end a URL, and the longest such reading is the token. The punctuation closing
+/// the text around a URL is never that byte, except a closing bracket with an
+/// opening bracket of its kind before it. The scanner counts brackets, which an
+/// automaton cannot, so `http://x(a))` reads one byte further here.
 #[must_use]
 pub fn url() -> ByteNfa {
     let mut b = Builder::new();
@@ -706,9 +766,27 @@ fn url_piece(b: &mut Builder) -> Piece {
     let opener = b.then(colon, first_slash);
     let opener = b.then(opener, second_slash);
     let opened = b.then(scheme, opener);
-    let byte = b.class(url_body_byte());
-    let body = b.plus(byte);
+    let mut body = url_ending(b, url_last_byte());
+    for (open, close) in [(b'(', b')'), (b'[', b']'), (b'{', b'}')] {
+        let bracketed = url_ending_after(b, open, close);
+        body = b.or(body, bracketed);
+    }
     b.then(opened, body)
+}
+
+/// Any run of a URL's body, then one byte of `last`.
+fn url_ending(b: &mut Builder, last: ByteClass) -> Piece {
+    let byte = b.class(url_body_byte());
+    let run = b.star(byte);
+    let end = b.class(last);
+    b.then(run, end)
+}
+
+/// A run of a URL's body holding `open`, then `close`.
+fn url_ending_after(b: &mut Builder, open: u8, close: u8) -> Piece {
+    let opened = url_ending(b, ByteClass::just(open));
+    let closed = url_ending(b, ByteClass::just(close));
+    b.then(opened, closed)
 }
 
 /// A JSON Web Token: three `.`-separated base64url segments, led by `eyJ`.
@@ -877,6 +955,8 @@ mod tests {
         s.push_str("whole 1e3 1E3 2.5e-4 6.02e23 1e+10 0e5 0x3e8 0X3E8 0b1010 0o17 0xFFFF_FFFF 0b1010_1010\n");
         s.push_str("grouped 1_000_000 12_345.75 1_000e5 1_000.5e-3 2024_010 1_000.\n");
         s.push_str("split 1e3a 3e8m 1_0000 2024_01_02 20_11 0x_ff 0xff_ 0xffg 0b12 1.e3 10e 1e- 1e+ 1__000 1_000_0000\n");
+        s.push_str("floats 0x1.8p-1 0x1p10 0X1.FFFFFFFFFFFFFP+1023 0x.8p1 0x1.p3 0x1_0p-2 0x1.921fb54442d18p+1 0xA_B.C_Dp+0\n");
+        s.push_str("unfloats 0x1.8 0x1p 0x1p+ 0x.p1 0xp1 0x1.8p-1f 0x1._8p1 0x1_.8p1 0x1__0p1 0x1.8e3 0x1.8p1_0\n");
         s.push_str("sizes 10B 512KB 1.5GiB 2TB 10MB 3b 10M 10MBx 1.5GIB 10iB\n");
         s.push_str("shares 50% 3.5% 100% 50%x .5% 0%\n");
         s.push_str("spans 1500ms 2.5s 3h20m 90s 5m 5us 5ns 5x 5string 3h20 5msx\n");
@@ -957,13 +1037,22 @@ mod tests {
     #[test]
     fn a_url_needs_its_marker_and_a_body() {
         let nfa = url();
-        let cases: [(&[u8], Option<usize>); 9] = [
+        let cases: [(&[u8], Option<usize>); 17] = [
             (b"http://x.com/p", Some(14)),
             (b"https://a.b", Some(11)),
             (b"git+ssh://h/r.git", Some(17)),
             (b"http://x y", Some(8)),
             (b"http://x\"y", Some(8)),
             (b"http://x<y", Some(8)),
+            (b"http://x.", Some(8)),
+            (b"http://x,y", Some(10)),
+            (b"http://x).", Some(8)),
+            (b"http://x(a)", Some(11)),
+            (b"http://x(a).", Some(11)),
+            (b"http://x[a]", Some(11)),
+            (b"http://x{a}", Some(11)),
+            // The scanner counts brackets and stops at 11, which no automaton can.
+            (b"http://x(a))", Some(12)),
             (b"http://", None),
             (b"http:/x", None),
             (b"://x", None),
@@ -981,9 +1070,10 @@ mod tests {
     /// The automaton ends a URL where the lexer ends it, checked against the
     /// lexer's own output rather than a list written here.
     ///
-    /// The four shapes are the ones whose ends differ: a URL ended by
-    /// whitespace, one ended by the quote around it, one ended by the angle
-    /// bracket around it, and one whose scheme carries a mark.
+    /// The shapes are the ones whose ends differ: a URL ended by whitespace,
+    /// one ended by the quote around it, one ended by the angle bracket around
+    /// it, one whose scheme carries a mark, one before the marks that close a
+    /// sentence, one inside brackets, and one that opens a bracket of its own.
     #[test]
     fn the_automaton_ends_a_url_where_the_lexer_does() {
         let mut s = String::new();
@@ -992,6 +1082,9 @@ mod tests {
             s.push_str(&format!("src=\"https://cdn{i}.example/a.js\" ;\n"));
             s.push_str(&format!("<ftp://files{i}.example/x> ;\n"));
             s.push_str(&format!("git+ssh://git{i}.example/r.git ;\n"));
+            s.push_str(&format!("read http://host{i}.example/p, then http://host{i}.example/q.\n"));
+            s.push_str(&format!("see (http://host{i}.example/p) and [http://host{i}.example/q]!\n"));
+            s.push_str(&format!("see http://wiki{i}.example/a_(b), or http://wiki{i}.example/c_(d).\n"));
         }
         let input = s.into_bytes();
         let toks = crate::lexer::lex(&input);
