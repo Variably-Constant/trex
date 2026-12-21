@@ -109,7 +109,7 @@ As a library, the package is `trex-re` and the crate it names is `trex`:
 
 ```toml
 [dependencies]
-trex-re = "0.4.0"
+trex-re = "0.4.1"
 ```
 
 </details>

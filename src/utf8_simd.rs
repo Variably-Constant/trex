@@ -456,7 +456,7 @@ mod tests {
             let mut case = text.clone();
             let r = draws.next();
             if length > 0 {
-                let at = (r >> 8) as usize % length;
+                let at = ((r >> 8) % length as u64) as usize;
                 case[at] = (r & 0xFF) as u8;
             }
             case

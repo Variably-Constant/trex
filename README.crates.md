@@ -10,7 +10,7 @@ This crate is the Rust library and the `trex` command. The package is `trex-re`,
 
 ```toml
 [dependencies]
-trex-re = "0.4.0"
+trex-re = "0.4.1"
 ```
 
 A register binds a token that a later `=name` must equal, so `<\W:t>.*</=t>` matches an element closed by its own tag. A value predicate compares a token's value, so `\N{>=100}` finds the numbers of 100 or more. A rewrite template reads a capture's typed fields, such as an email address's domain:

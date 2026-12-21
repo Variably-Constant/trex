@@ -501,7 +501,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "trex-pwrs"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "PoWerRuSt",
  "trex-re",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "trex-re"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "crossbeam-queue",
  "cudarc",

@@ -1617,8 +1617,11 @@ mod tests {
     /// A gigabyte of zeros in 6.8 MB of gzip is left to the reading of its
     /// bytes, which the system's refusal stops with its kind: under a ceiling
     /// of a megabyte, it opens as none, and the `detect` lens's way through
-    /// is refused that megabyte.
+    /// is refused that megabyte. The ceiling is on address space reserved
+    /// ahead, which a 32-bit target cannot reserve for a gigabyte; there the
+    /// spill store for its tokens is refused instead.
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn a_gigabyte_of_zeros_is_left_to_the_reading_which_is_refused_by_kind() {
         use crate::spill::{Ceiling, REGION_STEP, ReadError, Refused};
         let zeros = vectors::gzip_of_repeats(&[0], 1 << 30);

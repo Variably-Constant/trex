@@ -1360,7 +1360,10 @@ fn units_across_cores(toks: &[Token], bytes: &[u8], piece: usize) -> Vec<SuperTo
     let wanted = toks.len() / piece.max(1);
     let mut cuts = vec![0usize];
     for j in 1..wanted {
-        let from = (toks.len() * j / wanted).max(cuts[cuts.len() - 1] + 1);
+        // Worked in 64 bits: the count of tokens times `j` passes a 32-bit
+        // `usize` long before the count does.
+        let share = (toks.len() as u64 * j as u64 / wanted as u64) as usize;
+        let from = share.max(cuts[cuts.len() - 1] + 1);
         let to = (from + piece).min(toks.len());
         if let Some(k) = (from..to).find(|&k| cuts_a_unit(toks, bytes, k)) {
             cuts.push(k);

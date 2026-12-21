@@ -3324,13 +3324,17 @@ mod tests {
         // Any field on `Followers` moves it, in either direction, so the figure
         // is pinned here rather than left to be believed.
         let entries = 1usize << DIRECT_TABLE_MAX_KEY_BITS;
-        let bytes = entries * std::mem::size_of::<Followers>();
         assert_eq!(entries, 65536, "the widest direct table is 65536 followers");
-        assert_eq!(
-            bytes, 2_097_152,
-            "the widest direct table reads as {bytes} bytes, so the size quoted on \
-             DIRECT_TABLE_MAX_KEY_BITS is no longer what it costs"
-        );
+        // The size quoted is a 64-bit target's, where a follower is 32 bytes.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let bytes = entries * std::mem::size_of::<Followers>();
+            assert_eq!(
+                bytes, 2_097_152,
+                "the widest direct table reads as {bytes} bytes, so the size quoted on \
+                 DIRECT_TABLE_MAX_KEY_BITS is no longer what it costs"
+            );
+        }
     }
 
     /// The coder whose counts are held in arrays gives the bits the reference

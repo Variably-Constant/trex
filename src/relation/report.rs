@@ -1177,10 +1177,14 @@ mod tests {
         // As much time again in the enclosures halves it.
         let encloses = ACROSS_FROM * EDGES_NS / ENCLOSURE_NS;
         assert_eq!(edge_runs(ACROSS_FROM, encloses, leaf), (leaf / 2, leaf * EDGES_NS));
-        // The deepest nesting still has the least.
-        let (tokens, ns) = edge_runs(1 << 20, (1 << 20) * (1 << 17), leaf);
-        assert_eq!(tokens, EDGES_LEAF);
-        assert_eq!(ns, EDGES_LEAF * EDGES_NS + (EDGES_LEAF << 17) * ENCLOSURE_NS);
+        // The deepest nesting still has the least. Its count of enclosures,
+        // 2^37, needs a 64-bit `usize`.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let (tokens, ns) = edge_runs(1 << 20, (1 << 20) * (1 << 17), leaf);
+            assert_eq!(tokens, EDGES_LEAF);
+            assert_eq!(ns, EDGES_LEAF * EDGES_NS + (EDGES_LEAF << 17) * ENCLOSURE_NS);
+        }
         // A short stream is one run until its edges take as long as a long one's.
         let short = ACROSS_FROM / 8;
         let until = (ACROSS_FROM - short) * EDGES_NS / ENCLOSURE_NS;

@@ -1653,8 +1653,9 @@ pub(crate) const WORD_PREFIX: usize = 256 << 10;
 /// leaves prose's `\bdie\b`, 13,892, to the raw search.
 pub(crate) const COLUMN_MATCHES_A_MIB: usize = 16_384;
 
-/// [`COLUMN_MATCHES_A_MIB`] over [`WORD_PREFIX`]: 4,096 matches.
-pub(crate) const COLUMN_MATCHES: usize = COLUMN_MATCHES_A_MIB * WORD_PREFIX / (1 << 20);
+/// [`COLUMN_MATCHES_A_MIB`] over [`WORD_PREFIX`]: 4,096 matches. The product
+/// is 2^32, which does not fit a 32-bit `usize`, so it is worked in 64 bits.
+pub(crate) const COLUMN_MATCHES: usize = (COLUMN_MATCHES_A_MIB as u64 * WORD_PREFIX as u64 / (1 << 20)) as usize;
 
 /// What the raw search over an input's first [`WORD_PREFIX`] bytes says about
 /// how a raw search of one word reads the input.
@@ -7931,8 +7932,10 @@ mod tests {
     /// of every pattern carries them and most patterns bind none. Two spans are
     /// sixteen bytes and the shared form's fat pointer is sixteen, so the two
     /// variants are the same width and the enum is the width of the `Vec` it
-    /// replaced.
+    /// replaced. On a 32-bit target a `Vec` is twelve bytes and the two spans
+    /// sixteen, so the two are the same width only where a word is 64 bits.
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn keeping_registers_inline_does_not_widen_a_match() {
         assert_eq!(
             size_of::<Regs>(),
@@ -7949,7 +7952,9 @@ mod tests {
     /// A match moved past 4 GiB keeps every offset through every accessor; the
     /// same spans reached two ways, or given whole, compare equal; and moved
     /// back under 4 GiB it is the match it was, its registers its own again.
+    /// Offsets past 4 GiB need a 64-bit `usize`.
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn a_match_moved_past_four_gib_keeps_its_offsets() {
         let names: std::sync::Arc<[String]> = std::sync::Arc::from(vec!["a".to_string(), "b".to_string()]);
         let registers = |pairs: [(u32, u32); 2]| Regs::from_slice(&pairs.map(|(start, end)| Span { start, end }));
@@ -7971,8 +7976,9 @@ mod tests {
 
     /// A match whose registers end past 4 GiB has no narrow spans to write
     /// through, so asking for them is refused rather than handing out spans
-    /// nothing reads.
+    /// nothing reads. Offsets past 4 GiB need a 64-bit `usize`.
     #[test]
+    #[cfg(target_pointer_width = "64")]
     #[should_panic(expected = "past 4 GiB")]
     fn the_narrow_registers_of_a_match_past_four_gib_are_refused() {
         let names: std::sync::Arc<[String]> = std::sync::Arc::from(vec!["a".to_string()]);
@@ -7993,10 +7999,14 @@ mod tests {
         let window = &input[4..];
         let moved: Vec<Match> = captures(&pattern, window, &scan(&pattern, window)).into_iter().map(|m| m.shifted(4)).collect();
         assert_eq!(moved, whole, "found over the window and moved");
-        let by = 4_500_000_000usize;
-        let far = whole[0].clone().shifted(by);
-        assert_eq!(far.captures()[0], whole[0].captures()[0], "moved past 4 GiB");
-        assert_eq!(far.remapped(|start| start - by, |end| end - by), whole[0], "moved back under 4 GiB");
+        // Offsets past 4 GiB need a 64-bit `usize`.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let by = 4_500_000_000usize;
+            let far = whole[0].clone().shifted(by);
+            assert_eq!(far.captures()[0], whole[0].captures()[0], "moved past 4 GiB");
+            assert_eq!(far.remapped(|start| start - by, |end| end - by), whole[0], "moved back under 4 GiB");
+        }
     }
 
     /// The two ways of keeping registers give the same answers, at every count
@@ -8851,7 +8861,9 @@ mod tests {
     ///
     /// The parts are asserted beside the whole so a failure says which field
     /// moved rather than only that something did.
+    /// The widths are a 64-bit target's, the hosts the sweep was tuned on.
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn a_state_is_the_width_the_sweep_was_tuned_for() {
         use std::mem::size_of;
         // Sixteen, not twenty-four: the heap arm's pointer cannot be null, and

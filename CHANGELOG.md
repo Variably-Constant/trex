@@ -18,6 +18,33 @@ place. Documentation lists changes to the documentation alone. Within
 each, changes are listed as Breaking, Added, Changed, Removed and Fixed.
 0.2.0 and earlier list their changes by kind alone.
 
+## 0.4.1 - 2026-12-21
+
+Only the Rust crate is published at this version. The Python package, the
+PowerShell module and the command's archives stay at 0.4.0, since they are
+64-bit builds and nothing in them changes.
+
+### Command line
+
+#### Fixed
+
+- `cargo install trex-re` builds the command for 32-bit targets, such as
+  armv7 and i686, where 0.4.0 did not compile.
+
+### Rust
+
+#### Fixed
+
+- The crate compiles for 32-bit targets, such as armv7 and i686. A constant
+  in the engine multiplied to 2^32 before dividing, which a 32-bit `usize`
+  does not fit, and a check of a supertoken's layout assumed that a `u64`
+  aligns to 8 bytes.
+- On a 32-bit target, the parallel lexer and the role cut place their
+  divisions right in an input of a few hundred megabytes, and the text check
+  reads an input past a gigabyte. A SQLite page, or a spill store too large
+  for the address space, is refused rather than read at a wrapped offset.
+  Each had worked out a product that a 32-bit `usize` does not fit.
+
 ## [0.4.0] - 2026-12-20
 
 ### Every surface

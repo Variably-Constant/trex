@@ -2709,8 +2709,11 @@ mod tests {
     /// A gzip for which the system refuses the memory ends the detect lens's
     /// way through, the error the memory refused with the gzip lens's words, and
     /// the compressed bytes are not cut in its place; once the memory is
-    /// given, detection reads the gzip through.
+    /// given, detection reads the gzip through. The refusal is of address
+    /// space reserved ahead, which a 32-bit target cannot reserve for an input
+    /// this size.
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn a_gzip_the_system_refuses_memory_ends_the_way_through() {
         use crate::spill::{Ceiling, REGION_STEP, ReadError, Refused};
         // Two megabytes of prose, which no layout detection names, in

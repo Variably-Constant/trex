@@ -1339,12 +1339,16 @@ impl Divisions {
     fn of(input: &[u8], target_chunks: usize) -> Divisions {
         let n = input.len();
         let mut divisions = Divisions { cuts: Vec::new(), stretches: Vec::new(), empty: 0 };
+        // Where division `k` falls, worked in 64 bits: `k` times the length
+        // passes a 32-bit `usize` for an input of a few hundred MB, and the
+        // quotient is at most the length again.
+        let division = |k: usize| (k as u64 * n as u64 / target_chunks as u64) as usize;
         for k in 1..target_chunks {
-            let from = k * n / target_chunks;
+            let from = division(k);
             // The search stops at the next division, whose own search starts
             // there, so the divisions together read the input once even when no
             // newline is ahead of them.
-            let limit = ((k + 1) * n / target_chunks).min(n);
+            let limit = division(k + 1).min(n);
             if let Some(cut) = newline_cut(input, from, limit) {
                 divisions.cuts.push(cut);
             } else if from < limit {

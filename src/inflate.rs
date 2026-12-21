@@ -2475,8 +2475,11 @@ mod tests {
 
     /// Stored blocks whose bytes the system will not back past their first
     /// megabyte are refused at the first byte of the block it would not
-    /// back, saying what the system refused.
+    /// back, saying what the system refused. The refusal is of address space
+    /// reserved ahead, which a 32-bit target cannot reserve for an input this
+    /// size, so there the bytes grow in a vector and nothing is refused.
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn stored_blocks_the_system_refuses_memory_say_so_at_the_block() {
         let made: Vec<u8> = (0..2 * REGION_STEP).map(|k| (k % 251) as u8).collect();
         let stream = super::vectors::stored_blocks(&made);
@@ -2523,38 +2526,43 @@ mod tests {
         }
         // Stored blocks past a megabyte, refused where the seventeenth
         // block's bytes start: byte 16 * (5 + 65535) + 5 of the deflate data.
-        let made: Vec<u8> = b"the quick brown fox jumps over the lazy dog\n".iter().copied().cycle().take(2 * REGION_STEP).collect();
-        let stream = super::vectors::stored_blocks(&made);
-        let refused_at = 16 * (5 + 65535) + 5;
-        let zlib_long = [b"\x78\x01".as_slice(), &stream, &adler32(&made).to_be_bytes()].concat();
-        // Two empty members of 23 bytes, then the long one, whose data starts
-        // at byte 56.
-        let empty: &[u8] = &[0x01, 0x00, 0x00, 0xFF, 0xFF];
-        let gzip_long = [gzip_member(empty, b""), gzip_member(empty, b""), gzip_member(&stream, &made)].concat();
-        let memory = Some(Refused::Memory { bytes: REGION_STEP });
-        let ceiling = Ceiling::at(REGION_STEP);
-        let e = inflate(&stream).expect_err("past the first megabyte");
-        assert_eq!((e.at, &e.refused), (refused_at, &memory));
-        let e = zlib(&zlib_long).expect_err("past the first megabyte");
-        assert_eq!((e.at, &e.refused), (2 + refused_at, &memory));
-        let e = gunzip(&gzip_long).expect_err("past the first megabyte");
-        assert_eq!((e.at, &e.refused), (56 + refused_at, &memory));
-        let e = gunzip_bytes(&gzip_long).expect_err("past the first megabyte");
-        assert_eq!((e.at, &e.refused), (56 + refused_at, &memory));
-        let read = [("zlib", lens("zlib", &zlib_long), 2 + refused_at), ("gzip", lens("gzip", &gzip_long), 56 + refused_at)];
-        drop(ceiling);
-        for (name, found, at) in read {
-            match found {
-                Ok(reading) => panic!("{name}: read through {:?} where the system refused the memory", reading.path),
-                Err(ReadError::Refused { refused: Refused::Memory { bytes }, words }) => {
-                    assert_eq!(bytes, REGION_STEP, "{name}");
-                    assert!(words.ends_with(&format!("{name}: the system refused {REGION_STEP} bytes of memory at byte {at}")), "{words}");
+        // The refusal is of address space reserved ahead, which a 32-bit
+        // target cannot reserve for an input this size.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let made: Vec<u8> = b"the quick brown fox jumps over the lazy dog\n".iter().copied().cycle().take(2 * REGION_STEP).collect();
+            let stream = super::vectors::stored_blocks(&made);
+            let refused_at = 16 * (5 + 65535) + 5;
+            let zlib_long = [b"\x78\x01".as_slice(), &stream, &adler32(&made).to_be_bytes()].concat();
+            // Two empty members of 23 bytes, then the long one, whose data
+            // starts at byte 56.
+            let empty: &[u8] = &[0x01, 0x00, 0x00, 0xFF, 0xFF];
+            let gzip_long = [gzip_member(empty, b""), gzip_member(empty, b""), gzip_member(&stream, &made)].concat();
+            let memory = Some(Refused::Memory { bytes: REGION_STEP });
+            let ceiling = Ceiling::at(REGION_STEP);
+            let e = inflate(&stream).expect_err("past the first megabyte");
+            assert_eq!((e.at, &e.refused), (refused_at, &memory));
+            let e = zlib(&zlib_long).expect_err("past the first megabyte");
+            assert_eq!((e.at, &e.refused), (2 + refused_at, &memory));
+            let e = gunzip(&gzip_long).expect_err("past the first megabyte");
+            assert_eq!((e.at, &e.refused), (56 + refused_at, &memory));
+            let e = gunzip_bytes(&gzip_long).expect_err("past the first megabyte");
+            assert_eq!((e.at, &e.refused), (56 + refused_at, &memory));
+            let read = [("zlib", lens("zlib", &zlib_long), 2 + refused_at), ("gzip", lens("gzip", &gzip_long), 56 + refused_at)];
+            drop(ceiling);
+            for (name, found, at) in read {
+                match found {
+                    Ok(reading) => panic!("{name}: read through {:?} where the system refused the memory", reading.path),
+                    Err(ReadError::Refused { refused: Refused::Memory { bytes }, words }) => {
+                        assert_eq!(bytes, REGION_STEP, "{name}");
+                        assert!(words.ends_with(&format!("{name}: the system refused {REGION_STEP} bytes of memory at byte {at}")), "{words}");
+                    }
+                    Err(other) => panic!("{name}: not refused the memory: {other}"),
                 }
-                Err(other) => panic!("{name}: not refused the memory: {other}"),
             }
+            assert!(zlib(&zlib_long).expect("a zlib stream").bytes == made);
+            assert!(gunzip(&gzip_long).expect("three members").bytes == made);
         }
-        assert!(zlib(&zlib_long).expect("a zlib stream").bytes == made);
-        assert!(gunzip(&gzip_long).expect("three members").bytes == made);
     }
 
     /// With no CRC-32 read, so on one thread and with no probe of the

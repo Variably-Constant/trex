@@ -5295,7 +5295,10 @@ mod tests {
     /// A raw deflate stream for which the system refuses the memory is noted
     /// on the data with what was refused and where, not passed over as bytes
     /// that are not a stream; once the system gives the memory it is read whole.
+    /// The refusal is of address space reserved ahead, which a 32-bit target
+    /// cannot reserve for an input this size.
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn a_deflate_stream_the_system_refuses_memory_is_noted_as_refused() {
         use super::deflate_type;
         use crate::spill::{Ceiling, REGION_STEP};

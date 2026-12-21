@@ -642,8 +642,12 @@ impl<'a> Db<'a> {
         if n == 0 {
             return Err("page 0, which is no page".to_string());
         }
-        let start = (n as usize - 1) * self.h.page_size;
-        self.b.get(start..start + self.h.page_size).ok_or_else(|| format!("page {n}, beyond the file's {} pages", self.h.pages))
+        let beyond = || format!("page {n}, beyond the file's {} pages", self.h.pages);
+        // A page whose offset does not fit a 32-bit `usize` is past the file
+        // too, refused rather than read at a wrapped offset.
+        let start = (n as usize - 1).checked_mul(self.h.page_size).ok_or_else(beyond)?;
+        let end = start.checked_add(self.h.page_size).ok_or_else(beyond)?;
+        self.b.get(start..end).ok_or_else(beyond)
     }
 
     fn page_header(&self, page: &[u8], number: u32) -> Result<PageHeader, String> {

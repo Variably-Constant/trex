@@ -404,7 +404,15 @@ fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
 const _: () = {
     assert!(size_of::<TokenKind>() == 2);
     assert!(size_of::<Token>() == 16 && align_of::<Token>() == 4);
-    assert!(size_of::<SuperToken>() == 2 * size_of::<usize>() + 16);
+    // A supertoken's four fields follow one another from its start with no
+    // gap, and it ends at its role's byte rounded up to its alignment, so
+    // `encode` writes every field it has: 32 bytes on a 64-bit target, 24 on
+    // a 32-bit one whose `u64` aligns to 8, such as armv7, and 20 on one whose
+    // `u64` aligns to 4, such as i686.
+    let word = size_of::<usize>();
+    assert!(offset_of!(SuperToken, start) == 0 && offset_of!(SuperToken, end) == word);
+    assert!(offset_of!(SuperToken, depth) == 2 * word && offset_of!(SuperToken, role) == 2 * word + 8);
+    assert!(size_of::<SuperToken>() == (2 * word + 9).next_multiple_of(align_of::<SuperToken>()));
 };
 
 // SAFETY: a token is `repr(C)`: its kind, a `repr(u8)` enum whose payloads
@@ -1312,7 +1320,15 @@ impl<T: Record> Spilled<T> {
     /// every one holds a [`Record`] type.
     fn create(folder: &Path, len: usize) -> Result<Spilled<T>, SpillError> {
         let stride = u32::try_from(size_of::<T>()).expect("a record is a few bytes");
-        let bytes = subetha_cxc::shared_array::array_file_size(len as u64, stride) as u64;
+        // The file's size, worked in 64 bits and refused where the array,
+        // which works the same size out in `usize`, could not count it.
+        let bytes = (len as u64)
+            .checked_mul(u64::from(stride))
+            .and_then(|records| records.checked_add(subetha_cxc::shared_array::ARRAY_DATA_OFFSET as u64));
+        // Where `usize` has 32 bits, a store past 4 GiB does not fit one.
+        #[cfg(target_pointer_width = "32")]
+        let bytes = bytes.filter(|&bytes| bytes <= u64::from(u32::MAX));
+        let bytes = bytes.ok_or_else(|| store_refused(folder, format!("{len} records of {stride} bytes, more than this target's address space maps")))?;
         let (path, made) = new_file(folder)?;
         let mut spilled = Spilled { array: None, removal: None, path, len, records: PhantomData };
         crate::host::reserve(&made, bytes).map_err(|why| store_refused(&spilled.path, why))?;

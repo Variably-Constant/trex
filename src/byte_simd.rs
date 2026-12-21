@@ -3030,7 +3030,7 @@ mod tests {
         let tier = crate::isa::tier();
         assert_eq!(pair_lanes_from::<b'"', b'\''>(&text, 128, tier), Some((128, u64::MAX)), "a whole block of quotes");
         assert_eq!(pair_lanes_from::<b'"', b'\''>(&text, 192, tier), Some((192, 0xFF)), "the last eight bytes");
-        for base in [256usize, 320, 1 << 40, usize::MAX & !63] {
+        for base in [256usize, 320, 1 << (usize::BITS - 24), usize::MAX & !63] {
             assert_eq!(pair_lanes_from::<b'"', b'\''>(&text, base, tier), None, "a block from {base} of 200 bytes");
         }
     }

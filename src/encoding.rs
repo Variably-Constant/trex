@@ -167,8 +167,10 @@ pub(crate) fn recognized(raw: &[u8]) -> Recognized {
     // text with a stray byte, not 16-bit text: a pair of ASCII letters is a
     // CJK letter in UTF-16, and UTF-16 text in a Latin script is half NUL
     // bytes.
+    // The share is compared in 64 bits, since four times the length passes a
+    // 32-bit `usize` past 1 GiB.
     let printable = raw.iter().filter(|&&b| (0x20..0x7F).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r')).count();
-    if printable * 5 >= raw.len() * 4 {
+    if printable as u64 * 5 >= raw.len() as u64 * 4 {
         return Recognized::Bytes;
     }
     // ASCII null-parity names the byte order to try first: an ASCII char's

@@ -972,6 +972,9 @@ mod tests {
         for (what, header) in [("the packed stream count", packed), ("a folder's substream count", substreams), ("the file count", files)] {
             match members(&archive_of(&header)) {
                 Ok(opened) => panic!("{what}: an archive of {} header bytes opened as {opened:?}", header.len()),
+                // Where `usize` has 32 bits, the count does not fit one and is
+                // refused as past any archive before the bytes are counted.
+                Err(why) if usize::BITS < 64 => assert!(why.starts_with(&format!("{what} of {}, past any archive", u64::MAX)), "{why}"),
                 Err(why) => assert_eq!(why, format!("the header is cut short at {what}")),
             }
         }
