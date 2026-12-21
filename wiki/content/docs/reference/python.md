@@ -12,7 +12,8 @@ The module is packaged as the `trex-re` wheel: one stable-ABI wheel for Python 3
 built from the repository's `python/` directory with maturin and the `gpu` feature, so a host
 with a CUDA device uses it and any other host runs the CPU engine. PyPI carries a wheel for
 Windows (`win_amd64`), Linux (`manylinux_2_28_x86_64`) and macOS (`macosx_11_0_arm64`); on
-FreeBSD pip builds one from the source distribution.
+FreeBSD pip builds one from the source distribution. The Windows wheel's library, `trex.pyd`,
+carries an Authenticode signature by Variably Constant.
 
 ```console
 $ pip install trex-re

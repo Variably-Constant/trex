@@ -20,11 +20,18 @@ each, changes are listed as Breaking, Added, Changed, Removed and Fixed.
 
 ## 0.4.1 - 2026-12-21
 
-Only the Rust crate is published at this version. The Python package, the
-PowerShell module and the command's archives stay at 0.4.0, since they are
-64-bit builds and nothing in them changes.
+The Python package and the PowerShell module are signed at this version,
+and the Rust crate compiles for 32-bit targets. The command's archives stay
+at 0.4.0, since nothing in a 64-bit build of the command changes; the Windows
+`trex.exe` in them is now signed.
 
 ### Command line
+
+#### Changed
+
+- The Windows `trex.exe` in the 0.4.0 release's archive carries an
+  Authenticode signature by Variably Constant, timestamped; the archive and
+  `SHA256SUMS` were replaced on that release.
 
 #### Fixed
 
@@ -44,6 +51,41 @@ PowerShell module and the command's archives stay at 0.4.0, since they are
   reads an input past a gigabyte. A SQLite page, or a spill store too large
   for the address space, is refused rather than read at a wrapped offset.
   Each had worked out a product that a 32-bit `usize` does not fit.
+
+### Python
+
+#### Changed
+
+- The Windows wheel's library, `trex.pyd`, carries an Authenticode signature
+  by Variably Constant, timestamped. What the package does is 0.4.0's.
+- PyPI's summary counts 25 token kinds, where it gave 26, and the package's
+  page lists every part of the module, `trex.axes` among them, each linked to
+  the Python reference.
+
+### PowerShell
+
+#### Changed
+
+- The module is signed: its manifest, scripts and Windows libraries carry an
+  Authenticode signature by Variably Constant, timestamped, and `Trex.cat`,
+  signed the same way, covers every file of the module, the Linux and macOS
+  libraries among them. What the module does is 0.4.0's.
+- The module is built with `cargo pwrs` 1.2.0 on PWRS 1.1.0, on every
+  platform.
+- The Gallery's description counts 25 token kinds and seventeen property
+  axes, where it gave 26 and twelve, and its release notes describe this
+  version, where they repeated 0.3.0's.
+
+### Documentation
+
+#### Changed
+
+- The getting-started page, the command reference and the Rust reference name
+  0.4.1, the version `cargo install trex-re` installs.
+- The README and the Python and PowerShell references say which binaries
+  carry a signature.
+- `README.crates.md` counts 25 token kinds, where it gave 26; crates.io shows
+  it from the next version of the crate.
 
 ## [0.4.0] - 2026-12-20
 

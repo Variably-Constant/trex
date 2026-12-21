@@ -776,6 +776,86 @@ fn the_crate_readme_names_this_version() {
     assert!(wrong.is_empty(), "README.crates.md names trex-re {wrong:?}; the crate is {version}");
 }
 
+/// A registry shows each version's description as it was published and never
+/// updates it, so the counts the descriptions state are the source's when
+/// they are built: the kinds the lexer reads as one atom each, which are
+/// `TokenKind`'s variants before `Whitespace`, and the property axes, one page
+/// each in the axes reference. Read in the crates.io README, PyPI's summary,
+/// the Gallery's description and the repository README.
+#[test]
+fn the_registry_descriptions_count_what_the_source_has() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_else(|e| panic!("read {p}: {e}"));
+    let token = read("src/token.rs");
+    let body = token.split_once("pub enum TokenKind {").expect("TokenKind is in src/token.rs").1;
+    let body = body.split_once("\n}").expect("TokenKind closes").0;
+    let kinds = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//") && l.ends_with(','))
+        .take_while(|l| *l != "Whitespace,")
+        .count();
+    let reference = root.join("wiki").join("content").join("docs").join("reference").join("axes");
+    let axes = std::fs::read_dir(&reference)
+        .unwrap_or_else(|e| panic!("read {}: {e}", reference.display()))
+        .map(|e| e.unwrap_or_else(|e| panic!("read an entry of {}: {e}", reference.display())))
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(".md") && name != "_index.md"
+        })
+        .count();
+    const WORDS: [&str; 21] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+        "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty",
+    ];
+    // A count written in digits or as a word; any other word is none.
+    let number = |w: &str| {
+        if !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()) {
+            Some(w.parse::<usize>().unwrap_or_else(|e| panic!("the count `{w}`: {e}")))
+        } else {
+            WORDS.iter().position(|x| x.eq_ignore_ascii_case(w))
+        }
+    };
+    let mut wrong = Vec::new();
+    let mut read_counts = 0usize;
+    for file in ["README.crates.md", "python/pyproject.toml", "powershell/Cargo.toml", "README.md"] {
+        // A TOML string continued with a backslash reads as one line.
+        let joined = read(file).replace("\\\r\n", "").replace("\\\n", "");
+        let text = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some((head, _)) = text.split_once(" more kinds are one atom each") {
+            let listed = head.rsplit_once("over them: a ").map(|(_, l)| l).unwrap_or_else(|| panic!("{file}: the kinds are not listed"));
+            let (named, more) = listed.rsplit_once(" and ").unwrap_or_else(|| panic!("{file}: the kinds' list ends in no count"));
+            let named = named.split(", ").count();
+            let more = number(more).unwrap_or_else(|| panic!("{file}: `{more}` is not a count"));
+            read_counts += 1;
+            if named + more != kinds {
+                wrong.push(format!("{file}: {named} kinds named and {more} more make {}; TokenKind has {kinds}", named + more));
+            }
+        }
+        for (at, _) in text.match_indices(" property axes") {
+            let before = text[..at].rsplit([' ', '[']).next().unwrap_or("");
+            if let Some(n) = number(before) {
+                read_counts += 1;
+                if n != axes {
+                    wrong.push(format!("{file}: {before} property axes; the axes reference has {axes}"));
+                }
+            }
+        }
+        for (at, _) in text.match_indices(" built-in token kinds") {
+            let before = text[..at].rsplit(' ').next().unwrap_or("");
+            if let Some(n) = number(before) {
+                read_counts += 1;
+                if n != kinds {
+                    wrong.push(format!("{file}: {before} built-in token kinds; TokenKind has {kinds}"));
+                }
+            }
+        }
+    }
+    assert!(read_counts >= 7, "only {read_counts} stated counts were found; a description changed its wording");
+    assert!(wrong.is_empty(), "registry descriptions whose counts are not the source's:\n{}", wrong.join("\n"));
+}
+
 #[test]
 fn every_documented_command_prints_what_the_document_shows() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

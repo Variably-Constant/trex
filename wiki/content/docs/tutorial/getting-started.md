@@ -18,7 +18,7 @@ newer. The `trex` binary for Windows x64, Linux x64 and macOS arm64 is also on t
 ```console
 $ cargo install trex-re
 $ trex --version
-trex 0.4.0
+trex 0.4.1
 ```
 
 On Windows, a build with `RUSTFLAGS` set to `-C target-feature=+crt-static`
@@ -29,7 +29,7 @@ given there replaces any rustflags of your own.
 {{< tab name="Rust" >}}
 ```toml
 [dependencies]
-trex-re = "0.4.0"
+trex-re = "0.4.1"
 ```
 
 The crate is named `trex` in code.

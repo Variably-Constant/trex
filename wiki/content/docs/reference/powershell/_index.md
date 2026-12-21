@@ -22,11 +22,15 @@ examples are on the task pages, under each one's PowerShell tab.
 Install-Module Trex
 ```
 
-A checkout builds the module with PWRS 1.1.0 from crates.io and `cargo pwrs` of the same
-release:
+Its manifest, scripts and Windows libraries carry an Authenticode signature by Variably
+Constant, and `Trex.cat`, signed the same way, covers every file of the module, the Linux and
+macOS libraries among them.
+
+A checkout builds the module with PWRS 1.1.0 from crates.io and `cargo pwrs` 1.2.0, which
+builds a module on that release:
 
 ```text
-cargo install cargo-pwrs --version 1.1.0
+cargo install cargo-pwrs --version 1.2.0
 cd powershell
 cargo pwrs build --release
 Import-Module ./target/pwrs/Trex

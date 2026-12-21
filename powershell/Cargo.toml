@@ -6,10 +6,10 @@ edition = "2024"
 rust-version = "1.98"
 description = """TREX (Token Regular EXpression) is a regex-shaped pattern language over typed \
 tokens. The lexer reads the input once into typed tokens and a pattern matches over them: a \
-whole number, word, quoted string, IP address, URL, email address, timestamp, version and 18 \
+whole number, word, quoted string, IP address, URL, email address, timestamp, version and 17 \
 more kinds are one atom each, and the whitespace between tokens is never written. A capture binds a named register that a \
 later token must equal, a balanced bracket group matches whole, and matching does not \
-backtrack. Twelve property axes read what the input does at each position, and a pattern \
+backtrack. Seventeen property axes read what the input does at each position, and a pattern \
 can ask any of them there."""
 license = "MIT"
 repository = "https://github.com/Variably-Constant/trex"
@@ -23,13 +23,11 @@ publish = false
 company = "Variably Constant"
 copyright = "(c) 2026 Mark Newton"
 license-uri = "https://github.com/Variably-Constant/trex/blob/main/LICENSE-MIT"
-release-notes = """This version puts the CUDA kernel in every Windows and Linux artifact, \
-this module's native library among them, built with CUDA 12.0 for NVIDIA drivers of the 525 \
-series or later. It adds readings of the gravity and context axes, every axis's own \
-thresholds as settings, written cuts on @seam and @ambiguous, and a hex token kind. A number \
-written with an exponent, a radix prefix or underscore groups lexes as one number, and text \
-outside ASCII reads as text. It breaks 0.2.0 callers, which is why it is 0.3.0. What changed \
-is listed in https://github.com/Variably-Constant/trex/blob/main/CHANGELOG.md."""
+release-notes = """This version is the first signed one. The module's manifest, scripts and \
+Windows libraries carry an Authenticode signature by Variably Constant, timestamped, and \
+Trex.cat, signed the same way, covers every file of the module, the Linux and macOS libraries \
+among them. What the module does is 0.4.0's. What changed is listed in \
+https://github.com/Variably-Constant/trex/blob/main/CHANGELOG.md."""
 
 # The module's native library. Its name is the file every platform folder
 # carries, kept apart from the `trex` binary's artifacts.
@@ -43,8 +41,8 @@ crate-type = ["cdylib"]
 # the source writes. PoWerRuSt 1.1.0 from crates.io: it holds a string
 # parameter as the caller's own string object, keeps a table's keys in order
 # on Windows PowerShell 5.1, and names the .NET exception an error reaches
-# PowerShell as. `cargo pwrs` of the same release builds the module, as
-# `cargo install cargo-pwrs --version 1.1.0` installs it.
+# PowerShell as. `cargo pwrs` 1.2.0 builds the module on it, as
+# `cargo install cargo-pwrs --version 1.2.0` installs it.
 pwrs = { package = "PoWerRuSt", version = "=1.1.0" }
 # The engine with its default features, as every trex surface takes it.
 trex = { package = "trex-re", path = ".." }

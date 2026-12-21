@@ -10,7 +10,7 @@ Each `trex` command's synopsis and flags. The examples are on the pages the rows
 
 ```console
 $ trex --version
-trex 0.4.0
+trex 0.4.1
 ```
 
 | Concern | Behavior |
