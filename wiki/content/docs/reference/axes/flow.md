@@ -1,417 +1,400 @@
 ---
-title: The flow axis
+title: Flow axis
 linkTitle: Flow
 weight: 70
 ---
 
-The flow axis follows a signal along the input and reads its trend: how steeply it is rising or
-falling, which way it is heading, how long it has kept heading that way, and where it turns. The
-signal is each token's [magnitude](../magnitude/) by default, its [stress](../stress/) depth or
-its length on request, and any value a Rust caller computes per token. With `--analytic` the
-axis also reads how widely the signal swings and how fast.
+The flow axis shows whether the values of a text rise or fall, for how long they do so, and where they turn. The values are the
+sizes of the numbers. They can also be the depth of brackets or the length of the tokens.
 
-Source: [`src/flow.rs`](https://github.com/Variably-Constant/trex/blob/main/src/flow.rs).
+Use it to find where a queue starts to fill, or where a load has its peak. This file has the number of waiting jobs, one value
+for each minute:
 
-## What it reads that nothing else does
-
-```text
-3 9 27 81 243 729 243 81 27 9
+```console
+$ cat waiting.txt
+4 9 22 61 130 310 140 52 20 8
 ```
-
-Each value is three times the one before until the turn, half an order of magnitude a step, so
-magnitude finds no jump and no outlier: no step is far from its neighbor and no value far from
-the rest. Flow reads the run: a slope of +0.48 a token, a rising run six tokens long, and the
-reversal at the second `27`, where the trend has turned to falling. The same reading finds a
-queue filling, a latency creeping up, or a count that peaked and is draining.
-
-Most examples on this page read that line.
-
-## The readings
-
-| Reading | Meaning |
-|---|---|
-| Slope | The average change a step over the trailing window, 4 units by default. |
-| Direction | Rising, steady or falling: a slope within the steady band of zero, 0.05 by default, is steady. |
-| Momentum | How many units in a row have kept the same rising or falling direction. |
-| Reversal | A unit where the direction flips between rising and falling. A steady stretch between them does not count as a flip. |
-
-| Signal | `--signal` | Source |
-|---|---|---|
-| `Magnitude` | `magnitude` | The [magnitude](../magnitude/) of each token. |
-| `StressDepth` | `stress` | The [stress](../stress/) depth of each token. |
-| `Length` | `length` | Each token's byte length. |
-
-The unit is a token by default; `--grain super` reads one value a
-[supertoken](../../../explanation/architecture/#supertokens) instead.
-
-## Reading the axis
-
-The summary names the signal, counts the units and the reversals, and gives the longest run:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex flow --text '3 9 27 81 243 729 243 81 27 9'
-trex flow (signal magnitude): 29 bytes, 10 tokens, 1 reversal(s)
-  peak momentum: 6 (rising)
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let field = trex::flow::analyze_bytes(b"3 9 27 81 243 729 243 81 27 9", trex::flow::Signal::Magnitude);
-assert_eq!((field.n_tokens, field.reversals.len()), (10, 1));
-assert_eq!(field.frames.iter().map(|f| f.momentum).max(), Some(6));
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> import trex.axes
->>> r = trex.axes.flow("3 9 27 81 243 729 243 81 27 9")
->>> r.tokens, r.signal, r.grain, r.peak_momentum.text, r.peak_momentum.momentum
-(10, 'magnitude', 'token', '243', 6)
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> $line = '3 9 27 81 243 729 243 81 27 9'
-PS> Measure-TrexFlow $line | Select-Object Tokens, Signal, Grain, PeakMomentum | Format-List
-
-Tokens       : 10
-Signal       : Magnitude
-Grain        : Token
-PeakMomentum : 243 at 18, Rising
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-### Every unit's reading
-
-`--field` lists each unit's slope, direction and momentum, and `--limit N` stops this list and
-the [analytic](#the-analytic-reading) one after `N` units and counts the rest. `-Detail` in
-PowerShell and `detail=True` in Python add the same frames:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex flow --field --text '3 9 27 81 243 729 243 81 27 9'
-trex flow (signal magnitude): 29 bytes, 10 tokens, 1 reversal(s)
+$ trex flow waiting.txt --field
+trex flow (signal magnitude): 30 bytes, 10 tokens, 1 reversal(s)
   peak momentum: 6 (rising)
   per-token (token -> slope | direction | momentum):
-    3              slope=  +0.00 --   mom=0
-    9              slope=  +0.48 up   mom=1
-    27             slope=  +0.48 up   mom=2
-    81             slope=  +0.48 up   mom=3
-    243            slope=  +0.48 up   mom=4
-    729            slope=  +0.48 up   mom=5
-    243            slope=  +0.24 up   mom=6
-    81             slope=  +0.00 --   mom=0
-    27             slope=  -0.24 down mom=1
-    9              slope=  -0.48 down mom=2
+    4              slope=  +0.00 --   mom=0
+    9              slope=  +0.35 up   mom=1
+    22             slope=  +0.37 up   mom=2
+    61             slope=  +0.39 up   mom=3
+    130            slope=  +0.38 up   mom=4
+    310            slope=  +0.38 up   mom=5
+    140            slope=  +0.20 up   mom=6
+    52             slope=  -0.02 --   mom=0
+    20             slope=  -0.20 down mom=1
+    8              slope=  -0.40 down mom=2
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let field = trex::flow::analyze_bytes(b"3 9 27 81 243 729 243 81 27 9", trex::flow::Signal::Magnitude);
-let directions: Vec<i8> = field.frames.iter().map(|f| f.direction).collect();
+use trex::flow::{Signal, analyze_bytes};
+
+let field = analyze_bytes(b"4 9 22 61 130 310 140 52 20 8
+", Signal::Magnitude);
+let directions: Vec<i8> = field.frames.iter().map(|frame| frame.direction).collect();
 assert_eq!(directions, [0, 1, 1, 1, 1, 1, 1, 0, -1, -1]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> r = trex.axes.flow("3 9 27 81 243 729 243 81 27 9", detail=True)
->>> [(f.text, round(f.slope, 2), f.direction) for f in r.frames[5:9]]
-[('729', 0.48, 'rising'), ('243', 0.24, 'rising'), ('81', 0.0, 'steady'), ('27', -0.24, 'falling')]
+>>> import trex
+>>> report = trex.axes.flow(path="waiting.txt", detail=True)
+>>> for frame in report.frames[4:9]:
+...     print(frame.text, round(frame.slope, 2), frame.direction, frame.momentum)
+130 0.38 rising 4
+310 0.38 rising 5
+140 0.2 rising 6
+52 -0.02 steady 0
+20 -0.2 falling 1
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Measure-TrexFlow $line -Detail).Frames | Select-Object -Skip 5 -First 4 | Format-Table Offset, Text, Slope, Direction, Momentum
+PS> (Measure-TrexFlow -Path ./waiting.txt -Detail).Frames | Select-Object -Skip 4 -First 5 | Format-Table Text, Slope, Direction, Momentum
 
-Offset Text Slope Direction Momentum
------- ---- ----- --------- --------
-    14 729   0.48    Rising        5
-    18 243   0.24    Rising        6
-    22 81    0.00    Steady        0
-    25 27   -0.24   Falling        1
+Text Slope Direction Momentum
+---- ----- --------- --------
+130   0.38    Rising        4
+310   0.38    Rising        5
+140   0.20    Rising        6
+52   -0.02    Steady        0
+20   -0.20   Falling        1
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-The slope averages over the window, so it lags the turn: at the second `243` the values are
-already falling, but the window still reaches back to the rise and reads +0.24. The trend crosses
-zero at the second `81` and reads falling from the second `27`.
+## Read the report
 
-### Reversals
+| In the report | Meaning |
+|---|---|
+| `slope= +0.38` | The average change per token, over the last 4 tokens. It is a power of ten: 0.38 is 2.4 times as large. |
+| `up`, `down` | The values rise or fall. |
+| `--` | The values are steady: the slope is between -0.05 and 0.05. |
+| `mom=5` | The momentum: how many tokens the direction has been the same. |
+| `peak momentum: 6 (rising)` | The longest rise or fall. |
+| `1 reversal(s)` | How often the direction turned. |
 
-A reversal is the unit where the direction flips between rising and falling. The steady `81`
-between the two runs is passed over, so the reversal is at the first falling unit:
+The slope is an average, so the report shows a turn a little later. After the peak at 310, the value 140 still has the direction
+`up`, because the values before it had risen so much.
+
+Words count too, with the size of their text. Take the numbers out of a log or a table first, as the guide
+[Find where a trend turns](../../../how-to/find-what-looks-wrong/find-where-a-trend-turns/) shows. A pattern has no condition for
+this axis.
+
+## Turning points
+
+`--reversals` prints the places where the direction changes from rising to falling, or from falling to rising:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex flow --reversals --text '3 9 27 81 243 729 243 81 27 9'
-trex flow (signal magnitude): 29 bytes, 10 tokens, 1 reversal(s)
+$ trex flow waiting.txt --reversals
+trex flow (signal magnitude): 30 bytes, 10 tokens, 1 reversal(s)
   peak momentum: 6 (rising)
   reversals (1):
-    @    25  27 9
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let field = trex::flow::analyze_bytes(b"3 9 27 81 243 729 243 81 27 9", trex::flow::Signal::Magnitude);
-assert_eq!(field.reversals, [25]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> [(f.text, f.offset, f.direction) for f in r.reversals]
-[('27', 25, 'falling')]
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> (Measure-TrexFlow $line).Reversals | Format-Table Offset, Text, Direction
-
-Offset Text Direction
------- ---- ---------
-    25 27     Falling
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-### Another signal
-
-`--signal stress` follows the bracket depth and `--signal length` the token length. Over nested
-calls the depth rises into the innermost bracket and turns at the first close:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex flow --signal stress --reversals --text 'f(g(h(x))) k(y)'
-trex flow (signal stress): 15 bytes, 14 tokens, 1 reversal(s)
-  peak momentum: 6 (rising)
-  reversals (1):
-    @     8  )) k(y)
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let field = trex::flow::analyze_bytes(b"f(g(h(x))) k(y)", trex::flow::Signal::StressDepth);
-assert_eq!(field.reversals, [8]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> [f.offset for f in trex.axes.flow("f(g(h(x))) k(y)", signal="stress").reversals]
-[8]
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> (Measure-TrexFlow 'f(g(h(x))) k(y)' -Signal Stress).Reversals.Offset
-8
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-### The supertoken grain
-
-`--grain super` reads one value a supertoken, the magnitude or length summed over its span, so
-the trend is of statements rather than of tokens. The summary counts supertokens:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex flow --grain super --text 'x = 1 ; f(a, b) ; y = 22 ; g(c) ; z = 333'
-trex flow (signal magnitude): 41 bytes, 7 supertokens, 0 reversal(s)
-  peak momentum: 1 (rising)
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let text = b"x = 1 ; f(a, b) ; y = 22 ; g(c) ; z = 333";
-let tokens = trex::lexer::lex(text);
-let units = trex::supertoken::supertokens_from(&tokens, text);
-let field = trex::flow::analyze_supertokens_with(
-    &tokens,
-    &units,
-    text,
-    trex::flow::Signal::Magnitude,
-    &trex::flow::FlowConfig::default(),
-);
-assert_eq!((field.n_tokens, units.len()), (7, 7));
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> s = trex.axes.flow("x = 1 ; f(a, b) ; y = 22 ; g(c) ; z = 333", grain="super")
->>> s.grain, s.units
-('super', 7)
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Measure-TrexFlow 'x = 1 ; f(a, b) ; y = 22 ; g(c) ; z = 333' -Grain Super | Select-Object Grain, Units | Format-List
-
-Grain : Super
-Units : 7
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-### The analytic reading
-
-A slope says which way a signal heads; it cannot say how widely the signal swings or how fast,
-and a signal that oscillates keeps reversing however steady its swing. `--analytic` reads the
-signal's analytic form at every unit: its amplitude, the envelope of the swing; its phase, the
-unit's position in the swing, from -pi to pi; and its frequency, how far the phase advances a
-unit, in radians.
-
-The transform reads no further than the input goes: each unit uses the input up to 15 units past
-it, so the last 15 units have no full reading, and the command prints a dash for
-each. Over magnitudes that climb and fall every six tokens, `1 10 100 1000 100 10` repeated, the
-phase turns once every six tokens:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex flow --analytic --text '1 10 100 1000 100 10 1 10 100 1000 100 10 1 10 100 1000 100 10 1 10 100 1000 100 10 1 10 100 1000 100 10 1 10 100 1000 100 10 1 10 100 1000 100 10 1 10 100 1000 100 10' | head -4
-trex flow (signal magnitude): 167 bytes, 48 tokens, 14 reversal(s)
-  peak momentum: 4 (rising)
-  analytic (token -> amplitude | phase | frequency), latency 15 tokens:
-    1              amp=  0.58 phase= -1.57 freq= +0.00
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let text = "1 10 100 1000 100 10 ".repeat(8);
-let field = trex::flow::analytic(&trex::tokutil::lex_sig(text.as_bytes()), text.as_bytes(), trex::flow::Signal::Magnitude);
-assert_eq!(field.latency, 15);
-// The phase at each `1000` is the same: one full turn every six tokens.
-let at = |i: usize| (field.phase[i] * 100.0).round() / 100.0;
-assert_eq!(at(21), at(27));
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> a = trex.axes.flow("1 10 100 1000 100 10 " * 8, analytic=True)
->>> a.latency, len(a.analytic)
-(15, 33)
->>> [(f.text, round(f.phase, 2)) for f in a.analytic[21:28]]
-[('1000', 0.1), ('100', 1.28), ('10', 2.09), ('1', -3.05), ('10', -1.87), ('100', -1.05), ('1000', 0.1)]
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> $a = Measure-TrexFlow ('1 10 100 1000 100 10 ' * 8) -Analytic
-PS> $a.Latency, $a.Analytic.Count
-15
-33
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-The report lists the units with a full reading, 33 of the 48 here. The frequency alternates
-around 2pi/6, about 1.05 radians a unit, the six-token period of the input.
-
-## Choosing a threshold
-
-Both settings shape how readily the trend moves.
-
-**The window.** The slope averages over the trailing window, so a short window follows the
-signal closely and turns as soon as it does, while a long one smooths a jagged signal and turns
-later. With a window of 2 the second `243` already reads steady and the fall begins one unit
-sooner:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex flow --reversals --window 2 --text '3 9 27 81 243 729 243 81 27 9'
-trex flow (signal magnitude): 29 bytes, 10 tokens, 1 reversal(s)
+    @    25  20 8
+$ trex flow waiting.txt --reversals --window 1
+trex flow (signal magnitude): 30 bytes, 10 tokens, 1 reversal(s)
   peak momentum: 5 (rising)
   reversals (1):
-    @    22  81 27 9
+    @    18  140 52 20 8
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 use trex::flow::{FlowConfig, Signal, analyze_with};
 
-let text = b"3 9 27 81 243 729 243 81 27 9";
-let cfg = FlowConfig { window: 2, ..FlowConfig::default() };
-assert_eq!(analyze_with(&trex::tokutil::lex_sig(text), text, Signal::Magnitude, &cfg).reversals, [22]);
+let text = b"4 9 22 61 130 310 140 52 20 8
+";
+let tokens = trex::tokutil::lex_sig(text);
+let usual = analyze_with(&tokens, text, Signal::Magnitude, &FlowConfig::default());
+assert_eq!(usual.reversals, [25]);
+let short = analyze_with(&tokens, text, Signal::Magnitude, &FlowConfig { window: 1, ..FlowConfig::default() });
+assert_eq!(short.reversals, [18]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [f.offset for f in trex.axes.flow("3 9 27 81 243 729 243 81 27 9", window=2).reversals]
-[22]
+>>> [(turn.text, turn.direction) for turn in trex.axes.flow(path="waiting.txt").reversals]
+[('20', 'falling')]
+>>> [(turn.text, turn.direction) for turn in trex.axes.flow(path="waiting.txt", window=1).reversals]
+[('140', 'falling')]
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Measure-TrexFlow $line -Window 2).Reversals.Offset
-22
+PS> (Measure-TrexFlow -Path ./waiting.txt).Reversals | Format-Table Offset, Text, Direction
+
+Offset Text Direction
+------ ---- ---------
+    25 20     Falling
+
+PS> (Measure-TrexFlow -Path ./waiting.txt -Window 1).Reversals | Format-Table Offset, Text, Direction
+
+Offset Text Direction
+------ ---- ---------
+    18 140    Falling
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-**The steady band.** A slope within the band reads steady, which neither extends a run nor ends
-one in a reversal. Set it from the slopes `--field` reports: just above the size of the jitter
-you want to ignore, and below the trend you want to see. Here every slope is at most 0.48, so a
-band of 0.6 reads the whole line as steady and finds no reversal at all. On the command line the
-setting is `--steady-band`, in PowerShell `-SteadyBand` and in Python `steady_band=`. The
-comparison is inclusive: a slope of
-exactly the band is steady.
+The number after `@` is the position in the file, and the text after it starts at the turn.
 
-## Declarations
+## Choose the window and the band
 
-A declared shape or kind changes what a token is, and so changes the value the signal reads at it.
-Every axis that reads tokens takes the declarations a scan takes: `--lib`, `--shape`,
-`--shape-after`, `--kind`, `--let` and `--declare` on the command line, `-Library` in PowerShell
-and `lib=` in Python ([pattern files](../../pattern-files/)); the [magnitude](../magnitude/#declarations)
-page shows one at work.
+These numbers go up and down a little before they really rise:
 
-## Data model
+```console
+$ cat jumpy.txt
+40 47 39 48 40 90 99 88 99 91
+```
 
-`FlowFrame`, one unit's reading:
-
-| Field | Type | Meaning |
+| Option | Larger value | Smaller value |
 |---|---|---|
-| `slope` | `f32` | The windowed rate of change. |
-| `direction` | `i8` | `-1`, `0` or `+1` |
-| `momentum` | `u16` | Consecutive same-direction units. |
+| `--window`, 4 by default | Ignores short changes, but shows a turn later. | Shows a turn at once, but also each small change. |
+| `--steady-band`, 0.05 by default | More values count as steady. | Small rises and falls count too. |
 
-`FlowField`, one frame for each unit it was read over:
+With the default values, the report shows only the real rise at 90. With a window of 1, each small change counts:
 
-| Field | Type | Meaning |
-|---|---|---|
-| `n_tokens` | `usize` | The unit count. |
-| `frames` | `Vec<FlowFrame>` | One per unit, frame `i` the reading of unit `i`. |
-| `reversals` | `Vec<usize>` | Turning-point byte offsets. |
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex flow jumpy.txt
+trex flow (signal magnitude): 30 bytes, 10 tokens, 0 reversal(s)
+  peak momentum: 4 (rising)
+$ trex flow jumpy.txt --window 1
+trex flow (signal magnitude): 30 bytes, 10 tokens, 6 reversal(s)
+  peak momentum: 1 (rising)
+$ trex flow jumpy.txt --window 1 --steady-band 0.1
+trex flow (signal magnitude): 30 bytes, 10 tokens, 0 reversal(s)
+  peak momentum: 1 (rising)
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::flow::{FlowConfig, Signal, analyze_with};
 
-`AnalyticField` holds `amplitude`, `phase` and `frequency`, one each a unit, and `latency`.
-The field keeps no copy of the units' spans: over tokens, its queries by byte offset take the
-tokens it was read from, `slope_at(tokens, byte)`, `direction_at(tokens, byte)` and
-`momentum_at(tokens, byte)`; over supertokens, frame `i` is the reading of `units[i]`, the
-supertokens `analyze_supertokens_with(tokens, units, bytes, signal, cfg)` was given.
-`analyze_signal(tokens, signal, cfg)` and `analytic_signal(signal, cfg)` read any per-token `f32`
-a caller computes, and `FlowConfig` holds `window` (4) and `steady_band` (0.05).
+let text = b"40 47 39 48 40 90 99 88 99 91
+";
+let tokens = trex::tokutil::lex_sig(text);
+let turns = |window: usize, steady_band: f32| {
+    analyze_with(&tokens, text, Signal::Magnitude, &FlowConfig { window, steady_band }).reversals.len()
+};
+assert_eq!((turns(4, 0.05), turns(1, 0.05), turns(1, 0.1)), (0, 6, 0));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> len(trex.axes.flow(path="jumpy.txt").reversals)
+0
+>>> len(trex.axes.flow(path="jumpy.txt", window=1).reversals)
+6
+>>> len(trex.axes.flow(path="jumpy.txt", window=1, steady_band=0.1).reversals)
+0
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexFlow -Path ./jumpy.txt).Reversals.Count
+0
 
-## Algorithm
+PS> (Measure-TrexFlow -Path ./jumpy.txt -Window 1).Reversals.Count
+6
 
-Per unit: `slope = (signal[i] - signal[i - window]) / window`, the average trend over the
-trailing window; `direction` thresholds the slope against the steady band; `momentum` is the run
-length of the same non-steady direction; a reversal is recorded where the direction flips
-between `+1` and `-1`. One pass, O(1) per unit; the signal costs one pass over the tokens.
+PS> (Measure-TrexFlow -Path ./jumpy.txt -Window 1 -SteadyBand 0.1).Reversals.Count
+0
+```
+{{< /tab >}}
+{{< /tabs >}}
 
-`analyze_across_cores` reads the flow of magnitude, the same field, bit for bit: each token's slope
-and direction in runs across the cores, then the momentum and the reversals in one walk over the
-directions, since they carry the last direction from one token to the next. It takes this path from
-16,384 tokens. At 16 MB, over a lex already made, it took 0.25 to 0.36 of the walk's time. `trex flow`
-reads this way over its default signal and grain from 1 MB of input, since a command's process starts
-the pool of workers at its first dispatch.
+To choose the band, print the slopes with `--field`. Take a number that is larger than the slopes of the normal changes and
+smaller than the slope of a real rise.
 
-The analytic reading detrends the signal by a trailing mean over 16 units, then applies a
-31-tap Hamming-windowed Hilbert kernel shifted to be causal, which delays it by 15 units:
-amplitude and phase are the modulus and angle of the result, and frequency the phase advance.
+## Other values
+
+`--signal` chooses what the report follows:
+
+| Signal | Value of each token |
+|---|---|
+| `magnitude` | The size of a number, as a [power of ten](../magnitude/). This is the default. |
+| `stress` | The [depth](../stress/) inside brackets. |
+| `length` | The length of the token in bytes. |
+
+`--grain super` takes one value for each [unit](../units/), such as a sentence, in place of one for each token. Together with
+`length`, this shows whether the sentences of a text become longer:
+
+```console
+$ cat settings.json
+{"port": 8080, "tls": {"cert": "web.pem", "versions": ["1.2", "1.3"]}, "log": "info"}
+$ cat report.txt
+Stop. The disk is full. Remove old files now, and then start the backup again before 18:00 today.
+```
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex flow settings.json --signal stress --reversals
+trex flow (signal stress): 86 bytes, 25 tokens, 1 reversal(s)
+  peak momentum: 4 (falling)
+  reversals (1):
+    @    68  }, "log": "info"}
+$ trex flow report.txt --signal length --grain super --field
+trex flow (signal length, sentence layer): 98 bytes, 3 supertokens, 0 reversal(s)
+  peak momentum: 2 (rising)
+  per-supertoken (supertoken -> slope | direction | momentum):
+    Stop.          slope=  +0.00 --   mom=0
+    The disk is fu slope= +12.00 up   mom=1
+    Remove old fil slope= +34.00 up   mom=2
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::flow::{FlowConfig, Signal, analyze_bytes, analyze_supertokens_with};
+use trex::supertoken::{SENTENCE_RULE, TextLayer, text_units};
+
+let settings = br#"{"port": 8080, "tls": {"cert": "web.pem", "versions": ["1.2", "1.3"]}, "log": "info"}
+"#;
+assert_eq!(analyze_bytes(settings, Signal::StressDepth).reversals, [68]);
+
+let report = b"Stop. The disk is full. Remove old files now, and then start the backup again before 18:00 today.
+";
+let tokens = trex::lexer::lex(report);
+let sentences = text_units(&tokens, report, TextLayer::Sentences(SENTENCE_RULE));
+let field = analyze_supertokens_with(&tokens, &sentences, report, Signal::Length, &FlowConfig::default());
+assert_eq!(field.frames.iter().map(|frame| frame.momentum).max(), Some(2));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [turn.offset for turn in trex.axes.flow(path="settings.json", signal="stress").reversals]
+[68]
+>>> sentences = trex.axes.flow(path="report.txt", signal="length", grain="super", detail=True)
+>>> sentences.layer, [(frame.text[:8], frame.direction) for frame in sentences.frames]
+('sentence', [('Stop.', 'steady'), ('The disk', 'rising'), ('Remove o', 'rising')])
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexFlow -Path ./settings.json -Signal Stress).Reversals.Offset
+68
+
+PS> (Measure-TrexFlow -Path ./report.txt -Signal Length -Grain Super -Detail).Frames | Format-Table Slope, Direction, Text
+
+Slope Direction Text
+----- --------- ----
+ 0.00    Steady Stop.
+12.00    Rising The disk is full.
+34.00    Rising Remove old files now, and then start the backup again before 18:00 today.
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+In `settings.json`, the depth falls again at position 68, after the list of versions.
+
+## Values that rise and fall regularly
+
+This file has the number of requests, one value for every four hours. Six values are one day:
+
+```console
+$ cat week.txt
+12 95 480 1900 510 88 11 102 455 2010 480 97 14 90 470 1850 530 85 12 99 490 1980 500 92 13 96 460 1930 520 90
+```
+
+`--analytic` measures the wave in such values:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex flow week.txt --analytic --limit 9
+trex flow (signal magnitude): 111 bytes, 30 tokens, 8 reversal(s)
+  peak momentum: 4 (rising)
+  analytic (token -> amplitude | phase | frequency), latency 15 tokens:
+    12             amp=  0.47 phase= -1.57 freq= +0.00
+    95             amp=  0.66 phase= -0.82 freq= +0.75
+    480            amp=  0.84 phase= -0.41 freq= +0.40
+    1900           amp=  1.11 phase= +0.39 freq= +0.80
+    510            amp=  0.94 phase= +1.18 freq= +0.79
+    88             amp=  1.01 phase= +1.91 freq= +0.73
+    11             amp=  1.06 phase= -3.05 freq= +1.33
+    102            amp=  0.84 phase= -1.67 freq= +1.38
+    455            amp=  0.79 phase= -0.88 freq= +0.79
+    ... (+21 more tokens; raise --limit)
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::flow::{Signal, analytic};
+
+let text = b"12 95 480 1900 510 88 11 102 455 2010 480 97 14 90 470 1850 530 85 12 99 490 1980 500 92 13 96 460 1930 520 90
+";
+let field = analytic(&trex::tokutil::lex_sig(text), text, Signal::Magnitude);
+assert_eq!(field.latency, 15);
+let steps = &field.frequency[3..15];
+let average = steps.iter().sum::<f32>() / steps.len() as f32;
+assert_eq!((std::f32::consts::TAU / average).round(), 6.0);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> import math
+>>> wave = trex.axes.flow(path="week.txt", analytic=True)
+>>> wave.latency, len(wave.analytic)
+(15, 15)
+>>> steps = [frame.frequency for frame in wave.analytic[3:]]
+>>> round(2 * math.pi / (sum(steps) / len(steps)))
+6
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> $steps = (Measure-TrexFlow -Path ./week.txt -Analytic).Analytic | Select-Object -Skip 3 | Measure-Object Frequency -Average
+PS> [Math]::Round(2 * [Math]::PI / $steps.Average)
+6
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+| Column | Meaning |
+|---|---|
+| `amp` | How far the values go up and down, as a power of ten. |
+| `phase` | The place in the wave, from -3.14 to 3.14. It is near 0 at the highest value. |
+| `freq` | How far the phase moves per token. 6.28 divided by it is the length of the wave in tokens. |
+
+Here the average of `freq` gives a wave of 6 values, which is one day. A result needs the next 15 tokens too. The last 15 tokens
+of a file therefore have only a dash.
+
+## Options
+
+| Command line | Python | PowerShell | Effect |
+|---|---|---|---|
+| `--signal S` | `signal=` | `-Signal` | The value to follow. |
+| `--window N` | `window=` | `-Window` | The number of tokens in the average. |
+| `--steady-band B` | `steady_band=` | `-SteadyBand` | The largest slope that counts as steady. |
+| `--field` | `detail=True` | `-Detail` | Adds every token. |
+| `--reversals` | `reversals` | `Reversals` | The turning points. Python and PowerShell always return them. |
+| `--analytic` | `analytic=True` | `-Analytic` | Adds the wave. |
+
+[Axis commands](../../cli/axis-commands/) has the options that most axes have.
+
+## Fields of the report
+
+The names in PowerShell are the same in Pascal case, such as `PeakMomentum`:
+
+| Field | Contents |
+|---|---|
+| `signal`, `grain`, `layer` | What the report follows, and its units. |
+| `tokens`, `units` | The number of tokens, and of values. |
+| `peak_momentum` | The place with the longest rise or fall. |
+| `reversals` | The turning points. |
+| `frames` | One item for each value: `offset`, `text`, `slope`, `direction` and `momentum`. |
+| `analytic` | One item for each value with a result: `offset`, `text`, `amplitude`, `phase` and `frequency`. |
+| `latency` | The number of values at the end without a result. |

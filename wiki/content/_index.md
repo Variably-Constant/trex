@@ -3,96 +3,105 @@ title: TREX
 toc: false
 ---
 
-<p align="center">
-  <em>Token-Regular EXpression. A regex you can read, over typed tokens instead of raw bytes, with named long-distance binding and no catastrophic backtracking.</em>
-</p>
+TREX searches logs, code, data files and other text. A pattern can be a word, a regular expression, or a kind of value, such as a
+duration of more than one second.
 
----
+## One command for most searches
 
-**TREX** matches patterns over **typed tokens** - a number, a word, a quoted string, a balanced
-bracket group - instead of raw bytes. A structure-aware lexer does the recognizing up front, so
-by the time a pattern runs, `\N` is already a whole number and `\B(...)` is already a matched
-bracket group.
-
-That shift recovers what a regex gives up. Brackets pair, so a nestable group is one glyph.
-Bindings have names: `:name` writes a token into a register, `=name` later demands one equal to
-it - a backreference without the backtracking. And `~"lit"` asks whether a literal is
-somewhere ahead, not whether the next token happens to be it. All of it runs in linear time,
-with no ReDoS cliff.
-
-## What it looks like
+Write `trex`, then a pattern, then a file or a folder. TREX detects which kind of pattern it is, and prints the lines that match:
 
 ```console
-$ trex scan '<\W:t>.*</=t>' --text '<div>hi</div>'
-[0..13] "<div>hi</div>"  captures: t="div"
+$ cat shop.log
+2026-03-02 08:00:01 INFO GET /cart 200 120ms from 10.0.0.7
+2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
+2026-03-02 08:01:30 INFO GET /cart 200 95ms from 10.0.0.7
+2026-03-02 08:01:44 WARN POST /order 200 2.1s from 10.0.0.31
 ```
-
-`<\W:t>` binds the open-tag word to the register `t`; `.*` matches any run of tokens; `=t`
-requires the close tag to equal the bound value. `<div>...</span>` does not match, and the
-whole thing is a balanced, back-referenced match evaluated with no backtracking.
 
 ```console
-$ trex scan '\E:e' --text 'ping bob@x.com' --json
-[{"start":5,"end":14,"text":"bob@x.com","captures":{"e":"bob@x.com"}}]
+$ trex ERROR shop.log
+2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
+$ trex 'ERROR|WARN' shop.log
+2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
+2026-03-02 08:01:44 WARN POST /order 200 2.1s from 10.0.0.31
+$ trex '\R{>1s}' shop.log
+2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
+2026-03-02 08:01:44 WARN POST /order 200 2.1s from 10.0.0.31
 ```
 
-## Two command families
+| Pattern | Kind of pattern |
+|---|---|
+| `ERROR` | A word. |
+| `ERROR\|WARN` | A regular expression. |
+| `\R{>1s}` | A TREX pattern: a duration of more than one second. |
 
-TREX is one binary with two families. The **pattern-language tools** match, transform, and
-parse a pattern over the token stream:
+The last search finds `1450ms` and also `2.1s`, because TREX compares the values and not the characters. This is the default command.
+[Search with the default command](docs/how-to/search-files/the-default-command/) shows its options.
 
-- [`scan`](docs/reference/cli/#scan) prints each match and its captured registers,
-- [`rewrite`](docs/reference/cli/#rewrite) replaces each match with a rendered template,
-- [`grammar`](docs/reference/cli/#grammar) parses against a token grammar,
-- [`bpe`](docs/reference/cli/#bpe) learns a subword tokenizer,
-- [`prefilter`](docs/reference/cli/#prefilter) is an approximate-membership check.
+## What a TREX pattern can do
 
-The **property-axis analysers** read the numeric fields the token stream carries beyond its
-identity - scale, temporal texture, silhouette, symmetry, predictive segmentation, structural
-load, dynamics, vantage, and recurrence. Each is a standalone command and a pattern predicate:
+TREX divides a text into *tokens*, such as words, numbers, times and addresses. A pattern describes these tokens:
 
+| Task | Pattern | Matches |
+|---|---|---|
+| Compare a value | `\N{500..599}` | A number from 500 to 599. |
+| Save a value | `\I:client` | An IP address, and saves it under the name `client`. |
+| Match complete brackets | `"fetch" \B` | A call of `fetch` with all brackets inside it. |
+| Use a saved value again | `\W:word =word` | A word that is written twice. |
+| Find an unusual value | `\W:name "=" \N{>+1:name}` | A number at least ten times as large as the usual one with this name. |
+
+## The same search in your language
+
+TREX is also a library for Rust and Python, and a module for PowerShell. This search prints who waited longer than one second:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
 ```console
-$ trex magnitude --text 'retries = 3 ; max_bytes = 5000000000'
-trex magnitude: 36 bytes, 7 tokens, total energy 112.2, 3 scale-jump(s)
-  peak magnitude: 9.70 at '5000000000'
+$ trex scan '\R{>1s}:took "from" \I:client' shop.log --format '${client} waited ${took}'
+10.0.0.12 waited 1450ms
+10.0.0.31 waited 2.1s
 ```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let log = b"2026-03-02 08:00:01 INFO GET /cart 200 120ms from 10.0.0.7
+2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
+";
+let slow = trex::parse(r#"\R{>1s}:took "from" \I:client"#).expect("a valid pattern");
+let found = trex::captures(&slow, log, &trex::scan(&slow, log));
+assert_eq!(found[0].group("client", log), Some(&b"10.0.0.12"[..]));
+assert_eq!(found[0].group("took", log), Some(&b"1450ms"[..]));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> import trex
+>>> log = open("shop.log").read()
+>>> for found in trex.Pattern(r'\R{>1s}:took "from" \I:client').scan(log):
+...     print(found["client"], "waited", found["took"])
+10.0.0.12 waited 1450ms
+10.0.0.31 waited 2.1s
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '\R{>1s}:took "from" \I:client' -Path ./shop.log -Format '${client} waited ${took}'
+10.0.0.12 waited 1450ms
+10.0.0.31 waited 2.1s
+```
+{{< /tab >}}
+{{< /tabs >}}
 
-The huge value is invisible to a byte regex, to shape, and to texture; the
-[magnitude axis](docs/reference/axes/magnitude/) is the only reading that sees it.
+The time for a search grows with the length of the text. No pattern makes it grow exponentially, which some regular expressions do in
+other programs. [The engine](docs/explanation/the-engine/) explains why.
 
-## No ReDoS, by construction
+## Where to start
 
-A backtracking regex explores every way to divide a run among nested quantifiers, so
-`(a+)+b` over a run of `a`s with no `b` costs time exponential in the run length. TREX has no
-backtracking: the single-pass engine visits each program-counter / position pair at most
-once, so the analogous token pattern stays linear. The
-[`linear_immunity`](https://github.com/Variably-Constant/trex/blob/main/examples/linear_immunity.rs)
-example runs both side by side.
-
-## Three doors in
-
-If you came to **write patterns**, start with the
-[getting-started tutorial](docs/tutorial/getting-started/): from zero to a working scan, then
-binding, balance, and the axes.
-
-If you came to **look something up**, the [reference](docs/reference/) has the command
-surface, the full pattern grammar, and one page per axis.
-
-If you came to **understand the design**, the [explanation](docs/explanation/) covers the two
-engines, the dual-grain architecture, and why the axes are orthogonal.
-
-## Reading order
-
-The guide follows [Diátaxis](https://diataxis.fr/): Tutorial, How-To, Reference, Explanation.
-They are independent; read in any order.
-
-- **[Tutorial](docs/tutorial/)** is a teacher. It assumes nothing and walks you from your
-  first scan to advanced patterns.
-- **[How-To](docs/how-to/)** is a recipe book. Each page solves one task.
-- **[Reference](docs/reference/)** is the operating manual. Every command, every atom, every
-  axis.
-- **[Explanation](docs/explanation/)** is the design rationale.
-
-## License
+| Section | Use it to |
+|---|---|
+| [Tutorial](docs/tutorial/) | Learn TREX step by step, from the installation to names for your own formats. |
+| [Guides](docs/how-to/) | Solve a task, such as a search in a folder, a table from a log, or a mask for private data. |
+| [Reference](docs/reference/) | Look up a pattern, an option or a function. |
+| [Explanation](docs/explanation/) | Read how TREX works, and how it differs from regular expressions. |
 
 TREX is licensed under MIT.

@@ -1,42 +1,42 @@
 ---
-title: Dual-grain scanning
-linkTitle: Dual-grain
+title: A search on two threads
+linkTitle: A search on two threads
 weight: 30
 ---
 
-A token is a span of bytes, so a scan has two stages over the same input: the byte grain lexes
-the bytes into typed tokens, and the token grain matches the pattern over those tokens.
+A search has two steps: TREX divides the text into tokens, and then compares the pattern with them. The function `scan_dual_grain` does
+both at the same time. One thread reads the tokens, and a second thread compares the tokens that are ready.
 
-## Inside a match
+| Language | How |
+|---|---|
+| Command line | `trex scan PATTERN FILE --dual-grain` |
+| Rust | `trex::scan_dual_grain(&pattern, text)` |
+| Python | `trex.Pattern(PATTERN).scan(text, dual_grain=True)` |
+| PowerShell | `Select-TrexMatch PATTERN -Path FILE -DualGrain` |
 
-The byte grain also answers what a token's bytes hold while the token grain matches. A
-byte-pattern between backticks is matched against one whole token's bytes, and the content guard
-`~"lit"` searches the forward window's bytes with a SIMD substring search. In
-`` <`[a-z]+`:t>.*</=t> `` the byte-pattern constrains the tag name's bytes while `=t` requires the
-closing name to equal the opening one:
+This option is for tests and measurements. The matches are the same as in a usual search.
 
-```console
-$ trex scan '<`[a-z]+`:t>.*</=t>' --text '<div>hi</div> <H1>x</H1> <b>y</span>'
-[0..13] "<div>hi</div>"  captures: t="div"
+## How the threads work together
+
+1. The first thread divides the text into at most 64 pieces, and reads their tokens one piece after another.
+2. The second thread compares the pattern with the tokens of the pieces that are ready.
+3. It keeps a match when no later token can change it. A match over the end of a piece waits for the next piece.
+
+Some patterns need the whole text, for example `~"text"`, which searches the rest of the text. Their matches are ready only at the
+end.
+
+## Measure both threads
+
+The command line prints how long each thread worked, and PowerShell does the same with `-Verbose`. In Rust, the function returns these
+times:
+
+```rust
+let log = "08:00:09 ERROR POST /order 500 1450ms\n".repeat(10_000);
+let slow = trex::parse(r"\R{>1s}").expect("a valid pattern");
+let (found, timing) = trex::scan_dual_grain(&slow, log.as_bytes());
+assert_eq!(found.len(), 10_000);
+println!("tokens: {:?}, comparison: {:?}", timing.producer_busy, timing.consumer_busy);
+println!("whole search: {:?}, both at once: {:?}", timing.wall, timing.overlap());
 ```
 
-`H1` fails the byte-pattern and `span` is not `b`.
-
-## Producer and consumer
-
-`scan_dual_grain` runs the two stages on two threads. The byte grain lexes the input in chunks
-of about 32 KiB, at most 64 of them, and hands each chunk's tokens on; the token grain matches
-the tokens produced so far while the byte grain lexes ahead.
-
-The matches are the ones `scan` returns. The token grain commits a match only once no later byte
-can change it: it resumes the leftmost scan from the last committed token and commits up to the
-largest chunk boundary no match straddles. A pattern whose reach extends outside one match span,
-such as a content guard's forward window or a field's comma count from the input start, commits
-once at the end, and the byte grain still lexes ahead of it.
-
-## Observing the overlap
-
-Each grain counts its own compute time and not the time it waits on the other. `scan_dual_grain`
-returns the matches with a `GrainTiming`: where the two compute totals sum to more than the
-wall-clock span, the grains ran at the same time for at least the difference, and `overlap()`
-reports that lower bound.
+`overlap` is the shortest time in which both threads worked at once.

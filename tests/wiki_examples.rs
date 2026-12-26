@@ -12,17 +12,43 @@
 //! own - lives in `src/main.rs`, so a runner that renders through the library
 //! is a second copy of all of it, and drift between the two copies is exactly
 //! what this test is for.
+//!
+//! `pages` checks how the pages are written: their sizes, words, tabs and
+//! links.
+
+mod pages;
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
-/// One example: where it is, the command's words, the output shown, and
-/// the standard input a `$ printf 'TEXT' | trex ...` line feeds it.
+/// One example: where it is, the command's words, the output shown, the
+/// standard input a `$ printf 'TEXT' | trex ...` line feeds it, and the file
+/// a `> NAME` at the end of the line writes its standard output to.
 struct Example {
     file: PathBuf,
     line: usize,
     words: Vec<String>,
     shown: Vec<String>,
     stdin: Option<String>,
+    into: Option<String>,
+}
+
+/// A command line without the `> NAME` at its end, and that name.
+///
+/// The line is read before its quotes are, so a quoted `>` is part of the
+/// command: a name is letters, digits, `.`, `_`, `-` and `/`, and no quote can
+/// close behind one. Like the name of a `$ cat NAME` line, it is a relative
+/// path of ordinary components.
+fn redirected(cmd: &str) -> (&str, Option<String>) {
+    let Some((command, name)) = cmd.rsplit_once(" > ") else {
+        return (cmd, None);
+    };
+    let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
+    let ordinary = Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if name.is_empty() || !plain || !ordinary || shell_words(command).is_none() {
+        return (cmd, None);
+    }
+    (command, Some(name.to_string()))
 }
 
 /// The bytes `printf FORMAT` writes, for a format holding no conversion:
@@ -177,7 +203,8 @@ fn examples_in(path: &Path) -> (Vec<Example>, Vec<Fixture>, Vec<String>) {
         // so it is taken before anything else can claim it.
         if let Some((at, held)) = pending.take() {
             let cmd = format!("{held}\n{line}");
-            match shell_words(&cmd) {
+            let (command, into) = redirected(&cmd);
+            match shell_words(command) {
                 Some(words) => {
                     current = Some(Example {
                         file: path.to_path_buf(),
@@ -185,6 +212,7 @@ fn examples_in(path: &Path) -> (Vec<Example>, Vec<Fixture>, Vec<String>) {
                         words,
                         shown: Vec::new(),
                         stdin: None,
+                        into,
                     });
                 }
                 None => pending = Some((at, cmd)),
@@ -193,7 +221,8 @@ fn examples_in(path: &Path) -> (Vec<Example>, Vec<Fixture>, Vec<String>) {
         }
         if let Some(cmd) = line.strip_prefix("$ trex ") {
             close(&mut out, &mut files, &mut current, &mut shown_file);
-            match shell_words(cmd) {
+            let (command, into) = redirected(cmd);
+            match shell_words(command) {
                 Some(words) => {
                     current = Some(Example {
                         file: path.to_path_buf(),
@@ -201,6 +230,7 @@ fn examples_in(path: &Path) -> (Vec<Example>, Vec<Fixture>, Vec<String>) {
                         words,
                         shown: Vec::new(),
                         stdin: None,
+                        into,
                     });
                 }
                 None => pending = Some((i + 1, cmd.to_string())),
@@ -225,6 +255,7 @@ fn examples_in(path: &Path) -> (Vec<Example>, Vec<Fixture>, Vec<String>) {
                         words,
                         shown: Vec::new(),
                         stdin: Some(text),
+                        into: None,
                     });
                 }
                 None => unsplit.push(format!("{}:{}: $ printf {cmd}", path.display(), i + 1)),
@@ -482,10 +513,11 @@ fn shows(shown: &[String], got: &[String]) -> bool {
 /// output cut to N lines is what the pipeline printed, and a command still
 /// writing once N lines have arrived is stopped, as the pipe `head` closes
 /// stops it: that is how a block shows the start of a follow, which never
-/// ends on its own. Anything else after the bar is a program this does not
-/// run, and is declined rather than guessed at.
+/// ends on its own. It is the last command of a pipeline, so the bar before it
+/// is the last one. Any other program there is one this does not run, and is
+/// declined rather than guessed at.
 fn piped_head(words: &[String]) -> Option<(&[String], usize)> {
-    let bar = words.iter().position(|w| w == "|")?;
+    let bar = words.iter().rposition(|w| w == "|")?;
     let count = match &words[bar + 1..] {
         [head, count] if head == "head" => count.strip_prefix('-')?,
         [head, flag, count] if head == "head" && flag == "-n" => count.as_str(),
@@ -495,6 +527,16 @@ fn piped_head(words: &[String]) -> Option<(&[String], usize)> {
         return None;
     }
     Some((&words[..bar], count.parse().expect("a run of ascii digits is a number")))
+}
+
+/// The two commands of `trex A | trex B`: the binary run on A writes what the
+/// binary run on B reads. `None` for every other pipeline.
+fn piped_trex(words: &[String]) -> Option<(&[String], &[String])> {
+    let bar = words.iter().position(|w| w == "|")?;
+    match &words[bar + 1..] {
+        [trex, rest @ ..] if trex == "trex" && !rest.iter().any(|w| w == "|") => Some((&words[..bar], rest)),
+        _ => None,
+    }
 }
 
 /// How many whole lines a run has written to `sink` so far, a library's own
@@ -517,8 +559,9 @@ fn complete_lines(sink: &Path) -> Result<usize, String> {
 /// `logs/a.log` gives when there is no `logs`, and Unix says there is no
 /// such file for both.
 fn why_unrunnable(ex: &Example, shown: &[String], got: &[String]) -> Option<&'static str> {
-    if ex.words.iter().any(|w| w == "|") && piped_head(&ex.words).is_none() {
-        return Some("a pipeline past a head, and this runs no shell");
+    let words = piped_head(&ex.words).map_or(&ex.words[..], |(words, _)| words);
+    if words.iter().any(|w| w == "|") && piped_trex(words).is_none() {
+        return Some("a pipeline past a head and a second trex, and this runs no shell");
     }
     // A subcommand names itself in its errors - `trex compress:` where a bare
     // scan says `trex:` - so the prefix is the program and not the colon
@@ -568,7 +611,9 @@ fn runs_the_coder(words: &[String]) -> bool {
 /// shows what the terminal showed and a terminal interleaves them. Reading
 /// them apart and concatenating puts every line of one after every line of
 /// the other: `bpe train` prints its header to stderr and its merges to
-/// stdout, so the header lands last where the block shows it first.
+/// stdout, so the header lands last where the block shows it first. An
+/// example with a file for its standard output writes that file in `dir`, and
+/// `sink` has what is left for the terminal.
 ///
 /// The exit status is not checked: a block showing an error message is
 /// showing the binary's real answer to a bad input, and that answer is what
@@ -576,31 +621,54 @@ fn runs_the_coder(words: &[String]) -> bool {
 fn run(ex: &Example, dir: &Path, sink: &Path) -> Result<Vec<String>, String> {
     // A block may pipe into `head`, which is a line count and not a shell:
     // the words before the bar are the command and the count truncates what
-    // it printed. Any other pipeline is declined by `why_unrunnable`.
+    // it printed. It may also pipe one run of the binary into another. Any
+    // other pipeline is declined by `why_unrunnable`.
     let (words, keep) = match piped_head(&ex.words) {
         Some((words, n)) => (words, Some(n)),
         None => (&ex.words[..], None),
     };
+    let (feeder, words) = match piped_trex(words) {
+        Some((feeder, words)) => (Some(feeder), words),
+        None => (None, words),
+    };
     let file = std::fs::File::create(sink).map_err(|e| format!("create {}: {e}", sink.display()))?;
-    let also = file.try_clone().map_err(|e| format!("a second handle on the sink: {e}"))?;
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_trex"));
-    command
-        .args(words)
-        .current_dir(dir)
-        .stdout(std::process::Stdio::from(file))
-        .stderr(std::process::Stdio::from(also));
-    let mut child = match &ex.stdin {
-        None => command.spawn().map_err(|e| format!("launching the binary: {e}"))?,
-        Some(text) => {
-            let mut child = command
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("launching the binary: {e}"))?;
-            let mut input = child.stdin.take().expect("a piped standard input");
-            std::io::Write::write_all(&mut input, text.as_bytes())
-                .map_err(|e| format!("writing the standard input: {e}"))?;
-            drop(input);
+    let handle = || {
+        let same = file.try_clone().map_err(|e| format!("another handle on the sink: {e}"))?;
+        Ok::<Stdio, String>(Stdio::from(same))
+    };
+    let start = |words: &[String], stdin: Stdio, stdout: Stdio| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_trex"))
+            .args(words)
+            .current_dir(dir)
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(handle()?)
+            .spawn()
+            .map_err(|e| format!("launching the binary: {e}"))
+    };
+    let given = || if ex.stdin.is_some() { Stdio::piped() } else { Stdio::inherit() };
+    let feed = |child: &mut std::process::Child| match (&ex.stdin, child.stdin.take()) {
+        (Some(text), Some(mut input)) => std::io::Write::write_all(&mut input, text.as_bytes())
+            .map_err(|e| format!("writing the standard input: {e}")),
+        _ => Ok(()),
+    };
+    let output = match &ex.into {
+        None => handle()?,
+        Some(name) => Stdio::from(std::fs::File::create(dir.join(name)).map_err(|e| format!("create {name}: {e}"))?),
+    };
+    let mut before = None;
+    let mut child = match feeder {
+        None => {
+            let mut child = start(words, given(), output)?;
+            feed(&mut child)?;
             child
+        }
+        Some(feeder) => {
+            let mut first = start(feeder, given(), Stdio::piped())?;
+            feed(&mut first)?;
+            let written = first.stdout.take().expect("a piped standard output");
+            before = Some(first);
+            start(words, Stdio::from(written), output)?
         }
     };
     match keep {
@@ -618,6 +686,11 @@ fn run(ex: &Example, dir: &Path, sink: &Path) -> Result<Vec<String>, String> {
         None => {
             child.wait().map_err(|e| format!("waiting for the binary: {e}"))?;
         }
+    }
+    // The second command has ended, so a first one that still writes meets a
+    // closed pipe and ends too.
+    if let Some(mut first) = before {
+        first.wait().map_err(|e| format!("waiting for the first command: {e}"))?;
     }
     let raw = std::fs::read(sink).map_err(|e| format!("read {}: {e}", sink.display()))?;
     let text = String::from_utf8_lossy(&raw).into_owned();
@@ -683,6 +756,30 @@ fn two_readings_of_one_line_normalize_to_the_same_string() {
 }
 
 #[test]
+fn a_pipeline_is_a_head_or_two_commands_and_nothing_else() {
+    let words = |line: &str| shell_words(line).expect("the line is split into words");
+    let two = words("tokens a.json | trex -F 'path=/a'");
+    let (first, second) = piped_trex(&two).expect("two commands");
+    assert_eq!((first.join(" "), second.join(" ")), ("tokens a.json".to_string(), "-F path=/a".to_string()));
+    assert!(piped_head(&two).is_none());
+    let cut = words("tokens a.json | trex -F x | head -3");
+    let (kept, count) = piped_head(&cut).expect("a head at the end");
+    assert_eq!((piped_trex(kept).is_some(), count), (true, 3));
+    assert!(piped_trex(&words("tokens a.json | sort")).is_none());
+    assert!(piped_trex(&words("tokens a.json")).is_none());
+}
+
+#[test]
+fn a_name_after_an_unquoted_arrow_is_the_file_a_command_writes() {
+    let file = |name: &str| Some(name.to_string());
+    assert_eq!(redirected("bpe train a.txt > out/words.bpe"), ("bpe train a.txt", file("out/words.bpe")));
+    for whole in ["-F '>' a.txt", r#"'\W ">" \N' a.txt"#, "tokens --text 'a > b'", "tokens a.txt > ../b.txt", "a > "] {
+        assert_eq!(redirected(whole), (whole, None));
+    }
+    assert_eq!(redirected("tokens --text 'a > b' > c.txt"), ("tokens --text 'a > b'", file("c.txt")));
+}
+
+#[test]
 fn a_quoted_argument_carries_the_newlines_it_spans() {
     // A documented `--text` may be quoted across lines, and the argument the
     // shell would hand over holds the newlines between them. The reference
@@ -732,14 +829,14 @@ fn an_elision_stands_for_a_run_of_lines_and_nothing_else_is_loosened() {
     ));
 }
 
-/// Every README and wiki page holding a `rust` block is compiled as doctests
-/// through a `#[doc = include_str!(..)]` in src/lib.rs, so a Rust example is
-/// held to the crate as a console example is held to the binary.
+/// Every README and wiki page with a `rust` block is compiled as doctests
+/// through a `#[doc = include_str!(..)]` in src/wiki.rs, so the crate runs
+/// each Rust example as the binary runs each console example.
 #[test]
 fn every_page_with_a_rust_block_is_compiled_as_doctests() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let lib = std::fs::read_to_string(root.join("src").join("lib.rs"))
-        .unwrap_or_else(|e| panic!("read src/lib.rs: {e}"));
+    let list = std::fs::read_to_string(root.join("src").join("wiki.rs"))
+        .unwrap_or_else(|e| panic!("read src/wiki.rs: {e}"));
     let mut files = vec![root.join("README.md"), root.join("README.crates.md")];
     markdown_under(&root.join("wiki").join("content"), &mut files);
     let mut pages = 0usize;
@@ -751,11 +848,11 @@ fn every_page_with_a_rust_block_is_compiled_as_doctests() {
         }
         pages += 1;
         let rel = file.strip_prefix(root).expect("every page is under the crate").to_string_lossy().replace('\\', "/");
-        if !lib.contains(&format!("include_str!(\"../{rel}\")")) {
+        if !list.contains(&format!("include_str!(\"../{rel}\")")) {
             missing.push(rel);
         }
     }
-    assert!(pages > 0, "the documentation holds rust blocks");
+    assert!(pages > 0, "the documentation has rust blocks");
     assert!(missing.is_empty(), "pages whose rust blocks no doctest compiles:\n{}", missing.join("\n"));
 }
 

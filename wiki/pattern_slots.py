@@ -4,7 +4,8 @@
 Every console, powershell, python and rust block under content/ is read with
 its surface's grammar, and each string literal holding TREX text is a slot: a
 pattern argument (pattern), a pattern-file line (decl), or a byte-pattern
-(bytes), which is a shape's definition or a raw search. The slots go to
+(bytes), which is a shape's definition or a raw search. A block marked sh, bash
+or shell is a console block whose every line is a command. The slots go to
 data/pattern_slots.json, keyed by the MD5 of the block's text with carriage
 returns removed and trailing newlines cut, each slot as [start, end, kind,
 quoting] in characters of that text. A literal that spans lines gives one slot
@@ -17,7 +18,10 @@ per line.
                                          exit 1 when CLI or CMDLETS below
                                          differ from the usage lines of the
                                          trex binary TREX or the parameters
-                                         of the module MANIFEST
+                                         of the module MANIFEST, or when TREX
+                                         reads a pattern of the default
+                                         command in another form than
+                                         TREX_SIGN gives it
 """
 import ast
 import hashlib
@@ -32,7 +36,16 @@ import tokenize
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONTENT = os.path.join(HERE, "content")
 OUT = os.path.join(HERE, "data", "pattern_slots.json")
-LANGS = ("console", "powershell", "python", "rust")
+
+# The language whose grammar reads a block, by the name after its fence. These
+# are the names that the website shows as one of the four languages.
+SHOWN_AS = {
+    "console": "console", "shell": "console", "sh": "console", "bash": "console",
+    "powershell": "powershell", "pwsh": "powershell", "ps1": "powershell", "ps": "powershell",
+    "python": "python", "py": "python", "rust": "rust", "rs": "rust",
+}
+# The prompts of a session. A console block without any of them is a script.
+PROMPTS = ("$ ", "PS> ", ">>> ", "> ")
 
 # The trex subcommands with an argument holding TREX text, each with the
 # metavars of its positional arguments in order and every flag that takes a
@@ -104,6 +117,49 @@ CLI_ROLE = {
     "--shape-after": "decl", "--kind": "decl", "--let": "decl", "--declare": "decl",
 }
 TREX_METAVARS = ("PATTERN", "DECL", "LINE", "'NAME = PATTERN'")
+
+# The names of the trex commands. When the first word is none of them, the
+# command line is the default command, `trex PATTERN [FILE]...`.
+COMMANDS = (
+    "scan", "grep", "resident", "head", "tail", "lines", "rewrite", "redact", "templates", "infer", "count-by",
+    "top", "uniq", "index", "detect", "tokens", "lenses", "escape", "lib", "grammar", "bpe", "prefilter",
+    "spectral", "shape", "magnitude", "stress", "echo", "relation", "memory", "redundancy", "flow", "clock",
+    "observe", "gravity", "context", "units", "seam", "orbit", "siblings", "compress",
+)
+
+# The trex grep options that take a value, which the default command takes too,
+# and the default command's own.
+GREP_FLAGS = {
+    "-e": "PATTERN", "--regexp": "PATTERN", "-f": "FILE", "--file": "FILE", "-m": "N", "--max-count": "N",
+    "-A": "N", "--after-context": "N", "-B": "N", "--before-context": "N", "-C": "N", "--context": "N",
+    "--label": "LABEL", "--group-separator": "SEP", "--binary-files": "TYPE", "--include": "GLOB",
+    "--exclude": "GLOB", "--exclude-from": "FILE", "--exclude-dir": "GLOB", "-d": "ACTION",
+    "--directories": "ACTION", "-D": "ACTION", "--devices": "ACTION", "--route": "NAME",
+}
+OWN_FLAGS = {"--first": "N", "--last": "N", "--lines": "A..B", "--top": "KEY", "--count-by": "KEY", "--uniq": "KEY"}
+# With one of these, the default command also takes the long options of scan
+# and top.
+REPORTS = {"--spans", "--top", "--count-by", "--uniq"}
+
+# The options that name a pattern's form: a token pattern, or a byte search.
+TOKEN_FORM = {"-t", "--tokens"}
+BYTE_FORM = {"-P", "--perl-regexp", "-E", "--extended-regexp", "-G", "--basic-regexp", "-F", "--fixed-strings",
+             "--bytes"}
+
+# A sign that only a token pattern has: an atom such as \R or \{card}, a quoted
+# token or one in backticks, a part of code such as @call, a window such as
+# ~within, or a group such as (?orbit or \B(.*). The letters A, B, D, S, W and
+# Z also have a meaning after a backslash in a regular expression, so they need
+# a condition or a name behind them.
+TREX_SIGN = re.compile(
+    r'\\[CE-RT-VXY](?![A-Za-z])|\\[ABDSWZ](?:\{[a-z<>=]|:[a-z])|\\B\(|\\\{|(?:^|[\s(!~])(?:["`]|@[a-z])'
+    r'|~within\b|\(\?orbit\b')
+# The patterns that the default command reads as a regular expression whatever
+# signs are in them: one between slashes, and a set of quoted words alone.
+BYTE_SEARCH = re.compile(r'/(?:[^/\\]|\\.)+/[aimsxU]*$|\[(?:"[^"\]]*"\s*)+\]$')
+
+# The words that can come before a command in a shell script.
+SH_KEYWORDS = ("if", "then", "elif", "else", "while", "until", "do", "!")
 
 # The cmdlets with a parameter holding TREX text: the parameters bound by
 # position, the switch parameters, and the parameters whose value is TREX
@@ -266,10 +322,63 @@ def session_commands(text, prompt):
         i = j + 1
 
 
-def console_slots(text):
+def search_slots(args, by_inference, seen):
+    """The slots in the arguments of the default command, or of trex grep where
+    `by_inference` is false. trex grep reads a pattern as a token pattern only
+    under -t. The default command also does so for a pattern with a TREX_SIGN,
+    unless an option names another form. `seen` gets each pattern whose form
+    the default command finds out itself, with whether it is a slot."""
+    end = next((i for i, a in enumerate(args) if a[2] == "--"), len(args))
+    flags = dict(GREP_FLAGS)
+    if by_inference:
+        flags.update(OWN_FLAGS)
+        if REPORTS & {a[2].partition("=")[0] for a in args[:end]}:
+            flags.update((flag, meta) for sub in ("scan", "top") for flag, meta in CLI[sub][1].items()
+                         if flag.startswith("--"))
+    slots, patterns, operands, given, k = {}, [], [], set(), 0
+    while k < end:
+        word = args[k][2]
+        k += 1
+        if not word.startswith("-") or word == "-":
+            operands.append(args[k - 1])
+            continue
+        flag, attached = word.partition("=")[0], "=" in word
+        if not word.startswith("--"):
+            for at, letter in enumerate(word[1:], start=2):
+                flag, attached = "-" + letter, at < len(word)
+                given.add(flag)
+                if flag in flags:
+                    break
+        given.add(flag)
+        if flag not in flags or attached or k == end:
+            continue
+        value = args[k]
+        k += 1
+        if flag in ("-e", "--regexp"):
+            patterns.append(value)
+        elif flag in CLI_ROLE:
+            for start, stop, quoting in value[3]:
+                slots[(start, stop)] = (CLI_ROLE[flag], quoting)
+    operands += args[end + 1:]
+    if not patterns and not given & {"-f", "--file", "--patterns"}:
+        patterns = operands[:1]
+    for pattern in patterns:
+        text, quoted = pattern[2], pattern[3]
+        marked = bool(given & TOKEN_FORM)
+        if by_inference and not given & (TOKEN_FORM | BYTE_FORM):
+            marked = bool(TREX_SIGN.search(text)) and not BYTE_SEARCH.match(text)
+            seen.append((text, marked))
+        if marked:
+            for start, stop, quoting in quoted:
+                slots[(start, stop)] = ("pattern", quoting)
+    return slots
+
+
+def console_slots(text, seen):
     slots = {}
     lines, offsets = lines_with_offsets(text)
-    for cmd, start, after in session_commands(text, "$ "):
+    prompt = "$ " if any(line.startswith(PROMPTS) for line in lines) else ""
+    for cmd, start, after in session_commands(text, prompt):
         if re.match(r"cat\s+\S+\.trex\s*$", cmd):
             k = after
             while k < len(lines) and not lines[k].startswith("$ "):
@@ -286,7 +395,7 @@ def console_slots(text):
                 cur.append(w)
         simple.append(cur)
         for sc in simple:
-            while sc and re.match(r"[A-Za-z_]\w*=", sc[0][2]) and not sc[0][3]:
+            while sc and not sc[0][3] and (sc[0][2] in SH_KEYWORDS or re.match(r"[A-Za-z_]\w*=", sc[0][2])):
                 sc = sc[1:]
             if not sc or sc[0][2] != "trex":
                 continue
@@ -297,9 +406,15 @@ def console_slots(text):
                     del rest[k:k + (1 if eq else 2)]
                     continue
                 k += 1
-            if not rest or rest[0][2] not in CLI:
+            if not rest:
                 continue
             sub = rest[0][2]
+            if sub == "grep" or sub not in COMMANDS:
+                default = sub != "grep"
+                slots.update(search_slots(rest if default else rest[1:], default, seen))
+                continue
+            if sub not in CLI:
+                continue
             positionals, flags = CLI[sub]
             args = rest[1:]
             if any(a[2] in ("-e", "--regexp", "--pattern", "-f", "--file", "--patterns", "--rules",
@@ -1046,6 +1161,20 @@ def blocks(path):
         i = j + 1
 
 
+def shown_as(name, text):
+    """The language whose grammar reads a block: the one its fence names, or
+    for plain text the shell whose prompts its lines have. None for a block in
+    another language."""
+    if name not in ("", "text"):
+        return SHOWN_AS.get(name)
+    lines = text.split("\n")
+    if any(line == "PS>" or line.startswith("PS> ") for line in lines):
+        return "powershell"
+    if any(line.startswith("$ ") for line in lines):
+        return "console"
+    return None
+
+
 def segments(text, start, end, kind, quoting, where, sessions):
     """The slot as one entry per line of its literal, each checked so the
     partial can mask it, lex it and write it back exactly."""
@@ -1069,7 +1198,10 @@ def segments(text, start, end, kind, quoting, where, sessions):
 
 
 def collect():
-    data, errors, pages = {}, [], {}
+    """The slots of every block by its key, what is wrong, and each pattern
+    whose form the default command finds out itself, with whether it is a
+    slot."""
+    data, errors, pages, seen = {}, [], {}, []
     for root, _, files in os.walk(CONTENT):
         for name in sorted(files):
             if not name.endswith(".md"):
@@ -1077,14 +1209,15 @@ def collect():
             path = os.path.join(root, name)
             rel = os.path.relpath(path, HERE).replace("\\", "/")
             py_helpers = {}
-            for lang, text in blocks(path):
-                if lang not in LANGS:
+            for fence, text in blocks(path):
+                lang = shown_as(fence, text)
+                if lang is None:
                     continue
                 key = hashlib.md5(text.rstrip("\n").encode("utf-8")).hexdigest()
                 where = f"{rel}: {lang} block {text.split(chr(10), 1)[0][:60]!r}"
                 try:
                     if lang == "console":
-                        found = console_slots(text)
+                        found = console_slots(text, seen)
                     elif lang == "powershell":
                         found = powershell_slots(text)
                     elif lang == "python":
@@ -1104,7 +1237,7 @@ def collect():
                     errors.append(f"{where}: the same text as a block in {pages[key]} gives other slots")
                     continue
                 data[key], pages[key] = slots, rel
-    return data, errors
+    return data, errors, seen
 
 
 def render(data):
@@ -1120,12 +1253,33 @@ FLAG_META = re.compile(
 )
 
 
+def check_readings(trex):
+    """The patterns of the default command in the pages that `trex` itself
+    reads in another form than TREX_SIGN gives them. A bare word and a pattern
+    that both forms read are no difference. A pattern that needs a declaration
+    of its example is refused here, and is left out."""
+    problems = []
+    for pattern, marked in sorted(set(collect()[2])):
+        r = subprocess.run([trex, "--explain", "-e", pattern], input="", capture_output=True, text=True,
+                           encoding="utf-8")
+        form = re.search(r" as a (token pattern|byte search): (.*)", r.stderr)
+        if form is None:
+            continue
+        tokens = form.group(1) == "token pattern"
+        either = tokens and form.group(2).startswith(("a bare word", "neither", "both"))
+        if tokens != marked and not either:
+            problems.append(f"trex reads {pattern!r} as a {form.group(1)}, and TREX_SIGN says otherwise")
+    return problems
+
+
 def check_surfaces(trex, manifest):
     """Where the usage lines and the module's parameters name TREX text that
     CLI or CMDLETS do not hold, or bind otherwise."""
-    problems = []
+    problems = check_readings(trex)
     listing = subprocess.run([trex, "--help"], capture_output=True, text=True, encoding="utf-8")
-    subs = sorted(set(re.findall(r"^\s+trex ([a-z][a-z-]*)", listing.stdout + listing.stderr, re.M)) | set(CLI))
+    named = set(re.findall(r"^\s+trex ([a-z][a-z-]*)", listing.stdout + listing.stderr, re.M))
+    problems += [f"trex {name} is a command that COMMANDS does not list" for name in named - set(COMMANDS)]
+    subs = sorted(named | set(CLI))
     for sub in subs:
         r = subprocess.run([trex, sub, "--help"], capture_output=True, text=True, encoding="utf-8")
         usage = [l for l in (r.stdout + r.stderr).splitlines()
@@ -1185,7 +1339,7 @@ def main():
             print(p)
         print(f"{len(problems)} differences between the tables and the surfaces")
         return 1 if problems else 0
-    data, errors = collect()
+    data, errors, _ = collect()
     for e in errors:
         print("ERROR", e)
     if errors:

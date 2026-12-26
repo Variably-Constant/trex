@@ -4,7 +4,7 @@
 [![docs.rs](https://img.shields.io/docsrs/trex-re?style=flat-square)](https://docs.rs/trex-re)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](https://github.com/Variably-Constant/trex/blob/main/LICENSE-MIT)
 
-TREX (Token Regular EXpression) is a regex-shaped pattern language over typed tokens. The lexer reads the input once into typed tokens and a pattern matches over them: a whole number, word, quoted string, IP address, URL, email address, timestamp, version and 17 more kinds are one atom each, and the whitespace between tokens is never written. A capture binds a named register that a later token must equal, a balanced bracket group matches whole, and matching does not backtrack. Seventeen property axes read what the input does at each position, and a pattern can ask any of them there.
+TREX (Token Regular EXpression) is a regex-shaped pattern language over typed tokens. The lexer reads the input once into typed tokens and a pattern matches over them: a whole number, word, quoted string, IP address, URL, email address, timestamp, version and 17 more kinds are one atom each, and the whitespace between tokens is never written. A capture binds a named register that a later token must equal, a balanced bracket group matches whole, and matching does not backtrack. Seventeen property axes measure the input at each position, and a pattern can use most of them as a condition.
 
 This crate is the Rust library and the `trex` command. The package is `trex-re`, and the library it names in code is `trex`:
 
@@ -33,7 +33,29 @@ assert_eq!(trex::rewrite(&mail, &tmpl, b"mail bob@x.com now"), b"mail [x.com] no
 
 ## The command
 
-`cargo install trex-re` installs `trex`, which scans files, directories, standard input or `--text`:
+`cargo install trex-re` installs the `trex` command. `trex PATTERN FILE` is the default command. It prints the lines that match, and the pattern can be a word, a regular expression or a TREX pattern:
+
+```console
+$ cat shop.log
+2026-03-02 08:00:01 INFO GET /cart 200 120ms from 10.0.0.7
+2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
+2026-03-02 08:01:44 WARN POST /order 200 2.1s from 10.0.0.31
+```
+
+```console
+$ trex ERROR shop.log
+2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
+$ trex 'ERROR|WARN' shop.log
+2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
+2026-03-02 08:01:44 WARN POST /order 200 2.1s from 10.0.0.31
+$ trex '\R{>1s}' shop.log
+2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
+2026-03-02 08:01:44 WARN POST /order 200 2.1s from 10.0.0.31
+```
+
+`\R{>1s}` is a duration of more than one second. TREX compares the values, so `1450ms` and `2.1s` both match.
+
+Other commands print the matches themselves, change them or hide them. They read files, directories, `-` for standard input, or `--text`:
 
 ```console
 $ trex scan '\N{>=100}' --text '5 50 500 5000'
@@ -45,7 +67,7 @@ mail [x.com] now
 
 Binaries for Windows x64, Linux x64 and macOS arm64 are on the [latest GitHub release](https://github.com/Variably-Constant/trex/releases/latest).
 
-On Windows, a build with `RUSTFLAGS` set to `-C target-feature=+crt-static` (`RUSTFLAGS="-C target-feature=+crt-static" cargo install trex-re` in a POSIX shell) carries the C runtime inside the binary, so it starts faster and needs no Visual C++ runtime; a `RUSTFLAGS` given there replaces any rustflags of your own.
+On Windows, a build with `RUSTFLAGS` set to `-C target-feature=+crt-static` (`RUSTFLAGS="-C target-feature=+crt-static" cargo install trex-re` in a POSIX shell) includes the C runtime in the binary, so it starts faster and needs no Visual C++ runtime. A `RUSTFLAGS` given there replaces any rustflags of your own.
 
 ## Feature flags
 
@@ -53,7 +75,7 @@ On Windows, a build with `RUSTFLAGS` set to `-C target-feature=+crt-static` (`RU
 |---|---|---|
 | `gpu` | On | The CUDA scan backend, through `cudarc`. A build made without an `nvcc` of CUDA 12.0 or later runs on the CPU. |
 | `tandem` | On | CPU and GPU batch dispatch through the scheduler's hybrid join. It implies `gpu`. |
-| `calibration` | On | Flynnel's per-host calibration table. A process's first dispatch reads the table or stores one, and says on the standard error what it found unless `trex::notice` has a sink. Without it, each process measures its own profile, keeps nothing and prints nothing. |
+| `calibration` | On | Flynnel's per-host calibration table. A process's first dispatch reads the table or stores one, and prints on the standard error what it found unless `trex::notice` has a sink. Without it, each process measures its own profile, keeps nothing and prints nothing. |
 | `compress` | Off | `trex compress`, the coder options of `trex seam`, and the 21.6 MB byte-ngram prior they read. It builds only from a checkout, since the published crate leaves the prior out. |
 
 `--no-default-features` builds with no CUDA dependency at all.

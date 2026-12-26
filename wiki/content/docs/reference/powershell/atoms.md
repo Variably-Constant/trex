@@ -1,248 +1,256 @@
 ---
-title: Atoms and settings
-linkTitle: Atoms and settings
+title: Names and settings
+linkTitle: Names, settings
 weight: 60
 ---
 
-An atom is a name a pattern reads as `\{name}`: a byte shape, a kind fused from a pattern, or a
-named sub-pattern. The session's atoms live in `$TrexSession`; a
-[`Trex.Library`](../types/#trexlibrary) holds a set of its own, which a cmdlet reads in their
-place when `-Library` passes it. A lens a lens expression reads by name is declared the same
-way, by Register-TrexLens or a pattern file's `lens` line. The examples are on
-[pattern files](../../pattern-files/) and
-[typed value predicates](../../pattern-syntax/#typed-value-predicates).
+You can give a pattern a name, such as `ticket`. The pattern `\{ticket}` then finds your ticket numbers in every cmdlet of the
+session. A [library](#new-trexlibrary) is a set of names that is separate from the session.
+
+The examples use these two files:
+
+```console
+$ cat support.trex
+kind ticket = \W "-" \N
+shape customer = `C\d{5}`
+test ticket accepts "HD-204" rejects "HD204"
+$ cat support.log
+2026-03-02 08:00:01 HD-204 opened for C10482
+2026-03-02 08:00:09 HD-205 opened for C10007
+2026-03-02 08:01:30 HD-204 closed
+```
 
 ## Register-TrexAtom
 
-Declares an atom a pattern reads by name as `\{name}`: a byte shape, a kind fused from a pattern, or a named sub-pattern.
-
-With no -Library the atom is declared for this PowerShell session, and every later cmdlet that takes a pattern reads it. -Accepts and -Rejects add expectations that Test-TrexAtom checks.
-
-Alias: `Register-TxAtom`
+Gives a pattern a name:
 
 ```powershell
-Register-TrexAtom [-Name] <string> [-Shape] <string> [-After] [-Accepts <string[]>] [-Rejects <string[]>] [-Library <Library>] [-Force] [-PassThru] [<CommonParameters>]
-Register-TrexAtom [-Name] <string> -Kind <string> [-Accepts <string[]>] [-Rejects <string[]>] [-Library <Library>] [-Force] [-PassThru] [<CommonParameters>]
-Register-TrexAtom [-Name] <string> -Pattern <string> [-Accepts <string[]>] [-Rejects <string[]>] [-Library <Library>] [-Force] [-PassThru] [<CommonParameters>]
+PS> Register-TrexAtom room -Kind '"room" \N' -Accepts 'room 12' -Rejects 'floor 12'
+PS> Select-TrexMatch '\{room}' 'meet in room 12 at noon' -Raw
+room 12
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Accepts` | `string[]` |  | Texts the atom must match whole, from the first token to the last. |
-| `-After` | `switch` |  | Tries the shape only where no built-in recognizer matched. |
-| `-Force` | `switch` |  | Replaces an atom of the same name declared here. |
-| `-Kind` | `string` |  | A pattern whose every match, after the lex, becomes one token of this kind. |
-| `-Library` | [Trex.Library](../types/#trexlibrary) |  | The library to declare into, in place of the session. |
-| `-Name` | `string` |  | The name a pattern reads the atom by, as `\{name}`: letters, digits and underscores. |
-| `-PassThru` | `switch` |  | Writes the declared atom. |
-| `-Pattern` | `string` |  | A pattern read in place wherever `\{name}` appears. |
-| `-Rejects` | `string[]` |  | Texts the atom must match nowhere. |
-| `-Shape` | `string` |  | A bounded byte-pattern the lexer tries at each position before its built-in recognizers, such as `[A-Z]{2,4}-\d{1,4}` or `npm_[\a\d]{36}`; an unbounded `*`, `+` or `{m,}` is refused. |
+There are three forms. [Kinds](../../pattern-files/kinds/), [shapes](../../pattern-files/shapes/) and
+[sub-patterns](../../pattern-files/sub-patterns/) explain them with examples:
 
-Writes [Trex.Atom](../types/#trexatom).
+| Parameter | Effect |
+|---|---|
+| `-Kind` | A pattern. All tokens of a match become one token with this name. |
+| `-Shape 'C\d{5}'` | A regular expression for the characters of one token. It needs a largest length. |
+| `-Pattern` | A part of a pattern. TREX puts it in the place of the name. |
+
+| Parameter | Effect |
+|---|---|
+| `-Name` | The name. It can have letters, digits and `_`. |
+| `-After` | With `-Shape`, uses the shape only where TREX does not find another kind of token. |
+| `-Accepts` | Texts that the name must match as a whole. [Test-TrexAtom](#test-trexatom) checks them. |
+| `-Rejects` | Texts in which the name must not match. |
+| `-Force` | Replaces a name that exists. |
+| `-PassThru` | Returns the name as an [Atom](../types/rules-and-names/#atom) object. |
+| `-Library` | Adds the name to a library, and not to the session. |
 
 ## Import-TrexAtom
 
-Declares every atom the pattern files say: their `let`, `kind`, `shape`, `shape-after`, `rule` and `test` lines, with a relative `@file` set read from beside each file. A directory reads as every `.trex` file under it, in path order.
-
-A file saved as UTF-8, UTF-16 or UTF-32 with a byte-order mark reads as its text. Importing a file again reads its current text in place of the earlier import.
-
-Alias: `Import-TxAtom`
+Reads all names of a [pattern file](../../pattern-files/) into the session:
 
 ```powershell
-Import-TrexAtom [-Path] <string[]> [-Library <Library>] [-PassThru] [<CommonParameters>]
-Import-TrexAtom -LiteralPath <string[]> [-Library <Library>] [-PassThru] [<CommonParameters>]
+PS> Import-TrexAtom ./support.trex
+PS> Select-TrexMatch '\{customer}' -Path ./support.log -Raw
+C10482
+C10007
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Library` | [Trex.Library](../types/#trexlibrary) |  | The library to declare into, in place of the session. |
-| `-LiteralPath` | `string[]` | By name | Pattern files to import, read as written, as Get-ChildItem pipes them; a directory as every `.trex` file under it. |
-| `-PassThru` | `switch` |  | Writes each atom the files declare. |
-| `-Path` | `string[]` |  | Pattern files to import, a directory as every `.trex` file under it; wildcards expand. |
+| Parameter | Effect |
+|---|---|
+| `-Path`, `-LiteralPath` | One or more files, or a folder of `.trex` files. |
+| `-Library` | Adds the names to a library, and not to the session. |
+| `-PassThru` | Returns an object for each name. |
 
-Writes [Trex.Atom](../types/#trexatom).
+After a change to the file, import it again. If the session already has one of the names from another source, the cmdlet writes an
+error and imports nothing.
 
 ## Get-TrexAtom
 
-Lists the atoms declared for this session, in a library, or shipped with TREX, in declaration order.
-
-Alias: `Get-TxAtom`
+Lists the names of the session. With `-Shipped`, it lists the names that TREX has without a file:
 
 ```powershell
-Get-TrexAtom [[-Name] <string>] [-Library <Library>] [-Shipped] [<CommonParameters>]
+PS> Get-TrexAtom | Format-Table Name, Form, Definition
+
+Name      Form Definition
+----      ---- ----------
+room      Kind "room" \N
+ticket    Kind \W "-" \N
+customer Shape `C\d{5}`
+
+PS> Get-TrexAtom docker* -Shipped | Format-Table Name, Form
+
+Name         Form
+----         ----
+docker_image Kind
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Library` | [Trex.Library](../types/#trexlibrary) |  | Lists a library's atoms in place of the session's. |
-| `-Name` | `string` |  | Only atoms whose name matches; wildcards apply. |
-| `-Shipped` | `switch` |  | Lists the atoms TREX ships, which every pattern reads with no declaration. |
-
-Writes [Trex.Atom](../types/#trexatom).
+| Parameter | Effect |
+|---|---|
+| `-Name docker*` | Lists only such names. |
+| `-Shipped` | Lists the [names in TREX](../../pattern-files/shipped-names/). |
+| `-Library` | Lists the names of a library. |
 
 ## Test-TrexAtom
 
-Runs the `test` lines declared for the session, a library, or the atoms TREX ships, and writes one result per line.
-
-A line's `accepts` texts must each be matched whole by the atom, and its `rejects` texts matched nowhere. Register-TrexAtom writes a test line from -Accepts and -Rejects; a pattern file writes its own. A `test lens` line's inputs must each be read by the lens, as the bytes an `as` gives where it gives them, and its `rejects` inputs read by no way through it; its result is a Trex.LensTest.
-
-Alias: `Test-TxAtom`
+Runs the tests of the names. A test comes from `-Accepts` and `-Rejects`, or from a `test` line of a pattern file:
 
 ```powershell
-Test-TrexAtom [[-Name] <string>] [-Library <Library>] [-Shipped] [-Quiet] [<CommonParameters>]
+PS> $broken = New-TrexLibrary -Declaration 'kind ticket = \W "-" \N', 'test ticket accepts "HD204"'
+PS> Test-TrexAtom -Library $broken | Format-List Name, Passed, Failures
+
+Name     : ticket
+Passed   : False
+Failures : {accepts "HD204": no match
+             tokens: word "HD204"}
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Library` | [Trex.Library](../types/#trexlibrary) |  | Tests a library's atoms in place of the session's. |
-| `-Name` | `string` |  | Only the test lines for atoms or lenses whose name matches; wildcards apply. |
-| `-Quiet` | `switch` |  | Writes only whether every test line passed. |
-| `-Shipped` | `switch` |  | Tests the atoms TREX ships. |
+`Failures` gives the reason, and the tokens of the text.
 
-Writes [Trex.AtomTest](../types/#trexatomtest), [Trex.LensTest](../types/#trexlenstest), `bool`.
+| Parameter | Effect |
+|---|---|
+| `-Name ticket` | Tests only this name. It can have the wildcards `*` and `?`. |
+| `-Quiet` | Returns only `$true` or `$false` for all tests together. |
+| `-Shipped` | Tests the names in TREX. |
+| `-Library` | Tests the names of a library. |
 
 ## Unregister-TrexAtom
 
-Removes atoms from the session or a library: by name, by the pattern file that declared them, by a directory files were imported from under, or all of them.
-
-Every name and path given, and every one piped in, is removed as one change after the last, so atoms that read one another go together in any order, each with the lines declared that add to it: its `test` lines, and a rule's `fix` and `meta`. An atom another one still reads stays, with an error naming it.
-
-Alias: `Unregister-TxAtom`
+Removes names from the session:
 
 ```powershell
-Unregister-TrexAtom [-Name] <string[]> [-Library <Library>] [-WhatIf] [-Confirm] [<CommonParameters>]
-Unregister-TrexAtom -Path <string[]> [-Library <Library>] [-WhatIf] [-Confirm] [<CommonParameters>]
-Unregister-TrexAtom -All [-Library <Library>] [-WhatIf] [-Confirm] [<CommonParameters>]
+PS> Unregister-TrexAtom room
+PS> Unregister-TrexAtom -Path ./support.trex
+PS> @(Get-TrexAtom).Count
+0
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-All` | `switch` |  | Removes every atom and every imported file. |
-| `-Library` | [Trex.Library](../types/#trexlibrary) |  | The library to remove from, in place of the session. |
-| `-Name` | `string[]` | By name | The names to remove. |
-| `-Path` | `string[]` |  | Imported pattern files to remove, with every atom they declared; a directory removes every file imported from under it. |
+| Parameter | Effect |
+|---|---|
+| `-Name` | Names from `Register-TrexAtom`. |
+| `-Path` | All names from this file or folder. Names from a file can only be removed together. |
+| `-All` | All names. |
+| `-Library` | Removes the names from a library. |
+
+A name stays if another name uses it, and the cmdlet writes an error. Remove both names with one command.
 
 ## New-TrexLibrary
 
-Makes a library: a set of atoms held in an object, passed to a cmdlet with -Library, which reads it in place of the session's atoms.
-
-Alias: `New-TxLibrary`
+Makes a set of names that is separate from the session. `-Library` gives it to another cmdlet:
 
 ```powershell
-New-TrexLibrary [[-Path] <string[]>] [-Declaration <string[]>] [-FromSession] [-Bytes] [-Decode] [<CommonParameters>]
+PS> $names = New-TrexLibrary -Path ./support.trex -Declaration 'let floor = "floor" \N'
+PS> $names.Names -join ', '
+ticket, customer, floor
+
+PS> Select-TrexMatch '\{ticket} "opened"' -Path ./support.log -Library $names -Raw
+HD-204 opened
+HD-205 opened
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Bytes` | `switch` |  | Makes a library of raw searches: each `let` and `rule` line it declares reads a byte-pattern matched anywhere in the input, and Invoke-TrexRule reads a file for it as -Bytes reads one. It declares no shape or kind. |
-| `-Declaration` | `string[]` |  | Declaration lines, each as a pattern file writes one. |
-| `-Decode` | `switch` |  | With -Bytes, reads a file decoded, as a token pattern's scan reads one, in place of its own bytes. |
-| `-FromSession` | `switch` |  | Starts from a copy of the session's atoms. |
-| `-Path` | `string[]` |  | Pattern files to declare, a directory as every `.trex` file under it; wildcards expand. |
+| Parameter | Effect |
+|---|---|
+| `-Path` | One or more pattern files, or a folder of `.trex` files. |
+| `-Declaration` | Lines of a pattern file, as strings. |
+| `-FromSession` | Starts with a copy of the names of the session. |
+| `-Bytes` | Reads the patterns of the library as regular expressions for the bytes of a file. |
+| `-Decode` | With `-Bytes`, converts a file to text first. |
 
-Writes [Trex.Library](../types/#trexlibrary).
+`$names.Declare('let id = \N')` adds a line later. The method has the same effect as `-Declaration`.
 
 ## Register-TrexLens
 
-Declares a lens a lens expression reads by name: an expression over the lenses TREX ships and the ones declared before it, as a `lens NAME = EXPR` line declares one.
-
-With no -Library the lens is declared for this PowerShell session, and every later -Lens reads it. A pattern file's `test lens` lines state what a lens reads, and Test-TrexAtom runs them.
-
-Alias: `Register-TxLens`
+Gives a name to a [lens expression](../../records/lenses/#combine-lenses). `-Lens` and other expressions can then use the name:
 
 ```powershell
-Register-TrexLens [-Name] <string> [-Expression] <string> [-Library <Library>] [-Force] [-PassThru] [<CommonParameters>]
+PS> Register-TrexLens packed 'base64 gzip json'
+PS> Get-TrexLens packed | Format-Table Name, Kind, Source, What
+
+Name   Kind Source  What
+----   ---- ------  ----
+packed cut  session base64 gzip json
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Expression` | `string` |  | The lens expression, such as `base64 text` or `(b64text \| base64) compress`. |
-| `-Force` | `switch` |  | Replaces a lens of the same name declared here. |
-| `-Library` | [Trex.Library](../types/#trexlibrary) |  | The library to declare into, in place of the session. |
-| `-Name` | `string` |  | The name a lens expression reads the lens by: letters, digits and underscores. |
-| `-PassThru` | `switch` |  | Writes the declared lens. |
-
-Writes [Trex.Lens](../types/#trexlens).
+| Parameter | Effect |
+|---|---|
+| `-Name` | The name. It can have letters, digits and `_`. |
+| `-Expression` | The lens expression. |
+| `-Force` | Replaces a lens that exists. |
+| `-PassThru` | Returns the lens as an object. |
+| `-Library` | Adds the lens to a library, and not to the session. |
 
 ## Get-TrexLens
 
-Lists the lenses a lens expression can name: the ones TREX ships, then the ones the session or a library declares, each with its kind, its source and what it reads.
-
-A declared lens's kind is read from its expression: `cut` when every way through it ends in a cut, `unwrap` when none does, `mixed` otherwise. Its What is its expression as written.
-
-Alias: `Get-TxLens`
+Lists the [lenses in TREX](../../records/list-of-lenses/) and your own ones:
 
 ```powershell
-Get-TrexLens [[-Name] <string>] [-Library <Library>] [<CommonParameters>]
+PS> Get-TrexLens *64* | Format-Table Name, Kind, Source
+
+Name   Kind   Source
+----   ----   ------
+base64 unwrap shipped
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Library` | [Trex.Library](../types/#trexlibrary) |  | Lists a library's lenses in place of the session's. |
-| `-Name` | `string` |  | Only lenses whose name matches; wildcards apply. |
-
-Writes [Trex.Lens](../types/#trexlens).
+`Kind` is `cut` for a lens that divides data into tokens, and `unwrap` for one that decodes data. `mixed` is an expression with both.
+`-Name` accepts the wildcards `*` and `?`, and `-Library` also lists the lenses of a library.
 
 ## Get-TrexClock
 
-Writes the clock typed predicates read: the instant `now` is, whether it is fixed, the offset a timestamp with no zone is read at, and the order of a slash date's fields.
-
-Alias: `Get-TxClock`
-
-```powershell
-Get-TrexClock [<CommonParameters>]
-```
-
-Writes [Trex.Clock](../types/#trexclock).
+Returns the time that conditions such as `\T{age<1h}` use, the time zone and the order of dates. [Set-TrexClock](#set-trexclock) has
+an example.
 
 ## Set-TrexClock
 
-Sets the clock typed predicates read, for every later scan in this PowerShell process.
-
--Now fixes the instant `\T{age<24h}` and `\T{<now}` compare against, and -SystemClock returns to reading the system clock. -TimeZoneOffset is the offset a timestamp written with no zone is read at, UTC until set. -DateOrder says which field of an all-numeric slash date is the day.
-
-Alias: `Set-TxClock`
+Changes the time for all later searches of the session. This makes a search for `\T{age<1h}` repeatable:
 
 ```powershell
-Set-TrexClock [-Now <DateTimeOffset>] [-SystemClock] [-TimeZoneOffset <timespan>] [-DateOrder <DateOrder>] [-PassThru] [-WhatIf] [-Confirm] [<CommonParameters>]
+PS> Set-TrexClock -Now '2026-03-02T09:00:00Z'
+PS> (Select-TrexMatch '\T{age<1h}' -Path ./support.log).Count
+3
+
+PS> Set-TrexClock -SystemClock -PassThru | Format-List Fixed, TimeZoneOffset, DateOrder
+
+Fixed          : False
+TimeZoneOffset : 00:00:00
+DateOrder      : DayFirst
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-DateOrder` | [Trex.DateOrder](../types/#trexdateorder) |  | Which field of an all-numeric slash date is the day. |
-| `-Now` | DateTimeOffset |  | The instant `now` reads as from here on. |
-| `-PassThru` | `switch` |  | Writes the clock's settings after the change. |
-| `-SystemClock` | `switch` |  | Returns `now` to the system clock. |
-| `-TimeZoneOffset` | TimeSpan |  | The offset a timestamp written with no zone is read at. |
-
-Writes [Trex.Clock](../types/#trexclock).
+| Parameter | Effect |
+|---|---|
+| `-Now` | Uses this time in place of the present time. |
+| `-SystemClock` | Uses the present time again. |
+| `-TimeZoneOffset 02:00` | The time zone of times without one. The default is UTC. |
+| `-DateOrder MonthFirst` | Reads `03/04/2026` as March 4. The default is `DayFirst`. |
+| `-PassThru` | Returns the new settings. |
 
 ## Get-TrexInfo
 
-Writes the TREX engine's version and whether a CUDA device is present.
-
-Alias: `Get-TxInfo`
+Returns the version of TREX, and in `DeviceAvailable` whether TREX can use an NVIDIA GPU:
 
 ```powershell
-Get-TrexInfo [<CommonParameters>]
-```
+PS> Get-TrexInfo
 
-Writes [Trex.Info](../types/#trexinfo).
+Version DeviceAvailable
+------- ---------------
+0.4.1   True
+```
 
 ## Set-TrexLatticeMemory
 
-Sets how much memory this PowerShell process may use for kept readings.
-
-A reading is what TREX works out about an input, such as its lexed tokens. TREX keeps readings so a later scan of the same input can reuse them. -Bytes sets the limit in bytes; 0 keeps nothing once a scan ends. -Share sets it as a fraction of the memory the process may use, the computer's memory or a smaller limit set on the process: 16 means one sixteenth, the limit when nothing sets one, and 4 one quarter, the limit when nothing sets one and a smaller limit is set on the process. A reading that does not fit is made for its scan and then dropped. To make room, the readings of the inputs used least recently are dropped first. The `TREX_LATTICE_MEMORY` environment variable sets the same limit before the module loads.
-
-Alias: `Set-TxLatticeMemory`
+Limits the memory for the results that TREX keeps for a later search of the same text, such as its tokens:
 
 ```powershell
-Set-TrexLatticeMemory [-Bytes <ulong>] [-Share <uint>] [-WhatIf] [-Confirm] [<CommonParameters>]
+PS> Set-TrexLatticeMemory -Bytes 512MB
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Bytes` | `ulong` |  | The limit in bytes. |
-| `-Share` | `uint` |  | The limit as a fraction of the memory the process may use: 16 is one sixteenth. |
+| Parameter | Effect |
+|---|---|
+| `-Bytes 512MB` | The limit in bytes. With 0, TREX keeps no results. |
+| `-Share 16` | The limit as a part of the memory of the computer. 16 is one sixteenth, and this is the default. |
+
+If the memory is full, TREX first removes the results of the text that you did not use for the longest time. The variable
+`TREX_LATTICE_MEMORY` sets the limit before the module starts.

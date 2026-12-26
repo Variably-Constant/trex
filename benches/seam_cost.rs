@@ -348,9 +348,10 @@ fn main() {
     println!("\n the same question at another order, against the default of {}", base.order);
     let other = irregular(4000);
     // Two inputs nobody generated for this question: real prose with markup,
-    // and real source. A corpus written alongside the measurement can be
-    // regular in whatever way the measurement is blind to.
-    let prose = include_str!("../wiki/content/docs/reference/pattern-syntax.md").as_bytes();
+    // the newest 160 KiB of the changelog, and real source. A corpus written
+    // alongside the measurement can be regular in whatever way the measurement
+    // is blind to.
+    let prose = &include_str!("../CHANGELOG.md").as_bytes()[..160 << 10];
     let source = include_str!("../src/seam.rs").as_bytes();
     for (what, text) in [
         ("the rotating corpus", b),

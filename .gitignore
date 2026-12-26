@@ -11,6 +11,9 @@
 *.db
 .beads-credential-key
 
+# An example file of the wiki.
+!/tests/documented/shop.db
+
 # Per-user agent instructions.
 /CLAUDE.md
 /AGENTS.md

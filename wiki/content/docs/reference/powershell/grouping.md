@@ -4,61 +4,68 @@ linkTitle: Grouping
 weight: 30
 ---
 
-`Group-TrexMatch` is the module's `trex count-by`, `top` and `uniq`. The examples are on
-[aggregates](../../aggregates/).
-
 ## Group-TrexMatch
 
-Groups the matches of a TREX pattern by a rendered key, with the count of each and aggregates over a register's typed values.
+Counts the matches in groups. The first argument is the pattern, and the second one is the key that forms the groups:
 
--Key is a report template: `${ip:octet1-2}`, `${u:host}`, `${e:domain}`, `${path}` for the file a match is in. Matches from every string piped in and every file named are grouped together, and the groups are written once, after the last input. -Sum, -Average, -Minimum and -Maximum each read the registers they name, whose kind orders or adds, and -Percentile reads each register -PercentileOf names. An aggregate over one register is written under its own name, `Sum` or `P95`, and over several under its name and each register's, `Sum_t` and `Sum_size`. -Unique writes the keys alone. A file named outright that holds a NUL byte is left unread and named in a warning, unless -Binary asks for it; a walk passes over one.
-
-Several patterns, or the members of a -PatternFile, group as one set, and a key reads the member that made each match as `${pattern}`.
-
--Head, -Tail and -Lines group only the first lines of each input, its last, or a range of them, counted in records of -Record where it names one, a key reading each match at its input's own line; -First and -Last are -Head and -Tail. -MaxCount writes only the first groups.
-
--Bytes reads each pattern as a raw search, as Select-TrexMatch's does, and -InputBytes reads a byte[] as a file containing those bytes is read. Each Trex.Group's Bytes has its key's bytes, and groups stay separate by those bytes, so two groups can show the same Key, each showing a byte that is not text as U+FFFD; -Unique can write the same string twice for the same reason. A key writing `${longest_end}` or `${0:longest}` finds each match's longest end by itself.
-
-Alias: `Group-TxMatch`
-
-```powershell
-Group-TrexMatch [[-Pattern] <Object[]>] [-Key] <string> -InputObject <string> [-PatternFile <string>] [-Bytes] [-Decode] [-SortBy <GroupOrder>] [-MaxCount <uint>] [-Head <uint>] [-Tail <uint>] [-Lines <Object>] [-Record <string>] [-Unique] [-Sum <string[]>] [-Average <string[]>] [-Minimum <string[]>] [-Maximum <string[]>] [-Percentile <uint[]>] [-PercentileOf <string[]>] [-PercentileMethod <PercentileMethod>] [-Library <Library>] [<CommonParameters>]
-Group-TrexMatch [[-Pattern] <Object[]>] [-Key] <string> -Input <Input> [-PatternFile <string>] [-Bytes] [-Decode] [-SortBy <GroupOrder>] [-MaxCount <uint>] [-Head <uint>] [-Tail <uint>] [-Lines <Object>] [-Record <string>] [-Unique] [-Sum <string[]>] [-Average <string[]>] [-Minimum <string[]>] [-Maximum <string[]>] [-Percentile <uint[]>] [-PercentileOf <string[]>] [-PercentileMethod <PercentileMethod>] [-Library <Library>] [<CommonParameters>]
-Group-TrexMatch [[-Pattern] <Object[]>] [-Key] <string> -Path <string[]> [-PatternFile <string>] [-Bytes] [-Decode] [-Hidden] [-NoIgnore] [-NoOpen] [-Binary] [-SortBy <GroupOrder>] [-MaxCount <uint>] [-Head <uint>] [-Tail <uint>] [-Lines <Object>] [-Record <string>] [-Unique] [-Sum <string[]>] [-Average <string[]>] [-Minimum <string[]>] [-Maximum <string[]>] [-Percentile <uint[]>] [-PercentileOf <string[]>] [-PercentileMethod <PercentileMethod>] [-Library <Library>] [<CommonParameters>]
-Group-TrexMatch [[-Pattern] <Object[]>] [-Key] <string> -LiteralPath <string[]> [-PatternFile <string>] [-Bytes] [-Decode] [-Hidden] [-NoIgnore] [-NoOpen] [-Binary] [-SortBy <GroupOrder>] [-MaxCount <uint>] [-Head <uint>] [-Tail <uint>] [-Lines <Object>] [-Record <string>] [-Unique] [-Sum <string[]>] [-Average <string[]>] [-Minimum <string[]>] [-Maximum <string[]>] [-Percentile <uint[]>] [-PercentileOf <string[]>] [-PercentileMethod <PercentileMethod>] [-Library <Library>] [<CommonParameters>]
-Group-TrexMatch [[-Pattern] <Object[]>] [-Key] <string> -InputBytes <byte[]> [-PatternFile <string>] [-Bytes] [-Decode] [-Binary] [-SortBy <GroupOrder>] [-MaxCount <uint>] [-Head <uint>] [-Tail <uint>] [-Lines <Object>] [-Record <string>] [-Unique] [-Sum <string[]>] [-Average <string[]>] [-Minimum <string[]>] [-Maximum <string[]>] [-Percentile <uint[]>] [-PercentileOf <string[]>] [-PercentileMethod <PercentileMethod>] [-Library <Library>] [<CommonParameters>]
+```console
+$ cat requests.log
+2026-03-02 08:00:01 10.0.0.7 GET /cart took 120ms
+2026-03-02 08:00:09 10.0.0.12 GET /cart took 1450ms
+2026-03-02 08:01:30 10.0.0.7 POST /order took 2100ms
+2026-03-02 08:01:44 10.0.0.7 GET /cart took 95ms
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Average` | `string[]` |  | The registers whose values each group averages: one is written as `Average`, several as `Average_<register>` each. |
-| `-Binary` | `switch` |  | Reads files that hold a NUL byte, which a walk treats as binary. |
-| `-Bytes` | `switch` |  | Reads every pattern given as text as a raw search: a byte-pattern matched anywhere in the input, which reads a file as its own bytes, a byte order mark among them, binary or not, at byte offsets. |
-| `-Decode` | `switch` |  | With -Bytes, reads a file decoded, as a token pattern's scan reads one, in place of its own bytes. |
-| `-Head` | `uint` |  | Groups the matches of the first this many lines of each input, or records of -Record, reading a file no further. |
-| `-Hidden` | `switch` |  | Reads hidden files and directories a walk would skip. |
-| `-Input` | [Trex.Input](../types/#trexinput) | By value | A Trex.Input from New-TrexInput to scan, read in place as the string it was made from. One pattern's scan of the whole input reads the lex the input keeps and keeps the one it makes. Every input piped in is grouped with the rest. |
-| `-InputBytes` | `byte[]` |  | A byte[] to scan, read as a file containing those bytes is read. Name this parameter: piping an array reads each byte as the text of a number. |
-| `-InputObject` | `string` | Via `-PipedLine` | The text to scan; every string piped in is grouped with the rest. |
-| `-Key` | `string` |  | The key each match is grouped by, a report template. |
-| `-Library` | [Trex.Library](../types/#trexlibrary) |  | The atoms a source-text pattern is compiled against, in place of the session's. |
-| `-Lines` | `object` |  | Groups the matches of a range of lines, or records of -Record, counted from one: `"100..200"`, `"100.."`, `"..200"`, `"7"`, or PowerShell's `100..200`. A match counts only if it is wholly inside. |
-| `-LiteralPath` | `string[]` | By name | Files or directories to scan, read as written, as Get-ChildItem pipes them. |
-| `-MaxCount` | `uint` |  | Writes only the first this many groups. |
-| `-Maximum` | `string[]` |  | The registers whose greatest value each group reports: one is written as `Maximum`, several as `Maximum_<register>` each. |
-| `-Minimum` | `string[]` |  | The registers whose least value each group reports: one is written as `Minimum`, several as `Minimum_<register>` each. |
-| `-NoIgnore` | `switch` |  | Reads files an ignore rule excludes. |
-| `-NoOpen` | `switch` |  | Reads an archive or an executable as one input rather than each of its members as an input of its own, named a.zip/dir/file or app.exe/.text. |
-| `-Path` | `string[]` |  | Files or directories to scan; wildcards expand. |
-| `-Pattern` | `object[]` |  | The patterns: TREX source text or Trex.Pattern objects; several group as one set. |
-| `-PatternFile` | `string` |  | A pattern file whose members group as one set: each `let name = pattern` line under its name and each bare pattern line under its line number, with the file's declarations in force. -Key is named beside it, since a first argument by position is read as -Pattern. |
-| `-Percentile` | `uint[]` |  | Percentiles to report, such as 50 and 95, of each register -PercentileOf names. |
-| `-PercentileMethod` | [Trex.PercentileMethod](../types/#trexpercentilemethod) |  | How a percentile between two observed values is decided: Nearest when absent. |
-| `-PercentileOf` | `string[]` |  | The registers the percentiles read: one writes `P50`, `P95` and so on, several write `P50_<register>` for each. |
-| `-SortBy` | [Trex.GroupOrder](../types/#trexgrouporder) |  | The order the groups are written in: Count, most first, when absent. |
-| `-Sum` | `string[]` |  | The registers whose values each group sums: one is written as `Sum`, several as `Sum_<register>` each. |
-| `-Tail` | `uint` |  | Groups the matches of the last this many lines of each input, or records of -Record, reading a file backward from its end. |
-| `-Unique` | `switch` |  | Writes the distinct keys alone. |
-| `-Record` | `string` |  | What -Head, -Tail and -Lines count: a line when absent, or a unit Find-TrexRecord reads, such as `paragraph` or `block`. |
+```powershell
+PS> Group-TrexMatch '\I:client .*? \R:took' '${client}' -Path ./requests.log -Average took -Maximum took | Format-Table
 
-Writes [Trex.Group](../types/#trexgroup), `string`.
+Key       Count Average          Maximum
+---       ----- -------          -------
+10.0.0.7      3 00:00:00.7716666 00:00:02.1000000
+10.0.0.12     1 00:00:01.4500000 00:00:01.4500000
+```
+
+Each group is an object with `Key` and `Count`, and one property for each calculation. The values have the
+[.NET type](../objects-and-values/#the-types-of-values) of their kind:
+
+```powershell
+PS> $groups = Group-TrexMatch '\I:client .*? \R:took' '${client}' -Path ./requests.log -Sum took
+PS> $groups[0].Sum.TotalSeconds
+2.315
+```
+
+| Parameter | Effect |
+|---|---|
+| `-Pattern` | The pattern, or a list of patterns. |
+| `-Key` | The key, as a [report template](../../matching/report-templates/). `${client:octet1-2}` is a part of a value, and `${path}` the file. |
+| `-SortBy Key` | Sorts by the key. The default is `Count`, with the largest group first. |
+| `-MaxCount 10` | Returns only the first 10 groups. |
+| `-Unique` | Returns only the keys, as strings. |
+
+It also has the parameters for [text](../common-parameters/#text), [files](../common-parameters/#files),
+[a part of a text](../common-parameters/#a-part-of-a-text), [bytes](../common-parameters/#bytes) and
+[names](../common-parameters/#names). For a folder it has `-Hidden`, `-NoIgnore`, `-Binary` and `-NoOpen`.
+
+### Calculations
+
+| Parameter | Effect |
+|---|---|
+| `-Sum took` | Adds the values. |
+| `-Average took` | Calculates the average. |
+| `-Minimum took`, `-Maximum took` | Returns the smallest and the largest value. |
+| `-Percentile 50, 95` | Calculates these percentiles, as `P50` and `P95`. |
+| `-PercentileOf took` | The value for the percentiles. |
+| `-PercentileMethod` | How to calculate between two values: `Nearest`, `Linear`, `Lower` or `Hybrid`. |
+
+Each of them accepts several names. The properties then have the name in them: `-Sum took, size` returns `Sum_took` and `Sum_size`.
+
+```powershell
+PS> Group-TrexMatch '\I .*? \R:took' 'all' -Path ./requests.log -Percentile 50, 95 -PercentileOf took | Format-Table
+
+Key Count P50              P95
+--- ----- ---              ---
+all     4 00:00:00.1200000 00:00:02.1000000
+```
+
+[Averages and percentiles](../../aggregates/) explains the methods. [Count and rank matches](../../../how-to/work-with-logs/count-and-rank-matches/)
+has more examples.

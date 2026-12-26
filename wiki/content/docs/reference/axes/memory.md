@@ -1,233 +1,286 @@
 ---
-title: The memory axis
+title: Memory axis
 linkTitle: Memory
 weight: 22
 ---
 
-How far an input's units depend on the units before them, read over its bytes and over its
-significant tokens: I(d), the bits a unit tells of the unit d places on, and the Hurst exponent of
-the units' values.
+The memory axis measures how much one place of a file shows about later places. In an English text, the letter after a `q` is
+almost always a `u`. In a file with random bytes, one byte shows nothing about the next one.
 
-Source: [`src/dependence.rs`](https://github.com/Variably-Constant/trex/blob/main/src/dependence.rs).
-
-## What it reads that nothing else does
-
-The other axes read a unit beside its near neighbors: [echo](../echo/) the repeats of a token,
-[gravity](../gravity/) the pairs within 64 bytes or 32 tokens, [seam](../seam/) a context of a few
-bytes. This axis reads how far the dependence reaches: the information a unit carries about the
-unit 1, 2, 4, ... places on, out to a quarter of the input, beside what chance leaves of it.
-
-Over the campaign's 4 MB heads, a code file's bytes still tell 0.020 bits of the byte 262,144
-places on, against 0.0004 by chance, and their I(d) drops as a power of d (slope -0.20, fitting
-0.94 of its spread); a prose file's bytes reach chance by about 4,096 bytes back; and a megabyte of
-random bytes reads chance at every distance. The Hurst exponent reads the same order: 0.51 for the
-random bytes, 0.61 to 0.75 for prose, 0.75 to 0.85 for code and data, 0.97 for a SQLite file, and
-0.35 to 0.58 for logs whose lines repeat in turn.
-
-## The readings
-
-| Reading | Definition | Reads |
-|---|---|---|
-| I(d) | The plug-in estimate of the mutual information between a unit and the unit d places on, from the counts of every such pair, plus Miller and Madow's correction for the bins a finite count fills. | The bits a unit tells of a unit d places on. |
-| Chance | I(1) of the units in an order drawn from a fixed seed. | What the estimate reads where there is no dependence. |
-| Remembers | The farthest d at which I(d) is more than twice chance. | How far back the input still depends on itself. |
-| Decay | Lines fitted to log2 I(d) against log2 d (a power law) and against d (an exponential), from d = 64 for bytes and 32 for tokens, gravity's reach. | How the dependence drops past the near pairs. |
-| Hurst exponent | The slope of the log fluctuation against the log window size, by detrended fluctuation over windows of 4, 8, 16, ... units the input fills four times. | 0.5 where the values have no memory, more where a rise is followed by rises, less where it turns back. |
-
-A byte's unit is the byte and its value is the byte. A token's unit is its kind and its value is
-its [magnitude](../magnitude/).
-
-## Reading the axis
+Use it to see whether unknown data has a structure, and over what distance. This is useful before you compress a file or train a
+model with it. `checkout.log` is the log of a shop:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex memory --text 'abcdabcdabcdabcd'
-trex memory: 16 bytes, 1 tokens
+$ trex memory checkout.log
+trex memory: 1467 bytes, 239 tokens
   bytes:
     I(d), the bits a byte tells of the byte d places on:
-... the bits at d = 1, 2 and 4 ...
-    remembers: 4 bytes back, the farthest d where I(d) is more than twice chance
-    decay: fewer than two distances from d = 64 with I(d) above zero
-    Hurst exponent: too few bytes for two window sizes
+      d =          1  2.654581
+      d =          2  2.508132
+      d =          4  2.394724
+      d =          8  2.152345
+      d =         16  2.042585
+      d =         32  1.791720
+      d =         64  1.394644
+      d =        128  1.042426
+      d =        256  0.830616
+    chance: 0.501813 bits, I(1) of the bytes in a shuffled order
+    remembers: 128 bytes back, the farthest d where I(d) is more than twice chance
+    decay from d = 64: as a power of d, slope -0.374 (fits 0.99); as an exponential, slope -3.703e-3 (fits 0.93); 3 distances
+    Hurst exponent: 0.723 over windows of 4 to 256 bytes (fits 1.00; 7 sizes)
   tokens:
-    I(d): too few tokens for a distance
-    chance: 0.000000 bits, I(1) of the tokens in a shuffled order
-    remembers: no d where I(d) is more than twice chance
+    I(d), the bits a token tells of the token d places on:
+      d =          1  0.614165
+      d =          2  0.578680
+      d =          4  0.670958
+      d =          8  0.373619
+      d =         16  0.318793
+      d =         32  0.315433
+    chance: 0.104065 bits, I(1) of the tokens in a shuffled order
+    remembers: 32 tokens back, the farthest d where I(d) is more than twice chance
     decay: fewer than two distances from d = 32 with I(d) above zero
-    Hurst exponent: too few tokens for two window sizes
+    Hurst exponent: 0.681 over windows of 4 to 32 tokens (fits 0.95; 4 sizes)
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let text = "abcd".repeat(500);
-let memory = trex::dependence::read(text.as_bytes(), &trex::lexer::lex(text.as_bytes()));
-let distances: Vec<u64> = memory.bytes.information.iter().map(|&(d, _bits)| d).collect();
+let log = std::fs::read("tests/documented/checkout.log").expect("the file is read");
+let report = trex::dependence::read(&log, &trex::lexer::lex(&log));
+let distances: Vec<u64> = report.bytes.information.iter().map(|&(distance, _)| distance).collect();
 assert_eq!(distances, [1, 2, 4, 8, 16, 32, 64, 128, 256]);
-assert!((memory.bytes.information[0].1 - 2.0).abs() < 0.01, "each byte names the next");
-assert_eq!(memory.bytes.remembers, Some(256));
-assert!(memory.tokens.information.is_empty(), "the text is one token");
+assert_eq!((report.bytes.remembers, report.tokens.remembers), (Some(128), Some(32)));
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> import trex.axes
->>> m = trex.axes.memory("abcd" * 500)
->>> [i.distance for i in m.bytes.information]
-[1, 2, 4, 8, 16, 32, 64, 128, 256]
->>> round(m.bytes.information[0].bits, 2), m.bytes.remembers, m.bytes.decay_from
-(2.0, 256, 64)
+>>> import trex
+>>> report = trex.axes.memory(path="checkout.log")
+>>> [(value.distance, round(value.bits, 2)) for value in report.bytes.information]
+[(1, 2.65), (2, 2.51), (4, 2.39), (8, 2.15), (16, 2.04), (32, 1.79), (64, 1.39), (128, 1.04), (256, 0.83)]
+>>> round(report.bytes.chance, 2), report.bytes.remembers, round(report.bytes.hurst, 2)
+(0.5, 128, 0.72)
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Measure-TrexMemory ('abcd' * 500)).Bytes | Format-Table Units, Remembers, DecayFrom
+PS> (Measure-TrexMemory -Path ./checkout.log).Bytes | Format-List Units, Chance, Remembers, Hurst
 
-Units Remembers DecayFrom
------ --------- ---------
- 2000       256        64
+Units     : 1467
+Chance    : 0.501812824514519
+Remembers : 128
+Hurst     : 0.723238513147586
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-Each byte of `abcd` repeated names the byte after it, and the byte any number of places on, so I(d)
-is 2 bits, the most four letters can carry, at every distance read.
+## Read the report
 
-| Flag | Effect |
+The first part compares bytes, and the second part compares tokens. For a token, TREX uses its kind, such as word or number.
+
+| In the report | Meaning |
 |---|---|
-| `--grain G` | `byte`, the default, `token` or `super`: at `super`, each supertoken's bytes and significant tokens, their I(1) and their Hurst exponent, read over its tile. |
-| `--limit N` | At most `N` rows of I(d) for each kind of unit, and the first `N` supertokens at `--grain super`. |
+| `d = 1  2.654581` | A byte gives 2.65 bits of information about the next byte. `d` is the distance: 1, 2, 4 and so on. |
+| `chance: 0.501813 bits` | The same value after the bytes are mixed into a random order. |
+| `remembers: 128 bytes back` | The largest distance with a value of more than two times `chance`. |
+| `decay` | How the values become smaller with the distance. |
+| `Hurst exponent` | Whether high values often come after [high values](#hurst-exponent). |
 
-In Python the report's `bytes` and `tokens` each hold `information`, a list of `Information` with
-`distance` and `bits`, beside `chance`, `remembers`, `decay_from`, the two fits' slopes and shares
-and the Hurst exponent with its share and its smallest and largest window; in PowerShell the same
-as `Trex.Dependence` objects. A `trex.Input` or a `Trex.Input` keeps the reading.
+In this log, a byte still gives information about the place 128 bytes later. The reason is that every line has the same form.
 
-### Each supertoken
+Always compare a value with `chance`. A short file has high values for all distances, and `chance` is then high too.
 
-`--grain super` adds each [supertoken](../../explanation/architecture/#supertokens)'s bytes and
-significant tokens, their I(1) and their Hurst exponent, read over its tile: the supertoken and the
-bytes back to the one before it. A tile's pairs are counted again over its own units, so its I(d)
-and its chance are those of its bytes and its tokens read alone; its fluctuation reads the windows
-inside the tile at their places in the input. Below, a run of one letter tells nothing of the next,
-two letters in turn tell about one bit of it and four in turn about two, the correction for so few
-pairs adding a little to each. The whole input reads the same at every grain, and the listing
-shows about 24 supertokens spread evenly, or the first `N` with `--limit N`.
+### Data without a structure
+
+`vault.img` is an encrypted disk. All its values are close to `chance`, so nothing is found at any distance:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex memory --grain super --text $'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nabababababababababababababababababababab\nabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd\n'
-trex memory (super grain): 123 bytes, 3 tokens, 3 supertokens
-... the whole input's reading, as at the byte grain ...
-  each supertoken over its tile (bytes and significant tokens: units, I(1) in bits and the Hurst exponent), every 1 of 3:
-    @     0  aaaaaaaaaaaaaa bytes n=40    i1=0.000  hurst=none   tokens n=1     i1=none   hurst=none
-    @    41  ababababababab bytes n=41    i1=1.018  hurst=0.126  tokens n=1     i1=none   hurst=none
-    @    82  abcdabcdabcdab bytes n=42    i1=2.055  hurst=0.126  tokens n=1     i1=none   hurst=none
+$ trex memory downloads/vault.img --limit 3
+trex memory: 4096 bytes, 811 tokens
+  bytes:
+    I(d), the bits a byte tells of the byte d places on:
+      d =          1  3.364072
+      d =          2  3.358689
+      d =          4  3.367117
+      ... (+8 more distances; raise --limit)
+    chance: 3.376127 bits, I(1) of the bytes in a shuffled order
+    remembers: no d where I(d) is more than twice chance
+    decay from d = 64: as a power of d, slope 0.035 (fits 0.84); as an exponential, slope 1.555e-4 (fits 1.00); 5 distances
+    Hurst exponent: 0.530 over windows of 4 to 1024 bytes (fits 1.00; 9 sizes)
+  tokens:
+    I(d), the bits a token tells of the token d places on:
+      d =          1  0.138780
+      d =          2  0.023810
+      d =          4  0.019629
+      ... (+5 more distances; raise --limit)
+    chance: 0.039574 bits, I(1) of the tokens in a shuffled order
+    remembers: 1 tokens back, the farthest d where I(d) is more than twice chance
+    decay from d = 32: as a power of d, slope 0.238 (fits 0.33); as an exponential, slope 3.458e-3 (fits 0.17); 3 distances
+    Hurst exponent: 0.694 over windows of 4 to 128 tokens (fits 0.98; 6 sizes)
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let data = std::fs::read("tests/documented/downloads/vault.img").expect("the file is read");
+let bytes = trex::dependence::read(&data, &trex::lexer::lex(&data)).bytes;
+assert_eq!(bytes.remembers, None);
+assert!((bytes.information[0].1 - bytes.chance).abs() < 0.02);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> text = "a" * 40 + "\n" + "ab" * 20 + "\n" + "abcd" * 10 + "\n"
->>> m = trex.axes.memory(text, grain="super")
->>> [(s.offset, s.bytes.units, round(s.bytes.information[0].bits, 3)) for s in m.supertokens]
-[(0, 40, 0.0), (41, 41, 1.018), (82, 42, 2.055)]
+>>> data = open("downloads/vault.img", "rb").read()
+>>> values = trex.axes.memory(data).bytes
+>>> round(values.information[0].bits, 2), round(values.chance, 2), values.remembers
+(3.36, 3.38, None)
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Measure-TrexMemory ('a' * 40 + "`n" + 'ab' * 20 + "`n" + 'abcd' * 10 + "`n") -Grain Super).Supertokens.Bytes | Format-Table Units, Remembers
+PS> $data = New-TrexInput -Path ./downloads/vault.img -Map
+PS> (Measure-TrexMemory -Input $data).Bytes | Format-List Units, Chance, Remembers
 
-Units Remembers
------ ---------
-   40
-   41 8
-   42 8
+Units     : 4096
+Chance    : 3.37612686514553
+Remembers :
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-In Python each `MemorySupertoken` has its `offset` in the input's own units, its `text`, and `bytes`
-and `tokens`, each a `Dependence` of its tile; in PowerShell each `Trex.MemorySupertoken` the same,
-with offsets in UTF-16 code units. A `trex.Input` or a `Trex.Input` reads the tiles' fluctuations
-from those its lattice keeps for each supertoken, and counts their pairs again at each call.
+`--limit 3` prints only the first three distances of each list. In PowerShell, `New-TrexInput -Map` gives a cmdlet the bytes of a
+binary file.
 
-## Declarations
+### How the values become smaller
 
-The token reading takes the declarations that decide the lex: `--lib FILE|DIR`, `--shape`,
-`--shape-after`, `--kind`, `--let` and `--declare`, `lib=` in Python and `-Library` in PowerShell.
-An input read with declarations is lexed again for the call, and its kept reading is the one of the
-default lex.
+TREX compares the values with two curves. The curve with the higher `fits` describes the file better, and 1.00 is a perfect fit:
 
-## Data model
+| Curve | Meaning |
+|---|---|
+| As a power of `d` | The values become smaller slowly. Places that are far apart still depend on each other. |
+| As an exponential | The values become smaller quickly. Only near places depend on each other. |
 
-`trex::dependence::read(bytes, toks)` returns a `MemoryReading` with a `Dependence` for the bytes
-and one for the significant tokens:
+In `checkout.log`, the power has the fit 0.99, and the exponential 0.93. The first distance for the curves is 64 bytes or 32
+tokens.
 
-| `Dependence` field | Type | Meaning |
-|---|---|---|
-| `units` | `u64` | The units read. |
-| `information` | `Vec<(u64, f64)>` | I(d) in bits at d = 1, 2, 4, ... up to a quarter of the units. |
-| `chance` | `f64` | I(1) of the units in an order drawn from a fixed seed. |
-| `remembers` | `Option<u64>` | The farthest d at which I(d) is more than twice chance. |
-| `decay` | `Option<Decay>` | The power and exponential fits, each a `Fit` of `slope` and `share`, from `from`. |
-| `hurst` | `Option<Hurst>` | The exponent, its `share`, its `smallest` and `largest` window and the `sizes` fitted. |
+### Hurst exponent
 
-The two readings are monoids in the `AxisProfile` shape, so the profile tower folds them at every
-rung. `Pairs::of(distance, units)` counts the pairs one distance apart and keeps its first and last
-`distance` units; `Pairs::join` adds two counts and the pairs that cross the join, so a span's count
-is the same however it is cut, `Pairs::extend_with` adds a later count in place, and
-`Pairs::information` reads I(d) from it. `Fluctuation::of(at, value)` is one unit at its place in
-the input; `Fluctuation::join` joins two spans, each keeping the squares of its whole windows and
-the moment sums of the windows it cuts at its ends, and `Fluctuation::hurst` reads the
-exponent. A significant token reads its unit and its value from the input's `TokenUnits` through
-`AxisCtx::memory`, a `MemoryCtx` that also names the distance `Pairs` counts at. An input's lattice
-keeps the reading ([`Read::memory`](../../rust/)), and `read_in` reads through it.
+The Hurst exponent compares the values of the bytes, or the [sizes](../magnitude/) of the tokens, over parts of the file:
 
-`read_span(bytes, &units, start, end)` reads a part of an input, `units` its `TokenUnits`: the
-part's pairs counted again over its units each time the part is read, and the fluctuation of the
-windows inside the part, at their places in the input. `read_spans` reads many parts across the
-cores. Through an input, `Read::memory_of(start, end)` joins the fluctuations its lattice keeps for
-each 2 KB chunk inside the part to those of the units at its two ends, and
-`Read::supertoken_memory()` reads each supertoken's tile from the fluctuations kept for each
-supertoken. No table of pairs is kept for a chunk or a run.
+| Hurst exponent | Meaning |
+|---|---|
+| About 0.5 | The values do not depend on earlier values. This is the result for random data. |
+| Above 0.5 | High values often come after high values, and low values after low ones. |
+| Below 0.5 | High and low values take turns. |
 
-## Algorithm
+A pattern has no condition for this axis.
 
-I(d) at each distance is one pass over the units, counting each pair in a table: the plug-in
-estimate is the entropy of the first units plus the entropy of the second less the entropy of the
-pairs, and the correction adds (k1 - 1 + k2 - 1 - (k12 - 1)) / (2 N ln 2) bits for the k bins each
-count fills and the N pairs. A count of fewer than 2^19 units reads each unit as its value's place
-among the values the units take, in a table of those values squared; a larger count takes the table
-of all 65,536 pairs of values, in 32-bit cells from 2^21 units. All read the same bits, since each
-entropy adds its terms in the order of the values' bytes and passes over a value no pair takes.
-Over heads of code, data, logs, prose and wiki text, the table of the values taken reads a part's
-distances and chance as fast as the full table or faster at every size measured, one supertoken's
-tile up to 2^18 units; from 2^20 units, in a build of one codegen unit for the x86-64 baseline, it is
-slower in 16 of 54 heads, parts and runs read and faster in one. The 32-bit cells count 2^22 units
-as fast as 64-bit ones or faster in every head and build, and are slower in some at every size from
-2^16 to 2^20. From 2^16 units the distances are counted on cores of their own, as fast as one after
-another or faster at every size measured, 2^16 to 2^22 units. The chance's order is drawn as Fisher
-and Yates draw one, from splitmix64 with a fixed seed, and its draws are made across the cores from
-2^21 units: at every size measured from 2^16 to 2^20 units the cores take as long as one core or
-longer.
+## Measure each unit
 
-Detrended fluctuation sums each window's values as they run from the window's first unit, fits the
-running sum by least squares, and squares and sums what the line leaves. The windows start at whole
-multiples of their size from the input's start, and a line takes up any constant and any slope, so a
-window's squares depend only on its own values, and they are held as exact integer moment sums and
-summed exactly ([`crate::exact`](../../rust/)). One pass reads the windows of 4 units, and each pair
-of windows of one size joins into the window of twice the size, so every size is read in the same
-pass. The pass is read in chunks of 65,536 units, across the cores from two chunks, as fast as one
-after another or faster over the bytes and the token values at every size measured. A token
-reading's units are read in runs of 4,096 tokens across the cores from 16,384 tokens.
+`--grain super` measures each supertoken by itself. A supertoken is a group of tokens that TREX reads as one unit, such as an
+assignment. This settings file has three values that repeat themselves, and a license key with random characters:
 
-## Cost
+```console
+$ cat theme.ini
+line = "----------------------------------------"
 
-Time linear in the input for each distance, and one pass for every window size together. The
-reading holds one table of counts for each distance being counted and one window's moment sums for
-each window size; what an input's lattice keeps of the whole reading is the reading itself, a few
-hundred bytes. A part's reading counts its pairs again, in time linear in the part for each
-distance, and the lattice keeps, where a part is asked for, the input's token units, 17 bytes a
-significant token, and the fluctuations of its chunks or of its supertokens, within the memory
-limit.
+border = "+--+--+--+--+--+--+--+--+--+--+--+--+--+"
+
+stripes = "red white red white red white red white"
+
+license_key = "q7Rz0LwX4vT9sYb2NcJ8uKd5HfGm3PaE6iVtBxQo"
+```
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex memory theme.ini --grain super
+... the report for the whole file ...
+  each supertoken over its tile (bytes and significant tokens: units, I(1) in bits and the Hurst exponent), every 1 of 4:
+    @     0  line = "------ bytes n=49    i1=0.945  hurst=2.762  tokens n=3     i1=none   hurst=none
+    @    51  border = "+--+ bytes n=53    i1=1.564  hurst=0.231  tokens n=3     i1=none   hurst=none
+    @   104  stripes = "red bytes n=53    i1=2.517  hurst=0.781  tokens n=3     i1=none   hurst=none
+    @   157  license_key =  bytes n=59    i1=5.790  hurst=0.816  tokens n=3     i1=none   hurst=none
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::lattice::Input;
+
+let input = Input::new(br#"line = "----------------------------------------"
+
+border = "+--+--+--+--+--+--+--+--+--+--+--+--+--+"
+
+stripes = "red white red white red white red white"
+
+license_key = "q7Rz0LwX4vT9sYb2NcJ8uKd5HfGm3PaE6iVtBxQo"
+"#);
+let units = input.read().supertoken_memory();
+let distances: Vec<_> = units.iter().map(|unit| unit.bytes.remembers).collect();
+assert_eq!(distances, [Some(2), Some(4), Some(8), None]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> for unit in trex.axes.memory(path="theme.ini", grain="super").supertokens:
+...     print(unit.bytes.remembers, unit.text[:20])
+2 line = "------------
+4 border = "+--+--+--+
+8 stripes = "red white
+None license_key = "q7Rz0
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> $units = (Measure-TrexMemory -Path ./theme.ini -Grain Super).Supertokens
+PS> $units | Format-Table Offset, @{ Name = 'Remembers'; Expression = { $_.Bytes.Remembers } }, Text
+
+Offset Remembers Text
+------ --------- ----
+     0         2 line = "----------------------------------------"
+    51         4 border = "+--+--+--+--+--+--+--+--+--+--+--+--+--+"
+   104         8 stripes = "red white red white red white red white"
+   157           license_key = "q7Rz0LwX4vT9sYb2NcJ8uKd5HfGm3PaE6iVtBxQo"
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+The command line prints the length of each unit as `n`, and the value for the distance 1 as `i1`. In a short unit, `i1` is high for
+random text too. So use the field `remembers`, which Rust, Python and PowerShell return. It is empty for the license key, because
+no character of a random text depends on an earlier one.
+
+[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) explains `every 1 of 4`.
+
+## Options
+
+| Command line | Python | PowerShell | Effect |
+|---|---|---|---|
+| `--grain super` | `grain="super"` | `-Grain Super` | Adds each supertoken. |
+| `--limit N` | Not available | Not available | Prints at most N distances and N supertokens. |
+
+[Axis commands](../../cli/axis-commands/) has the declarations that all axes accept.
+
+## Fields of the report
+
+The names in PowerShell are the same in Pascal case, such as `Remembers`:
+
+| Field | Contents |
+|---|---|
+| `bytes`, `tokens` | The values of the bytes and of the tokens. |
+| `supertokens` | One item for each supertoken: `offset`, `text`, `bytes` and `tokens`. |
+
+`bytes` and `tokens` have these fields:
+
+| Field | Contents |
+|---|---|
+| `units` | The number of bytes or tokens. |
+| `information` | One item for each distance: `distance` and `bits`. |
+| `chance` | The value for a random order. |
+| `remembers` | The largest distance with a value of more than two times `chance`. |
+| `decay_from` | The first distance for the two curves. |
+| `power_slope`, `power_share` | The slope and the fit of the power. |
+| `exponential_slope`, `exponential_share` | The slope and the fit of the exponential. |
+| `hurst`, `hurst_share` | The Hurst exponent and its fit. |
+| `hurst_smallest`, `hurst_largest` | The smallest and the largest part of the file that it compares. |

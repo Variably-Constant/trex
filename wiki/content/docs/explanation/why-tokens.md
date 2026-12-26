@@ -4,54 +4,98 @@ linkTitle: Why tokens
 weight: 10
 ---
 
-A regular expression's alphabet is bytes. A number is `[-+]?\d+(?:\.\d+)?`, whitespace is spelled
-`\s*` between every two items, and capture groups are numbered by counting open
-parentheses, so inserting one renumbers every reference after it.
+A regular expression describes the characters of a text. TREX first divides the text into *tokens*, such as words, numbers, times and
+addresses, and a pattern then describes the tokens. This page explains what that makes possible.
 
-TREX's alphabet is typed tokens. A span the lexer classes as a number or a quoted string is one
-atom, `\N` or `\Q`. Whitespace between atoms is insignificant, so a pattern never spells it.
-Captures carry names, so adding one renumbers nothing.
+## Each token has a kind
 
-## What the lexer makes expressible
-
-Bracket pairing. `(a(b)c)` needs the last `)` matched to the first `(`, which is counting, and a
-regular language cannot count. The lexer pairs `()`, `[]` and `{}` as it runs, so a balanced
-group is the one atom `\B(...)` with the nesting already resolved.
-
-Long-distance equality. `:name` writes the matched token into a register and `=name` later
-requires a token equal to it. A backtracking regex spells this with a backreference, the
-construct behind catastrophic backtracking; TREX answers it with a register lookup and never
-backtracks.
-
-Whole characters. The lexer decodes characters rather than bytes, so `中文分词` is one word
-token that `\W` matches whole, and an em-dash or a curly quote is one punctuation token:
+`trex tokens` prints the tokens of a line, each with its kind:
 
 ```console
-$ trex scan '\W' --text '中文分词 a—b “q”'
-[0..12] "中文分词"
-[13..14] "a"
-[17..18] "b"
-[22..23] "q"
-
-$ trex scan '\P' --text '中文分词 a—b “q”'
-[14..17] "—"
-[19..22] "“"
-[23..26] "”"
+$ trex tokens --text '08:00:09 ERROR 10.0.0.12 needed 1450ms (retry 2)'
+[0..8] timestamp "08:00:09"
+[9..14] word "ERROR"
+[15..24] ip "10.0.0.12"
+[25..31] word "needed"
+[32..38] duration "1450ms"
+[39..40] open "("
+[40..45] word "retry"
+[46..47] number "2"
+[47..48] close ")"
 ```
 
-Input in UTF-32, UTF-16 or UTF-8 with a byte-order mark, or in UTF-16 without one, is transcoded
-to UTF-8 before it is lexed.
+So a pattern only names the kind. It does not describe the characters of the value:
 
-## Token-mode habits
+| Task | Regular expression | TREX pattern |
+|---|---|---|
+| A duration | `\d+(?:\.\d+)?(?:ns\|us\|ms\|s\|m\|h)` | `\R` |
+| An address | `\d{1,3}(?:\.\d{1,3}){3}` | `\I` |
+| A text in quotes | `"(?:[^"\\]\|\\.)*"` | `\Q` |
 
-Whitespace between atoms is never written. The byte classes `\d`, `\w` and a
-`` `byte-pattern` `` read inside one token. A literal is a quoted whole token, so `"("`, `")"`
-and `"."` match themselves with no escaping, while an unquoted `.` is any one token. A reference
-is by name, so an edit above it leaves it pointing at the same register.
+## A token has a value
 
-## What it costs
+`1450ms` and `2.1s` are two durations, and TREX can compare them with one second. A regular expression can only compare the characters:
 
-TREX lexes before it matches, so on a plain literal search the regex crate is faster. What the
-lexing gains is what a byte regex cannot state: binding, balance, guards and the
-[property axes](../../reference/axes/). The [engine](../the-engine/) says how a match runs with no
-backtracking.
+```console
+$ cat took.txt
+took 1450ms
+took 0.8s
+took 2.1s
+```
+
+```console
+$ trex -o '\R{>1s}' took.txt
+1450ms
+2.1s
+```
+
+## Brackets have partners
+
+TREX finds the partner of each bracket when it divides the text. So `\B(.*)` is a complete pair of brackets, also when there are other
+pairs inside. Most regular expressions cannot count brackets.
+
+## Spaces are not a part of the pattern
+
+Spaces separate tokens, but they are not tokens. A pattern matches each way to write them:
+
+```console
+$ cat ports.txt
+port:8080
+port: 8080
+port : 8080
+```
+
+```console
+$ trex -o '\W ":" \N' ports.txt
+port:8080
+port: 8080
+port : 8080
+```
+
+## Words of all languages
+
+TREX reads characters and not bytes, so a word can have letters of any script:
+
+```console
+$ trex scan '\W' --text 'Zürich 東京 Афины'
+[0..7] "Zürich"
+[8..14] "東京"
+[15..25] "Афины"
+```
+
+It also reads files in UTF-16 and UTF-32. [Text encodings](../../reference/detection/text-encodings/) lists the encodings that it
+recognizes.
+
+## When a regular expression is better
+
+A token is always whole, and most patterns need the tokens of the whole text. For some tasks, a regular expression is the better
+choice, and TREX accepts it in the same command:
+
+| Task | Example |
+|---|---|
+| Find a part of a word. | `trex 'err' FILE` finds only the word `err`. `trex 'err\w*' FILE` also finds `error`. |
+| Find certain spaces. | `trex 'disk\s{2,}full' FILE` finds two spaces or more. |
+| Check a whole string with signs, such as a password. | `trex '^\S{8,}$' FILE` finds lines with eight characters or more. |
+
+[A regular expression in a pattern](../../tutorial/beyond-regex/#a-regular-expression-in-a-pattern) shows how to use both in one
+match.

@@ -1,221 +1,187 @@
 ---
-title: Streams, grammars, subwords and prefilters
-linkTitle: Streams and grammars
+title: Streams and other tools
+linkTitle: Streams, tools
 weight: 80
 ---
 
-A scan of input that arrives in pieces, token grammars (`trex grammar`), byte-pair subword
-encoders (`trex bpe`) and presence filters (`trex prefilter`), each an object with methods as
-well as a set of cmdlets. The examples are on [tools](../../tools/).
+These cmdlets search text that arrives in pieces, read text with a grammar, split words into subwords, and test quickly whether a
+text can contain a word. [Tools](../../tools/) explains each tool, with the same examples in the other languages.
 
 ## New-TrexStreamScanner
 
-Begins a scan of input that arrives in pieces: a Trex.StreamScanner whose Push method takes each chunk and gives back the matches no later chunk can change, and whose Finish method gives back the rest.
-
-The matches over the whole stream are the ones Select-TrexMatch finds in it at once, each at its offset into the whole stream in UTF-16 code units, and the scanner holds only the part of the stream a match may still reach. Several patterns scan as one set, each match naming its pattern. The patterns are compiled with the atoms TREX ships, since the stream is lexed as it arrives, with no declarations in force.
-
-A chunk is a string, or a byte[] decoded as a file is. -Bytes makes a scanner of raw searches: a byte[] chunk is read as it is, at byte offsets, each match's Bytes holding its bytes, and one scanner takes strings or byte[] chunks, not both.
-
-Alias: `New-TxStreamScanner`
+Makes a scanner for text that arrives in pieces. A match can start in one piece and end in the next one:
 
 ```powershell
-New-TrexStreamScanner [-Pattern] <string[]> [-Bytes] [<CommonParameters>]
+PS> $scan = New-TrexStreamScanner '\E'
+PS> $scan.Push("mail bob@x.com`nand ann@y.").Text
+bob@x.com
+
+PS> $scan.Push("org now`nthen ted@z.net").Text
+ann@y.org
+
+PS> $scan.Finish().Text
+ted@z.net
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Bytes` | `switch` |  | Reads each pattern as a raw search: a byte-pattern matched anywhere in the stream, with no token kinds. |
-| `-Pattern` | `string[]` |  | The patterns to scan for, as TREX source text; several scan as one set. |
+`Push` accepts the next piece and returns the matches that later text cannot change. `Finish` ends the stream and returns the other
+matches. Each one is a [StreamMatch](../types/matches-and-files/#streammatch), and its position counts from the start of the stream.
 
-Writes [Trex.StreamScanner](../types/#trexstreamscanner).
+| Parameter | Effect |
+|---|---|
+| `-Pattern` | The pattern, or a list of patterns. It cannot use your own [names](../atoms/). |
+| `-Bytes` | Reads the pattern as a regular expression for bytes. The pieces are then `byte[]` values. |
 
 ## New-TrexGrammar
 
-Compiles a token grammar for Invoke-TrexGrammar and as an object with Parse, Test, CountParses, BestProbability, TotalProbability, Segment, CountSegmentations and BestSegmentationProbability methods.
+Makes a grammar object from a text or a file. [Grammars](../../tools/grammars/) describes the lines of a grammar:
 
-A grammar is one rule a line, `name := alternatives`, alternatives separated by `|`: `<rule>` another rule, `"lit"` a token by its text, `number`, `ident`, `string`, `ip`, `url`, `email`, `time` or `punct` a token by its kind, `*`, `+` and `?` after a symbol its repetition, `( a | b )` a group, and `@p` after an alternative its weight, 1 when absent. `#` starts a comment. A rule that begins with itself is left recursive, which is how an operator grammar writes precedence. The first rule is the start unless -Start names another.
-
-Alias: `New-TxGrammar`
-
-```powershell
-New-TrexGrammar [-Source] <string> [-Start <string>] [<CommonParameters>]
-New-TrexGrammar -Path <string> [-Start <string>] [<CommonParameters>]
+```console
+$ cat arith.grammar
+expr   := <expr> "+" <term> | <expr> "-" <term> | <term>
+term   := <term> "*" <factor> | <term> "/" <factor> | <factor>
+factor := number | ident | "(" <expr> ")"
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Path` | `string` |  | A file holding the grammar. |
-| `-Source` | `string` | By value | The grammar's source text. |
-| `-Start` | `string` |  | The rule a parse starts from, in place of the first one declared. |
+```powershell
+PS> $grammar = New-TrexGrammar -Path ./arith.grammar
+PS> $grammar.Test('2 +')
+False
 
-Writes [Trex.Grammar](../types/#trexgrammar).
+PS> $grammar.Parse('2 + 3 * 4').Expression
+(expr 2 + (term 3 * 4))
+```
+
+| Parameter | Effect |
+|---|---|
+| `-Source` | The text of the grammar. |
+| `-Path` | The file with the grammar. |
+| `-Start term` | The part that describes the whole text. The default is the first part of the grammar. |
+
+[Grammar](../types/tools/#grammar) lists the methods of the object.
 
 ## Invoke-TrexGrammar
 
-Parses text against a token grammar and writes the parse tree, or with -Count, -Best or -Probability a value over every derivation.
-
-The parse is one ordered-choice parse from the start rule, written as a Trex.ParseNode; text that does not parse in full is an error record. -Count writes how many derivations the grammar has of the text, which says how ambiguous it is; -Best the probability of the most probable one under the grammar's `@p` weights, which resolves the ambiguity; and -Probability all of them together. -Segment reads a run-together string over the words of -Dictionary, every way it tiles into them, and writes each tiling the grammar accepts as a Trex.Tiling, most probable first; with -Count how many there are, or with -Best the probability of the most probable one.
-
-Each input gets one answer, in the order read. The count and the probabilities come from a chart cubic in the token count, so a long text is parsed a sentence at a time.
-
-Alias: `Invoke-TxGrammar`
+Reads a text with a grammar, and returns its structure as a [ParseNode](../types/tools/#parsenode):
 
 ```powershell
-Invoke-TrexGrammar [-Grammar] <Object> [-InputObject] <string> [-Start <string>] [-Count] [-Best] [-Probability] [<CommonParameters>]
-Invoke-TrexGrammar [-Grammar] <Object> [-Input] <Input> [-Start <string>] [-Count] [-Best] [-Probability] [<CommonParameters>]
-Invoke-TrexGrammar [-Grammar] <Object> -Path <string[]> [-Start <string>] [-Count] [-Best] [-Probability] [<CommonParameters>]
-Invoke-TrexGrammar [-Grammar] <Object> -LiteralPath <string[]> [-Start <string>] [-Count] [-Best] [-Probability] [<CommonParameters>]
-Invoke-TrexGrammar [-Grammar] <Object> -Segment <string> -Dictionary <string[]> [-Start <string>] [-Count] [-Best] [<CommonParameters>]
+PS> (Invoke-TrexGrammar $grammar '2 - 3 - 4').Expression
+(expr (expr 2 - 3) - 4)
+
+PS> Invoke-TrexGrammar 'expr := <expr> "+" <expr> | number' '1 + 2 + 3 + 4' -Count
+5
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Best` | `switch` |  | Writes the probability of each input's most probable derivation, or with -Segment of its most probable tiling. |
-| `-Count` | `switch` |  | Writes how many derivations the grammar has of each input, or with -Segment how many tilings it accepts. |
-| `-Dictionary` | `string[]` |  | The words -Segment tiles into. |
-| `-Grammar` | `object` |  | The grammar: a Trex.Grammar from New-TrexGrammar, or grammar source text. |
-| `-Input` | [Trex.Input](../types/#trexinput) | By value | A Trex.Input from New-TrexInput to parse, as the string it was made from, its text not copied; each input piped in is parsed on its own. |
-| `-InputObject` | `string` | Via `-PipedLine` | The text to parse; each string piped in is parsed on its own. |
-| `-LiteralPath` | `string[]` | By name | Files to parse, read as written, as Get-ChildItem pipes them. |
-| `-Path` | `string[]` |  | Files to parse, each whole; wildcards expand. |
-| `-Probability` | `switch` |  | Writes the probability of all of each input's derivations together. |
-| `-Segment` | `string` |  | A run-together string to tile into the words of -Dictionary. |
-| `-Start` | `string` |  | The rule a parse starts from, in place of the grammar's own. |
+A text that does not fit the grammar gives an error.
 
-Writes [Trex.ParseNode](../types/#trexparsenode), [Trex.Tiling](../types/#trextiling), `ulong`, `double`.
+| Parameter | Effect |
+|---|---|
+| `-Grammar` | A grammar object, or the text of a grammar. |
+| `-Start` | Another part that describes the whole text. |
+| `-Count` | Returns the number of possible structures. |
+| `-Best` | Returns the probability of the most probable structure. |
+| `-Probability` | Returns the sum of the probabilities of all structures. |
+| `-Segment notebookcover` | Splits this text into words of the dictionary, in every way that fits the grammar. |
+| `-Dictionary` | The words for `-Segment`. |
+
+It also has the parameters for [text](../common-parameters/#text) and [files](../common-parameters/#files). The time for `-Count`,
+`-Best` and `-Probability` grows quickly with the length of a text, so give the cmdlet one sentence at a time.
 
 ## New-TrexBpe
 
-Learns a byte-pair encoder from a corpus.
+Trains a [subword tokenizer](../../tools/subword-tokenizers/) on a text. It splits words into pieces that are frequent in the text:
 
-Each word of the corpus is its characters and an end-of-word mark, and every round merges the most frequent adjacent pair of symbols, ties broken by the pair's text, so the same corpus always learns the same model. The files named, or the strings piped in, are read as one corpus. -MaxBytes trains on the start of a large corpus, cut back to a whole word.
-
-Alias: `New-TxBpe`
-
-```powershell
-New-TrexBpe [-Path] <string[]> [-Merges <uint>] [-MaxBytes <ulong>] [<CommonParameters>]
-New-TrexBpe -LiteralPath <string[]> [-Merges <uint>] [-MaxBytes <ulong>] [<CommonParameters>]
-New-TrexBpe -InputObject <string> [-Merges <uint>] [-MaxBytes <ulong>] [<CommonParameters>]
-New-TrexBpe -Input <Input> [-Merges <uint>] [-MaxBytes <ulong>] [<CommonParameters>]
+```console
+$ cat corpus.txt
+low low low low lower lower
+newest newest newest widest
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Input` | [Trex.Input](../types/#trexinput) | By value | A Trex.Input from New-TrexInput, read as the string it was made from into the one corpus, as every input piped in is. |
-| `-InputObject` | `string` | Via `-PipedLine` | The corpus as text; every string piped in is read into the one corpus. |
-| `-LiteralPath` | `string[]` | By name | The corpus files, read as written, as Get-ChildItem pipes them. |
-| `-MaxBytes` | `ulong` |  | Trains on at most this many bytes from the start of the corpus, cut back to the end of a word. |
-| `-Merges` | `uint` |  | How many merges to learn: 1000 when absent. |
-| `-Path` | `string[]` |  | The corpus files; wildcards expand, and every file is read into the one corpus. |
-
-Writes [Trex.Bpe](../types/#trexbpe).
-
-## Import-TrexBpe
-
-Reads a byte-pair encoder from a model file, one Export-TrexBpe or the `trex` command's `bpe train` wrote.
-
-A model line is two symbols separated by a tab, and a line that is not is an error naming its number rather than a merge left out.
-
-Alias: `Import-TxBpe`
-
 ```powershell
-Import-TrexBpe [-Path] <string[]> [<CommonParameters>]
+PS> $model = New-TrexBpe -Path ./corpus.txt -Merges 10
+PS> $model.Encode('lower lowest') -join ' '
+low er </w> low est</w>
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Path` | `string[]` | By value | The model files; wildcards expand. |
+`</w>` marks the end of a word.
 
-Writes [Trex.Bpe](../types/#trexbpe).
+| Parameter | Effect |
+|---|---|
+| `-Merges 10` | The number of steps. Each step joins two pieces. The default is 1000. |
+| `-MaxBytes 10MB` | Uses only the first 10 MB of the text. |
+
+It also has the parameters for [text](../common-parameters/#text) and [files](../common-parameters/#files).
 
 ## Export-TrexBpe
 
-Writes a byte-pair encoder's model to a file, one merge a line with its two symbols separated by a tab, which Import-TrexBpe and the `trex` command's `bpe encode --model` read.
-
-Alias: `Export-TxBpe`
+Writes a tokenizer to a file. `-Bpe` is the tokenizer, and `-Path` is the file:
 
 ```powershell
-Export-TrexBpe [-Path] <string> -Bpe <Bpe> [-WhatIf] [-Confirm] [<CommonParameters>]
+PS> Export-TrexBpe -Path ./words.bpe -Bpe $model
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Bpe` | [Trex.Bpe](../types/#trexbpe) | By value | The encoder whose model to write. |
-| `-Path` | `string` |  | The file to write. |
+## Import-TrexBpe
+
+Reads a tokenizer from the file in `-Path`. The file can come from `Export-TrexBpe` or from `trex bpe train`:
+
+```powershell
+PS> $model = Import-TrexBpe -Path ./words.bpe
+PS> $model.Encode('lowest') -join ' '
+low est</w>
+```
 
 ## ConvertTo-TrexBpe
 
-Splits text into a byte-pair encoder's subwords, writing each subword.
-
-Each word is split on its own, the last subword of a word ending in `</w>`, so joining a word's subwords and dropping the mark gives the word back.
-
-Alias: `ConvertTo-TxBpe`
+Splits text into subwords, and returns each one as a string:
 
 ```powershell
-ConvertTo-TrexBpe [-Bpe] <Bpe> [-InputObject] <string> [<CommonParameters>]
-ConvertTo-TrexBpe [-Bpe] <Bpe> [-Input] <Input> [<CommonParameters>]
-ConvertTo-TrexBpe [-Bpe] <Bpe> -Path <string[]> [<CommonParameters>]
-ConvertTo-TrexBpe [-Bpe] <Bpe> -LiteralPath <string[]> [<CommonParameters>]
+PS> 'lower', 'lowest' | ConvertTo-TrexBpe $model
+low
+er
+</w>
+low
+est</w>
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Bpe` | [Trex.Bpe](../types/#trexbpe) |  | The encoder: a Trex.Bpe from New-TrexBpe or Import-TrexBpe. |
-| `-Input` | [Trex.Input](../types/#trexinput) | By value | A Trex.Input from New-TrexInput to split, as the string it was made from, its text not copied; each input piped in is split on its own. |
-| `-InputObject` | `string` | Via `-PipedLine` | The text to split; each string piped in is split on its own. |
-| `-LiteralPath` | `string[]` | By name | Files to split, read as written, as Get-ChildItem pipes them. |
-| `-Path` | `string[]` |  | Files to split, each whole; wildcards expand. |
-
-Writes `string`.
+`-Bpe` is the tokenizer. The cmdlet also has the parameters for [text](../common-parameters/#text) and
+[files](../common-parameters/#files).
 
 ## New-TrexPrefilter
 
-Builds a presence filter over a corpus, as an object whose MightContain method answers whether a literal might occur in it.
-
-The files named, or the strings piped in, are read as one corpus. The filter keeps no copy of it, so the object leaves a yes unsettled, where Test-TrexPrefilter settles each with an exact search.
-
-Alias: `New-TxPrefilter`
+Makes a [prefilter](../../tools/prefilters/), a small summary of a text. It shows quickly that a word is not in the text:
 
 ```powershell
-New-TrexPrefilter [-Path] <string[]> [-Filter <FilterKind>] [<CommonParameters>]
-New-TrexPrefilter -LiteralPath <string[]> [-Filter <FilterKind>] [<CommonParameters>]
-New-TrexPrefilter -InputObject <string> [-Filter <FilterKind>] [<CommonParameters>]
-New-TrexPrefilter -Input <Input> [-Filter <FilterKind>] [<CommonParameters>]
+PS> $filter = New-TrexPrefilter -InputObject 'invoice-1024 sent, port=10230'
+PS> $filter.MightContain('invoice-1024'), $filter.MightContain('invoice-2048')
+True
+False
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Filter` | [Trex.FilterKind](../types/#trexfilterkind) |  | Which filter to build: Bloom when absent. |
-| `-Input` | [Trex.Input](../types/#trexinput) | By value | A Trex.Input from New-TrexInput, read as the string it was made from into the one corpus, as every input piped in is. |
-| `-InputObject` | `string` | Via `-PipedLine` | The corpus as text; every string piped in is read into the one corpus. |
-| `-LiteralPath` | `string[]` | By name | The corpus files, read as written, as Get-ChildItem pipes them. |
-| `-Path` | `string[]` |  | The corpus files; wildcards expand, and every file is read into the one corpus. |
+`$false` is always correct. After `$true`, search the text, because the word can still be missing.
 
-Writes [Trex.Prefilter](../types/#trexprefilter).
+`-Filter` chooses the kind: `Bloom`, `Cuckoo` or `Xor`. The cmdlet also has the parameters for [text](../common-parameters/#text) and
+[files](../common-parameters/#files).
 
 ## Test-TrexPrefilter
 
-Tests literals against a presence filter built over a corpus, or with -Verify every filter's contract over it.
-
-Each literal gets a Trex.LiteralTest: whether the filter says it might occur, and whether an exact search finds it, so a false positive reads as one. -Verify probes all three filters with substrings of the corpus, which each must report as present, and with byte strings found nowhere in it, the share of which a filter rejects being the scanning it saves; it writes a Trex.FilterCheck for each.
-
-Alias: `Test-TxPrefilter`
+Tests words with a prefilter, and then searches the text for them:
 
 ```powershell
-Test-TrexPrefilter [-Path] <string[]> [-Literal <string[]>] [-Filter <FilterKind>] [-Verify] [<CommonParameters>]
-Test-TrexPrefilter -LiteralPath <string[]> [-Literal <string[]>] [-Filter <FilterKind>] [-Verify] [<CommonParameters>]
-Test-TrexPrefilter -InputObject <string> [-Literal <string[]>] [-Filter <FilterKind>] [-Verify] [<CommonParameters>]
-Test-TrexPrefilter -Input <Input> [-Literal <string[]>] [-Filter <FilterKind>] [-Verify] [<CommonParameters>]
+PS> $text = 'invoice-1024 sent, port=10230'
+PS> Test-TrexPrefilter -InputObject $text -Literal invoice-1024, invoice-2048, invoice-1023
+
+Literal      Filter MightOccur Occurs
+-------      ------ ---------- ------
+invoice-1024 Bloom  True       True
+invoice-2048 Bloom  False      False
+invoice-1023 Bloom  True       False
 ```
 
-| Parameter | Type | Pipeline | Description |
-|---|---|---|---|
-| `-Filter` | [Trex.FilterKind](../types/#trexfilterkind) |  | Which filter tests the literals: Bloom when absent. |
-| `-Input` | [Trex.Input](../types/#trexinput) | By value | A Trex.Input from New-TrexInput, read as the string it was made from into the one corpus, as every input piped in is. |
-| `-InputObject` | `string` | Via `-PipedLine` | The corpus as text; every string piped in is read into the one corpus. |
-| `-Literal` | `string[]` |  | The literals to test. |
-| `-LiteralPath` | `string[]` | By name | The corpus files, read as written, as Get-ChildItem pipes them. |
-| `-Path` | `string[]` |  | The corpus files; wildcards expand, and every file is read into the one corpus. |
-| `-Verify` | `switch` |  | Probes the contract of all three filters over the corpus. |
+The filter does not exclude `invoice-1023`, but the word is not in the text.
 
-Writes [Trex.LiteralTest](../types/#trexliteraltest), [Trex.FilterCheck](../types/#trexfiltercheck).
+| Parameter | Effect |
+|---|---|
+| `-Literal` | The words to test. |
+| `-Filter Cuckoo` | The kind of filter: `Bloom`, `Cuckoo` or `Xor`. |
+| `-Verify` | Tests all three kinds with this text, and counts wrong results. |
+
+It also has the parameters for [text](../common-parameters/#text) and [files](../common-parameters/#files).

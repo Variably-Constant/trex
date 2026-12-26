@@ -24,9 +24,9 @@ SEEDS = REPO / "tests" / "documented"
 
 
 def documented_pages():
-    """Each README and wiki page holding a `>>> ` line."""
+    """Each README and wiki page with a `>>> ` line."""
     candidates = [REPO / "README.md", REPO / "python" / "README.md"]
-    candidates += sorted((REPO / "wiki" / "content" / "docs").rglob("*.md"))
+    candidates += sorted((REPO / "wiki" / "content").rglob("*.md"))
     return [p for p in candidates if re.search(r"^>>> ", p.read_text(encoding="utf-8"), re.M)]
 
 
@@ -102,12 +102,16 @@ def seed(items, root):
 @pytest.fixture
 def system_clock():
     """The clock a new process reads: the wall clock, timestamps with no
-    zone read in UTC."""
-    trex.set_now(None)
-    trex.set_tz_offset(0)
+    zone read in UTC, and slash dates read day first."""
+
+    def reset():
+        trex.set_now(None)
+        trex.set_tz_offset(0)
+        trex.set_date_order("dmy")
+
+    reset()
     yield
-    trex.set_now(None)
-    trex.set_tz_offset(0)
+    reset()
 
 
 @pytest.mark.parametrize("page", documented_pages(), ids=lambda p: p.relative_to(REPO).as_posix())
@@ -138,6 +142,6 @@ def test_shows_what_the_page_runs(page, tmp_path, monkeypatch, system_clock):
 
 
 def test_finds_a_tabbed_page_among_the_pages_it_runs():
-    tabbed = REPO / "wiki" / "content" / "docs" / "reference" / "matching.md"
+    tabbed = REPO / "wiki" / "content" / "docs" / "how-to" / "search-files" / "the-default-command.md"
     assert tabbed in documented_pages()
     assert any(item[0] == "example" for item in page_items(tabbed))

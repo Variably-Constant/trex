@@ -7,8 +7,8 @@
 
 BeforeDiscovery {
     $repo = [System.IO.Path]::GetFullPath((Join-Path (Join-Path $PSScriptRoot '..') '..'))
-    $docs = Join-Path (Join-Path (Join-Path $repo 'wiki') 'content') 'docs'
-    $candidates = @(Join-Path $repo 'README.md') + @(Get-ChildItem -LiteralPath $docs -Recurse -Filter '*.md' | ForEach-Object { $_.FullName })
+    $wiki = Join-Path (Join-Path $repo 'wiki') 'content'
+    $candidates = @(Join-Path $repo 'README.md') + @(Get-ChildItem -LiteralPath $wiki -Recurse -Filter '*.md' | ForEach-Object { $_.FullName })
     $pages = @(foreach ($candidate in $candidates) {
             if (Select-String -LiteralPath $candidate -Pattern '^PS> ' -CaseSensitive -Quiet) {
                 @{ Page = $candidate.Substring($repo.Length + 1); Full = $candidate }
@@ -32,7 +32,7 @@ BeforeAll {
 Describe 'Documented examples' -Skip:(-not ($PSVersionTable.PSEdition -eq 'Core' -and $IsWindows)) {
     It 'finds a tabbed page among the pages it runs' {
         $repo = [System.IO.Path]::GetFullPath((Join-Path (Join-Path $PSScriptRoot '..') '..'))
-        $tabbed = Join-Path $repo 'wiki/content/docs/reference/matching.md'
+        $tabbed = Join-Path $repo 'wiki/content/docs/how-to/search-files/the-default-command.md'
         @(Read-TrexDocumentedPage -Path $tabbed | Where-Object Kind -eq 'Example').Count | Should -BeGreaterThan 0
     }
 
@@ -44,6 +44,9 @@ Describe 'Documented examples' -Skip:(-not ($PSVersionTable.PSEdition -eq 'Core'
     }
 
     It 'shows what <Page> runs' -ForEach $pages {
+        # An example must also work in a script with strict mode, where reading
+        # a property of an empty result is an error.
+        Set-StrictMode -Version Latest
         Reset-TrexDocumentedSession
         try {
             $root = Join-Path $TestDrive ([System.Guid]::NewGuid().ToString('N'))

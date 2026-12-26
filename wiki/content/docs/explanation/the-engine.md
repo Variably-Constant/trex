@@ -4,88 +4,68 @@ linkTitle: The engine
 weight: 20
 ---
 
-`scan` tries three rungs in order, and the first that can answer the pattern does: a route that
-needs no engine, then the single-pass engine, then the set-reachability engine. When a pattern needs
-a literal the input does not contain, a route answers it before either engine runs. With
-`TREX_TRACE` set, every call prints the rung that answered it to standard error.
+This page explains how TREX finds the matches of a pattern, and how the time for a search depends on the pattern.
 
-## The single-pass engine
+## The steps of a search
 
-The single-pass engine compiles the pattern to an instruction program, a Pike-style virtual
-machine, and sweeps the significant-token subsequence once, carrying a priority-ordered set of
-threads deduplicated at each position. For a pattern that reads no register, a thread is keyed on
-its program counter, so each program-counter and position pair is reached at most once and the
-scan is linear in the token count.
+1. TREX checks whether a match is possible. If the pattern contains the word `"FATAL"` and the text does not, the search ends here.
+2. For a simple pattern, such as one word or `\W \N`, TREX searches the text directly. It then needs no engine.
+3. For every other pattern, TREX divides the text into tokens, and an engine compares the pattern with them.
 
-A pattern that reads a register keys each thread on its registers as well, since two threads at
-one program counter with different bindings are not interchangeable. A bind whose width the lexer
-fixes keeps one binding alive per thread; a bind of free width keeps one per span its quantifier
-could have covered. Measured by
-[`backref_scaling`](https://github.com/Variably-Constant/trex/blob/main/examples/backref_scaling.rs),
-as time growth over input growth, where 1.00 is linear and 2.00 quadratic:
+With the environment variable `TREX_TRACE=1`, TREX prints how it did each search.
 
-| Pattern | Tokens | Time growth over input growth |
-|---|---|---|
-| `\W:x =x` | 25,000 to 6,400,000 | 0.89 to 1.03 |
-| `\W+:x =x` | 500 to 8,000 | 2.05 to 2.26 |
+## Two engines
 
-The parser collapses nested quantifiers such as `(r*)*`, `(r+)*` and `(r?)+` to a single
-quantifier when the inner expression carries no capture.
+The first engine goes through the tokens once. At each token, it keeps every place in the pattern that is still possible, so it never
+goes back in the text. It can do most patterns: tokens, conditions on values, `|`, repetitions, and saved names.
 
-## The set-reachability engine
+The second engine starts at each token, and collects all tokens at which a match can end. TREX uses it for patterns with one of these
+forms:
 
-A pattern the single-pass engine cannot compile goes to a set-reachability fold, the operational
-form of the Antimirov partial derivative. It advances a deduplicated set of reachable states, each
-a token position with a register environment, and never backtracks. It takes a pattern that has
-any of:
+| Form | Example |
+|---|---|
+| Brackets and their content | `\B(...)` |
+| The text before or after a match | `~(A)`, `!~(A)`, `~<(A)` |
+| A repetition that never gives a token back | `(?>A)`, `A++` |
+| The longer choice, or only the first one | `A \|\| B`, `A \|> B` |
+| A condition from an axis | `@seam`, `@super`, `\F{...}`, `\N{>+1}` |
+| A number of different tokens | `("a" "b" "c")~1` |
+| Spaces as a part of the pattern | `\S` |
 
-- A balanced group `\B(...)`, a field anchor, or a token edit-distance group `(A B C)~k`.
-- An assertion `~(P)`, `!~(P)` or `~<(P)`, an atomic group `(?>P)`, or a possessive quantifier.
-- The choices `||` and `|>`.
-- A property anchor such as `@seam`, `@phase` or `@super`.
-- An atom that reads a field built once per scan: a spectral test `\F{...}`, a relative
-  magnitude such as `\N{>+1}`, a timestamp against a register such as `\T{>+1h:t}`, or `=kin`.
-- An explicit whitespace atom, `\S` or `\s`.
+On a large text, the second engine uses all processor cores.
 
-It recomputes a nested quantifier's closure once per start position, so its worst case is
-polynomial rather than linear. The attempt at each start position is independent, so on a large
-stream the attempts run across cores and only the leftmost, non-overlapping selection runs on one
-thread.
+## How the time grows
 
-## Beyond regular matching
+| Pattern | The time grows |
+|---|---|
+| Without a saved name | In proportion to the number of tokens. |
+| `\W:x =x`, which saves one token | In proportion to the number of tokens. |
+| `\W+:x =x`, which saves any number of tokens | With the square of the number of tokens. |
+| With a form for the second engine | At most with a fixed power of the number of tokens, but never exponentially. |
 
-- Registers. `:name` writes the matched token's value; `=name` consumes a token only when it
-  equals the bound value. The engines carry the registers alongside their states, which makes
-  each a register-set automaton.
-- Balanced groups. `\B(...)` consumes a token whose mate marks the matching close, and the
-  interior pattern runs over the enclosed span. The lexer has already paired the brackets, so any
-  depth of nesting needs no recursion in the pattern.
-- The content guard. `~"lit"` is a zero-width assertion answered by a presence check over the
-  forward window, not a positional scan: it asks whether the window ahead contains the literal,
-  not whether the next tokens are it.
+So for a large file, save single tokens and not repetitions.
 
-## No exponential blowup
+## No exponential time
 
-A backtracking matcher explores every way to divide the input among nested quantifiers, so
-`(a+)+b` over a run of `a` with no `b` costs time exponential in the run length. TREX does not
-backtrack.
-[`linear_immunity`](https://github.com/Variably-Constant/trex/blob/main/examples/linear_immunity.rs)
-runs both and checks from the recorded trace that the single-pass engine answered the TREX scans.
-Measured: the textbook backtracker grows about 4x per two added characters, from 394 µs at 14 to
-4.26 s at 28, while TREX's `(.*)* \N` over words with no number stays between 32.7 and 38.5 ns per
-token from 50,000 to 800,000 tokens.
+Some regular expressions need a very long time in other programs. The usual example is `(a+)+b`. A program that goes back in the text
+tests every way to divide a row of `a` characters between the two `+`. Each two additional characters make this about four times
+slower:
 
-| Property | TREX | Backtracking regex |
-|---|---|---|
-| Number atom | `\N` | `0[xX][\da-fA-F]+(?:_[\da-fA-F]+)*\b\|\d+(?:_\d{3})*(?:\.\d+)?(?:[eE][-+]?\d+)?\b\|\d+(?:\.\d+)?`, with a branch each for `0b` and `0o`. |
-| Balanced, nested group | `\B(...)` | Not expressible |
-| Matched open/close pair | `<\W:t>.*</=t>` | A backreference, exponential risk. |
-| Repeated token | `\W:x =x` | A backreference, exponential risk. |
-| Worst-case match time | Linear with no register or a fixed-width bind; quadratic with a free-width bind; polynomial on the set-reachability engine. | Exponential on adversarial input. |
-| Whitespace handling | Implicit | Explicit `\s*` |
+| Characters | Time |
+|---|---|
+| 14 | 394 µs |
+| 28 | 4.26 s |
 
-## Precedence
+TREX never goes back in the text. The comparable pattern `(.*)* \N`, in a text without a number, needs 33 to 39 ns for each token. This
+is true for 50,000 tokens and also for 800,000. The program
+[linear_immunity](https://github.com/Variably-Constant/trex/blob/main/examples/linear_immunity.rs) runs both examples.
 
-Tightest to loosest: atoms, classes, groups and balanced groups, with assertions and guards among
-them; quantifiers; the binding suffix `:name`; concatenation; choice (`|`, `||`, `|>`). The
-[pattern syntax](../../reference/pattern-syntax/#precedence) states it in full.
+[TREX and regular expressions](../trex-and-regex/#nested-repetitions) compares TREX with Python and PowerShell in the same way.
+
+## How the special forms work
+
+| Form | What the engine does |
+|---|---|
+| `\W:name`, `=name` | Each possible match has its own saved values, so TREX does not search for them again. |
+| `\B(...)` | TREX finds the partner of each bracket before the comparison. Brackets inside brackets need no additional work. |
+| `~"text"` | TREX searches the rest of the text for these characters, and does not compare tokens. |

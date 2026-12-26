@@ -1,656 +1,577 @@
 ---
-title: The seam axis
+title: Seam axis
 linkTitle: Seam
 weight: 20
 ---
 
-The points where an input divides into units: a cut is where the bytes before a point stop
-predicting the bytes after it, read in both directions, with no dictionary.
+The seam axis finds the places where a text divides into parts. It needs no separators, no list of words and no pattern.
 
-Source: [`src/seam.rs`](https://github.com/Variably-Constant/trex/blob/main/src/seam.rs).
+Use it to split words or records that are written with nothing between them, or to find the words that change from line to line.
+This file has the states of a lock, written without spaces:
 
-## What it reads that nothing else does
-
-```text
-thebirdsflyoverthehouses
+```console
+$ cat doors.txt
+openclosedlockedopenclosedopenclosedlockedopenlockedclosedopenopenlockedopenclosedclosedopenlocked
 ```
-
-The lexer reads one word, 24 bytes long, and spectral and observation find no change and no
-contested point: every byte is a lowercase letter. Seam reads where the letters before a point
-stop predicting the letters after it, and against an English letter model cuts the six words,
-`the birds fly over the houses`. With no model it reads the same signal from the input's own
-repeats: on 400 words with their spaces removed it recovers all 399 boundaries with 400 cuts,
-where byte-pair encoding trained on the same bytes places 164 ([boundary
-recovery](#boundary-recovery)).
-
-## The readings
-
-| Reading | Definition | Reads |
-|---|---|---|
-| Forward entropy | The entropy, in bits, of the byte that follows the longest context before the byte that the input contains at least twice. | How freely the input goes on from here. |
-| Backward entropy | The same read from the right: of the byte that precedes the longest context after the byte. | How freely the input could have led here. |
-| Strength | For a cut before byte `t`, the forward entropy at `t-1` plus the backward entropy at `t`. | How sharply the past stops predicting the future. |
-| Cut | A local maximum of the strength above the input's mean by `--cut-threshold` standard deviations, 0.6 by default, and every token start. | Where one unit ends and the next begins. |
-| Segment | The bytes between two cuts. | One unit. |
-| Lean | At a unit, ahead where its forward entropy is above its backward entropy, behind where it is below, even where they are equal; at the byte rung every byte, at the token rung every significant token at its first byte. | Which side of the unit is the harder to predict. |
-| Turns | The adjacent units whose leans differ. | How often that side changes. |
-| Persistence | The turns over what leans drawn on their own with the same shares would give. | Under 1 the lean persists for runs; over 1 it alternates. |
-
-With a model the two readings are the surprisal of each byte under the model's counts, in bits,
-and the strength of a cut before `t` is the surprisal of byte `t` after the bytes before it plus
-that of byte `t-1` before the bytes after it.
-
-## Reading the axis
-
-With `--english` the reader scores each seam against order-3 letter counts taken from a
-paragraph of English, so a short string with no spaces divides where English does not join its
-letters:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex seam --english --text 'thebirdsflyoverthehouses'
-trex seam: 24 bytes, order 3, 6 segments (bidirectional branching entropy)
-  lean over bytes: 24 units, ahead 29.2%, behind 70.8%, even 0.0%; 12 turns, persistence 1.263
-  lean over tokens: 1 units, ahead 0.0%, behind 100.0%, even 0.0%; 0 turns, persistence none
-  segments:
-    [     0..3     ] "the"
-    [     3..8     ] "birds"
-    [     8..11    ] "fly"
-    [    11..15    ] "over"
-    [    15..18    ] "the"
-    [    18..24    ] "houses"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-use trex::seam::{SeamConfig, analyze_with_model, english_model};
-
-let text = "thebirdsflyoverthehouses";
-let field = analyze_with_model(text.as_bytes(), &english_model(), &SeamConfig::default());
-let units: Vec<&str> = field.segments().iter().map(|&(s, e)| &text[s..e]).collect();
-assert_eq!(units, ["the", "birds", "fly", "over", "the", "houses"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> import trex.axes
->>> [s.text for s in trex.axes.seam("thebirdsflyoverthehouses", english=True).segments]
-['the', 'birds', 'fly', 'over', 'the', 'houses']
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> (Measure-TrexSeam 'thebirdsflyoverthehouses' -English).Segments | Format-Table
-
-Offset Length Text
------- ------ ----
-     0      3 the
-     3      5 birds
-     8      3 fly
-    11      4 over
-    15      3 the
-    18      6 houses
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-A cluster the paragraph does not hold can be cut inside a word:
-
-```console
-$ trex seam --english --text 'opentheshopdoorearly'
-trex seam: 20 bytes, order 3, 7 segments (bidirectional branching entropy)
-  lean over bytes: 20 units, ahead 40.0%, behind 55.0%, even 5.0%; 9 turns, persistence 0.885
+$ trex seam doors.txt --limit 6
+trex seam: 99 bytes, order 3, 21 segments (bidirectional branching entropy)
+  lean over bytes: 99 units, ahead 29.3%, behind 32.3%, even 38.4%; 71 turns, persistence 1.094
   lean over tokens: 1 units, ahead 100.0%, behind 0.0%, even 0.0%; 0 turns, persistence none
   segments:
-    [     0..4     ] "open"
-    [     4..7     ] "the"
-    [     7..9     ] "sh"
-    [     9..11    ] "op"
-    [    11..13    ] "do"
-    [    13..15    ] "or"
-    [    15..20    ] "early"
-```
-
-Without a model the reader takes its statistics from the input itself. Every token start the
-lexer finds is a cut, so spaced text divides at its tokens; a short string with no spaces has too
-few repeats for its own counts to place the cuts:
-
-```console
-$ trex seam --text 'the cat sat'
-trex seam: 11 bytes, order 3, 5 segments (bidirectional branching entropy)
-  lean over bytes: 11 units, ahead 27.3%, behind 18.2%, even 54.5%; 6 turns, persistence 1.008
-  lean over tokens: 3 units, ahead 33.3%, behind 0.0%, even 66.7%; 1 turns, persistence 1.125
-  segments:
-    [     0..3     ] "the"
-    [     3..4     ] " "
-    [     4..7     ] "cat"
-    [     7..8     ] " "
-    [     8..11    ] "sat"
-
-$ trex seam --text 'thebirdsflyoverthehouses'
-trex seam: 24 bytes, order 3, 5 segments (bidirectional branching entropy)
-  lean over bytes: 24 units, ahead 8.3%, behind 20.8%, even 70.8%; 11 turns, persistence 1.068
-  lean over tokens: 1 units, ahead 0.0%, behind 0.0%, even 100.0%; 0 turns, persistence none
-  segments:
-    [     0..14    ] "thebirdsflyove"
-    [    14..18    ] "rthe"
-    [    18..19    ] "h"
-    [    19..23    ] "ouse"
-    [    23..24    ] "s"
-```
-
-| Flag | Effect |
-|---|---|
-| `--english` | Scores seams against the built-in English letter model. |
-| `--order K` | The longest context, in bytes, 3 by default. |
-| `--passes N` | Confidence passes, one by default. |
-| `--cut-threshold K` | A cut's strength is at least `K` standard deviations above the input's mean strength, 0.6 by default. |
-| `--segment` | The segments, which are printed by default. |
-| `--field` | The forward and backward branching entropy at every byte, and the strength of a cut before it. |
-| `--limit N` | At most `N` rows of `--field` and of the segments. |
-| `--json` | The cuts, both entropies and the strengths as JSON. |
-| `--recover [FILE]` | Scores the cuts against known word boundaries; see [below](#boundary-recovery). |
-| `--grain-separation` | The [grain-separation](../orbit/#grain-separation) scores on a synthetic instruction stream. |
-
-`--compress` and the model-building flags need a build with the `compress` feature. In
-PowerShell `-English`, `-Order`, `-Passes` and `-CutThreshold` match the flags, and `-Detail` adds
-every byte's frame; in Python `english=True`, `order=`, `passes=`, `cut_threshold=` and
-`detail=True` do.
-
-### Every byte's reading
-
-`--field` lists every byte with its forward and backward reading and the strength of a cut
-before it, `-Detail` and `detail=True` the same frames. Under the English model `the` runs on
-into `b` with a surprise: `e` after `th` costs 2.47 bits and `b` after `the` 8.29, so the cut
-before `b` is the strongest of the four:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex seam --english --field --limit 4 --text 'thebirdsflyoverthehouses'
-trex seam: 24 bytes, order 3, 6 segments (bidirectional branching entropy)
-  lean over bytes: 24 units, ahead 29.2%, behind 70.8%, even 0.0%; 12 turns, persistence 1.263
-  lean over tokens: 1 units, ahead 0.0%, behind 100.0%, even 0.0%; 0 turns, persistence none
-  per-byte branching entropy, and the strength of a cut before the byte:
-         0 t  fwd=8.00 bwd=8.10 str=0.00
-         1 h  fwd=2.47 bwd=8.01 str=10.57
-         2 e  fwd=2.47 bwd=8.01 str=10.48
-         3 b  fwd=8.29 bwd=6.43 str=16.31
-    ... (+20 more bytes; raise --limit)
+    [     0..1     ] "o"
+    [     1..4     ] "pen"
+    [     4..10    ] "closed"
+    [    10..16    ] "locked"
+    [    16..20    ] "open"
+    [    20..26    ] "closed"
+    ... (+15 more segments; raise --limit)
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-use trex::seam::{SeamConfig, analyze_with_model, english_model};
-
-let field = analyze_with_model(b"thebirdsflyoverthehouses", &english_model(), &SeamConfig::default());
-let near = |v: f32, want: f32| (v - want).abs() < 0.001;
-assert!(near(field.fwd_at(3), 8.295) && near(field.bwd_at(3), 6.426) && near(field.strength_at(3), 16.306));
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> f = trex.axes.seam("thebirdsflyoverthehouses", english=True, detail=True).frames
->>> [(x.text, round(x.forward, 2), round(x.backward, 2), round(x.boundary, 2)) for x in f[1:4]]
-[('h', 2.47, 8.01, 10.57), ('e', 2.47, 8.01, 10.48), ('b', 8.29, 6.43, 16.31)]
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> (Measure-TrexSeam 'thebirdsflyoverthehouses' -English -Detail).Frames | Select-Object -Skip 1 -First 3 | Format-Table Offset, Text, Forward, Backward, Boundary
-
-Offset Text Forward Backward Boundary
------- ---- ------- -------- --------
-     1 h       2.47     8.01    10.57
-     2 e       2.47     8.01    10.48
-     3 b       8.29     6.43    16.31
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-`--json` gives the cuts, both readings and the strengths of the whole input as arrays.
-
-### Each supertoken
-
-`--grain super` adds each [supertoken](../../explanation/architecture/#supertokens)'s reading,
-read over its tile: the supertoken and the bytes back to the one before it, the first tile from
-the input's start and the last to its end. A tile's reading is its significant tokens, their
-mean forward and backward entropy where each starts, how many of them start a segment, and the
-strongest seam before one of them, all from the seams this call reads. Below, the strongest seam
-rises from 2.00 in the first line's tile to 4.69 in the third's. The three lines read as prose
-with no mark to end a sentence, so with no layer named they would be one sentence; the example
-names the role cut, whose units here are the lines. `--limit 3` cuts the segment listing too.
-The whole input reads the same at every grain.
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex seam --grain super --layer role --limit 3 --text 'the cat sat on the mat
-the dog sat on the log
-a bird flew over it all'
-trex seam (super grain): 69 bytes, 3 supertokens, order 3, 35 segments (bidirectional branching entropy)
-  lean over bytes: 69 units, ahead 21.7%, behind 27.5%, even 50.7%; 46 turns, persistence 1.092
-  lean over tokens: 18 units, ahead 11.1%, behind 33.3%, even 55.6%; 10 turns, persistence 1.036
-  segments:
-    [     0..3     ] "the"
-    [     3..4     ] " "
-    [     4..7     ] "cat"
-    ... (+32 more segments; raise --limit)
-  each supertoken over its tile (tokens, mean forward and backward entropy, cuts, strongest seam), the first 3 of 3:
-    @     0  the cat sat on n=6    fwd=0.23 bwd=0.31 cuts=6   strongest=2.00
-    @    23  the dog sat on n=6    fwd=0.66 bwd=0.81 cuts=6   strongest=4.00
-    @    46  a bird flew ov n=6    fwd=0.74 bwd=1.15 cuts=6   strongest=4.69
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-use trex::ast::Grain;
-use trex::lattice::Input;
-
-let input = Input::new(b"the cat sat on the mat\nthe dog sat on the log\na bird flew over it all");
-let read = input.read();
-let tiles = read.seam_profiles(Grain::Super);
-let strongest: Vec<f32> = (0..tiles.chunks()).map(|k| (tiles.run(k, k + 1).strength_max * 100.0).round() / 100.0).collect();
-assert_eq!(strongest, [2.0, 4.0, 4.69]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> [(s.offset, s.cuts, round(s.strongest, 2)) for s in trex.axes.seam("the cat sat on the mat\nthe dog sat on the log\na bird flew over it all", grain="super", layer="role").supertokens]
-[(0, 6, 2.0), (23, 6, 4.0), (46, 6, 4.69)]
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> (Measure-TrexSeam "the cat sat on the mat`nthe dog sat on the log`na bird flew over it all" -Grain Super -Layer Role).Supertokens | Format-Table Offset, Tokens, Cuts, Strongest
-
-Offset Tokens Cuts Strongest
------- ------ ---- ---------
-     0      6    6      2.00
-    23      6    6      4.00
-    46      6    6      4.69
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-In PowerShell `-Grain Super` fills `Supertokens`, and in Python `grain="super"` fills
-`supertokens`: each supertoken's offset in the input's own units and its text, with its tile's
-tokens, mean forward and backward entropy, cuts and strongest seam, read from the seams that call
-reads, so `-English`, `english=True`, the order and the cut threshold all count. A `Trex.Input`
-or a `trex.Input` keeps the supertokens, and `Read::seam_profiles(Grain::Super)` keeps their
-tiles' readings under the default seams in Rust.
-
-### The lean
-
-`trex seam` prints the lean over the bytes and over the significant tokens, and `lean=True` and
-`-Lean` add it to the Python and PowerShell reports, whose `lean` is `None` and `$null` without
-them: the lean is two more passes, over the bytes and over the tokens, so a report reads it only
-when it is asked for. A unit leans ahead
-where what follows it is the harder to predict, its forward entropy above its backward one,
-behind where what precedes it is, and neither way where the two are equal. The turns count the
-adjacent units whose leans differ, and the persistence sets them against the turns leans drawn
-on their own with the same shares would make: under 1 the lean holds for runs, over 1 it
-alternates. Over the bytes of this log line the lean holds, 0.850; over its tokens it
-alternates, 1.367.
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex seam --limit 0 --text 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
-trex seam: 79 bytes, order 3, 33 segments (bidirectional branching entropy)
-  lean over bytes: 79 units, ahead 16.5%, behind 15.2%, even 68.4%; 32 turns, persistence 0.850
-  lean over tokens: 19 units, ahead 26.3%, behind 21.1%, even 52.6%; 15 turns, persistence 1.367
-  segments:
-    ... (+33 more segments; raise --limit)
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let text = b"ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net";
-let field = trex::seam::analyze(text);
-let bytes = trex::profile::LeanProfile::of_field(&field, 0, text.len());
-let tokens = trex::profile::LeanProfile::of_tokens(text, &trex::lexer::lex(text), &field);
-assert_eq!((bytes.units(), bytes.ahead, bytes.behind, bytes.even, bytes.turns), (79, 13, 12, 54, 32));
-assert_eq!((tokens.units(), tokens.ahead, tokens.behind, tokens.even, tokens.turns), (19, 5, 4, 10, 15));
-assert!(tokens.persistence().is_some_and(|p| (p - 1.367).abs() < 0.001));
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> lean = trex.axes.seam("ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net", lean=True).lean
->>> [(r.units, r.ahead, r.behind, r.even, r.turns, round(r.persistence, 3)) for r in (lean.bytes, lean.tokens)]
-[(79, 13, 12, 54, 32, 0.85), (19, 5, 4, 10, 15, 1.367)]
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> $lean = (Measure-TrexSeam 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net' -Lean).Lean
-PS> $lean.Bytes.Turns, $lean.Tokens.Turns
-32
-15
-PS> [math]::Round($lean.Tokens.Persistence, 3)
-1.367
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-## Choosing a threshold
-
-A cut is a local maximum of the strength at least `--cut-threshold` standard deviations above
-the input's mean strength. Read `--field` for the strengths before choosing: at 0.6 the English
-model cuts the six words; at 0.2 it also cuts inside `birds` and `over`, where the strength has a
-weaker local maximum; at 1.5 no maximum clears the bar and the string stays whole:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex seam --english --cut-threshold 0.2 --text 'thebirdsflyoverthehouses'
-trex seam: 24 bytes, order 3, 8 segments (bidirectional branching entropy)
-  lean over bytes: 24 units, ahead 29.2%, behind 70.8%, even 0.0%; 12 turns, persistence 1.263
-  lean over tokens: 1 units, ahead 0.0%, behind 100.0%, even 0.0%; 0 turns, persistence none
-  segments:
-    [     0..3     ] "the"
-    [     3..6     ] "bir"
-    [     6..8     ] "ds"
-    [     8..11    ] "fly"
-    [    11..13    ] "ov"
-    [    13..15    ] "er"
-    [    15..18    ] "the"
-    [    18..24    ] "houses"
-
-$ trex seam --english --cut-threshold 1.5 --text 'thebirdsflyoverthehouses'
-trex seam: 24 bytes, order 3, 1 segments (bidirectional branching entropy)
-  lean over bytes: 24 units, ahead 29.2%, behind 70.8%, even 0.0%; 12 turns, persistence 1.263
-  lean over tokens: 1 units, ahead 0.0%, behind 100.0%, even 0.0%; 0 turns, persistence none
-  segments:
-    [     0..24    ] "thebirdsflyoverthehouses"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-use trex::seam::{SeamConfig, analyze_with_model, english_model};
-
-let text = "thebirdsflyoverthehouses";
-let cut = |k: f32| -> Vec<&str> {
-    let cfg = SeamConfig { cut_threshold: k, ..SeamConfig::default() };
-    analyze_with_model(text.as_bytes(), &english_model(), &cfg).segments().iter().map(|&(s, e)| &text[s..e]).collect()
-};
-assert_eq!(cut(0.2), ["the", "bir", "ds", "fly", "ov", "er", "the", "houses"]);
-assert_eq!(cut(1.5), ["thebirdsflyoverthehouses"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> [s.text for s in trex.axes.seam("thebirdsflyoverthehouses", english=True, cut_threshold=0.2).segments]
-['the', 'bir', 'ds', 'fly', 'ov', 'er', 'the', 'houses']
->>> [s.text for s in trex.axes.seam("thebirdsflyoverthehouses", english=True, cut_threshold=1.5).segments]
-['thebirdsflyoverthehouses']
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> (Measure-TrexSeam 'thebirdsflyoverthehouses' -English -CutThreshold 0.2).Segments.Text -join ' '
-the bir ds fly ov er the houses
-
-PS> (Measure-TrexSeam 'thebirdsflyoverthehouses' -English -CutThreshold 1.5).Segments.Text -join ' '
-thebirdsflyoverthehouses
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-Without a model every token start is a cut whatever the threshold, and no entropy cut is
-inside a token of 12 bytes or fewer, so the threshold decides only the cuts inside longer tokens.
-The anchors take their own threshold, in the same standard deviations,
-as [In a pattern](#in-a-pattern) shows.
-
-## Declarations
-
-The command reads bytes, which no declaration changes, and takes none. `@seam` and `@seam:super`
-read the token kinds and the supertoken roles a scan's lex gives, so in a pattern they follow
-the scan's declarations as every token reading does.
-
-## In a pattern
-
-`@seam:byte` is a zero-width anchor at a strong cut of the byte reading: a cut whose seam strength
-is at least one standard deviation above the input's mean. `@seam`, which is `@seam:token`, runs
-the same reader over the sequence of token kinds, and `@seam:super` over the sequence of
-[supertoken](../../../explanation/architecture/#supertokens) roles; the
-[pattern syntax](../../pattern-syntax/#axis-predicates-and-anchors) page has
-each.
-
-A threshold after the anchor keeps the cuts whose strength is more than that many standard
-deviations above the mean, or at least that many with `>=`: `@seam:byte` alone is
-`@seam:byte>=1`, and `@seam` and `@seam:super` alone take every cut their reading finds.
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '@seam:byte \W' --text 'aaaa bbbb aaaa bbbb cccc aaaa bbbb'
-[10..14] "aaaa"
-[20..24] "cccc"
-[25..29] "aaaa"
-
-$ trex scan '@seam:byte>1.5 \W' --text 'aaaa bbbb aaaa bbbb cccc aaaa bbbb'
-[25..29] "aaaa"
-
-$ trex scan '@seam \W' --text 'let x = 1 ; let y = 2 ; print x ; print y ;'
-[4..5] "x"
-[34..39] "print"
-
-$ trex scan '@seam>1 \W' --text 'let x = 1 ; let y = 2 ; print x ; print y ;'
-[4..5] "x"
-
-$ trex scan '@seam:super .' --text 'x = 1 ; y = 2 ; f(a, b) ; g(c, d) ; z = 3 ;'
-[16..17] "f"
-[26..27] "g"
-[36..37] "z"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let found = |pat: &str, text: &str| -> Vec<String> {
-    let p = trex::parse(pat).expect("valid pattern");
-    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
-};
-let (spaced, code) = ("aaaa bbbb aaaa bbbb cccc aaaa bbbb", "let x = 1 ; let y = 2 ; print x ; print y ;");
-assert_eq!(found(r"@seam:byte \W", spaced), ["aaaa", "cccc", "aaaa"]);
-assert_eq!(found(r"@seam:byte>1.5 \W", spaced), ["aaaa"]);
-assert_eq!(found(r"@seam \W", code), ["x", "print"]);
-assert_eq!(found(r"@seam>1 \W", code), ["x"]);
-assert_eq!(found("@seam:super .", "x = 1 ; y = 2 ; f(a, b) ; g(c, d) ; z = 3 ;"), ["f", "g", "z"]);
+let doors = "openclosedlockedopenclosedopenclosedlockedopenlockedclosedopenopenlockedopenclosedclosedopenlocked
+";
+let field = trex::seam::analyze(doors.as_bytes());
+let parts: Vec<&str> = field.segments().iter().map(|&(start, end)| &doors[start..end]).collect();
+assert_eq!(parts.len(), 21);
+assert_eq!(parts[..6], ["o", "pen", "closed", "locked", "open", "closed"]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
 >>> import trex
->>> spaced, code = "aaaa bbbb aaaa bbbb cccc aaaa bbbb", "let x = 1 ; let y = 2 ; print x ; print y ;"
->>> [m.text for m in trex.Pattern(r"@seam:byte \W").scan(spaced)]
-['aaaa', 'cccc', 'aaaa']
->>> [m.text for m in trex.Pattern(r"@seam:byte>1.5 \W").scan(spaced)]
-['aaaa']
->>> [m.text for m in trex.Pattern(r"@seam \W").scan(code)], [m.text for m in trex.Pattern(r"@seam>1 \W").scan(code)]
-(['x', 'print'], ['x'])
->>> [m.text for m in trex.Pattern(r"@seam:super .").scan("x = 1 ; y = 2 ; f(a, b) ; g(c, d) ; z = 3 ;")]
-['f', 'g', 'z']
+>>> report = trex.axes.seam(path="doors.txt")
+>>> len(report.segments), [part.text for part in report.segments[:6]]
+(21, ['o', 'pen', 'closed', 'locked', 'open', 'closed'])
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch '@seam:byte \W' -InputObject 'aaaa bbbb aaaa bbbb cccc aaaa bbbb' -Raw
-aaaa
-cccc
-aaaa
+PS> (Measure-TrexSeam -Path ./doors.txt).Segments | Select-Object -First 6 | Format-Table
 
-PS> Select-TrexMatch '@seam:byte>1.5 \W' -InputObject 'aaaa bbbb aaaa bbbb cccc aaaa bbbb' -Raw
-aaaa
-
-PS> Select-TrexMatch '@seam \W' -InputObject 'let x = 1 ; let y = 2 ; print x ; print y ;' -Raw
-x
-print
-
-PS> Select-TrexMatch '@seam:super .' -InputObject 'x = 1 ; y = 2 ; f(a, b) ; g(c, d) ; z = 3 ;' -Raw
-f
-g
-z
+Offset Length Text
+------ ------ ----
+     0      1 o
+     1      3 pen
+     4      6 closed
+    10      6 locked
+    16      4 open
+    20      6 closed
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-The byte reading holds at the second `aaaa`, at `cccc` and at the `aaaa` after it, and only the
-last is more than 1.5 standard deviations above the mean. The token reading cuts where the
-sequence of token kinds stops predicting itself, and the supertoken reading where the sequence of
-roles does, here at both calls and at the binding after them.
+TREX finds the states `open`, `closed` and `locked`. Only the first one is cut in two, because the text is short.
+[Choose the settings](#choose-the-settings) shows how to correct this.
 
-## Records
+| In the report | Meaning |
+|---|---|
+| `order 3` | TREX compares up to three characters before and after each place. |
+| `21 segments` | The number of parts. The line end is the last one. |
+| `[ 4..10 ] "closed"` | A part: its first position, the position after its end, and its text. |
+| `lean over bytes`, `lean over tokens` | [The side that is harder to predict](#the-side-that-is-harder-to-predict). |
 
-`--record seam` cuts an input into records at the seam's cuts, the reader's own statistics with
-no model ([record units](../../records/#record-units)). Every token start is a cut, so on spaced
-text the records are the words and the spaces between them, and over real files the unit makes
-from 1.02 to 1.23 records a significant token, measured on ten 16 MB inputs of different kinds.
-`auto` takes it or
-[`bind`](../gravity/#records), whichever puts more of its cuts at the starts of lines.
+## How TREX finds the places
+
+In this file, `ope` is always followed by `n`. But `pen` is followed by `c`, `l` or `o`, because a new state starts there. TREX
+compares each place with all places that have the same characters before it, and measures how uncertain the next character is. It
+does the same from the other side.
+
+`--field` prints the values of each character. The second command keeps only the lines of that list:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ printf 'aaaa bbbb aaaa bbbb cccc aaaa bbbb' | trex lines 1..3 --record seam
-aaaa bbbb
+$ trex seam doors.txt --field --limit 6 | trex -F 'fwd='
+         0 o  fwd=1.56 bwd=0.59 str=0.00
+         1 p  fwd=0.00 bwd=0.00 str=1.56
+         2 e  fwd=0.00 bwd=0.00 str=0.00
+         3 n  fwd=1.41 bwd=0.00 str=0.00
+         4 c  fwd=0.00 bwd=0.92 str=2.32
+         5 l  fwd=0.00 bwd=0.00 str=0.00
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let doors = b"openclosedlockedopenclosedopenclosedlockedopenlockedclosedopenopenlockedopenclosedclosedopenlocked
+";
+let field = trex::seam::analyze(doors);
+let rounded = |value: f32| (value * 100.0).round() / 100.0;
+assert_eq!(rounded(field.fwd_at(3)), 1.41);
+assert_eq!((rounded(field.bwd_at(4)), rounded(field.strength_at(4))), (0.92, 2.32));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> report = trex.axes.seam(path="doors.txt", detail=True)
+>>> for frame in report.frames[:6]:
+...     print(frame.text, round(frame.forward, 2), round(frame.backward, 2), round(frame.boundary, 2))
+o 1.56 0.59 0.0
+p 0.0 0.0 1.56
+e 0.0 0.0 0.0
+n 1.41 0.0 0.0
+c 0.0 0.92 2.32
+l 0.0 0.0 0.0
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexSeam -Path ./doors.txt -Detail).Frames | Select-Object -First 6 | Format-Table Offset, Text, Forward, Backward, Boundary
+
+Offset Text Forward Backward Boundary
+------ ---- ------- -------- --------
+     0 o       1.56     0.59     0.00
+     1 p       0.00     0.00     1.56
+     2 e       0.00     0.00     0.00
+     3 n       1.41     0.00     0.00
+     4 c       0.00     0.92     2.32
+     5 l       0.00     0.00     0.00
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+| Value | Meaning |
+|---|---|
+| `fwd` | How uncertain the next character is. 0 means that it is always the same. |
+| `bwd` | How uncertain the character before it is. |
+| `str` | The strength of a cut before this character: `fwd` of the character before it, plus its own `bwd`. |
+
+The values are in bits: 1 means two characters with the same frequency, and 2 means four. After `n` the value is 1.41, and before
+`c` it is 0.92. The strength of a cut between them is 2.32, because TREX adds the values before it rounds them.
+
+TREX cuts where the strength is higher than at the places beside it, and above a limit. In a text with spaces, it also cuts at the
+start of each token, so each word and each space is a part.
+
+## Choose the settings
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex seam doors.txt --cut-threshold 0.2 --limit 5 | trex -F '"'
+    [     0..1     ] "o"
+    [     1..4     ] "pen"
+    [     4..10    ] "closed"
+    [    10..14    ] "lock"
+    [    14..16    ] "ed"
+$ trex seam doors.txt --cut-threshold 2 --limit 5 | trex -F '"'
+    [     0..4     ] "open"
+    [     4..10    ] "closed"
+    [    10..20    ] "lockedopen"
+    [    20..30    ] "closedopen"
+    [    30..36    ] "closed"
+$ trex seam doors.txt --passes 2 --limit 5 | trex -F '"'
+    [     0..4     ] "open"
+    [     4..10    ] "closed"
+    [    10..16    ] "locked"
+    [    16..20    ] "open"
+    [    20..26    ] "closed"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::seam::{SeamConfig, analyze_with};
+
+let doors = "openclosedlockedopenclosedopenclosedlockedopenlockedclosedopenopenlockedopenclosedclosedopenlocked
+";
+let first_five = |config: SeamConfig| -> Vec<&str> {
+    let field = analyze_with(doors.as_bytes(), &config);
+    field.segments().iter().take(5).map(|&(start, end)| &doors[start..end]).collect()
+};
+let low = first_five(SeamConfig { cut_threshold: 0.2, ..SeamConfig::default() });
+assert_eq!(low, ["o", "pen", "closed", "lock", "ed"]);
+let high = first_five(SeamConfig { cut_threshold: 2.0, ..SeamConfig::default() });
+assert_eq!(high, ["open", "closed", "lockedopen", "closedopen", "closed"]);
+let twice = first_five(SeamConfig { passes: 2, ..SeamConfig::default() });
+assert_eq!(twice, ["open", "closed", "locked", "open", "closed"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> for settings in ({"cut_threshold": 0.2}, {"cut_threshold": 2}, {"passes": 2}):
+...     report = trex.axes.seam(path="doors.txt", **settings)
+...     print(settings, [part.text for part in report.segments[:5]])
+{'cut_threshold': 0.2} ['o', 'pen', 'closed', 'lock', 'ed']
+{'cut_threshold': 2} ['open', 'closed', 'lockedopen', 'closedopen', 'closed']
+{'passes': 2} ['open', 'closed', 'locked', 'open', 'closed']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexSeam -Path ./doors.txt -CutThreshold 0.2).Segments.Text[0..4] -join ' '
+o pen closed lock ed
+
+PS> (Measure-TrexSeam -Path ./doors.txt -CutThreshold 2).Segments.Text[0..4] -join ' '
+open closed lockedopen closedopen closed
+
+PS> (Measure-TrexSeam -Path ./doors.txt -Passes 2).Segments.Text[0..4] -join ' '
+open closed locked open closed
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+A low limit cuts `locked` into two parts, and a high limit joins `locked` and `open`. With a second pass, all states are right.
+
+| Setting | Default | How to choose it |
+|---|---|---|
+| `--cut-threshold K` | 0.6 | The smallest strength of a cut, in standard deviations above the average. Raise it if words are cut into pieces. Lower it if words are joined. |
+| `--passes N` | 1 | In a second pass, parts that occur several times get stronger edges. Use 2 for a short text. |
+| `--order K` | 3 | The number of characters to compare, up to 8. A larger number needs a longer text. |
+
+### Test the settings
+
+`--recover` removes the spaces from a text, splits it again, and compares the result with the real words. So you can test the
+settings on a text that is like yours. `moby.txt` is the novel Moby-Dick, and `--max-bytes` uses only its first part:
+
+```console
+$ trex seam --recover moby.txt --max-bytes 16384
+trex seam --recover: 16383 bytes, 3169 true boundaries, order 3, passes 1
+  seam (no dictionary):   P=0.543 R=0.755 F1=0.632  (4405 cuts, 2393 hit)
+$ trex seam --recover moby.txt --max-bytes 16384 --order 5
+trex seam --recover: 16383 bytes, 3169 true boundaries, order 5, passes 1
+  seam (no dictionary):   P=0.506 R=0.630 F1=0.561  (3949 cuts, 1997 hit)
+```
+
+| In the result | Meaning |
+|---|---|
+| `P` | The share of the cuts that are between two words. A cut one character beside the right place counts too. |
+| `R` | The share of the places between two words that have a cut. |
+| `F1` | One value for `P` and `R` together. Use the settings with the highest one. |
+
+This novel has many different words, and most are rare, so only about half of the cuts are right. The three states of the lock are
+repeated many times, so the result there is much better.
+
+## Short texts in English
+
+In a short text without repeated words, TREX has nothing to compare. `--english` compares it with the letters of a small English
+text that is part of TREX:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex seam --english --text 'theshopisopentoday' | trex -F '"'
+    [     0..3     ] "the"
+    [     3..7     ] "shop"
+    [     7..9     ] "is"
+    [     9..15    ] "opento"
+    [    15..18    ] "day"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::seam::{SeamConfig, analyze_with_model, english_model};
+
+let text = "theshopisopentoday";
+let field = analyze_with_model(text.as_bytes(), &english_model(), &SeamConfig::default());
+let words: Vec<&str> = field.segments().iter().map(|&(start, end)| &text[start..end]).collect();
+assert_eq!(words, ["the", "shop", "is", "opento", "day"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [part.text for part in trex.axes.seam("theshopisopentoday", english=True).segments]
+['the', 'shop', 'is', 'opento', 'day']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexSeam 'theshopisopentoday' -English).Segments.Text -join ' '
+the shop is opento day
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+The result needs a check, because some cuts can be wrong, as in `opento` and `day`. If you know which words can occur, use
+[a list of words](../../../how-to/grammars-words-and-compression/split-run-together-words/).
+
+## Conditions in a pattern
+
+`@seam` matches at a place where a new part starts. Two more forms compare characters or whole supertokens. A supertoken is a
+group of tokens that TREX reads as one unit, such as a call or a line of a log. These conditions need `trex scan`, because they
+compare each place with the whole file.
+
+In the first of these files, the name of the service changes from line to line. In the second file, one line has a different form:
+
+```console
+$ cat services.log
+service api started
+service web started
+service api started
+service db crashed
+service web started
+service api started
+service mail started
+$ cat status.log
+08:14 web-01 ok 120
+08:15 web-02 ok 98
+08:16 web-01 ok 110
+08:17 web-02 failed: disk "sda1" full
+08:18 web-01 ok 115
+08:19 web-02 ok 101
+```
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '@seam:byte>1.5 \W' services.log -H
+services.log:1:9: "api"
+services.log:2:9: "web"
+services.log:3:9: "api"
+services.log:4:9: "db"
+services.log:5:9: "web"
+services.log:6:9: "api"
+services.log:7:9: "mail"
+services.log:7:14: "started"
+$ trex scan '@seam>2 \W' status.log -H
+status.log:4:22: "disk"
+status.log:4:34: "full"
+$ trex scan '@seam:super .' status.log -H
+status.log:4:1: "08:17"
+status.log:5:1: "08:18"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let services = "service api started
+service web started
+service api started
+service db crashed
+service web started
+service api started
+service mail started
+";
+let status = r#"08:14 web-01 ok 120
+08:15 web-02 ok 98
+08:16 web-01 ok 110
+08:17 web-02 failed: disk "sda1" full
+08:18 web-01 ok 115
+08:19 web-02 ok 101
+"#;
+let found = |pattern: &str, text: &str| -> Vec<String> {
+    let pattern = trex::parse(pattern).expect("valid pattern");
+    trex::scan(&pattern, text.as_bytes()).iter().map(|span| text[span.range()].to_string()).collect()
+};
+assert_eq!(found(r"@seam:byte>1.5 \W", services)[..5], ["api", "web", "api", "db", "web"]);
+assert_eq!(found(r"@seam>2 \W", status), ["disk", "full"]);
+assert_eq!(found("@seam:super .", status), ["08:17", "08:18"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> services, status = trex.read("services.log"), trex.read("status.log")
+>>> [m.text for m in trex.Pattern(r"@seam:byte>1.5 \W").scan(services)]
+['api', 'web', 'api', 'db', 'web', 'api', 'mail', 'started']
+>>> [m.text for m in trex.Pattern(r"@seam>2 \W").scan(status)]
+['disk', 'full']
+>>> [m.text for m in trex.Pattern("@seam:super .").scan(status)]
+['08:17', '08:18']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Select-TrexMatch '@seam:byte>1.5 \W' -Path ./services.log -Raw) -join ' '
+api web api db web api mail started
+
+PS> (Select-TrexMatch '@seam>2 \W' -Path ./status.log -Raw) -join ' '
+disk full
+
+PS> (Select-TrexMatch '@seam:super .' -Path ./status.log -Raw) -join ' '
+08:17 08:18
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+| Condition | What it compares | In the example |
+|---|---|---|
+| `@seam:byte` | The characters. | Finds the service names, and the word after the only `mail`. |
+| `@seam` | The kinds of the tokens, such as word, number and sign. | Finds words in the line that is different. |
+| `@seam:super` | The kinds of the supertokens. | Finds the start of that line, and of the line after it. |
+
+The number after `>` or `>=` counts standard deviations above the average. `@seam:byte` without a number is `@seam:byte>=1`. The
+other two match every change if they have no number. Raise the number by 0.5 until only the places that you look for are left.
+
+## Measure each line
+
+`--grain super --layer line` gives the values of each line. The line that is different has the strongest cut:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex seam status.log --grain super --layer line --limit 6 | trex -F '@'
+    @     0  08:14 web-01 o n=6    fwd=0.73 bwd=0.35 cuts=6   strongest=2.84
+    @    20  08:15 web-02 o n=6    fwd=0.33 bwd=0.17 cuts=6   strongest=2.47
+    @    39  08:16 web-01 o n=6    fwd=0.42 bwd=0.00 cuts=6   strongest=2.47
+    @    59  08:17 web-02 f n=9    fwd=0.69 bwd=0.35 cuts=9   strongest=4.05
+    @    97  08:18 web-01 o n=6    fwd=0.42 bwd=0.00 cuts=6   strongest=2.47
+    @   117  08:19 web-02 o n=6    fwd=0.42 bwd=0.17 cuts=6   strongest=2.47
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::profile::{AxisCtx, SeamProfile, fold_tiles};
+use trex::supertoken::{TextLayer, text_units};
+
+let text = br#"08:14 web-01 ok 120
+08:15 web-02 ok 98
+08:16 web-01 ok 110
+08:17 web-02 failed: disk "sda1" full
+08:18 web-01 ok 115
+08:19 web-02 ok 101
+"#;
+let tokens = trex::lexer::lex(text);
+let lines = text_units(&tokens, text, TextLayer::Lines);
+let field = trex::seam::analyze(text);
+let measured = AxisCtx { seam: Some(&field), ..AxisCtx::new(text) };
+let units: Vec<SeamProfile> = fold_tiles(&lines, &tokens, text.len(), &measured);
+let strongest: Vec<f32> = units.iter().map(|unit| (unit.strength_max * 100.0).round() / 100.0).collect();
+assert_eq!(strongest, [2.84, 2.47, 2.47, 4.05, 2.47, 2.47]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> for line in trex.axes.seam(path="status.log", grain="super", layer="line").supertokens:
+...     print(line.tokens, line.cuts, round(line.strongest, 2), line.text)
+6 6 2.84 08:14 web-01 ok 120
+6 6 2.47 08:15 web-02 ok 98
+6 6 2.47 08:16 web-01 ok 110
+9 9 4.05 08:17 web-02 failed: disk "sda1" full
+6 6 2.47 08:18 web-01 ok 115
+6 6 2.47 08:19 web-02 ok 101
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexSeam -Path ./status.log -Grain Super -Layer Line).Supertokens | Format-Table Tokens, Cuts, Strongest, Text
+
+Tokens Cuts Strongest Text
+------ ---- --------- ----
+     6    6      2.84 08:14 web-01 ok 120
+     6    6      2.47 08:15 web-02 ok 98
+     6    6      2.47 08:16 web-01 ok 110
+     9    9      4.05 08:17 web-02 failed: disk "sda1" full
+     6    6      2.47 08:18 web-01 ok 115
+     6    6      2.47 08:19 web-02 ok 101
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+`n` is the number of tokens, `fwd` and `bwd` are averages, and `strongest` is the strongest cut in the line.
+[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units.
+
+## Use the parts as records
+
+`--record seam` makes each part a [record](../../records/record-units/). This example counts the records with `locked`:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan --any -e '(?bytes:locked)' --record seam doors.txt --count
+5
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 use trex::records::RecordUnit;
 
-let records = RecordUnit::Seam.records(b"aaaa bbbb aaaa bbbb cccc aaaa bbbb").expect("the seam's records read");
-assert_eq!(records[..5], [(0, 4), (4, 5), (5, 9), (9, 10), (10, 14)]);
+let doors = b"openclosedlockedopenclosedopenclosedlockedopenlockedclosedopenopenlockedopenclosedclosedopenlocked
+";
+let records = RecordUnit::Seam.records(doors).expect("records");
+assert_eq!(records.iter().filter(|&&(start, end)| &doors[start..end] == b"locked").count(), 5);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> trex.records("aaaa bbbb aaaa bbbb cccc aaaa bbbb", "seam")[:5]
-[(0, 4), (4, 5), (5, 9), (9, 10), (10, 14)]
+>>> len(trex.query("(?bytes:locked)", path="doors.txt", record="seam"))
+5
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Get-TrexRecord 'aaaa bbbb aaaa bbbb cccc aaaa bbbb' -Record seam | Select-Object -First 5 | Format-Table Start, Length
-
-Start Length
------ ------
-    0      4
-    4      1
-    5      4
-    9      1
-   10      4
+PS> (Find-TrexRecord '(?bytes:locked)' -Path ./doors.txt -Record seam).Count
+5
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-## Boundary recovery
+## The side that is harder to predict
 
-`--recover` removes the spaces from a text, segments what is left, and scores the cuts against
-where the spaces were, a cut within one byte of a true boundary counting as a hit. `--compare-bpe`
-scores byte-pair encoding with 200 merges trained on the same bytes. With no file the text is 400
-words drawn from a vocabulary of 15 (`--words` and `--seed` set the draw), so each word recurs
-about 27 times; with a file it is the file's own words, up to `--max-bytes` bytes (131,072 by
-default).
+The report also compares both values of each character and of each token. This is the first line about them for `doors.txt`:
 
+{{< tabs >}}
+{{< tab name="CLI" >}}
 ```console
-$ trex seam --recover --compare-bpe
-trex seam --recover: 2113 bytes (400 words), 399 true boundaries, order 3, passes 1
-  seam (no dictionary):   P=0.998 R=1.000 F1=0.999  (400 cuts, 399 hit)
-  count-BPE (200 merges): P=1.000 R=0.411 F1=0.583  (164 piece boundaries)
-  -> seam recovers word boundaries +0.416 F1 over count-BPE: the bidirectional
-     predictive signal (past<->future branching entropy) BPE has no access to.
-
-$ trex seam --recover --compare-bpe --max-bytes 16384 moby.txt
-trex seam --recover: 16383 bytes, 3169 true boundaries, order 3, passes 1
-  seam (no dictionary):   P=0.543 R=0.755 F1=0.632  (4405 cuts, 2393 hit)
-  count-BPE (200 merges): P=0.365 R=0.939 F1=0.525  (8165 piece boundaries)
-  -> seam recovers word boundaries +0.107 F1 over count-BPE: the bidirectional
-     predictive signal (past<->future branching entropy) BPE has no access to.
+$ trex seam doors.txt | trex -F 'lean over bytes'
+  lean over bytes: 99 units, ahead 29.3%, behind 32.3%, even 38.4%; 71 turns, persistence 1.094
 ```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::profile::LeanProfile;
 
-On the first 131,072 bytes of Moby Dick seam reads P 0.644, R 0.825, F1 0.723 and count-BPE P
-0.397, R 0.981, F1 0.565. Seam takes 0.58 seconds there; with `--compare-bpe` the command takes
-7.6 minutes, against 7 seconds at 16 kB, the count-BPE baseline's time growing with the square
-of the input.
+let doors = b"openclosedlockedopenclosedopenclosedlockedopenlockedclosedopenopenlockedopenclosedclosedopenlocked
+";
+let lean = LeanProfile::of_field(&trex::seam::analyze(doors), 0, doors.len());
+assert_eq!((lean.ahead, lean.behind, lean.even, lean.turns), (29, 32, 38, 71));
+assert!(lean.persistence().is_some_and(|value| (value - 1.094).abs() < 0.001));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> lean = trex.axes.seam(path="doors.txt", lean=True).lean.bytes
+>>> lean.ahead, lean.behind, lean.even, lean.turns, round(lean.persistence, 3)
+(29, 32, 38, 71, 1.094)
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexSeam -Path ./doors.txt -Lean).Lean.Bytes | Format-List Ahead, Behind, Even, Turns, Persistence
 
-## Data model
+Ahead       : 29
+Behind      : 32
+Even        : 38
+Turns       : 71
+Persistence : 1.09376532498397
+```
+{{< /tab >}}
+{{< /tabs >}}
 
-`SeamField`, keyed by byte offset:
-
-| Field | Type | Meaning |
-|---|---|---|
-| `len` | `usize` | The input length in bytes. |
-| `fwd_entropy` | `Vec<f32>` | The forward branching entropy at each byte. |
-| `bwd_entropy` | `Vec<f32>` | The backward branching entropy at each byte. |
-| `boundary` | `Vec<f32>` | The seam strength of a cut before each byte. |
-| `cuts` | `Vec<usize>` | The byte offsets that start a segment, ascending, from `0`. |
-
-| Method | Returns |
+| In the report | Meaning |
 |---|---|
-| `fwd_at(byte)` / `bwd_at(byte)` / `strength_at(byte)` | One reading, `0.0` past the input. |
-| `starts_segment(byte)` | Whether a segment starts at `byte`. |
-| `segments()` | The segments as `[start, end)` spans. |
-| `internal_cuts()` | The cuts other than `0`. |
-| `strong_cuts()` | The cuts whose strength is at least one standard deviation above the mean. |
+| `ahead` | The next character is harder to predict than the one before. |
+| `behind` | The character before is harder to predict. |
+| `even` | Both are equal. |
+| `turns` | The number of neighbors with a different result. |
+| `persistence` | The turns, divided by the number to expect by chance. Below 1, the same result lasts for several characters. |
 
-`analyze(input)` reads with the default configuration and `analyze_with(input, cfg)` with a
-`SeamConfig`. `analyze_with_model(input, &model, cfg)` scores against a `SeamModel`, which
-`SeamModel::train(corpus, order)` builds and `english_model()` returns for English.
-`analyze_tokens` and `analyze_supertokens` return the cuts over the token-kind and supertoken-role
-sequences, and `analyze_symbols` reads any `u32` symbol stream.
+## Options
 
-| `SeamConfig` field | Default | Meaning |
-|---|---|---|
-| `order` | 3 | The longest context, in bytes, at most 8. |
-| `cut_threshold` | 0.6 | A cut needs `boundary > mean + cut_threshold * std`. |
-| `min_seg` | 1 | The fewest bytes between two cuts. |
-| `spectral_fusion` | `false` | Adds the [spectral](../spectral/) change-points as a bonus. |
-| `lexer_fusion` | `true` | Makes every lexer token start a cut. |
-| `min_count` | 2 | The observations a context needs before it is used over a shorter one. |
-| `passes` | 0 | Confidence passes. `0` runs one. |
-| `vigilance` | `None` | Merges contexts whose follower distributions agree to at least this fraction. |
+| Command line | Python | PowerShell | Effect |
+|---|---|---|---|
+| `--field` | `detail=True` | `-Detail` | Adds the values of each character. |
+| `--cut-threshold K` | `cut_threshold=` | `-CutThreshold` | The smallest strength of a cut. |
+| `--passes N` | `passes=` | `-Passes` | The number of passes. |
+| `--order K` | `order=` | `-Order` | The number of characters to compare. |
+| `--english` | `english=True` | `-English` | Compares with a small English text. |
+| Always printed | `lean=True` | `-Lean` | Adds the side that is harder to predict. |
+| `--recover [FILE]` | Not available | Not available | Tests the settings. Without a file, TREX makes a text of 400 words. |
+| `--max-bytes N` | Not available | Not available | The part of the file for `--recover`. The default is 131,072 bytes. |
+| `--words N`, `--seed N` | Not available | Not available | The number and the choice of words for the text that TREX makes. |
+| `--compare-bpe` | Not available | Not available | Compares `--recover` with a [subword tokenizer](../../tools/subword-tokenizers/). It is slow for a long file. |
+| `--grain-separation` | Not available | Not available | Tests the method on machine instructions that TREX makes. |
 
-## Algorithm
+[Axis commands](../../cli/axis-commands/) has the options that most axes have.
 
-For each order from 1 to `order` the reader counts, over the whole input, the byte that follows
-each context (forward) and the byte that precedes it (backward). At each byte it takes the longest
-context seen at least `min_count` times and reads the Shannon entropy of its follower or
-predecessor distribution. The seam strength of a cut before byte `t` is the forward entropy at
-`t-1` plus the backward entropy at `t`.
+## Fields of the report
 
-A cut is placed at a local maximum of the strength above `mean + cut_threshold * std` and at least
-`min_seg` bytes after the last cut. With `lexer_fusion` every token start is a cut and no entropy
-cut is inside a token of 12 bytes or fewer. With `spectral_fusion` each spectral change-point
-adds 1.5 to the strength of the seams within a byte of it. A second pass and later ones add 2.0 to
-both ends of every segment whose bytes recur elsewhere, from the first pass's strengths, and cut
-again.
+The names in PowerShell are the same in Pascal case, such as `Segments`:
 
-With a model the forward and backward readings are the surprisal, in bits, of the byte under the
-model's counts, backing off to shorter contexts and to 8 bits for a context the model never saw,
-and the strength of a cut before `t` is the forward surprisal of byte `t` plus the backward
-surprisal of byte `t-1`. Token starts are still cuts, and cuts may be inside short tokens.
-
-Over the token kinds and the supertoken roles (`analyze_tokens`, `analyze_supertokens`, and the
-`@seam` and `@seam:super` grains) the reader counts symbols in place of bytes, and the strength of
-a cut before `t` is the fall of the forward entropy from `t-1` to `t` plus the rise of the
-backward entropy, each where it is positive; every local maximum above zero is a cut.
-
-`analyze_across_cores` reads the same field, bit for bit, under a context of up to three bytes. The
-forward and the backward counts are counts of the same runs of bytes: `a b c d` counts once for the
-context `a b c` and once for `b c d`. Each such run holds a pair of bytes in its middle, so all that
-the contexts around a pair read is how the bytes on either side of it fall together. The bytes around
-each pair are gathered in runs of the input across the cores, each pair then reads its contexts'
-entropies, and each byte reads its own from those, each step across the cores. It takes this path from
-64 KB. At 16 MB, its lex included, it took 0.09 to 0.16 of the walk's time. Longer contexts and
-`vigilance` are read in one walk. `trex seam` reads this way from 256 KB of input, since a command's
-process starts the pool of workers at its first dispatch.
-
-## Cost
-
-Two counting passes, forward and backward, of `order` context updates a byte, then one backoff
-lookup and one entropy read a byte in each direction. The contexts held are bounded by the
-distinct `k`-grams of the input.
+| Field | Contents |
+|---|---|
+| `length`, `order` | The length of the text, and the number of characters to compare. |
+| `segments` | One item for each part: `offset`, `length` and `text`. |
+| `frames` | One item for each character: `offset`, `text`, `forward`, `backward` and `boundary`. |
+| `lean` | `bytes` and `tokens`, each with `units`, `ahead`, `behind`, `even`, `turns` and `persistence`. |
+| `supertokens` | One item for each unit: `offset`, `text`, `tokens`, `forward`, `backward`, `cuts` and `strongest`. |

@@ -18,6 +18,29 @@ place. Documentation lists changes to the documentation alone. Within
 each, changes are listed as Breaking, Added, Changed, Removed and Fixed.
 0.2.0 and earlier list their changes by kind alone.
 
+## Unreleased
+
+### Documentation
+
+#### Added
+
+- Seven guides: the default command, how to identify an unknown file, searches
+  in archives and programs, in structured data and in binary files, the
+  comparison of two files, and repeated passages.
+
+#### Changed
+
+- The guides are in eight groups by task. Each guide starts with a realistic
+  file, explains every part of its pattern and how to choose its numbers, and
+  has a second example and the common mistakes.
+- Each long reference page is a group of short pages, one for each topic. The
+  old address of a page opens the first page of its group.
+- The default command, `trex PATTERN FILE`, comes first on the front page, in
+  the tutorial, in the guides, in the command reference and in the READMEs.
+- Every example that several languages have is in tabs for the command line,
+  Rust, Python and PowerShell.
+- The paragraphs, list items and table cells are short, and use plain words.
+
 ## 0.4.1 - 2026-12-21
 
 The Python package and the PowerShell module are signed at this version,

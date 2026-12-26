@@ -6,18 +6,18 @@ sidebar:
   open: true
 ---
 
-From a first scan to the whole pattern language, one short chapter at a time, with the command
-line, Rust, Python and PowerShell side by side. Read the pages in order:
+This tutorial teaches TREX with small, realistic files, such as the log of a web shop. You need no knowledge of TREX or of regular
+expressions.
 
-1. [Getting started](getting-started/) - install TREX, run a first scan, read its output.
-2. [Your first patterns](first-patterns/) - the token atoms, alternatives, repetition and
-   lenses.
-3. [Binding and balance](binding-and-balance/) - registers compared later in the match,
-   balanced brackets, and a look-ahead for a literal.
-4. [Axes and tools](axes-and-tools/) - read an axis, query it from a pattern, one example of
-   each of the seventeen axes, and rewrite what a pattern finds.
-5. [Beyond regex](beyond-regex/) - anchors, lookaround, the three kinds of choice, atomic
-   groups, symmetry scopes and token classes, then shapes you declare, supertoken anchors and
-   thresholds read from the stream.
-6. [Your own atoms](your-own-atoms/) - declare the codes and formats your data has, test them,
-   and share them as a library.
+Each example has a tab for the command line, Rust, Python and PowerShell. Choose one, and use the same one in all chapters.
+
+| Chapter | What you do |
+|---|---|
+| [Getting started](getting-started/) | You install TREX, and search a log for a word, with a regular expression, and for a kind of value. |
+| [Your first patterns](first-patterns/) | You write patterns for several values in a row, add conditions, and repeat or skip tokens. |
+| [Save values and match brackets](binding-and-balance/) | You take single values out of a match, make a table, and find complete pairs of brackets. |
+| [Axes and tools](axes-and-tools/) | You find what is unusual in a file, such as a pause, a copy or a number that is too large. |
+| [More pattern tools](beyond-regex/) | You use the end of a line, the text around a match, sets of tokens, and the characters of a word. |
+| [Names for your own formats](your-own-atoms/) | You give names to your own codes and numbers, test the names, and use them in searches. |
+
+Read the first three chapters in this order. After them, you can read each of the others alone.

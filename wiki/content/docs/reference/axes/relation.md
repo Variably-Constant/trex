@@ -1,443 +1,561 @@
 ---
-title: The relation axis
+title: Relation axis
 linkTitle: Relation
 weight: 95
 ---
 
-The directed graph between token positions: which bracket head encloses which token, which
-operands a binding punctuation joins, which tokens are adjacent, and where content repeats; and
-what that graph's tree and its loops measure.
+The relation axis finds pairs of tokens that belong to each other. A pair can be:
 
-Source: [`src/relation.rs`](https://github.com/Variably-Constant/trex/blob/main/src/relation.rs),
-with the graph readings in `holography.rs`, `curvature.rs`, `topology.rs`, `geodesic.rs`,
-`entanglement.rs` and `gauge.rs`.
+- A word and a token in the brackets after it.
+- The two sides of `=` or `:`.
+- A name and the next place where it is used.
 
-## What it reads that nothing else does
+Use it to find where a name is used again, or to compare two blocks of code that differ only in their names. It also finds lengths
+and positions in a file with an unknown format.
 
-```text
-[ x ( x ) ] [ y ( y ) ]
-[ x ( y ) ] [ y ( x ) ]
+```console
+$ cat invoice.py
+RATE = 1.19
+
+def total(price, count):
+    return round(price * count * RATE, 2)
+
+print(total(9.99, 3))
 ```
-
-In both lines `x` and `y` each occur twice and every name has one shape, so echo and orbit read
-the two alike: two names each twice, six forms in two orbits. Relation reads how each use relates
-to the scopes around it. In the first line each use is bound by its own scope,
-`[ # ( ^0 ) ] [ # ( ^0 ) ]`; in the second each use is free in its scope, the name the other
-scope binds, `[ # ( y ) ] [ # ( x ) ]`, and the net holonomy is 0 where the first line's is +2.
-The same reading finds a name used outside the scope that binds it, a variable shadowed in a
-nested block, or two functions equal up to renaming.
-
-## The relations
-
-| Edge | From | To |
-|---|---|---|
-| `Encloses` | The word heading a paired bracket. | Each content token inside it. |
-| `Operator` | The left operand of `=` or `:`. | The right operand. |
-| `Adjacent` | A significant token. | The next significant token. |
-
-An unpaired bracket encloses nothing. Each content token's frame records its depth, the number of
-paired brackets around it, and the heads enclosing it, outermost first.
-
-A repeated word, number or literal adds a reuse chord from its previous occurrence. The chord's
-residual is the depth of the later occurrence less the depth of the earlier: zero for a reuse
-within one scope, positive for a name used deeper than it was first seen, negative for one used
-shallower. The holonomy is the summed absolute residual, the net holonomy the summed signed
-residual, and the nesting load the number of tokens inside at least one bracket.
-
-## Reading the axis
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex relation --text 'x = 1; f(x, g(x))'
-trex relation: 17 bytes, 17 tokens, max depth 2, nesting load 7
-  edges: 5 encloses, 1 operator, 12 adjacent
-  holonomy: 2 (2 reuse chord(s), 2 scope-crossing), net +2 (reuse flows inward)
-  holography: 4 boundary events, 2 bulk node(s), holographic defect 2 (= reuse chords)
-  bulk = 5 enclosure edge(s) rebuilt from the boundary + 2 holonomy chord(s)
-  curvature: min -4 (sharpest bottleneck), mean -0.35, 8 bridge edge(s)
-  topology: 13 nodes, 20 edges, b0 1 component(s), b1 8 independent loop(s), euler -7
-  geodesic: longest reuse shortcut collapses a 9-token span to one hop
-  entanglement: peak 5, minimal cut 0 crossing(s) before token 15
+$ trex relation invoice.py
+trex relation: 103 bytes, 46 tokens, max depth 2, nesting load 23
+  edges: 17 encloses, 2 operator, 30 adjacent
+  holonomy: 2 (4 reuse chord(s), 2 scope-crossing), net +2 (reuse flows inward)
+  holography: 8 boundary events, 4 bulk node(s), holographic defect 4 (= reuse chords)
+  bulk = 17 enclosure edge(s) rebuilt from the boundary + 4 holonomy chord(s)
+  curvature: min -9 (sharpest bottleneck), mean -0.89, 25 bridge edge(s)
+  topology: 31 nodes, 53 edges, b0 1 component(s), b1 23 independent loop(s), euler -22
+  geodesic: longest reuse shortcut collapses a 29-token span to one hop
+  entanglement: peak 11, minimal cut 0 crossing(s) before token 43
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 use trex::relation::{RelationKind, analyze_bytes};
 
-let text = b"x = 1; f(x, g(x))";
-let field = analyze_bytes(text);
-assert_eq!(field.max_depth(), 2);
-assert_eq!(field.edges_of(RelationKind::Encloses).count(), 5);
-assert_eq!(field.edges_of(RelationKind::Operator).count(), 1);
-assert_eq!((field.chords.len(), field.holonomy(), field.net_holonomy()), (2, 2, 2));
-assert_eq!(trex::topology::analyze_bytes(text).cycle_rank, 8);
+let code = b"RATE = 1.19
+
+def total(price, count):
+    return round(price * count * RATE, 2)
+
+print(total(9.99, 3))
+";
+let pairs = analyze_bytes(code);
+assert_eq!(pairs.max_depth(), 2);
+assert_eq!(pairs.edges_of(RelationKind::Encloses).count(), 17);
+assert_eq!(pairs.edges_of(RelationKind::Operator).count(), 2);
+assert_eq!((pairs.chords.len(), pairs.twisted_chords(), pairs.net_holonomy()), (4, 2, 2));
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> import trex.axes
->>> r = trex.axes.relation("x = 1; f(x, g(x))", detail=True)
->>> r.max_depth, r.encloses, r.operators, r.reuse_chords, r.holonomy, r.net_holonomy, r.cycle_rank
-(2, 5, 1, 2, 2, 2, 8)
->>> [(c.from_, c.to, c.residual, c.from_offset, c.to_offset) for c in r.chords]
-[('x', 'x', 1, 0, 9), ('x', 'x', 1, 9, 14)]
+>>> import trex
+>>> report = trex.axes.relation(path="invoice.py")
+>>> report.max_depth, report.encloses, report.operators
+(2, 17, 2)
+>>> report.reuse_chords, report.scope_crossing_chords, report.net_holonomy
+(4, 2, 2)
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Measure-TrexRelation 'x = 1; f(x, g(x))' | Select-Object MaxDepth, Encloses, Operators, ReuseChords, Holonomy, NetHolonomy, CycleRank | Format-List
+PS> Measure-TrexRelation -Path ./invoice.py | Format-List MaxDepth, Encloses, Operators, ReuseChords, ScopeCrossingChords, NetHolonomy
 
-MaxDepth    : 2
-Encloses    : 5
-Operators   : 1
-ReuseChords : 2
-Holonomy    : 2
-NetHolonomy : 2
-CycleRank   : 8
+MaxDepth            : 2
+Encloses            : 17
+Operators           : 2
+ReuseChords         : 4
+ScopeCrossingChords : 2
+NetHolonomy         : 2
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-`x` is bound at depth 0 and used at depths 1 and 2, so both chords cross a scope and the net
-holonomy is +2.
+Four names are used again. `RATE` and `total` are first written outside all brackets, and later inside some.
 
-| Flag | Effect |
+## Read the report
+
+| In the report | Meaning |
 |---|---|
-| `--edges` | Every directed edge, then every reuse chord with its residual. |
-| `--field` | Each enclosed token's depth and enclosing heads. |
-| `--canonical` | The [alpha-equivalence form](#alpha-equivalence). |
-| `--references` | The numbers that name a length, an offset or a count of the input: [references](#references). |
-| `--limit N` | At most `N` rows of `--edges` and `--field`. |
+| `max depth` | The largest number of brackets around one token. |
+| `nesting load` | The number of tokens inside brackets, with the spaces. |
+| `encloses` | A word before a bracket, and a token inside that bracket, such as `round` and `price`. |
+| `operator` | The two sides of a `=` or a `:`, such as `RATE` and `1.19`. |
+| `adjacent` | Two neighbors. |
+| `reuse chord(s)` | A word, number or quoted text, and the next place with the same text. |
+| `scope-crossing` | The reuses with a different number of brackets around the two places. |
+| `holonomy` | The sum of these differences, each counted as positive. |
+| `net` | The sum of the differences with their sign. Above 0, most names are used deeper inside brackets than before. |
 
-In Python `detail=True` adds the `edges`, `chords` and `frames` lists, an edge's and a chord's
-first token under `from_` since `from` is a Python keyword, `canonical=True` the
-alpha-equivalence form and `references=True` the references. In PowerShell `-Detail` adds the
-`Edges`, `Chords` and `Frames` arrays, `-Canonical` the alpha-equivalence form and `-References`
-the references:
+The `:` at the end of the line with `def` makes the second `operator` pair here. The lines from `holography` to `entanglement`
+describe [the pairs as a graph](#the-pairs-as-a-graph).
 
-```powershell
-PS> (Measure-TrexRelation 'x = 1; f(x, g(x))' -Detail).Chords | Format-Table
+## Names that are used again
 
-From To Residual FromOffset ToOffset
----- -- -------- ---------- --------
-x    x         1          0        9
-x    x         1          9       14
-```
-
-## Graph readings
-
-The readings below are of the same edges and chords, taken undirected.
-
-| Reading | What it counts |
-|---|---|
-| Holography | The bracket open and close events (boundary events), the bracket pairs (bulk nodes), the enclosure edges rebuilt from the open and close sequence alone, and the reuse chords that sequence cannot carry (the holographic defect). |
-| Curvature | Per edge, `4 - deg(u) - deg(v) + 3 * triangles(u, v)`: the minimum, the mean, and the bridges, the edges below zero. |
-| Topology | Nodes `V`, edges `E`, components `b0`, independent loops `b1 = E - V + b0`, and `V - E`. |
-| Geodesic | The most tokens a single reuse chord spans. |
-| Entanglement | Per cut between two tokens, the enclosure, operator and reuse edges that cross it; the peak, and the first interior cut with the fewest crossings. |
-
-The CLI names the minimal cut by token index; PowerShell's `MinimalCutOffset` is the byte offset
-of that token.
-
-## Alpha-equivalence
-
-The first word inside a `[ ]` binds its scope. The alpha-equivalence form writes each binder as
-`#`, each use of a bound name as `^k`, where `k` counts the `[ ]` scopes between the use and its
-binder, and keeps a free name literal, so two inputs that differ only in their bound names read
-alike:
+`--edges` lists all pairs. The reuses are at the end of the list, and `residual` is the difference in depth:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex relation --canonical --text '[ x ( x ) ]'
-... the readings ...
-  canonical form (alpha-equivalence):
-    [ # ( ^0 ) ]
+$ trex relation invoice.py --edges | trex 'residual'
+  reuse chords (from -> to, residual = scope jump):
+         price -> price      residual +0
+         count -> count      residual +0
+          RATE -> RATE       residual +1
+         total -> total      residual +1
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let code = "RATE = 1.19
 
-$ trex relation --canonical --text '[ y ( y ) ]'
-... the readings ...
-  canonical form (alpha-equivalence):
-    [ # ( ^0 ) ]
+def total(price, count):
+    return round(price * count * RATE, 2)
 
-$ trex relation --canonical --text '[ x ( y ) ]'
-... the readings ...
+print(total(9.99, 3))
+";
+let pairs = trex::relation::analyze_bytes(code.as_bytes());
+let reuses: Vec<(&str, i32, usize)> = pairs
+    .chords
+    .iter()
+    .map(|reuse| {
+        let (start, end) = pairs.spans[reuse.from];
+        (&code[start..end], reuse.residual, pairs.spans[reuse.to].0 - start)
+    })
+    .collect();
+assert_eq!(reuses, [("price", 0, 32), ("count", 0, 33), ("RATE", 1, 71), ("total", 1, 70)]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> report = trex.axes.relation(path="invoice.py", detail=True)
+>>> for reuse in report.chords:
+...     print(reuse.from_, reuse.residual, reuse.to_offset - reuse.from_offset)
+price 0 32
+count 0 33
+RATE 1 71
+total 1 70
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexRelation -Path ./invoice.py -Detail).Chords | Format-Table
+
+From  To    Residual FromOffset ToOffset
+----  --    -------- ---------- --------
+price price        0         23       55
+count count        0         30       63
+RATE  RATE         1          0       71
+total total        1         17       87
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+| Difference | Meaning |
+|---|---|
+| 0 | Both places have the same depth. `price` is in the brackets of `total`, and later in those of `round`. |
+| Above 0 | The name is used deeper than before. `RATE` is outside all brackets first, and then inside `round(...)`. |
+| Below 0 | The name is used less deep than before, such as a word from a list that is used again after the list. |
+
+Python also prints the distance between the two places, in characters. Look first at the largest differences and distances. A
+person who reads the second place has to go far back to find the first one.
+
+## The brackets around a token
+
+`--field` lists each token inside brackets, with its depth and the word before each bracket:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex relation invoice.py --field | trex -F '9.99'
+    9.99           d= 2  [print > total]
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let code = "RATE = 1.19
+
+def total(price, count):
+    return round(price * count * RATE, 2)
+
+print(total(9.99, 3))
+";
+let pairs = trex::relation::analyze_bytes(code.as_bytes());
+let text = |token: usize| &code[pairs.spans[token].0..pairs.spans[token].1];
+let price = (0..pairs.n_tokens).find(|&token| text(token) == "9.99").expect("the number is in the code");
+let frame = &pairs.frames[price];
+let words: Vec<&str> = frame.enclosure.iter().map(|&word| text(word)).collect();
+assert_eq!((frame.depth, words), (2, vec!["print", "total"]));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [(frame.depth, frame.enclosure) for frame in report.frames if frame.text == "9.99"]
+[(2, ['print', 'total'])]
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexRelation -Path ./invoice.py -Detail).Frames | Where-Object Text -eq '9.99' | Format-Table
+
+Offset Text Depth Enclosure
+------ ---- ----- ---------
+    93 9.99     2 {print, total}
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+`9.99` is in the brackets of `total`, which are in the brackets of `print`.
+
+## Compare texts without their names
+
+In Smalltalk, `[ :each | each name ]` is a block of code, and `each` is the name of its input. The first two lines of this file do
+the same. The third line has a mistake, because its block has no `each`:
+
+```console
+$ cat blocks.st
+people collect: [ :each | each name ]
+people collect: [ :person | person name ]
+people collect: [ :person | each name ]
+```
+
+`--canonical` replaces the names, so that lines with the same meaning become equal:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex relation --canonical --text 'people collect: [ :each | each name ]' | trex -A 1 'canonical'
   canonical form (alpha-equivalence):
-    [ # ( y ) ]
+    people collect : [ : # | ^0 name ]
+$ trex relation --canonical --text 'people collect: [ :person | person name ]' | trex -A 1 'canonical'
+  canonical form (alpha-equivalence):
+    people collect : [ : # | ^0 name ]
+$ trex relation --canonical --text 'people collect: [ :person | each name ]' | trex -A 1 'canonical'
+  canonical form (alpha-equivalence):
+    people collect : [ : # | each name ]
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 use trex::gauge::{alpha_equivalent, canonicalize_bytes};
 
-assert_eq!(canonicalize_bytes(b"[ x ( x ) ]"), "[ # ( ^0 ) ]");
-assert!(alpha_equivalent(b"[ x ( x ) ]", b"[ y ( y ) ]"));
-assert_eq!(canonicalize_bytes(b"[ x ( y ) ]"), "[ # ( y ) ]");
+let first = b"people collect: [ :each | each name ]";
+let second = b"people collect: [ :person | person name ]";
+let third = b"people collect: [ :person | each name ]";
+assert_eq!(canonicalize_bytes(first), "people collect : [ : # | ^0 name ]");
+assert_eq!(canonicalize_bytes(third), "people collect : [ : # | each name ]");
+assert!(alpha_equivalent(first, second));
+assert!(!alpha_equivalent(first, third));
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [trex.axes.relation(text, canonical=True).canonical for text in ("[ x ( x ) ]", "[ y ( y ) ]", "[ x ( y ) ]")]
-['[ # ( ^0 ) ]', '[ # ( ^0 ) ]', '[ # ( y ) ]']
+>>> for line in open("blocks.st"):
+...     print(trex.axes.relation(line, canonical=True).canonical)
+people collect : [ : # | ^0 name ]
+people collect : [ : # | ^0 name ]
+people collect : [ : # | each name ]
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Measure-TrexRelation '[ x ( x ) ]' -Canonical).Canonical
-[ # ( ^0 ) ]
-
-PS> (Measure-TrexRelation '[ y ( y ) ]' -Canonical).Canonical
-[ # ( ^0 ) ]
-
-PS> (Measure-TrexRelation '[ x ( y ) ]' -Canonical).Canonical
-[ # ( y ) ]
+PS> Get-Content -Path ./blocks.st | ForEach-Object { (Measure-TrexRelation $_ -Canonical).Canonical }
+people collect : [ : # | ^0 name ]
+people collect : [ : # | ^0 name ]
+people collect : [ : # | each name ]
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-## References
+| In the result | Meaning |
+|---|---|
+| `#` | The name of the block. This is the first word inside `[ ]`. |
+| `^0` | The name of the block around this place. `^1` is the name of the next block outside it. |
+| A word | A word that is not the name of a block around it, such as `each` in the third line. |
 
-`--references` reads the numbers that name a length, an offset or a count of the same input,
-which is how records written with their lengths before them are read where no reader knows
-their format. It is made only when asked. Each run of decimal digits that is no part of a
-fraction or an exponent reads as a whole number `N`, and makes three claims:
+TREX reads only blocks in `[ ]`, and only their first word as a name. In `[ :sum :each | sum + each ]`, it replaces `sum` and
+keeps `each`.
 
-- The length claim names the byte `N` past the run and the delimiters right after it, up to four
-  of `:`, space, tab, carriage return and line feed. It matches where a token starts or ends
-  there, or the input ends there: `5:hello`, `$5\r\nhello` and a `Content-Length` header before
-  its body each name the byte after the text they measure.
-- The offset claim names byte `N` of the input, as a PDF's `startxref` does, and matches where a
-  token starts there.
-- The count claim matches where the chain right after the run has `N` records.
+## Find lengths, counts and positions
 
-A length that ends where the next run of digits starts, after at most four separators (`,`, `$`,
-`*`, `:`, `;`, space, tab, carriage return and line feed), links the two records, and the links
-make chains. The links are read from the bytes, so `4:spam4:eggs` is two records though the lexer
-reads `spam4` as one word. Chance alone matches a length claim about as often as a token starts or
-ends at a byte, and an offset claim as often as a token starts at one; the reading prints both
-beside the matches:
+Many files contain numbers that describe the file itself. The first file here has the number of its messages in the first line,
+and the length of each message before its text. The second file ends with an index of positions, as a PDF file does:
+
+```console
+$ cat messages.txt
+3
+12:order placed
+7:shipped
+9:delivered
+$ cat recipes.txt
+Bread: flour, water, salt, yeast
+Soup: onions, carrots, stock
+Salad: lettuce, olives, lemon
+Index: Bread 0, Soup 33, Salad 62
+```
+
+`--references` compares each whole number with these three meanings:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex relation --references --text '5:hello,5:world,'
-... the readings ...
-  references: 2 numbers
-    lengths: 2 matched, 1.1 by chance
-    offsets: 0 matched of 2, 1.0 by chance
-    links: 1, counts: 0
-    longest chain: 2 records from byte 0
+$ trex relation messages.txt --references | trex -A 5 'references'
+  references: 4 numbers
+    lengths: 4 matched, 1.6 by chance
+    offsets: 0 matched of 4, 1.1 by chance
+    links: 2, counts: 1
+    longest chain: 3 records from byte 2
+$ trex relation recipes.txt --references | trex -A 5 'references'
+  references: 3 numbers
+    lengths: 1 matched, 1.3 by chance
+    offsets: 3 matched of 3, 0.8 by chance
+    links: 0, counts: 0
+    no chain of two records or more
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let text = b"5:hello,5:world,";
-let refs = trex::selfref::analyze(&trex::lexer::lex(text), text);
-let p = refs.profile();
-assert_eq!((p.numbers, p.lengths, p.links, p.counts, p.longest), (2, 2, 1, 0, 2));
-assert_eq!(refs.chains(), [(0, 2)]);
-assert_eq!(p.numbers as f64 * refs.boundary_share(), 1.125);
+let messages = b"3
+12:order placed
+7:shipped
+9:delivered
+";
+let found = trex::selfref::analyze(&trex::lexer::lex(messages), messages);
+let totals = found.profile();
+assert_eq!((totals.numbers, totals.lengths, totals.counts), (4, 4, 1));
+assert_eq!(found.chains(), [(2, 3)]);
+
+let recipes = b"Bread: flour, water, salt, yeast
+Soup: onions, carrots, stock
+Salad: lettuce, olives, lemon
+Index: Bread 0, Soup 33, Salad 62
+";
+let found = trex::selfref::analyze(&trex::lexer::lex(recipes), recipes);
+let positions: Vec<u64> = found.claims.iter().filter(|number| number.offset).map(|number| number.value).collect();
+assert_eq!(positions, [0, 33, 62]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> refs = trex.axes.relation("5:hello,5:world,", references=True).references
->>> refs.numbers, refs.lengths, refs.links, refs.counts, refs.longest
-(2, 2, 1, 0, 2)
->>> refs.chains, refs.lengths_by_chance, refs.offsets_by_chance
-([(0, 2)], 1.125, 1.0)
+>>> found = trex.axes.relation(path="messages.txt", references=True).references
+>>> found.numbers, found.lengths, found.lengths_by_chance, found.counts, found.chains
+(4, 4, 1.6, 1, [(2, 3)])
+>>> found = trex.axes.relation(path="recipes.txt", references=True).references
+>>> found.numbers, found.offsets, round(found.offsets_by_chance, 1)
+(3, 3, 0.8)
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Measure-TrexRelation '5:hello,5:world,' -References).References | Format-List Numbers, Lengths, LengthsByChance, Links, Longest, Chains
+PS> $found = (Measure-TrexRelation -Path ./messages.txt -References).References
+PS> $found | Format-List Numbers, Lengths, LengthsByChance, Counts, Chains
 
-Numbers         : 2
-Lengths         : 2
-LengthsByChance : 1.125
-Links           : 1
-Longest         : 2
-Chains          : {2 records at 0}
+Numbers         : 4
+Lengths         : 4
+LengthsByChance : 1.6
+Counts          : 1
+Chains          : {3 records at 2}
+
+PS> (Measure-TrexRelation -Path ./recipes.txt -References).References | Format-List Numbers, Offsets, OffsetsByChance
+
+Numbers         : 3
+Offsets         : 3
+OffsetsByChance : 0.785714285714286
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-Both lengths match, though chance alone would match about one of them here, since over half of
-these bytes start or end a token: a reading over a few numbers says little, and one over many
-says more the further its matches are above chance. A chain's offset is a byte in the CLI and in
-Rust, in Python a character of a `str` and a byte of `bytes`, and in PowerShell a UTF-16 code
-unit.
+| In the report | Meaning |
+|---|---|
+| `lengths` | A token starts or ends that many bytes after the number and its `:`, spaces or line end. |
+| `offsets` | A token starts at that byte of the file. The first byte is 0. |
+| `by chance` | The matches to expect if the numbers had no such meaning. |
+| `links` | The lengths whose text ends where the next length starts. |
+| `counts` | The numbers with exactly that many linked records after them, such as `3`. |
+| `longest chain` | The most records that are linked in a row, and the position of the first. |
 
-### Each supertoken
+A number can match by chance. As a length, even the `3` in the first line matches, because the word `order` starts three bytes
+after that line. Use these signs together:
 
-With `--references`, `--grain super` adds each
-[supertoken](../../explanation/architecture/#supertokens)'s references, read over its tile: the
-supertoken and the bytes back to the one before it, the first tile from the input's start and the
-last to its end. A tile holds the claims of the runs of digits that start in it: the numbers read,
-and the length, offset and count claims matched. Below, each record's tile holds its own length
-claim, and the one link, from the first record to the second, is the first tile's. The tiles'
-counts add up to the input's. The listing shows about 24
-supertokens spread evenly, or the first `N` with `--limit N`.
+- Many more matches than by chance, in a file with many numbers.
+- A chain of several records.
+- A count that fits the chain after it.
+
+Python and PowerShell read a file as text, so bytes that are not text change the positions. For a PDF or another binary file, use
+the command line, or give them the bytes:
+
+- Python: `trex.axes.relation(open("scan.pdf", "rb").read(), references=True)`
+- PowerShell: `Measure-TrexRelation -Input (New-TrexInput -Path ./scan.pdf -Map) -References`
+
+### Each record
+
+`--grain super --layer line` counts the matches in each line:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex relation --grain super --references --text '5:hello,
-5:world,'
-trex relation (super grain): 17 bytes, 9 tokens, 2 supertokens, max depth 0, nesting load 0
-  edges: 0 encloses, 2 operator, 7 adjacent
-  holonomy: 0 (1 reuse chord(s), 0 scope-crossing), net +0 (balanced)
-  holography: 0 boundary events, 0 bulk node(s), holographic defect 1 (= reuse chords)
-  bulk = 0 enclosure edge(s) rebuilt from the boundary + 1 holonomy chord(s)
-  curvature: min -3 (sharpest bottleneck), mean 0.20, 3 bridge edge(s)
-  topology: 8 nodes, 10 edges, b0 1 component(s), b1 3 independent loop(s), euler -2
-  geodesic: longest reuse shortcut collapses a 5-token span to one hop
-  entanglement: peak 2, minimal cut 0 crossing(s) before token 8
-  references: 2 numbers
-    lengths: 2 matched, 1.2 by chance
-    offsets: 0 matched of 2, 0.9 by chance
-    links: 1, counts: 0
-    longest chain: 2 records from byte 0
-  each supertoken over its tile (numbers, lengths, offsets and counts matched), every 1 of 2:
-    @     0  5:hello,       numbers=1   lengths=1   offsets=0   counts=0
-    @     9  5:world,       numbers=1   lengths=1   offsets=0   counts=0
+$ trex relation messages.txt --references --grain super --layer line | trex -F '@'
+    @     0  3              numbers=1   lengths=1   offsets=0   counts=1
+    @     2  12:order place numbers=1   lengths=1   offsets=0   counts=0
+    @    18  7:shipped      numbers=1   lengths=1   offsets=0   counts=0
+    @    28  9:delivered    numbers=1   lengths=1   offsets=0   counts=0
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-use trex::ast::Grain;
-use trex::lattice::Input;
-
-let input = Input::new(b"5:hello,\n5:world,");
-let read = input.read();
-let tiles = read.reference_profiles(Grain::Super);
-let claims: Vec<(u64, u64, u64)> = (0..tiles.chunks())
-    .map(|k| tiles.run(k, k + 1))
-    .map(|p| (p.numbers, p.lengths, p.links))
-    .collect();
-assert_eq!(claims, [(1, 1, 1), (1, 1, 0)]);
+let messages = b"3
+12:order placed
+7:shipped
+9:delivered
+";
+let found = trex::selfref::analyze(&trex::lexer::lex(messages), messages);
+let numbers: Vec<(u64, bool, bool)> = found.claims.iter().map(|number| (number.value, number.length, number.count)).collect();
+assert_eq!(numbers, [(3, true, true), (12, true, false), (7, true, false), (9, true, false)]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [(s.text, s.numbers, s.lengths, s.links) for s in trex.axes.relation("5:hello,\n5:world,", grain="super", references=True).supertokens]
-[('5:hello,', 1, 1, 1), ('5:world,', 1, 1, 0)]
+>>> for line in trex.axes.relation(path="messages.txt", references=True, grain="super", layer="line").supertokens:
+...     print(line.numbers, line.lengths, line.counts, line.links, line.text)
+1 1 1 0 3
+1 1 0 1 12:order placed
+1 1 0 1 7:shipped
+1 1 0 0 9:delivered
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Measure-TrexRelation "5:hello,`n5:world," -Grain Super -References).Supertokens | Format-Table Offset, Text, Numbers, Lengths, Links
+PS> (Measure-TrexRelation -Path ./messages.txt -References -Grain Super -Layer Line).Supertokens | Format-Table Numbers, Lengths, Counts, Links, Text
 
-Offset Text     Numbers Lengths Links
------- ----     ------- ------- -----
-     0 5:hello,       1       1     1
-     9 5:world,       1       1     0
+Numbers Lengths Counts Links Text
+------- ------- ------ ----- ----
+      1       1      1     0 3
+      1       1      0     1 12:order placed
+      1       1      0     1 7:shipped
+      1       1      0     0 9:delivered
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-In PowerShell `-Grain Super` with `-References` fills `Supertokens`, and in Python
-`grain="super"` with `references=True` fills `supertokens`; without them the call stops and says
-to add them. Each supertoken has its offset in the input's own units and its text, with its
-tile's numbers and its length, offset and count claims matched and its links. A `Trex.Input` or a
-`trex.Input` keeps the supertokens and their tiles' readings,
-`Read::reference_profiles(Grain::Super)` in Rust.
+[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units.
 
-## Choosing a threshold
+## The pairs as a graph
 
-Relation has no threshold of its own: every reading is a count over the graph of the input's
-brackets and names, so the choice is which count answers your question. A positive net holonomy
-says reuse flows inward, names bound outside a scope and read inside it; a negative one says
-values flow back out. The minimal cut names the token where the input splits with fewest
-relations crossing, the place to divide it; the geodesic names the longest span one reuse
-crosses. To compare inputs, read the same count over each, as the opening example compares two
-lines by their canonical forms and their net holonomy, +2 against 0.
+TREX also reads the pairs as a graph. Each token that is not a space is a node, and each pair is an edge:
 
-## Declarations
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex relation invoice.py | trex -A 3 'curvature'
+  curvature: min -9 (sharpest bottleneck), mean -0.89, 25 bridge edge(s)
+  topology: 31 nodes, 53 edges, b0 1 component(s), b1 23 independent loop(s), euler -22
+  geodesic: longest reuse shortcut collapses a 29-token span to one hop
+  entanglement: peak 11, minimal cut 0 crossing(s) before token 43
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let code = b"RATE = 1.19
 
-A declared shape or kind changes what a token is, and so the nodes of the graph and the names a
-reuse chord joins. Every axis that reads tokens takes the declarations a scan takes: `--lib`,
-`--shape`, `--shape-after`, `--kind`, `--let` and `--declare` on the command line, `-Library` in
-PowerShell and `lib=` in Python ([pattern files](../../pattern-files/)); the
-[magnitude](../magnitude/#declarations) page shows one at work.
+def total(price, count):
+    return round(price * count * RATE, 2)
 
-## Data model
+print(total(9.99, 3))
+";
+let report = trex::relation::report(&trex::lexer::lex(code), code);
+assert_eq!((report.topology.nodes, report.topology.edges, report.topology.cycle_rank), (31, 53, 23));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> report.nodes, report.graph_edges, report.cycle_rank
+(31, 53, 23)
+>>> report.max_shortcut, report.peak_entanglement, report.bridges
+(29, 11, 25)
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Measure-TrexRelation -Path ./invoice.py | Format-List Nodes, GraphEdges, CycleRank, MaxShortcut, PeakEntanglement, Bridges
 
-`RelationField`:
+Nodes            : 31
+GraphEdges       : 53
+CycleRank        : 23
+MaxShortcut      : 29
+PeakEntanglement : 11
+Bridges          : 25
+```
+{{< /tab >}}
+{{< /tabs >}}
 
-| Field | Type | Meaning |
-|---|---|---|
-| `n_tokens` | `usize` | Tokens in the lexed stream, whitespace included. |
-| `spans` | `Vec<(usize, usize)>` | The byte span of each token. |
-| `frames` | `Vec<RelationFrame>` | For each token, `depth` and `enclosure`, the enclosing heads outermost first. |
-| `edges` | `Vec<Edge>` | `from`, `to` and `kind` of every edge. |
-| `chords` | `Vec<Chord>` | `from`, `to` and `residual` of every reuse chord. |
-| `nesting_load` | `usize` | Tokens inside at least one paired bracket. |
-
-| Method | Returns |
+| In the report | Meaning |
 |---|---|
-| `edges_of(kind)` | The edges of one kind. |
-| `max_depth()` | The deepest enclosure. |
-| `holonomy()` / `net_holonomy()` | The summed absolute and signed residuals. |
-| `twisted_chords()` | The chords with a non-zero residual. |
-| `contracted_edges(&map)` | The undirected edges between the nodes of a `NodeMap`: one per token, or one per [supertoken](../../../explanation/architecture/#supertokens). |
+| `boundary events`, `bulk node(s)` | The number of brackets, and of pairs of brackets. |
+| `holographic defect` | The number of reuses. The brackets alone do not show these pairs. |
+| `curvature` | For each edge: 4, minus the edges of its two tokens, plus 3 for each token that has an edge to both. |
+| `bridge edge(s)` | The edges with a curvature below 0. |
+| `component(s)` | The separate parts of the graph. Neighbors are pairs, so a file has one part. |
+| `independent loop(s)` | The edges, minus the nodes, plus the parts. More brackets and reuses give more loops. |
+| `euler` | The nodes minus the edges. |
+| `geodesic` | The largest distance between a name and its next use, in tokens with the spaces. |
+| `peak` | The largest number of pairs with one token before a place and one after it. |
+| `minimal cut` | The first place inside the file with the fewest such pairs. |
 
-`relation::analyze(toks, bytes)` reads an already-lexed stream and `analyze_bytes(bytes)` lexes
-first. `holography`, `curvature`, `topology`, `geodesic` and `entanglement` each have
-`analyze(toks, bytes)`, `analyze_bytes(bytes)` and `analyze_over(toks, bytes, &map)`, the last
-reading the graph contracted onto a `NodeMap`. Each also has `of_field(&field)`, which reads it from
-a relation field already made, so several of them read one field; holography's takes the tokens too.
-`geodesic::max_shortcut(&field)` reads the longest shortcut from the field's chords alone.
+The last two values do not count the pairs of neighbors.
 
-`relation::analyze_across_cores(toks, bytes)` reads the same field across the cores from 32,768
-tokens. `relation::report(toks, bytes)` reads every number the command prints as a `RelationReport`, with
-neither the field nor its edges made: the edges of each kind, the reuses and their holonomy, the
-boundary reading, the least and the mean curvature and the bridges, the `Topology`, the longest
-shortcut, the peak, and the minimal cut as a `MinimalCut`, which is the index of the token after it,
-the byte that token starts at and how many edges cross it. `relation::report_in(x)` reads them of
-bytes or an `Input`, whose lattice keeps them.
+One value alone is not useful. Compare the values of two versions of a file: more loops, a higher peak and a longer distance show
+that the parts of the text depend more on each other.
 
-`SelfRefField`, the [references](#references):
+A pattern has no condition for this axis. To find a name that hides another one, use a
+[saved name](../../../how-to/read-and-change-code/find-a-name-reused-across-scopes/).
 
-| Field | Type | Meaning |
-|---|---|---|
-| `claims` | `Vec<Claim>` | Each run of digits's claims, by the byte the run starts at. |
-| `starts` | `u64` | The places a token starts at. |
-| `boundaries` | `u64` | The places a token starts or ends at, the last token's end among them. |
-| `len` | `u64` | The input's length in bytes. |
+## Options
 
-| Method | Returns |
+| Command line | Python | PowerShell | Effect |
+|---|---|---|---|
+| `--edges` | `detail=True` | `-Detail` | Adds every pair and every reuse. |
+| `--field` | `detail=True` | `-Detail` | Adds every token inside brackets. |
+| `--canonical` | `canonical=True` | `-Canonical` | Adds the text without its names. |
+| `--references` | `references=True` | `-References` | Adds the lengths, counts and positions. |
+| `--limit N` | Not available | Not available | Prints at most N rows of each list. |
+
+[Axis commands](../../cli/axis-commands/) has the options that most axes have. `--grain super` needs `--references` here.
+
+## Fields of the report
+
+The names in PowerShell are the same in Pascal case, such as `MaxDepth`:
+
+| Field | Contents |
 |---|---|
-| `start_share()` / `boundary_share()` | `starts` and `boundaries` over `len`: how often chance alone matches an offset claim and a length claim. |
-| `claims_in(start, end)` | The claims of the runs that start inside `start..end`. |
-| `profile()` | The `SelfRefProfile` of the whole input. |
-| `chains()` | Each chain of two records or more, from the record no other links to: the byte it starts at and its records. |
+| `max_depth`, `nesting_load` | The largest depth, and the number of tokens inside brackets. |
+| `encloses`, `operators`, `adjacencies` | The number of pairs of each kind. |
+| `reuse_chords`, `scope_crossing_chords` | The number of reuses, and of those with a difference in depth. |
+| `holonomy`, `net_holonomy` | The sums of the differences. |
+| `edges` | One item for each pair: `kind`, `from_`, `to`, `from_offset` and `to_offset`. |
+| `chords` | One item for each reuse: `from_`, `to`, `residual`, `from_offset` and `to_offset`. |
+| `frames` | One item for each token inside brackets: `offset`, `text`, `depth` and `enclosure`. |
+| `canonical` | The text without its names. |
+| `references` | `numbers`, `lengths`, `offsets_made`, `offsets`, `counts`, `links`, `longest`, `chains`, `lengths_by_chance` and `offsets_by_chance`. |
+| `supertokens` | One item for each unit: `offset`, `text`, `numbers`, `lengths`, `offsets`, `counts` and `links`. |
+| `boundary_events`, `bulk_nodes` | The number of brackets, and of pairs of brackets. |
+| `boundary_closed` | True if each bracket has a partner. |
+| `rebuilt_edges`, `holographic_defect` | The `encloses` pairs found from the brackets alone, and the number of reuses. |
+| `nodes`, `graph_edges`, `components` | The nodes, the edges and the separate parts of the graph. |
+| `cycle_rank`, `euler` | The number of loops, and the nodes minus the edges. |
+| `min_ricci`, `mean_ricci`, `bridges` | The smallest and the average curvature, and the number of edges below 0. |
+| `max_shortcut`, `peak_entanglement` | The largest distance between a name and its next use, and the peak. |
+| `minimal_cut`, `minimal_cut_offset` | The number of pairs across the cut, and its position. |
 
-A `Claim` holds its run's `start` and `value`, whether its `length`, `offset` and `count` claims
-match, whether the value names a byte inside the input (`offset_made`), the claim its length links
-to (`next`), and the records of the `chain` that starts at it. `SelfRefProfile` holds the
-`numbers`, `lengths`, `offsets_made`, `offsets`, `links` and `counts` of a span, which add, and
-its `longest` chain, a maximum, so it folds over any span through `AxisCtx::selfref` as every axis
-profile does. `selfref::analyze(toks, bytes)` reads the claims against the significant tokens of
-a lex, so a lex with its whitespace tokens and one without give the same claims.
-
-## Cost
-
-The command, `trex.axes.relation()` and `Measure-TrexRelation` read their numbers with no edge made:
-one pass over the tokens for what each one is, one over the brackets for their groups, one with a map
-from content to its last position for the reuses, and one that reads each edge where its later token
-is. An edge's curvature is counted from the few tokens beside its two ends, the heads they share and
-how many tokens their groups have, so no list of neighbors is made. Every pass but the one over the
-brackets runs across the cores from 32,768 tokens. The pass over the edges of a shorter stream does
-too, where deep nesting gives it as much to read. An enclosed token has one `Encloses` edge from each
-head above it, so the time grows with the tokens times the depth. The memory grows with the tokens,
-and by 16 bytes a core for each head around the deepest token.
-
-`relation::analyze` makes the edges themselves, which `--edges`, `--field`, `detail=True` and
-`-Detail` list: the enclosure, operator and adjacency edges are one pass over the tokens with a stack
-of open brackets, and the reuse chords one pass with a map. Its edges grow with the tokens times the
-depth.
-
-The references are one pass over the bytes for the runs of digits, a binary search into the
-tokens for each claim, and one pass over the runs from the last for the chains: a record's chain
-is known when the record before it is read.
+- `offsets_made` is the number of values that can be a position in the file. `longest` is the size of the longest chain.
+- An item of `chains` has the position of the chain and the number of its records. In PowerShell, their names are `Offset` and
+  `Records`.
+- In PowerShell, `from_` is `From`.

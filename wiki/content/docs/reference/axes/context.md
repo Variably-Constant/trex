@@ -1,454 +1,388 @@
 ---
-title: Context
+title: Context axis
 linkTitle: Context
 weight: 100
 ---
 
-At every token, the other axes' readings folded over what the token is read against: the window
-before it, its column, the tokens since the last regime change, the heads of the brackets
-enclosing it, its earlier occurrences, and the values bound to its key. A relative predicate in a
-pattern (`\N{>+1}`, `\N{>+1:k}`) compares a token's reading with one of these.
+A number is unusual only in comparison with other numbers. The context axis shows which tokens TREX compares a number with,
+such as the tokens before it or the earlier values of the same name.
 
-Source: [`src/context.rs`](https://github.com/Variably-Constant/trex/blob/main/src/context.rs).
+Use it to choose a condition such as `\N{>+1:name}`, or to find out why such a condition did not match.
 
-## What it reads that nothing else does
-
-```text
-latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;
+```console
+$ cat worker.log
+worker a rows=100 bytes=5000000
+worker b rows=120 bytes=5200000
+worker a rows=90 bytes=4900000
+worker b rows=12000 bytes=5100000
 ```
 
-Against the whole line the value out of scale is `5000000`: magnitude reads it 6.70 orders up
-and names it the stream's one outlier, and a fixed bound, `\M{>3}`, takes `5000000` and `12000`
-alike. Context reads each value against the values its own key held before. `size` has none, so
-`5000000` has nothing to be read against, while `12000` is two orders above `latency`'s 100, 120 and 90,
-and `"latency":k "=" \N{>+1:k}` matches `latency = 12000` alone. The same folds read a value
-against its column, the window before it, or the tokens since the input last changed texture.
-
-## Reading the axis
-
-`trex context` summarizes an input's contexts. Its summary counts the tokens and the supertokens,
-gives the record period with every live period, and the share of supertokens at which each lower
-grain's nearest boundary keeps its role's usual offset. The summary reads no fold, so it is read
-without the folds, as `Contexts::read_without_folds` reads it; `--field`, `--period`,
-`detail=True` and `-Detail` read them:
+For `bytes`, 5000000 is a normal value. For `rows`, 12000 is unusual:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex context --text 'latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;'
-trex context (window fold): 81 bytes, 20 tokens, 5 supertokens
-  record period: 4 tokens (live periods 4, 8)
-  alignment: regime 0.00, shape 0.60, seam 0.20 of supertokens at their role's usual offset
+$ trex scan '\N{>+1}' worker.log -H
+worker.log:1:25: "5000000"
+worker.log:2:25: "5200000"
+worker.log:3:24: "4900000"
+worker.log:4:15: "12000"
+worker.log:4:27: "5100000"
+$ trex scan '\W:name "=" \N{>+1:name}' worker.log -H
+worker.log:4:10: "rows=12000"  captures: name="rows"
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-use trex::context::Contexts;
-
-let log = b"latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;";
-let c = Contexts::read_without_folds(&trex::lexer::lex(log), log);
-assert_eq!((c.supers.units.len(), c.live_periods.as_slice()), (5, &[4, 8][..]));
+let log = "worker a rows=100 bytes=5000000
+worker b rows=120 bytes=5200000
+worker a rows=90 bytes=4900000
+worker b rows=12000 bytes=5100000
+";
+let found = |pattern: &str| -> Vec<&str> {
+    let pattern = trex::parse(pattern).expect("valid pattern");
+    trex::scan(&pattern, log.as_bytes()).iter().map(|span| &log[span.range()]).collect()
+};
+assert_eq!(found(r"\N{>+1}"), ["5000000", "5200000", "4900000", "12000", "5100000"]);
+assert_eq!(found(r#"\W:name "=" \N{>+1:name}"#), ["rows=12000"]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> import trex.axes
->>> log = "latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;"
->>> c = trex.axes.context(log)
->>> c.fold, c.tokens, c.units, c.period, c.live_periods
-('window', 20, 5, 4, [4, 8])
->>> round(c.alignment.shape, 2), round(c.alignment.seam, 2)
-(0.6, 0.2)
+>>> import trex
+>>> log = trex.read("worker.log")
+>>> [m.text for m in trex.Pattern(r"\N{>+1}").scan(log)]
+['5000000', '5200000', '4900000', '12000', '5100000']
+>>> [m.text for m in trex.Pattern(r'\W:name "=" \N{>+1:name}').scan(log)]
+['rows=12000']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> $log = 'latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;'
-PS> Measure-TrexContext $log | Select-Object Fold, Tokens, Units, Period, LivePeriods | Format-List
+PS> Select-TrexMatch '\N{>+1}' -Path ./worker.log -Raw
+5000000
+5200000
+4900000
+12000
+5100000
 
-Fold        : Window
-Tokens      : 20
-Units       : 5
-Period      : 4
-LivePeriods : {4, 8}
+PS> Select-TrexMatch '\W:name "=" \N{>+1:name}' -Path ./worker.log -Raw
+rows=12000
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-### Every token's context
+The first pattern compares each number with the 32 tokens before it, so it finds every `bytes` value. The second pattern
+compares a number with the earlier values of the same name.
 
-`--field` lists every token with how many tokens its fold holds and each axis's reading over
-them, and `--fold F` names the fold: `window`, the default, `unit`, `units`, `enclosing`,
-`echo`, `regime`, `phase` or `key`, as `\N{>+1:F}` names it. `-Fold` and `fold=` name it in
-PowerShell and Python, and `-Detail` and `detail=True` add the frames. Under the key fold each
-`latency` reads the values `latency` was bound to before it, three at the last, whose magnitude
-averages 2.01 against the 4.08 of `12000`:
+## The contexts
+
+| Context | The number is compared with | In a pattern |
+|---|---|---|
+| `window` | The 32 tokens before it. This is the default. | `\N{>+1}` |
+| `key` | The earlier values of the same name. | `\W:name "=" \N{>+1:name}` |
+| `phase` | The values in the same column of earlier records. | `\N{>+1:phase}` |
+| `regime` | The tokens since the kind of the text changed. | `\N{>+1:regime}` |
+| `enclosing` | The words before the brackets around it. | `\N{>+1:enclosing}` |
+| `echo` | The earlier tokens with the same text. | `\N{>+1:echo}` |
+| `unit` | The tokens of its own [unit](../units/), such as a line. | Not available |
+| `units` | The tokens of the last 8 units. | Not available |
+
+Use `key` for a text with names and values, and `phase` for a table. A `window` also has words. A word counts with the
+[size of its text](../magnitude/), so the window is useful only where most tokens are numbers.
+
+## See the context of a token
+
+`--field` prints every token with its context, and `--fold key` chooses the context:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex context --fold key --field --limit 5 --text 'latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;'
-trex context (key fold): 81 bytes, 20 tokens, 5 supertokens
-  record period: 4 tokens (live periods 4, 8)
-  alignment: regime 0.00, shape 0.60, seam 0.20 of supertokens at their role's usual offset
+$ trex context worker.log --fold key --field --limit 11
+trex context (key fold): 129 bytes, 32 tokens, 4 supertokens
+  record period: 8 tokens (live periods 8, 16, 11, 3, 5, 13)
+  alignment: regime 0.00, shape 0.50, seam 0.75 of supertokens at their role's usual offset
   per-token context, the values each one's key was bound to before:
-    @     0  latency        over 0
-    @     8  =              over 0
-    @    10  100            over 0
-    @    14  ;              over 0
-    @    16  latency        over 1
+    @     0  worker         over 0
+    @     7  a              over 0
+    @     9  rows           over 0
+    @    13  =              over 0
+    @    14  100            over 0
+    @    18  bytes          over 0
+    @    23  =              over 0
+    @    24  5000000        over 0
+    @    32  worker         over 0
+    @    39  b              over 0
+    @    41  rows           over 1
         magnitude: mean 2.00, spread 0.00, max 2.00
         stress: mean 0.00, max 0
-        spectral: entropy 0.56, period 0, strength 0.00
+        spectral: entropy 0.58, period 0, strength 0.00
         echo: novel 1, echoed 0
-        observation: causal 0.64, anticausal 0.83, centered 0.75, disagreement 0.18, disagreement max 0.18, contested 0
-        seam: forward 0.92, backward 0.00, strength 1.37, strength max 1.37, cuts 1
-        flow: slope -0.20, rising 0, falling 1, steady 0, momentum 4, reversals 0
-    ... (+15 more tokens; raise --limit)
+        observation: causal 0.53, anticausal 0.71, centered 0.69, disagreement 0.18, disagreement max 0.18, contested 0
+        seam: forward 0.92, backward 1.00, strength 1.81, strength max 1.81, cuts 1
+        flow: slope 0.50, rising 1, falling 0, steady 0, momentum 1, reversals 0
+    ... (+21 more tokens; raise --limit)
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 use trex::context::{ContextConfig, Contexts, Fold};
 
-let log = b"latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;";
-let toks = trex::lexer::lex(log);
-let c = Contexts::read(&toks, log, &ContextConfig::default());
-let last = toks.iter().rposition(|t| &log[t.span()] == b"latency").expect("a latency");
-let held = c.at(Fold::Key, last);
-assert_eq!(held.magnitude.count, 3);
-assert!((held.magnitude.mean() - 2.01).abs() < 0.01);
+let log = b"worker a rows=100 bytes=5000000
+worker b rows=120 bytes=5200000
+worker a rows=90 bytes=4900000
+worker b rows=12000 bytes=5100000
+";
+let tokens = trex::lexer::lex(log);
+let contexts = Contexts::read(&tokens, log, &ContextConfig::default());
+let last = tokens.iter().rposition(|t| &log[t.span()] == b"rows").expect("the last name rows");
+let earlier = contexts.at(Fold::Key, last).magnitude;
+assert_eq!(earlier.count, 3);
+assert!((earlier.mean() - 2.01).abs() < 0.01);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [(f.text, f.offset, f.over, round(f.magnitude.mean, 2)) for f in trex.axes.context(log, fold="key", detail=True).frames if f.over]
-[('latency', 16, 1, 2.0), ('latency', 49, 2, 2.04), ('latency', 64, 3, 2.01)]
+>>> report = trex.axes.context(log, fold="key", detail=True)
+>>> for frame in report.frames:
+...     if frame.text == "rows" and frame.over:
+...         print(frame.offset, frame.over, round(frame.magnitude.mean, 2))
+41 1 2.0
+73 2 2.04
+104 3 2.01
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Measure-TrexContext $log -Fold Key -Detail).Frames | Where-Object Over | Format-Table Offset, Text, Over, @{ Name = 'Mean'; Expression = { $_.Magnitude.Mean } }
+PS> $frames = (Measure-TrexContext -Path ./worker.log -Fold Key -Detail).Frames
+PS> $frames | Where-Object { $_.Over -and $_.Text -eq 'rows' } | Format-Table Offset, Over, @{ Name = 'Mean'; Expression = { $_.Magnitude.Mean } }
 
-Offset Text    Over Mean
------- ----    ---- ----
-    16 latency    1 2.00
-    49 latency    2 2.04
-    64 latency    3 2.01
+Offset Over Mean
+------ ---- ----
+    41    1 2.00
+    73    2 2.04
+   104    3 2.01
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-A fold that holds no token reads `over 0`, and a relative predicate that reads it there matches
-nothing.
+| In the report | Meaning |
+|---|---|
+| `over 1` | The number of tokens in the context. |
+| `over 0` | There is nothing to compare with, so a condition with this context matches nothing here. |
+| `mean 2.00` | The average power of ten: 2.00 is 100. |
+| `spread` | How much the powers of ten differ, as a standard deviation. |
+| `max` | The largest power of ten. |
+| `stress`, `spectral` and the other lines | The same tokens, measured by the other axes. The page of each axis explains its values. |
 
-### The record period
+### Choose the number in the condition
 
-`--period` lists each token's column of the record period, and the report's frames carry it as
-`phase`. Rows of six tokens repeat at 6, and at 12 as well:
+In the last line of the file, the earlier values of `rows` are 100, 120 and 90. Their average power of ten is 2.01. The number
+12000 has the power of ten 4.08, which is 2.07 higher:
+
+| Condition | Result for 12000 |
+|---|---|
+| `\N{>+1:name}` | A match, because 2.07 is more than 1. |
+| `\N{>+2:name}` | A match, because 2.07 is more than 2. |
+| `\N{>+3:name}` | No match. |
+
+`+1` means ten times as large, `+2` a hundred times, and `+0.3` two times. Start with `+1`. If the pattern finds normal values,
+use a larger number.
+
+`\N{>+2s:name}` counts in standard deviations, so it adapts to values that change a lot. For values that are almost equal, such
+as 100, 101 and 100, it also finds very small differences. Use the form without `s` for them.
+
+## Columns of a record
+
+Each line of `worker.log` has the same form of 8 tokens. TREX finds this record by itself and numbers its tokens from 0.
+`--period` prints the number of each token:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex context --period --limit 8 --text 'a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;'
-trex context (window fold): 53 bytes, 24 tokens, 4 supertokens
-  record period: 6 tokens (live periods 6, 12)
-  alignment: regime 0.00, shape 0.25, seam 1.00 of supertokens at their role's usual offset
+$ trex context worker.log --period --limit 9
+trex context (window fold): 129 bytes, 32 tokens, 4 supertokens
+  record period: 8 tokens (live periods 8, 16, 11, 3, 5, 13)
+  alignment: regime 0.00, shape 0.50, seam 0.75 of supertokens at their role's usual offset
   per-token column of the record period:
-    @     0  a                0
-    @     2  ,                1
-    @     4  10               2
-    @     7  ,                3
-    @     9  x                4
-    @    11  ;                5
-    @    13  b                0
-    @    15  ,                1
-    ... (+16 more tokens; raise --limit)
+    @     0  worker           0
+    @     7  a                1
+    @     9  rows             2
+    @    13  =                3
+    @    14  100              4
+    @    18  bytes            5
+    @    23  =                6
+    @    24  5000000          7
+    @    32  worker           0
+    ... (+23 more tokens; raise --limit)
+$ trex scan '@phase:4 \N' worker.log -H
+worker.log:1:15: "100"
+worker.log:2:15: "120"
+worker.log:3:15: "90"
+worker.log:4:15: "12000"
+$ trex scan '\N{>+1:phase}' worker.log -H
+worker.log:4:15: "12000"
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 use trex::context::{ContextConfig, Contexts};
 
-let rows = b"a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;";
-let toks = trex::lexer::lex(rows);
-let c = Contexts::read(&toks, rows, &ContextConfig::default());
-let columns: Vec<u16> = (0..toks.len()).filter_map(|i| c.phase_of(i)).take(8).collect();
-assert_eq!(columns, [0, 1, 2, 3, 4, 5, 0, 1]);
-assert_eq!(c.live_periods, [6, 12]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> r = trex.axes.context("a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;", detail=True)
->>> r.period, r.live_periods, [f.phase for f in r.frames[:8]]
-(6, [6, 12], [0, 1, 2, 3, 4, 5, 0, 1])
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> $rows = 'a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;'
-PS> (Measure-TrexContext $rows -Detail).Frames | Select-Object -First 8 | ForEach-Object Phase
-0
-1
-2
-3
-4
-5
-0
-1
-```
-{{< /tab >}}
-{{< /tabs >}}
+let log = "worker a rows=100 bytes=5000000
+worker b rows=120 bytes=5200000
+worker a rows=90 bytes=4900000
+worker b rows=12000 bytes=5100000
+";
+let tokens = trex::lexer::lex(log.as_bytes());
+let contexts = Contexts::read(&tokens, log.as_bytes(), &ContextConfig::default());
+assert_eq!(contexts.live_periods[0], 8);
 
-## Choosing a threshold
-
-A relative predicate's delta is in orders of magnitude, or in standard deviations of the
-context with an `s`. Read the context before choosing: against the window before it `5000000`
-and `12000` are both more than an order above, and only `5000000` more than two of the
-window's standard deviations; in the rows `9000` reads 3.95 against its column's mean of 1.04,
-2.91 orders above, so a delta of 3 takes nothing:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '\N{>+1}' --text 'latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;'
-[39..46] "5000000"
-[74..79] "12000"
-
-$ trex scan '\N{>+2s}' --text 'latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;'
-[39..46] "5000000"
-
-$ trex scan '\N{>+3:phase}' --text 'a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;'
-no match
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let found = |pat: &str, text: &str| -> Vec<String> {
-    let p = trex::parse(pat).expect("valid pattern");
-    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
+let found = |pattern: &str| -> Vec<&str> {
+    let pattern = trex::parse(pattern).expect("valid pattern");
+    trex::scan(&pattern, log.as_bytes()).iter().map(|span| &log[span.range()]).collect()
 };
-let log = "latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;";
-assert_eq!(found(r"\N{>+1}", log), ["5000000", "12000"]);
-assert_eq!(found(r"\N{>+2s}", log), ["5000000"]);
-assert!(found(r"\N{>+3:phase}", "a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;").is_empty());
+assert_eq!(found(r"@phase:4 \N"), ["100", "120", "90", "12000"]);
+assert_eq!(found(r"\N{>+1:phase}"), ["12000"]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [m.text for m in trex.Pattern(r"\N{>+1}").scan(log)], [m.text for m in trex.Pattern(r"\N{>+2s}").scan(log)]
-(['5000000', '12000'], ['5000000'])
->>> [m.text for m in trex.Pattern(r"\N{>+3:phase}").scan("a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;")]
-[]
+>>> report = trex.axes.context(log, detail=True)
+>>> report.period, [(frame.text, frame.phase) for frame in report.frames[2:5]]
+(8, [('rows', 2), ('=', 3), ('100', 4)])
+>>> [m.text for m in trex.Pattern(r"@phase:4 \N").scan(log)]
+['100', '120', '90', '12000']
+>>> [m.text for m in trex.Pattern(r"\N{>+1:phase}").scan(log)]
+['12000']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch '\N{>+1}' -InputObject $log -Raw
-5000000
+PS> (Measure-TrexContext -Path ./worker.log).Period
+8
+
+PS> Select-TrexMatch '@phase:4 \N' -Path ./worker.log -Raw
+100
+120
+90
 12000
 
-PS> Select-TrexMatch '\N{>+2s}' -InputObject $log -Raw
-5000000
+PS> Select-TrexMatch '\N{>+1:phase}' -Path ./worker.log -Raw
+12000
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-`--token-window N` sets how many significant tokens the window folds, 32 by default, and
-`--unit-window N` how many supertokens the units fold, 8; `-TokenWindow` and `-UnitWindow`, and
-`token_window=` and `unit_window=`, set them in PowerShell and Python. A shorter window reads a
-value against its nearer neighbors only.
+The number of `rows` is always token 4 of its record, so `@phase:4 \N` finds these numbers, and `\N{>+1:phase}` compares them
+only with each other.
 
-## Declarations
+A text can repeat in several ways. `live periods` lists all record sizes that fit, with the strongest first:
 
-A declared shape or kind changes the tokens the folds hold and the values a key is bound to.
-`trex context` takes the declarations a scan takes, `--lib`, `--shape`, `--shape-after`,
-`--kind`, `--let` and `--declare`, as `-Library` and `lib=` do in PowerShell and Python
-([pattern files](../../pattern-files/)).
-
-## The rolling window
-
-A reading has an identity and an associative combine, so a span's reading is the fold of its
-tokens' readings. The window slides one token at a time and keeps two stacks, suffix folds of
-its older half and a running fold of its newer half, so each step is one combine whatever the
-window's length. It folds at the token grain and, one grain up, over the [supertokens](../../../explanation/architecture/#supertokens), each
-unit's reading being the fold of its tokens. The fold carries the magnitude, stress, spectral,
-echo, observation, seam and flow readings. Each sum a fold holds is kept in integers, the squares of
-the magnitudes among them, so the two stacks give exactly the reading a fold of the same tokens from
-left to right gives, and a spread is zero exactly where the magnitudes are equal. A sum lives only
-while its fold can still grow: each token and unit keeps a `WindowReading`, 140 bytes of finished
-`f32` readings, each sum rounded once, with the methods a `WindowProfile` has.
-
-| Reading | Folds |
+| Condition | Record size |
 |---|---|
-| `ContextField::at_token[i]` | The window of significant tokens ending at token `i`. |
-| `ContextField::of_unit[u]` | Unit `u`'s own tokens. |
-| `ContextField::at_unit[u]` | The window of units ending at unit `u`. |
+| `@phase:4` | The strongest, here 8. |
+| `@phase:4/16` | 16 tokens, which is two lines here. |
+| `@phase:4#2` | The second in the list. |
 
-The window is 32 significant tokens, the [observation](../observation/) reader's window, and 8
-units (`ContextConfig`).
+## Compare the starts of the units
 
-## The related context
-
-Five more folds admit tokens by relation rather than by distance. Each is a running fold, exact
-and unbounded in range, one combine when a token joins it.
-
-| Fold | Over |
-|---|---|
-| `enclosing` | The heads of the brackets enclosing the token, outermost first. |
-| `echoing` | Every earlier occurrence of the token's key. |
-| `regime` | The significant tokens since the byte grain's last spectral change-point. |
-| `phase` | Every earlier significant token at the token's phase of the record period. |
-| `value_history` | The values bound by `=` or `:` to earlier occurrences of the token's key. |
-
-Each leaves the token itself out, so it is the context before the token.
-
-The record period is the smallest lag, up to 32 tokens, at which the silhouettes of the
-significant tokens best repeat: the share of positions whose silhouette equals the one a lag
-later, at or above the floor a byte period must clear. It reads silhouettes rather than kinds; in
-kinds the record `word , number , word ;` alternates content and punctuation and repeats at 2.
-
-```rust
-let text = b"a , 1 , x ; b , 2 , y ; c , 3 , z ;";
-let toks = trex::lexer::lex(text);
-assert_eq!(trex::context::record_period(&toks, text), Some(6));
-
-let field = trex::context::analyze(text);
-assert_eq!(field.at_token.len(), toks.len());
-let related = trex::context::relate_bytes(text);
-assert_eq!(related.period, Some(6));
-```
-
-| Item | Signature |
-|---|---|
-| `analyze` / `analyze_with` | `fn(bytes: &[u8]) -> ContextField`, the second with a `&ContextConfig`. |
-| `fold_windows` / `fold_windows_parallel` | `fn(toks: &[Token], ctx: &AxisCtx, supers: &SuperContext, cfg: &ContextConfig) -> ContextField` |
-| `relate` / `relate_bytes` | `fn relate(toks, ctx, regime_cuts: &[usize], echo: &EchoField, period: Option<u16>) -> RelationContext` |
-| `record_period` | `fn record_period(toks: &[Token], bytes: &[u8]) -> Option<u16>` |
-| `agreement` | `fn agreement(units, toks, regime_cuts, shape_cuts, seam_cuts) -> Vec<Agreement>` |
-| `Window<P>` | `new(capacity)`, `push(value)`, `fold()` over any `AxisProfile` |
-
-## In a pattern
-
-| Form | Baseline |
-|---|---|
-| `\N{>+1}` `\N{>+2s}` `\N{<-1}` | The window before the token. |
-| `\N{>+1:phase}` | The token's column. |
-| `\N{>+1:regime}` | Since the last regime change. |
-| `\N{>+1:echo}` | The token's earlier occurrences. |
-| `\N{>+1:enclosing}` | The enclosing heads. |
-| `"key":k "=" \N{>+1:k}` | The values bound to earlier occurrences of the key in register `k`. |
-| `@phase:k` | Column `k` of the record period. |
-| `@phase:k/p` `@phase:k#n` | Column `k` of the live `p`-token period, or of the `n`-th strongest live period. |
-
-The delta is in orders of magnitude, or in standard deviations of the context with an `s`
-suffix. An empty context is no baseline and matches nothing; a sigma form also needs a context
-of more than one value with a spread.
+`--agreement` compares the start of each unit with the changes that three other axes find near it. A number is a distance in
+tokens, and 0 is the start of the unit itself:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '"latency":k "=" \N{>+1:k}' --text 'latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;'
-[64..79] "latency = 12000"  captures: k="latency"
-
-$ trex scan '\N{>+2:phase}' --text 'a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;'
-[30..34] "9000"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let log = b"latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;";
-let pat = trex::parse(r#""latency":k "=" \N{>+1:k}"#).expect("valid pattern");
-let found: Vec<(&[u8], &[u8])> = trex::captures(&pat, log, &trex::scan(&pat, log))
-    .iter()
-    .map(|m| (&log[m.start..m.end], m.group("k", log).expect("k is bound")))
-    .collect();
-assert_eq!(found, [(&b"latency = 12000"[..], &b"latency"[..])]);
-
-let rows = "a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;";
-let pat = trex::parse(r"\N{>+2:phase}").expect("valid pattern");
-let found: Vec<&str> = trex::scan(&pat, rows.as_bytes()).iter().map(|s| &rows[s.range()]).collect();
-assert_eq!(found, ["9000"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> import trex
->>> [(m.text, m.captures) for m in trex.Pattern('"latency":k "=" \\N{>+1:k}').scan("latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;")]
-[('latency = 12000', {'k': 'latency'})]
->>> [m.text for m in trex.Pattern(r"\N{>+2:phase}").scan("a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;")]
-['9000']
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '"latency":k "=" \N{>+1:k}' -InputObject 'latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;' | Select-Object Text, Groups
-
-Text            Groups
-----            ------
-latency = 12000 {k=latency}
-
-PS> Select-TrexMatch '\N{>+2:phase}' -InputObject 'a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;' -Raw
-9000
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-## Where the grains agree
-
-The byte grain places spectral change-points, the token grain shape change-points and seam cuts,
-the unit grain the unit starts. `ContextField::agreement` records, per unit, where each lower
-grain's nearest boundary is relative to the unit's start, in significant tokens, and
-`alignment()` how consistently that offset repeats for units of one role. On the code corpus
-[`benches/context_window.rs`](https://github.com/Variably-Constant/trex/blob/main/benches/context_window.rs)
-reads, the token-grain seam cuts one token before a call, two before a key, one after a list or a
-binding: 0.875 of units at their role's offset, against 0.372 on the same tokens shuffled.
-
-`--agreement` lists every supertoken with its role and the three offsets, a dash where a grain
-places no boundary near it, and `agreement` and `Agreement` hold the same in Python and
-PowerShell. In the rows every seam cut is at a supertoken's start, so the seam's share is
-1.00:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex context --agreement --text 'a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;'
-trex context (window fold): 53 bytes, 24 tokens, 4 supertokens
-  record period: 6 tokens (live periods 6, 12)
-  alignment: regime 0.00, shape 0.25, seam 1.00 of supertokens at their role's usual offset
+$ trex context worker.log --agreement
+trex context (window fold): 129 bytes, 32 tokens, 4 supertokens
+  record period: 8 tokens (live periods 8, 16, 11, 3, 5, 13)
+  alignment: regime 0.00, shape 0.50, seam 0.75 of supertokens at their role's usual offset
   per-supertoken (role, then the nearest spectral change point, shape change point and seam cut, in tokens from its start):
-    @     0  a , 10 , x     list        -    0    0
-    @    13  b , 12 , y     list        -   -2    0
-    @    26  c , 9000 , z   list        -   -8    0
-    @    41  d , 11 , w     list        -  -14    0
+    @     0  worker a rows= assign      -    0    0
+    @    32  worker b rows= assign      -    0    2
+    @    64  worker a rows= assign      -   -8    2
+    @    95  worker b rows= assign      -  -16    2
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 use trex::context::{ContextConfig, Contexts};
 
-let rows = b"a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;";
-let c = Contexts::read(&trex::lexer::lex(rows), rows, &ContextConfig::default());
-assert_eq!(c.field.agreement.len(), 4);
+let log = b"worker a rows=100 bytes=5000000
+worker b rows=120 bytes=5200000
+worker a rows=90 bytes=4900000
+worker b rows=12000 bytes=5100000
+";
+let contexts = Contexts::read(&trex::lexer::lex(log), log, &ContextConfig::default());
+assert_eq!(contexts.field.agreement.len(), 4);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [(g.text, g.role, g.regime, g.shape, g.seam) for g in trex.axes.context("a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;", detail=True).agreement]
-[('a , 10 , x', 'list', None, 0, 0), ('b , 12 , y', 'list', None, -2, 0), ('c , 9000 , z', 'list', None, -8, 0), ('d , 11 , w', 'list', None, -14, 0)]
+>>> [(unit.offset, unit.regime, unit.shape, unit.seam) for unit in report.agreement]
+[(0, None, 0, 0), (32, None, 0, 2), (64, None, -8, 2), (95, None, -16, 2)]
+>>> report.alignment.seam
+0.75
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Measure-TrexContext $rows -Detail).Agreement | Format-Table Offset, Text, Role, Regime, Shape, Seam
+PS> (Measure-TrexContext -Path ./worker.log -Detail).Agreement | Format-Table Offset, Role, Regime, Shape, Seam
 
-Offset Text         Role Regime Shape Seam
------- ----         ---- ------ ----- ----
-     0 a , 10 , x   list            0    0
-    13 b , 12 , y   list           -2    0
-    26 c , 9000 , z list           -8    0
-    41 d , 11 , w   list          -14    0
+Offset Role   Regime Shape Seam
+------ ----   ------ ----- ----
+     0 assign            0    0
+    32 assign            0    2
+    64 assign           -8    2
+    95 assign          -16    2
 ```
 {{< /tab >}}
 {{< /tabs >}}
+
+| Column | Nearest change of |
+|---|---|
+| `regime` | The kind of text ([spectral](../spectral/) axis). A dash means that there is none near the unit. |
+| `shape` | The form of the tokens ([shape](../shape/) axis). |
+| `seam` | How well the text can be predicted ([seam](../seam/) axis). |
+
+The line `alignment` has the share of units with the usual distance. Here `seam 0.75` means that three of the four units have
+the same distance to a seam. A value near 1 shows that the units are real records of the text.
+
+## Options
+
+| Command line | Python | PowerShell | Effect |
+|---|---|---|---|
+| `--fold F` | `fold=` | `-Fold` | The context to print. |
+| `--field` | `detail=True` | `-Detail` | Adds the context of every token. |
+| `--token-window N` | `token_window=` | `-TokenWindow` | The number of tokens in `window`, in place of 32. |
+| `--unit-window N` | `unit_window=` | `-UnitWindow` | The number of units in `units`, in place of 8. |
+
+The two window options change only the report. A condition in a pattern always uses 32 tokens.
+[Axis commands](../../cli/axis-commands/) has the options that most axes have.
+
+## Fields of the report
+
+The names in PowerShell are the same in Pascal case, such as `LivePeriods`:
+
+| Field | Contents |
+|---|---|
+| `fold`, `layer` | The context, and the kind of unit. |
+| `tokens`, `units` | The number of tokens and units. |
+| `period`, `live_periods` | The strongest record size, and the complete list. |
+| `alignment` | The shares for `regime`, `shape` and `seam`. |
+| `agreement` | One item for each unit, with `offset`, `text`, `role`, `regime`, `shape` and `seam`. |
+| `frames` | One item for each token, with `detail=True`. |
+
+Each frame has these fields:
+
+| Field | Contents |
+|---|---|
+| `offset`, `text` | The token. |
+| `phase` | Its number in the record. |
+| `over` | The number of tokens in its context. |
+| `magnitude` | `mean`, `spread` and `max`. |
+| `stress` | `mean` and `max` of the [depth](../stress/). |
+| `spectral` | `entropy`, `period` and `strength`. |
+| `echo` | `novel` and `echoed`: how many texts were new, and how many had occurred before. |
+| `observation` | `causal`, `anticausal`, `centered`, `disagreement`, `disagreement_max` and `contested`. |
+| `seam` | `forward`, `backward`, `strength`, `strength_max` and `cuts`. |
+| `flow` | `slope`, `rising`, `falling`, `steady`, `momentum` and `reversals`. |

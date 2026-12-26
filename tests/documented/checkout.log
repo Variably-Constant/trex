@@ -1,0 +1,32 @@
+2026-03-02T08:00:01Z INFO checkout 3.2.0 listens on port 8080
+2026-03-02T08:00:14Z INFO order 4410 paid in 84ms
+2026-03-02T08:00:52Z INFO order 4411 paid in 91ms
+2026-03-02T08:01:37Z INFO order 4412 paid in 79ms
+2026-03-02T08:02:09Z ERROR order 4413 failed
+TimeoutError: no reply from pay.example.com after 30s
+    at charge (payments.js:41)
+    at checkout (cart.js:12)
+2026-03-02T08:02:40Z INFO order 4413 paid in 102ms
+2026-03-02T08:03:05Z INFO order 4414 paid in 88ms
+2026-03-02T08:03:44Z INFO order 4415 paid in 95ms
+2026-03-02T08:04:12Z WARN stock low for item 118
+2026-03-02T08:04:30Z INFO order 4416 paid in 81ms
+2026-03-02T08:05:02Z INFO order 4417 paid in 90ms
+2026-03-02T08:05:58Z ERROR order 4418 failed
+TypeError: address is undefined
+    at shipping (address.js:7)
+    at checkout (cart.js:19)
+2026-03-02T08:06:31Z INFO order 4419 paid in 85ms
+2026-03-02T08:07:10Z INFO order 4420 paid in 93ms
+2026-03-02T08:07:49Z INFO order 4421 paid in 77ms
+2026-03-02T08:08:15Z WARN stock low for item 204
+2026-03-02T08:08:52Z INFO order 4422 paid in 99ms
+2026-03-02T08:09:20Z ERROR order 4423 failed
+TimeoutError: no reply from pay.example.com after 30s
+    at charge (payments.js:41)
+    at checkout (cart.js:12)
+2026-03-02T08:09:57Z INFO order 4423 paid in 104ms
+2026-03-02T08:10:33Z INFO order 4424 paid in 86ms
+2026-03-02T08:11:02Z INFO order 4425 paid in 92ms
+2026-03-02T08:11:41Z INFO order 4426 paid in 80ms
+2026-03-02T08:12:26Z INFO order 4427 paid in 83ms

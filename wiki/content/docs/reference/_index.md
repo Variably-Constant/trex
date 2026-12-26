@@ -6,24 +6,45 @@ sidebar:
   open: true
 ---
 
-The complete specification. Every command, every atom and operator, every property axis, the
-Rust library API, and the Python and PowerShell modules.
+The reference describes every command, option, pattern and function, each with a tested example. The [guides](../how-to/) show how to
+solve a task with them.
 
-{{< cards >}}
-  {{< card link="cli/" title="Command reference" subtitle="Every command, its flags, and verified output." icon="terminal" >}}
-  {{< card link="pattern-syntax/" title="Pattern syntax" subtitle="Every token atom, operator, binding form, lens, axis predicate, and anchor." icon="code" >}}
-  {{< card link="axes/" title="Property axes" subtitle="One page per axis: spectral, seam, shape, orbit, magnitude, stress, flow, observation, echo." icon="chart-bar" >}}
-  {{< card link="rust/" title="Rust" subtitle="The crate's items by task, each linking its examples." icon="cube" >}}
-  {{< card link="python/" title="Python" subtitle="The trex module: patterns, matches, sets, streams, and the command line's questions as calls." icon="code" >}}
-  {{< card link="powershell/" title="PowerShell" subtitle="The Trex module: 61 cmdlets over the whole command line, with every type they write." icon="terminal" >}}
-  {{< card link="matching/" title="Matching" subtitle="Finding a pattern's matches in text, files and directory trees, and the reports a scan writes about them." >}}
-  {{< card link="windows/" title="Windows" subtitle="The first lines of an input, its last, or a range, read from the nearer end, for any scan, rewrite or table." >}}
-  {{< card link="rewriting/" title="Rewriting" subtitle="Replacing each match with a rendered template or a function's result, spliced into the input." >}}
-  {{< card link="redaction/" title="Redaction" subtitle="Masking every match while keeping the fields named, with guarded kinds deciding what is masked." >}}
-  {{< card link="aggregates/" title="Aggregates" subtitle="Grouping matches by a rendered key, counting each group, and totaling a register's typed values." >}}
-  {{< card link="records/" title="Records" subtitle="Cutting an input into records, from lines to units found with no delimiter, and querying which patterns each has." >}}
-  {{< card link="detection/" title="Detection" subtitle="What an input is: the types its bytes read as, with the evidence and the lens for each, and its regions." >}}
-  {{< card link="building-patterns/" title="Building patterns" subtitle="Patterns written from text: a log's templates, the pattern a set of examples shares, and field extractors." >}}
-  {{< card link="pattern-files/" title="Pattern files" subtitle="Declarations of named atoms, kinds, shapes and fields, and the rules a scan reports findings for." >}}
-  {{< card link="tools/" title="Tools" subtitle="Tree indexes, scans of input in pieces, token grammars, byte-pair encoders, presence filters and the compressor." >}}
-{{< /cards >}}
+`trex PATTERN FILE` is the command for most searches. [The default command](cli/the-default-command/) describes which patterns it
+accepts and what it prints.
+
+## Command line and languages
+
+| Page | Contents |
+|---|---|
+| [Command line](cli/) | The default command, and all other commands with their options. |
+| [Rust](rust/) | The crate `trex-re`, which contains TREX as a library. |
+| [Python](python/) | The package `trex-re`, with patterns, matches and files. |
+| [PowerShell](powershell/) | The module `Trex`, with a cmdlet for each task. |
+
+## Patterns
+
+| Page | Contents |
+|---|---|
+| [Pattern syntax](pattern-syntax/) | Every kind of token, condition and operator that a pattern can have. |
+| [Axes](axes/) | Properties of a text that TREX can measure, such as the size of numbers or the depth of brackets. |
+| [Pattern files](pattern-files/) | Files with names for your own formats, and with rules. |
+| [Building patterns](building-patterns/) | Patterns that TREX makes from examples. |
+
+## Searching and changing text
+
+| Page | Contents |
+|---|---|
+| [Matching](matching/) | What a match is, the kinds of output, and how a folder is searched. |
+| [Parts of a file](parts-of-a-file/) | Reading only the first lines, the last lines or a range of lines. |
+| [Follow a growing file](follow-a-file/) | Reading the lines that a program adds to a log. |
+| [Tokens, lenses and records](records/) | How TREX divides a text, and how to find whole records. |
+| [Counts, sums and averages](aggregates/) | Groups of matches, with a calculation for each group. |
+| [Rewriting](rewriting/) | Replacing each match with a new text. |
+| [Redaction](redaction/) | Masking private data. |
+
+## Unknown files and other tools
+
+| Page | Contents |
+|---|---|
+| [Detection](detection/) | Finding the type of a file from its contents. |
+| [Tools](tools/) | Indexes, streams, grammars, subword tokenizers, prefilters and compression. |

@@ -1,74 +1,128 @@
 ---
-title: Property axes
+title: Axes
 linkTitle: Axes
-weight: 30
+weight: 21
 sidebar:
   open: true
 ---
 
-An axis is one reading taken at every position of the input: a token has a scale, a nesting
-depth and a texture at once, and each axis reads one of them.
+An axis is one property that TREX can measure at every place of a text. Examples are the size of a number, the depth of the brackets
+and the time since the line before.
 
-{{< cards >}}
-  {{< card link="spectral/" title="Spectral" subtitle="Byte-class mix, entropy, byte period and novelty at every byte, and where they change." >}}
-  {{< card link="seam/" title="Seam" subtitle="Cuts where the bytes before a point stop predicting the bytes after it." >}}
-  {{< card link="redundancy/" title="Redundancy" subtitle="Each byte's longest earlier copy, and how much of the input the copy parse repeats." >}}
-  {{< card link="shape/" title="Shape" subtitle="Each token's silhouette, the period it repeats at, and the regions that repeat like a table." >}}
-  {{< card link="orbit/" title="Orbit" subtitle="Each token as its representative under case, notation or word-shape folding." >}}
-  {{< card link="magnitude/" title="Magnitude" subtitle="Each token's order of magnitude, its change, the window's energy, and the outliers." >}}
-  {{< card link="stress/" title="Stress" subtitle="Bracket depth at each token, how long it has been held open, and where the depth drops." >}}
-  {{< card link="flow/" title="Flow" subtitle="The slope, direction and momentum of a per-token signal, and where it reverses." >}}
-  {{< card link="observation/" title="Observation" subtitle="Byte-class entropy of the past, the future and both, and where past and future disagree." >}}
-  {{< card link="echo/" title="Echo" subtitle="Whether each token's content recurs, how often, how far away and how regularly." >}}
-  {{< card link="relation/" title="Relation" subtitle="The graph of enclosure, binding, adjacency and reuse between tokens, and its loops." >}}
-  {{< card link="gravity/" title="Gravity" subtitle="Which types pull each other closer than chance or push apart, where a unit's past pushes it away, and where the input holds together least." >}}
-  {{< card link="context/" title="Context" subtitle="Every axis folded over the window, column, scope or key history a token is read against." >}}
-  {{< card link="units/" title="Units" subtitle="Each unit of a layer against the earlier units it repeats, the cuts on either side of it, and the layer below." >}}
-  {{< card link="memory/" title="Memory" subtitle="How many bits a byte or a token tells of the one 1, 2, 4, ... places on, and the Hurst exponent." >}}
-  {{< card link="clock/" title="Clock" subtitle="How the timestamps of a file's lines move: forward, repeated or backward, how far, and how many each second." >}}
-  {{< card link="siblings/" title="Siblings" subtitle="Where a set of files of one kind match and where they differ, position by position." >}}
-{{< /cards >}}
+Use an axis to find something unusual if you cannot describe its text in a pattern. In this log, the queue is suddenly full, and
+there is a pause before that line:
 
-## The taxonomy
+```console
+$ cat queue.log
+2026-03-02 08:00:00 queue 3 jobs
+2026-03-02 08:00:10 queue 4 jobs
+2026-03-02 08:00:20 queue 3 jobs
+2026-03-02 08:04:20 queue 41000 jobs
+2026-03-02 08:04:30 queue 4 jobs
+```
 
-| Family | Question | Axes |
-|---|---|---|
-| Boundary | Where to cut? | Seam |
-| Character | What is here? | Spectral (bytes), shape (tokens) |
-| Identity | What is the same? | Orbit (one input), siblings (across files) |
-| Scale | How much? | Magnitude |
-| Load | How deep? | Stress |
-| Dynamics | Which way, how fast? | Flow (tokens), clock (timestamps) |
-| Vantage | Do the past and the future agree? | Observation |
-| Recurrence | Does it return? | Echo (tokens), redundancy (bytes) |
-| Persistence | How far back does it depend? | Memory |
-| Arrangement | How are two positions related? | Relation |
-| Affinity | What pulls together, and what pushes apart? | Gravity |
-| Context | Against what? | Context |
-| Composition | What does a unit repeat, and what does it contain? | Units |
+Two axes find line 4 for two different reasons. The clock axis finds the pause, and the magnitude axis finds the large number:
 
-## Where each axis is read
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex clock queue.log
+trex clock: 169 bytes, dated timestamps: 5, timestamps with no date: 0
+  from each timestamp to the next: forward 4, same time 0, back 0
+  steps forward: average 67500.000 ms, variation 1.475, longest 240000.000 ms, ending at line 4
+  earliest to latest timestamp: 270.000 s, 0.019 timestamps a second
+$ trex magnitude queue.log
+trex magnitude: 169 bytes, 20 tokens, total energy 159.6, 0 scale-jump(s)
+  peak magnitude: 4.61 at '41000'
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let log = b"2026-03-02 08:00:00 queue 3 jobs
+2026-03-02 08:00:10 queue 4 jobs
+2026-03-02 08:00:20 queue 3 jobs
+2026-03-02 08:04:20 queue 41000 jobs
+2026-03-02 08:04:30 queue 4 jobs
+";
+let times = trex::event_time::EventTimes::read(log, trex::typed::Clock::current()).expect("the times of the log");
+assert_eq!(times.whole().longest_gap.0, 240_000_000_000);
 
-| Axis | Command | Cmdlet | Python | Rust | In a pattern |
-|---|---|---|---|---|---|
-| Spectral | `trex spectral` | `Measure-TrexSpectral` | `trex.axes.spectral` | `trex::spectral` | `\F{...}` |
-| Seam | `trex seam` | `Measure-TrexSeam` | `trex.axes.seam` | `trex::seam` | `@seam` |
-| Redundancy | `trex redundancy` | `Measure-TrexRedundancy` | `trex.axes.redundancy` | `trex::redundancy` | |
-| Shape | `trex shape` | `Measure-TrexShape` | `trex.axes.shape` | `trex::shape` | |
-| Orbit | `trex orbit` | `Measure-TrexOrbit` | `trex.axes.orbit` | `trex::orbit` | `(?orbit:G ...)` |
-| Magnitude | `trex magnitude` | `Measure-TrexMagnitude` | `trex.axes.magnitude` | `trex::magnitude` | `\M{>k}` |
-| Stress | `trex stress` | `Measure-TrexStress` | `trex.axes.stress` | `trex::stress` | `@nested>k` |
-| Flow | `trex flow` | `Measure-TrexFlow` | `trex.axes.flow` | `trex::flow` | |
-| Observation | `trex observe` | `Measure-TrexObservation` | `trex.axes.observation` | `trex::observation` | `@ambiguous` |
-| Echo | `trex echo` | `Measure-TrexEcho` | `trex.axes.echo` | `trex::echo` | `@novel`, `@echoed`, `@echo` |
-| Relation | `trex relation` | `Measure-TrexRelation` | `trex.axes.relation` | `trex::relation` | |
-| Gravity | `trex gravity` | `Measure-TrexGravity` | `trex.axes.gravity` | `trex::gravity` | `@strain`, `@bound`, `@kin`, `=kin` |
-| Context | `trex context` | `Measure-TrexContext` | `trex.axes.context` | `trex::context` | `\N{>+1:...}`, `@phase` |
-| Memory | `trex memory` | `Measure-TrexMemory` | `trex.axes.memory` | `trex::dependence` | |
-| Clock | `trex clock` | `Measure-TrexClock` | `trex.axes.clock` | `trex::event_time` | |
-| Siblings | `trex siblings` | `Measure-TrexSiblings` | `trex.axes.siblings` | `trex::siblings` | |
-| Units | `trex units` | `Measure-TrexUnits` | `trex.axes.units` | `trex::supertoken::unit_relations` | |
+let tokens = trex::tokutil::lex_sig(log);
+let sizes = trex::magnitude::analyze(&tokens, log);
+let largest = (0..tokens.len()).max_by(|&a, &b| sizes.frames[a].magnitude.total_cmp(&sizes.frames[b].magnitude)).expect("a token");
+assert_eq!(&log[tokens[largest].span()], b"41000");
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> import trex
+>>> pause = trex.axes.clock(path="queue.log").whole
+>>> pause.longest_gap_ms, pause.longest_gap_line
+(240000.0, 4)
+>>> trex.axes.magnitude(path="queue.log").peak.text
+'41000'
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexClock -Path ./queue.log).Whole | Format-List LongestGapMs, LongestGapLine
 
-A cmdlet and a Python function give the same report: its summary readings, the points it marks
-as frames, and every frame on request. Offsets are UTF-16 code units in PowerShell and the
-input's units in Python, characters of a str and bytes of bytes.
+LongestGapMs   : 240000
+LongestGapLine : 4
+
+PS> (Measure-TrexMagnitude -Path ./queue.log).Peak.Text
+41000
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+Many axes are also conditions in a pattern. `\N{>+1:phase}` finds a number that is at least ten times as large as the usual number at
+the same place in the earlier lines. [Axis conditions](../pattern-syntax/axis-conditions/) lists them all.
+
+## Numbers and times
+
+| Axis | Use it to find |
+|---|---|
+| [Magnitude](magnitude/) | Values that are much larger or smaller than the others. |
+| [Flow](flow/) | The places where values rise, fall and turn. |
+| [Clock](clock/) | Pauses in a log, and times in the wrong order. |
+| [Context](context/) | The earlier values that TREX compares a number with. |
+
+## Repeated and changed text
+
+| Axis | Use it to find |
+|---|---|
+| [Echo](echo/) | Words and values that are new, unique or repeated. |
+| [Units](units/) | Lines, sentences and paragraphs that are repeated. |
+| [Redundancy](redundancy/) | Copied parts of a file, and how well it can be compressed. |
+| [Orbit](orbit/) | Different spellings of one value. |
+| [Siblings](siblings/) | The differences between several files of one kind. |
+| [Memory](memory/) | The distance over which places in unknown data depend on each other. |
+
+## The parts of a text
+
+| Axis | Use it to find |
+|---|---|
+| [Shape](shape/) | Tables, and lines that have a different form. |
+| [Spectral](spectral/) | Code inside a text, passwords, and the length of records. |
+| [Seam](seam/) | Words and records that are written with nothing between them. |
+| [Observation](observation/) | The place where one kind of text ends and another one starts. |
+| [Gravity](gravity/) | Tokens that do not fit the tokens around them. |
+
+## Brackets and names
+
+| Axis | Use it to find |
+|---|---|
+| [Stress](stress/) | Deep nesting, and brackets without a partner. |
+| [Relation](relation/) | Names that are used again, and lengths and positions in unknown data. |
+
+## The names of the axes
+
+An axis has the same name on the command line, in Python and in PowerShell: `trex stress`, `trex.axes.stress` and
+`Measure-TrexStress`. Only the command for observation is shorter, `trex observe`. In Rust, most axes are a module, such as
+`trex::stress`. These pages list the names, and the options that most axes have:
+
+- [Command line](../cli/axis-commands/)
+- [Python](../python/axes/)
+- [Rust](../rust/axes/)
+- [PowerShell](../powershell/axes/)

@@ -6,8 +6,23 @@
 # These are pinned to the endings they were measured with.
 tests/documented/** text eol=lf
 
-# Except the corpus, which is read as bytes and should not be touched at all.
+# Except the files that are read as bytes, which Git leaves as they are: the
+# corpus, and the pictures, sounds, archives, programs, databases and records
+# that tools/documented_files.py writes.
 tests/documented/moby.txt -text
+tests/documented/downloads/** -text
+tests/documented/clip.avi -text
+tests/documented/firmware.bin -text
+tests/documented/icon.png -text
+tests/documented/letter.docx -text
+tests/documented/libreport.so -text
+tests/documented/plate.stl -text
+tests/documented/release.zip -text
+tests/documented/scan.dcm -text
+tests/documented/shop.db -text
+tests/documented/song.mid -text
+tests/documented/staff.dat -text
+tests/documented/talk.wav -text
 
 # The bytes the compress feature compiles in, taken as they are committed.
 # The device coder builds its word-stem prior from the English sample, so a

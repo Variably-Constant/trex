@@ -1,543 +1,547 @@
 ---
-title: The spectral axis
+title: Spectral axis
 linkTitle: Spectral
 weight: 10
 ---
 
-A reading of the input at every byte position: the byte-class mix at five timescales, the
-entropy, the byte period and the novelty of the neighborhood, and the offsets where that
-reading changes.
+The spectral axis measures the bytes of a file and not its words. It shows what kind of text each part is, how mixed the
+characters are, and whether the bytes repeat at a fixed distance.
 
-Source: [`src/spectral.rs`](https://github.com/Variably-Constant/trex/blob/main/src/spectral.rs).
+Use it to find program code inside a text, a password in a settings file, or the length of a record in a file without line ends.
+In this mail, line 3 is program code:
 
-The reader is one causal forward pass: the reading at byte `t` depends only on the bytes up to
-`t`, so a change in the input shows in the reading a few bytes after the bytes that cause it.
-
-## What it reads that nothing else does
-
-```text
-ID0001ALICE     NY
-ID0002BOB       CA
-ID0003CAROL     TX
+```console
+$ cat mail.txt
+Hello Ben, the nightly report lists every host that answered and the time that
+each one needed. The server stops at the end of this loop:
+for(i=1;i<n;i++){a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;}}
+Please look at it before the next report starts, so that the morning shift has
+fresh numbers. Thank you and have a good day.
 ```
-
-A fixed-width file places its fields by position, not by a separator: the lexer reads
-`ID0001ALICE` as one word and the padding as space, so over sixty such rows shape reads every
-token as one silhouette, a period of 1 token. Spectral reads the bytes at every position and
-finds the record width, a byte period of 19 at strength 0.90. The same reading measures a binary
-file, where there are no tokens to read at all.
-
-## Reading the axis
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex spectral --text 'the quick brown fox jumps over the lazy dog'
-trex spectral: 43 bytes, 3 frames (hop 16), 0 change-points
-  entropy   min 0.62  mean 0.68  max 0.73  (normalized bits/byte)
+$ trex spectral mail.txt
+trex spectral: 332 bytes, 21 frames (hop 16), 2 change-points
+  entropy   min 0.53  mean 0.67  max 0.79  (normalized bits/byte)
   period    none detected (no strong byte-periodicity)
   texture timeline (merged regions, cut at change-points):
-    [       0..43      ] prose  H=0.68 per=0 nov=1.00
+    [       0..144     ] prose  H=0.62 per=0 nov=1.00
+    [     144..212     ] code   H=0.77 per=0 nov=1.00
+    [     212..332     ] prose  H=0.69 per=0 nov=1.00
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 use trex::spectral::{Texture, analyze, regions};
 
-let field = analyze(b"the quick brown fox jumps over the lazy dog");
-assert_eq!((field.len, field.hop, field.frames.len()), (43, 16, 3));
-assert!(field.boundaries.is_empty());
-assert_eq!(regions(&field), [(0, 43, Texture::Prose)]);
+let field = analyze(b"Hello Ben, the nightly report lists every host that answered and the time that
+each one needed. The server stops at the end of this loop:
+for(i=1;i<n;i++){a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;}}
+Please look at it before the next report starts, so that the morning shift has
+fresh numbers. Thank you and have a good day.
+");
+assert_eq!(field.boundaries, [144, 212]);
+assert_eq!(regions(&field), [(0, 144, Texture::Prose), (144, 212, Texture::Code), (212, 332, Texture::Prose)]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> import trex.axes
->>> r = trex.axes.spectral("the quick brown fox jumps over the lazy dog")
->>> r.length, r.hop, r.change_points
-(43, 16, [])
->>> [(t.texture, t.offset, t.length) for t in r.timeline]
-[('prose', 0, 43)]
+>>> import trex
+>>> report = trex.axes.spectral(path="mail.txt")
+>>> [(part.texture, part.offset, part.length) for part in report.timeline]
+[('prose', 0, 144), ('code', 144, 68), ('prose', 212, 120)]
+>>> round(report.entropy_minimum, 2), round(report.entropy_mean, 2), round(report.entropy_maximum, 2)
+(0.53, 0.67, 0.79)
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Measure-TrexSpectral 'the quick brown fox jumps over the lazy dog' | Select-Object Length, Hop, ChangePoints, Timeline | Format-List
+PS> $report = Measure-TrexSpectral -Path ./mail.txt
+PS> $report.Timeline | Format-Table Offset, Length, Texture, Entropy
 
-Length       : 43
-Hop          : 16
-ChangePoints : {}
-Timeline     : {Prose at 0, 43 long}
+Offset Length Texture Entropy
+------ ------ ------- -------
+     0    144   Prose    0.62
+   144     68    Code    0.77
+   212    120   Prose    0.69
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-| Flag | Effect |
+## Read the report
+
+| In the report | Meaning |
 |---|---|
-| `--segment` | The change-point byte offsets. |
-| `--bands` | One row a frame: the medium-clock class mix, entropy, period, novelty and texture. |
-| `--timeline` | The texture timeline alongside `--segment` or `--bands`. It is printed by default otherwise. |
-| `--classify` | The regions read by texture and token [shape](../shape/#region-fusion) together: `table`, `code`, `prose`, `blob`, `numeric` or `mixed`. |
-| `--json` | The field's frames and boundaries as JSON. |
-| `--limit N` | At most `N` rows of `--segment` and `--bands`. |
+| `332 bytes` | The size of the file. |
+| `21 frames (hop 16)` | TREX records its measurements every 16 bytes. One record is a frame. |
+| `2 change-points` | The number of places where the [kind of text changes](#where-the-kind-changes). |
+| `entropy min 0.53 mean 0.67 max 0.79` | How [mixed the characters](#mixed-characters) are. |
+| `period` | The distance at which the [bytes repeat](#records-of-a-fixed-length). |
+| `[144..212] code` | One part of the file: its start, its end and its kind. |
+| `H`, `per` | The entropy and the period of this part. |
+| `nov` | The novelty: 1.00 if no four bytes in a row occur twice. It is lower if the text repeats. |
 
-In PowerShell `-Classify` adds the regions `--classify` prints, and `-Detail` adds every
-frame; in Python `classify=True` and `detail=True` do the same.
+A part starts a few characters late, because TREX must read some characters of a new kind first. Line 3 starts at 138, and the
+part with code starts at 144.
 
-### Change points
+### Each measurement
 
-The reader compares each frame's reading with the frames before it. A change point is a byte
-where the two differ by more than their usual spread, and, once a change point has opened a new
-texture, the byte where the reading comes back to the texture it left. A span of code inside a
-sentence gets both, one where the code begins and one where the prose resumes:
+`--bands` prints the frames. The five numbers are the shares of digits, letters, spaces, signs and other bytes:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex spectral --text 'The nightly report lists every host that answered within the window and the latency it measured for each one. For every reply it runs a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;} on the payload, and it sends the totals back to the collector before the next window opens, so the morning shift starts with fresh numbers.'
-trex spectral: 324 bytes, 21 frames (hop 16), 2 change-points
-  entropy   min 0.60  mean 0.67  max 0.78  (normalized bits/byte)
+$ trex spectral mail.txt --bands --limit 11
+trex spectral: 332 bytes, 21 frames (hop 16), 2 change-points
+  entropy   min 0.53  mean 0.67  max 0.79  (normalized bits/byte)
   period    none detected (no strong byte-periodicity)
-  texture timeline (merged regions, cut at change-points):
-    [       0..138     ] prose  H=0.64 per=0 nov=0.89
-    [     138..192     ] code   H=0.76 per=0 nov=0.83
-    [     192..324     ] prose  H=0.67 per=0 nov=0.93
+  per-hop frames (medium-clock mix [digit alpha space punct high]):
+    @      15  [0.00 0.29 0.08 0.03 0.00]  H=0.53 per=  0 nov=1.00 prose
+    @      31  [0.00 0.52 0.10 0.02 0.00]  H=0.61 per=  0 nov=1.00 prose
+    @      47  [0.00 0.63 0.14 0.01 0.00]  H=0.63 per=  0 nov=1.00 prose
+    @      63  [0.00 0.73 0.13 0.01 0.00]  H=0.66 per=  0 nov=1.00 prose
+    @      79  [0.00 0.74 0.18 0.00 0.00]  H=0.63 per=  0 nov=1.00 prose
+    @      95  [0.00 0.74 0.18 0.03 0.00]  H=0.61 per=  0 nov=1.00 prose
+    @     111  [0.00 0.79 0.16 0.02 0.00]  H=0.62 per=  0 nov=1.00 prose
+    @     127  [0.00 0.75 0.22 0.01 0.00]  H=0.60 per=  0 nov=1.00 prose
+    @     143  [0.00 0.72 0.18 0.09 0.00]  H=0.67 per=  0 nov=1.00 prose
+    @     159  [0.02 0.56 0.11 0.31 0.00]  H=0.74 per=  0 nov=1.00 code
+    @     175  [0.04 0.48 0.07 0.40 0.00]  H=0.79 per=  0 nov=1.00 code
+    ... (+10 more frames; raise --limit)
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let field = trex::spectral::analyze(b"The nightly report lists every host that answered within the window and the latency it measured for each one. For every reply it runs a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;} on the payload, and it sends the totals back to the collector before the next window opens, so the morning shift starts with fresh numbers.");
-assert_eq!(field.boundaries, [138, 192]);
+let field = trex::spectral::analyze(b"for(i=1;i<n;i++){a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;}}");
+let [digits, letters, spaces, signs, other] = field.frames[3].texture_mix();
+assert!(signs > letters && letters > digits && spaces == 0.0 && other == 0.0);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> mixed = "The nightly report lists every host that answered within the window and the latency it measured for each one. For every reply it runs a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;} on the payload, and it sends the totals back to the collector before the next window opens, so the morning shift starts with fresh numbers."
->>> s = trex.axes.spectral(mixed)
->>> s.change_points, [(t.texture, t.offset, t.length) for t in s.timeline]
-([138, 192], [('prose', 0, 138), ('code', 138, 54), ('prose', 192, 132)])
+>>> frames = trex.axes.spectral(path="mail.txt", detail=True).frames
+>>> [(frame.offset, frame.texture, [round(share, 2) for share in frame.mix]) for frame in frames[8:11]]
+[(143, 'prose', [0.0, 0.72, 0.18, 0.09, 0.0]), (159, 'code', [0.02, 0.56, 0.11, 0.31, 0.0]), (175, 'code', [0.04, 0.48, 0.07, 0.4, 0.0])]
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> $mixed = 'The nightly report lists every host that answered within the window and the latency it measured for each one. For every reply it runs a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;} on the payload, and it sends the totals back to the collector before the next window opens, so the morning shift starts with fresh numbers.'
-PS> (Measure-TrexSpectral $mixed).ChangePoints
-138
-192
+PS> (Measure-TrexSpectral -Path ./mail.txt -Detail).Frames | Select-Object -Skip 8 -First 3 | Format-Table Offset, Texture, Entropy
+
+Offset Texture Entropy
+------ ------- -------
+   143   Prose    0.67
+   159    Code    0.74
+   175    Code    0.79
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-The code runs from byte 134 to 184. The entry is 4 bytes in, once enough of its brackets and
-operators have arrived to move the reading. The exit is 8 bytes past the end: the reader waits
-until the recent reading has stayed close to the prose the code interrupted for twelve bytes in a
-row, so a run of letters inside the code, such as `if`, does not end it early, and then places
-the exit on the first of those twelve bytes, where the prose came back. A short span is also hard
-to see at all: a run of code that reads much like the words around it, with spaces between its
-words, moves the reading too little for a change point at either edge.
+The share of signs is 0.09 before the code and 0.40 in the code. This is why the kind changes from `prose` to `code`.
 
-### Regions
+## Kinds of text
 
-`--classify` reads the regions by texture and token [shape](../shape/#region-fusion) together,
-naming each `table`, `code`, `prose`, `blob`, `numeric` or `mixed`:
+| Kind | Contents |
+|---|---|
+| `prose` | Sentences: many letters and few signs. |
+| `code` | Program code: many signs, and also letters. |
+| `math` | Signs and digits, and few letters. |
+| `data` | Very mixed characters, such as encoded data, or bytes that are not text. |
+| `mixed` | No clear kind. |
+
+The letters of all scripts count as letters, so a Greek or Japanese sentence is also `prose`.
+
+`--classify` compares also the [form of the rows](../shape/), so it can find a table:
+
+```console
+$ cat stock.csv
+item,count,price
+apples,12,1.25
+pears,1200,0.75
+plums,7,12.50
+figs,450,3.00
+dates,3,9.10
+```
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex spectral --classify --text 'The nightly report lists every host that answered within the window and the latency it measured for each one. For every reply it runs a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;} on the payload, and it sends the totals back to the collector before the next window opens, so the morning shift starts with fresh numbers.'
-trex spectral (region classification: shape x spectral): 324 bytes, 3 regions
-    [       0..138     ] prose      The nightly report lists eve
-    [     138..192     ] code       =(b[j]*c[k]+d[i-1])>>2;if(a[
-    [     192..324     ] prose      payload, and it sends the to
+$ trex spectral stock.csv --classify
+trex spectral (region classification: shape x spectral): 89 bytes, 1 regions
+    [       0..89      ] table(p5)  item,count,price apples,12,1
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 use trex::shape::{RegionKind, classified_regions};
 
-let text = b"The nightly report lists every host that answered within the window and the latency it measured for each one. For every reply it runs a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;} on the payload, and it sends the totals back to the collector before the next window opens, so the morning shift starts with fresh numbers.";
-assert_eq!(
-    classified_regions(text),
-    [(0, 138, RegionKind::Prose), (138, 192, RegionKind::Code), (192, 324, RegionKind::Prose)]
-);
+let text = b"item,count,price
+apples,12,1.25
+pears,1200,0.75
+plums,7,12.50
+figs,450,3.00
+dates,3,9.10
+";
+assert_eq!(classified_regions(text), [(0, 89, RegionKind::Table(5))]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [(r.kind, r.offset, r.length) for r in trex.axes.spectral(mixed, classify=True).regions]
-[('prose', 0, 138), ('code', 138, 54), ('prose', 192, 132)]
+>>> [(part.kind, part.period) for part in trex.axes.spectral(path="stock.csv", classify=True).regions]
+[('table', 5)]
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Measure-TrexSpectral $mixed -Classify).Regions | Format-Table Offset, Length, Kind
+PS> (Measure-TrexSpectral -Path ./stock.csv -Classify).Regions | Format-Table Offset, Length, Kind, Period
 
-Offset Length  Kind
------- ------  ----
-     0    138 Prose
-   138     54  Code
-   192    132 Prose
+Offset Length  Kind Period
+------ ------  ---- ------
+     0     89 Table      5
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-The texture readings read the bytes as UTF-8, so prose in any script reads as prose: a letter
-outside ASCII is a letter on every byte, and a typographic quote, dash or full stop counts once,
-as its ASCII counterpart does. Bytes not part of a well-formed character read as data.
+`p5` is the number of tokens in one row. With `--classify`, the kinds are `prose`, `code`, `table`, `blob` for encoded data,
+`numeric` for numbers, and `mixed`.
 
-### Each supertoken
+[Find code inside text](../../../how-to/find-what-looks-wrong/find-code-inside-text/) and
+[Find tables](../../../how-to/pull-out-data/find-tables/) use these kinds with whole folders.
 
-`--grain super` adds each [supertoken](../../explanation/architecture/#supertokens)'s reading,
-read over its tile: the supertoken and the bytes back to the one before it, the first tile from
-the input's start and the last to its end. A tile's reading is its significant tokens, their
-mean byte entropy from the field above, and the byte period of the token with the strongest one.
-Below, the line of one repeated letter reads low, the prose higher and the random characters
-highest. The lines read as prose with no mark to end a sentence, so with no layer named they would
-be one sentence; the example names the role cut, whose units here are the lines. The whole input
-reads the same at every grain. The listing shows about 24 supertokens
-spread evenly, or the first `N` with `--limit N`.
+## Where the kind changes
+
+`--segment` prints the positions. A lower `--cp-threshold` finds weaker changes, and finds a strong change some bytes earlier:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex spectral --grain super --layer role --text 'aaaa aaaa aaaa
-the quick brown fox
-x7Qz Lp3v Kd9w'
-trex spectral (super grain): 49 bytes, 3 supertokens, 4 frames (hop 16), 0 change-points
-  entropy   min 0.20  mean 0.53  max 0.70  (normalized bits/byte)
+$ trex spectral mail.txt --segment
+trex spectral: 332 bytes, 21 frames (hop 16), 2 change-points
+  entropy   min 0.53  mean 0.67  max 0.79  (normalized bits/byte)
   period    none detected (no strong byte-periodicity)
-  texture timeline (merged regions, cut at change-points):
-    [       0..49      ] prose  H=0.53 per=0 nov=1.00
-  each supertoken over its tile (tokens, mean entropy, strongest period), every 1 of 3:
-    @     0  aaaa aaaa aaaa n=3    H=0.20 per=  0 strength=0.00
-    @    15  the quick brow n=4    H=0.52 per=  0 strength=0.00
-    @    35  x7Qz Lp3v Kd9w n=3    H=0.69 per=  0 strength=0.00
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-use trex::ast::Grain;
-use trex::lattice::Input;
-
-let input = Input::new(b"aaaa aaaa aaaa\nthe quick brown fox\nx7Qz Lp3v Kd9w");
-let read = input.read();
-let tiles = read.spectral_profiles(Grain::Super);
-let entropy: Vec<f32> = (0..tiles.chunks()).map(|k| (tiles.run(k, k + 1).mean_entropy() * 100.0).round() / 100.0).collect();
-assert_eq!(entropy, [0.2, 0.52, 0.69]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> [(s.text, round(s.mean_entropy, 2)) for s in trex.axes.spectral("aaaa aaaa aaaa\nthe quick brown fox\nx7Qz Lp3v Kd9w", grain="super", layer="role").supertokens]
-[('aaaa aaaa aaaa', 0.2), ('the quick brown fox', 0.52), ('x7Qz Lp3v Kd9w', 0.69)]
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> (Measure-TrexSpectral "aaaa aaaa aaaa`nthe quick brown fox`nx7Qz Lp3v Kd9w" -Grain Super -Layer Role).Supertokens | ForEach-Object { '{0}: {1:N2}' -f $_.Text, $_.MeanEntropy }
-aaaa aaaa aaaa: 0.20
-the quick brown fox: 0.52
-x7Qz Lp3v Kd9w: 0.69
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-In PowerShell `-Grain Super` fills `Supertokens`, and in Python `grain="super"` fills
-`supertokens`: each supertoken's offset in the input's own units and its text, with its tile's
-tokens, mean entropy, period and period strength. A `Trex.Input` or a `trex.Input` keeps the
-supertokens and their tiles' readings, `Read::spectral_profiles(Grain::Super)` in Rust.
-
-## Choosing a threshold
-
-**The change-point threshold.** A change point needs the divergence between a frame and the
-frames before it to pass its running mean by more than `K` times its running mean absolute
-deviation, `K` being `--cp-threshold`, 4 by default; the comparison is strict. Each byte moves
-that mean and deviation by at most three deviations, so a divergence that rises over many bytes,
-as code inside Chinese or Japanese prose does, cannot carry the threshold up ahead of itself.
-Lower `K` to catch milder changes, raise it to keep only the sharpest. At 2 the passage above
-gains a change point at 109, in the prose before the code, where a milder shift passes the lower
-bar, and the entry moves to 135, the first byte whose divergence passes it:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex spectral --segment --cp-threshold 2 --text 'The nightly report lists every host that answered within the window and the latency it measured for each one. For every reply it runs a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;} on the payload, and it sends the totals back to the collector before the next window opens, so the morning shift starts with fresh numbers.'
-trex spectral: 324 bytes, 21 frames (hop 16), 3 change-points
-  entropy   min 0.60  mean 0.67  max 0.78  (normalized bits/byte)
+  change-points (2):
+    144 212
+$ trex spectral mail.txt --segment --cp-threshold 2
+trex spectral: 332 bytes, 21 frames (hop 16), 2 change-points
+  entropy   min 0.53  mean 0.67  max 0.79  (normalized bits/byte)
   period    none detected (no strong byte-periodicity)
-  change-points (3):
-    109 135 192
+  change-points (2):
+    137 213
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 use trex::spectral::{SpectralConfig, analyze_with};
 
-let cfg = SpectralConfig { cp_threshold: 2.0, ..SpectralConfig::default() };
-let field = analyze_with(b"The nightly report lists every host that answered within the window and the latency it measured for each one. For every reply it runs a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;} on the payload, and it sends the totals back to the collector before the next window opens, so the morning shift starts with fresh numbers.", &cfg);
-assert_eq!(field.boundaries, [109, 135, 192]);
+let text = b"Hello Ben, the nightly report lists every host that answered and the time that
+each one needed. The server stops at the end of this loop:
+for(i=1;i<n;i++){a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;}}
+Please look at it before the next report starts, so that the morning shift has
+fresh numbers. Thank you and have a good day.
+";
+assert_eq!(analyze_with(text, &SpectralConfig::default()).boundaries, [144, 212]);
+let config = SpectralConfig { cp_threshold: 2.0, ..SpectralConfig::default() };
+assert_eq!(analyze_with(text, &config).boundaries, [137, 213]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> trex.axes.spectral(mixed, cp_threshold=2).change_points
-[109, 135, 192]
+>>> trex.axes.spectral(path="mail.txt").change_points
+[144, 212]
+>>> trex.axes.spectral(path="mail.txt", cp_threshold=2).change_points
+[137, 213]
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Measure-TrexSpectral $mixed -CpThreshold 2).ChangePoints
-109
-135
-192
+PS> (Measure-TrexSpectral -Path ./mail.txt).ChangePoints -join ' '
+144 212
+
+PS> (Measure-TrexSpectral -Path ./mail.txt -CpThreshold 2).ChangePoints -join ' '
+137 213
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-The exit is not a threshold crossing: it is where the reading has come back to the texture
-the entry left, so it stays at 192 whatever `K` is. `K` decides which entries open a span, and
-each span then ends where its texture gives way to the one before it, if it does before the
-input ends.
+| Option | Default | How to choose it |
+|---|---|---|
+| `--cp-threshold` | 4 | How strong a change must be, compared with the usual changes before it. Use 2 or 3 for weaker changes, and 6 for only the strongest. |
+| `--cp-floor` | 0.05 | The smallest change that counts in a part that never varies, such as a long line of zeros. Use a higher number if such a part has false changes. |
+| `--cp-min-gap` | 4 | The smallest number of bytes between two places. |
 
-**The floor.** Where the divergence is steady rather than noisy its spread falls toward zero,
-which would put the threshold on the signal itself. `--cp-floor F` keeps the margin over the mean
-at least `F` of the mean, 0.05 by default; at 0 the threshold is the mean plus `K` spreads
-whatever the spread. **The gap.** `--cp-min-gap N` keeps two change points at least `N` bytes
-apart, 4 by default. In PowerShell the settings are `-CpThreshold`, `-CpFloor` and `-CpMinGap`,
-and in Python `cp_threshold=`, `cp_floor=` and `cp_min_gap=`.
+`--record texture` divides a text at these places. See [Record units](../../records/record-units/).
 
-**A predicate's value.** `\F{entropy>k}` reads the pooled entropy, from 0 to 1; `--bands` lists
-each frame's entropy, so choose `k` between the frames of the texture you want and the rest.
+## Mixed characters
 
-## Declarations
+The entropy is a number from 0 to 1. It shows how mixed the characters are:
 
-Spectral reads bytes, not tokens, so it takes no declarations: no declared shape changes what it
-reads. The region classification reads token shape too, and lexes with the built-in recognizers.
-
-## In a pattern
-
-`\F{pred}` is a token atom: a token matches when the predicate holds of the pooled reading over
-its span.
-
-| Atom | Holds when |
+| Text | Entropy |
 |---|---|
-| `\F{entropy>0.8}` / `\F{entropy<0.3}` | The pooled entropy is above or below the threshold, read to the hundredth. |
-| `\F{period=4}` | The dominant byte period is 4. |
-| `\F{period}` / `\F{period:any}` / `\F{period:line}` | Any strong period is detected. The three are one predicate. |
-| `\F{texture:prose}` / `:code` / `:math` / `:data` | The pooled texture is that class. `texture=` is the same. |
-| `\F{onset}` | A change-point is inside the token's span. |
+| One repeated character | 0. |
+| Sentences | About 0.6. |
+| Program code | About 0.75. |
+| Passwords, keys and packed data | 0.8 or more. |
 
-A pattern naming the axis runs on the set engine, which builds the field once a scan with only
-the readings its atoms take: `entropy` the entropy, `period` the period, `texture` the class mix
-and the entropy, and `onset` those two and the change-points.
+This makes it possible to find a key without its name. The default command finds the line with the key in this file:
+
+```console
+$ cat app.env
+NAME=shop
+REGION=eu-central-1
+API_KEY=q7Rz0LwX4vT9sYb2NcJ8uKd5HfGm3PaE6iVtBxQo1ZyWlCrS
+DEBUG=false
+```
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '\F{texture:code}+' --text 'the quick brown fox jumps; fn add(a,b){let c=a+b;return c*2;}'
-[33..61] "(a,b){let c=a+b;return c*2;}"
+$ trex '\F{entropy>0.8}' app.env
+API_KEY=q7Rz0LwX4vT9sYb2NcJ8uKd5HfGm3PaE6iVtBxQo1ZyWlCrS
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let pat = trex::parse(r"\F{texture:code}+").expect("valid pattern");
-let text = "the quick brown fox jumps; fn add(a,b){let c=a+b;return c*2;}";
-let found: Vec<&str> = trex::scan(&pat, text.as_bytes()).iter().map(|s| &text[s.range()]).collect();
-assert_eq!(found, ["(a,b){let c=a+b;return c*2;}"]);
+let text = "NAME=shop
+REGION=eu-central-1
+API_KEY=q7Rz0LwX4vT9sYb2NcJ8uKd5HfGm3PaE6iVtBxQo1ZyWlCrS
+DEBUG=false
+";
+let mixed = trex::parse(r"\F{entropy>0.8}").expect("valid pattern");
+let lines: Vec<&str> = text.lines().filter(|line| trex::is_match(&mixed, line.as_bytes())).collect();
+assert_eq!(lines, ["API_KEY=q7Rz0LwX4vT9sYb2NcJ8uKd5HfGm3PaE6iVtBxQo1ZyWlCrS"]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> import trex
->>> [m.text for m in trex.Pattern(r"\F{texture:code}+").scan("the quick brown fox jumps; fn add(a,b){let c=a+b;return c*2;}")]
-['(a,b){let c=a+b;return c*2;}']
+>>> mixed = trex.Pattern(r"\F{entropy>0.8}")
+>>> [line.strip() for line in open("app.env") if mixed.scan(line)]
+['API_KEY=q7Rz0LwX4vT9sYb2NcJ8uKd5HfGm3PaE6iVtBxQo1ZyWlCrS']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch '\F{texture:code}+' -InputObject 'the quick brown fox jumps; fn add(a,b){let c=a+b;return c*2;}' -Raw
-(a,b){let c=a+b;return c*2;}
+PS> Get-Content -Path ./app.env | Where-Object { Test-TrexMatch '\F{entropy>0.8}' $_ }
+API_KEY=q7Rz0LwX4vT9sYb2NcJ8uKd5HfGm3PaE6iVtBxQo1ZyWlCrS
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-`fn add` is read as prose: the medium clock still holds the sentence before it.
+TREX measures the entropy of the last 64 bytes. In a search over the complete file, the line after the key also matches, because
+the last 64 bytes still include the key. Compare each line alone, as in this example, or name the kind of token too:
+`trex scan '[\{base64} && \F{entropy>0.8}]' app.env`.
 
-## In the lexer
+To choose the number, print the entropy with `--bands` for a normal file, and use a number above its largest value.
 
-The lexer collapses each whitespace-free run whose rolling entropy holds at or above 0.85 for at
-least 48 bytes (`BLOB_ENTROPY_PCT`, `BLOB_MIN_LEN`) into one opaque token, so base64, hex and
-packed data are not split into word and number tokens:
+## Records of a fixed length
+
+`staff.dat` is an export from an old program. Each record has 20 bytes, and there are no line ends. It starts with
+`0000ALICE     NY20120001BOB       CA2019`. The report finds the length:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex spectral staff.dat
+trex spectral: 1200 bytes, 75 frames (hop 16), 0 change-points
+  entropy   min 0.46  mean 0.59  max 0.64  (normalized bits/byte)
+  period    20@0.79
+  texture timeline (merged regions, cut at change-points):
+    [       0..1200    ] mixed  H=0.59 per=20 nov=0.49
+$ trex scan '\F{period=20}' staff.dat --count-matches
+35
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let text = std::fs::read("tests/documented/staff.dat").expect("the file is read");
+let field = trex::spectral::analyze(&text);
+let strongest = field.frames.iter().max_by(|a, b| a.period_strength.total_cmp(&b.period_strength)).expect("a frame");
+assert_eq!(strongest.period, 20);
+
+let repeated = trex::parse(r"\F{period=20}").expect("valid pattern");
+assert_eq!(trex::scan(&repeated, &text).len(), 35);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [(period.period, round(period.strength, 2)) for period in trex.axes.spectral(path="staff.dat").periods]
+[(20, 0.79)]
+>>> len(trex.Pattern(r"\F{period=20}").scan(trex.read("staff.dat")))
+35
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexSpectral -Path ./staff.dat).Periods | Format-Table Period, Strength
+
+Period Strength
+------ --------
+    20     0.79
+
+PS> (Select-TrexMatch '\F{period=20}' -Path ./staff.dat | Measure-Object).Count
+35
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+`20@0.79` is a distance of 20 bytes with a strength of 0.79. The strength is 1.00 if all bytes repeat. TREX finds distances from 2
+to 128 bytes, and it needs the first 512 bytes to find one. The matches of `\F{period=20}` start after them.
+
+## Conditions in a pattern
+
+This search finds the code in the mail, and the tokens at which the kind of text changes:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '\F{texture:code}+' mail.txt -H
+mail.txt:3:7: "1;i<n;i++){a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;}}\nPlease look at it"
+$ trex scan '\F{onset}' mail.txt -H
+mail.txt:3:7: "1"
+mail.txt:4:1: "Please"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let text = "Hello Ben, the nightly report lists every host that answered and the time that
+each one needed. The server stops at the end of this loop:
+for(i=1;i<n;i++){a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;}}
+Please look at it before the next report starts, so that the morning shift has
+fresh numbers. Thank you and have a good day.
+";
+let onset = trex::parse(r"\F{onset}").expect("valid pattern");
+let tokens: Vec<&str> = trex::scan(&onset, text.as_bytes()).iter().map(|span| &text[span.range()]).collect();
+assert_eq!(tokens, ["1", "Please"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> mail = trex.read("mail.txt")
+>>> [m.text for m in trex.Pattern(r"\F{texture:code}+").scan(mail)]
+['1;i<n;i++){a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;}}\nPlease look at it']
+>>> [m.text for m in trex.Pattern(r"\F{onset}").scan(mail)]
+['1', 'Please']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '\F{texture:code}+' -Path ./mail.txt -Raw
+1;i<n;i++){a[i]=(b[j]*c[k]+d[i-1])>>2;if(a[i]>m){m=a[i];k=i;}}
+Please look at it
+
+PS> Select-TrexMatch '\F{onset}' -Path ./mail.txt -Raw
+1
+Please
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+| Condition | Matches a token |
+|---|---|
+| `\F{texture:code}` | In a part with this kind of text. The other names are `prose`, `math` and `data`. |
+| `\F{entropy>0.8}`, `\F{entropy<0.3}` | In a part with a higher or lower entropy. |
+| `\F{period=20}` | In a part that repeats every 20 bytes. |
+| `\F{period}` | In a part that repeats at any distance. |
+| `\F{onset}` | At which the kind of text changes. |
+
+## Measure each unit
+
+`--grain super --layer line` measures each line:
 
 ```console
-$ trex scan . --text 'key = aGVsbG8gd29ybGQgdGhpcyBpcyBiYXNlNjQgZGF0YSB0aGF0IGtlZXBzIGdvaW5nIGZvciBhIHdoaWxl end'
-[0..3] "key"
-[4..5] "="
-[6..86] "aGVsbG8gd29ybGQgdGhpcyBpcyBiYXNlNjQgZGF0YSB0aGF0IGtlZXBzIGdvaW5nIGZvciBhIHdoaWxl"
-[87..90] "end"
+$ cat lines.txt
+================================
+the quick brown fox jumps over
+x7QzLp3vKd9wRt5yBn2mHs8cJf4gVa6e
 ```
 
-Prose and code stay below the gate. A script written in multi-byte characters spreads each
-character over bytes that carry more entropy than the text they spell, so the gate rises toward
-one with the share of the window's bytes that are inside well-formed UTF-8 characters: a Chinese
-sentence stays words and punctuation, while base64 and bytes not part of a well-formed character
-collapse into one token. `spectral::high_entropy_runs` returns the runs.
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex spectral lines.txt --grain super --layer line
+trex spectral (super grain, line layer): 97 bytes, 3 supertokens, 7 frames (hop 16), 1 change-points
+  entropy   min 0.00  mean 0.48  max 0.88  (normalized bits/byte)
+  period    none detected (no strong byte-periodicity)
+  texture timeline (merged regions, cut at change-points):
+    [       0..32      ] mixed  H=0.00 per=0 nov=0.06
+    [      32..97      ] code   H=0.68 per=0 nov=1.00
+  each supertoken over its tile (tokens, mean entropy, strongest period), every 1 of 3:
+    @     0  ============== n=32   H=0.00 per=  0 strength=0.00
+    @    33  the quick brow n=6    H=0.44 per=  0 strength=0.00
+    @    64  x7QzLp3vKd9wRt n=1    H=0.81 per=  0 strength=0.00
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::profile::{AxisCtx, SpectralProfile, fold_tiles};
+use trex::supertoken::{TextLayer, text_units};
 
-## Data model
+let text = b"================================
+the quick brown fox jumps over
+x7QzLp3vKd9wRt5yBn2mHs8cJf4gVa6e
+";
+let tokens = trex::lexer::lex(text);
+let lines = text_units(&tokens, text, TextLayer::Lines);
+let field = trex::spectral::analyze(text);
+let measured = AxisCtx { spectral: Some(&field), ..AxisCtx::new(text) };
+let units: Vec<SpectralProfile> = fold_tiles(&lines, &tokens, text.len(), &measured);
+let entropy: Vec<f32> = units.iter().map(|unit| (unit.mean_entropy() * 100.0).round() / 100.0).collect();
+assert_eq!(entropy, [0.0, 0.44, 0.81]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> for unit in trex.axes.spectral(path="lines.txt", grain="super", layer="line").supertokens:
+...     print(round(unit.mean_entropy, 2), unit.text)
+0.0 ================================
+0.44 the quick brown fox jumps over
+0.81 x7QzLp3vKd9wRt5yBn2mHs8cJf4gVa6e
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexSpectral -Path ./lines.txt -Grain Super -Layer Line).Supertokens | Format-Table MeanEntropy, Text
 
-`SpectralFrame`, one position's reading:
+MeanEntropy Text
+----------- ----
+       0.00 ================================
+       0.44 the quick brown fox jumps over
+       0.81 x7QzLp3vKd9wRt5yBn2mHs8cJf4gVa6e
+```
+{{< /tab >}}
+{{< /tabs >}}
 
-| Field | Type | Meaning |
-|---|---|---|
-| `bands` | `[f32; 25]` | The filterbank: `bands[d*5 + c]` is decay `d` by byte class `c`, each in `[0,1]`. |
-| `entropy` | `f32` | The rolling Shannon entropy of the local window, normalized to `[0,1]`. |
-| `period` | `u16` | The dominant byte period of the neighborhood, `0` for none. |
-| `period_strength` | `f32` | The normalized autocorrelation peak, `[0,1]`. |
-| `novelty` | `f32` | The k-gram surprise, `[0,1]`, `1` for a first sighting. |
+`H` is the average entropy of the line. [The units of
+`--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units, and explains `every 1 of 3`.
 
-`SpectralField`, keyed by byte offset:
+## Options
 
-| Field | Type | Meaning |
-|---|---|---|
-| `len` | `usize` | The input length in bytes. |
-| `hop` | `usize` | The sampling stride: `frames[j]` reads the bytes up to `(j+1)*hop - 1`. |
-| `frames` | `Vec<SpectralFrame>` | The sampled frames. |
-| `boundaries` | `Vec<usize>` | Change-point byte offsets, ascending. |
-| `needs` | `Needs` | The readings the field carries. One it does not carry reads as zero. |
-
-| Method | Returns |
-|---|---|
-| `frame_at(byte)` | The sampled frame covering `byte`. |
-| `signature(start, end)` | The mean of the frames covering `[start, end)`, with the period of the strongest one. The entropy and novelty are summed in integers, so their means are the same however the frames are grouped. |
-| `entropy_and_period(start, end)` | The signature's mean entropy, period and strength, without pooling the bands. |
-| `boundary_near(byte, tol)` | Whether a change-point is within `tol` bytes. |
-| `boundary_in(start, end)` | Whether a change-point is inside the span. |
-
-`analyze(input)` computes every reading with the default configuration, `analyze_with(input,
-cfg)` with a `SpectralConfig`, and `analyze_needing(input, cfg, needs)` only the readings
-`needs` names. `texture_of(&frame)` classifies a frame as `Prose`, `Code`, `Math`, `Data` or
-`Mixed`, `regions(&field)` cuts the input at its change-points and merges adjacent spans of one
-texture, and `code_regions(input)` labels each span `Code`, `Blob`, `Prose`, `Numeric` or `Mixed`
-from a fresh pass over that span's bytes.
-
-| Index | Byte class | Bytes |
-|---|---|---|
-| 0 | Digit | `0-9`, and every numeral outside ASCII. |
-| 1 | Alpha | `_`, `A-Z`, `a-z`, and every letter or combining mark outside ASCII. |
-| 2 | Space | ASCII whitespace, and every space outside ASCII. |
-| 3 | Punct | Other printable ASCII, and every other character outside ASCII. |
-| 4 | Other | Non-space control bytes, and every byte that is not part of a well-formed UTF-8 character. |
-
-The reader takes its input as UTF-8. A letter outside ASCII is alpha on each of its bytes, so a
-word in Cyrillic or Chinese weighs by its bytes as an ASCII word does. Any other character
-outside ASCII, a typographic quote, a dash, an ideographic full stop, counts once: its first byte
-adds one unit of its class and its other bytes each add the current mix, which leaves the mix
-where that unit put it, so `’` weighs what `'` does.
-
-`texture_of` calls a span `Data`, and `code_texture` calls it `Blob`, when more than 30% of its
-recent bytes are class 4, or when its entropy passes a gate, 0.85 and 0.78, that rises toward
-one with the share of its recent bytes inside well-formed multi-byte characters.
-
-| `SpectralConfig` field | Default | Meaning |
-|---|---|---|
-| `hop` | 16 | The frame sampling stride in bytes. |
-| `entropy_window` | 64 | The rolling entropy window in bytes. |
-| `period_window` | 512 | The autocorrelation window in bytes. |
-| `max_lag` | 128 | The largest period searched. |
-| `period_hop` | 64 | The baseline stride between autocorrelation evaluations. |
-| `ngram` | 4 | The k-gram size for novelty. |
-| `novelty_window` | 4096 | The novelty window in k-grams. |
-| `cp_threshold` | 4.0 | The change-point sensitivity `k`. |
-| `cp_floor` | 0.05 | The change-point floor `f`, a fraction of the mean. |
-| `cp_min_gap` | 4 | The fewest bytes between two change-points. |
-
-## Algorithms
-
-### Filterbank
-
-Five leaky integrators per byte class, `x[t] = a*x[t-1] + (1-a)*u[t]`, with `u[t]` one for the
-byte's class and zero for the others. The bytes of a multi-byte character are held until the
-character completes and then go in together, `count` bytes of one class whose newest arrived
-`age` bytes ago adding the `a^age * (1 - a^count)` they would have added one at a time, so the
-reading at a byte never depends on a byte after it. A character other than a letter adds its one
-unit and then scales the rest of the band to the total its bytes bring, keeping the mix's
-proportions. The decays `a_d = exp(-1/tau_d)` follow a power-of-two ladder of time constants:
-
-| `d` | `tau_d` (bytes) | `a_d` | Reach |
+| Command line | Python | PowerShell | Effect |
 |---|---|---|---|
-| 0 | 2 | 0.6065 | Byte-local |
-| 1 | 8 | 0.8825 | Sub-word |
-| 2 | 32 | 0.9692 | Word and line |
-| 3 | 128 | 0.9922 | Line and record |
-| 4 | 512 | 0.9980 | Block and section |
+| `--bands` | `detail=True` | `-Detail` | Adds the frames. |
+| `--segment` | `change_points` | `ChangePoints` | The places where the kind changes. Python and PowerShell always return them. |
+| `--timeline` | `timeline` | `Timeline` | The parts, also with `--segment` or `--bands`. |
+| `--classify` | `classify=True` | `-Classify` | Adds the parts with tables. |
+| `--cp-threshold K` | `cp_threshold=` | `-CpThreshold` | How strong a change must be. |
+| `--cp-floor F` | `cp_floor=` | `-CpFloor` | The smallest change that counts. |
+| `--cp-min-gap N` | `cp_min_gap=` | `-CpMinGap` | The smallest distance between two changes. |
+| `--json` | `to_dict()` | `ConvertTo-Json` | The complete report as JSON. |
 
-Each band is a leaky average in `[0,1]`. The texture is read from the medium clock, `d = 2`.
+[Axis commands](../../cli/axis-commands/) has the options that most axes have. This axis reads bytes, so it accepts no
+declarations.
 
-### Entropy, period and novelty
+## Fields of the report
 
-- Entropy: a 256-bin histogram over the sliding window, keeping `s = sum c_i*log2(c_i)`
-  incrementally, so each byte is O(1); `H = log2(n) - s/n`, normalized by `log2(min(W, 256))`.
-- Period: centered autocorrelation over the trailing window at lags `2..max_lag`, the dominant
-  period the arg-max with prominence, recomputed every `period_hop` bytes; the hop rises with the
-  input so the total work stays under a fixed operation budget.
-- Novelty: a rolling hash of the last `k` bytes with a count map over the window and a ring
-  buffer for eviction; `novelty = 1/(1 + count_before_increment)`.
+The names in PowerShell are the same in Pascal case, such as `ChangePoints`:
 
-### Change-points
-
-Per byte, `d[t]` is the distance between the class mix of the 8-byte clock and the 128-byte
-clock, each corrected for its warm-up, plus twice the gap between the windowed entropy and its
-slow average. An EWMA mean and mean absolute deviation of `d` give the threshold: an entry is
-recorded where `d[t] > mean + max(k*mad, f*mean)` and at least `cp_min_gap` bytes have passed
-since the last change point, and the reader takes no further entry until `d` falls below half
-the threshold or an exit closes the span. From byte 32, where entries may begin, each byte moves
-the mean and the deviation by its departure from the mean clipped at three times the spread the
-threshold is computed from, `max(mad, f*mean/k)` and never under 1e-6, the rounding noise of a reading
-of order one: Huber's robust update. A span whose `d` climbs over many bytes otherwise lifts the
-threshold faster than itself and is never entered, and after a long span the threshold stays
-high over the prose that follows.
-
-An entry also records the 128-byte clock's mix as the texture the input left. From there the
-reader follows the distance of the 8-byte clock's mix from that texture and its running mean
-since the entry; once the distance has stayed under half that mean for twelve bytes in a row, an
-exit is recorded on the first of them, at least `cp_min_gap` bytes after the entry. The 128-byte
-clock moves little over a span shorter than its time constant, so the divergence alone never
-marks where such a span ends; the return to the texture before it does.
-
-The floor `f` acts where `d` is constant rather than noisy: a run of one byte class drives `mad`
-to zero and puts the threshold on the signal. Over six files of prose and source in both
-line-ending conventions (69,118 boundaries as CRLF, 74,841 as LF) and three padded binaries with
-constant runs of 5,140, 4,169 and 9,812 bytes, a floor anywhere from 0.03 to 0.10 moves no
-boundary. In those three binaries the run is 26 kB, 49 kB and 380 kB in, and the reader marks
-its two ends and nothing between.
-
-The floor acts where the input opens with the constant run. `mean` then converges onto the run's
-own residual divergence, the spread collapses, and without the floor one ULP clears the
-threshold at byte 2218, for letters and zeros alike and at run lengths from 3,735 to 14,864; the
-hysteresis then holds through the run's real end, so that boundary is lost too. In a corpus of
-14,017 binaries three files open this way, all sparse instruction-set decode tables:
-
-| File | Bytes | Leading run | Floor 0.00 | Floor 0.04 and up |
-|---|---|---|---|---|
-| `arm32.idx_t32_sub.bin` | 16,384 | 14,864 | `[2218]` | `[14864]` |
-| `ppc.form_idx.bin` | 6,654 | 6,654 (all) | `[2218]` | None |
-| `ppc.prefix_bits.bin` | 13,312 | 3,735 | `[2218, ...]` | `[3735, ...]` |
-
-Each boundary the floor gains is the leading run's length, where the zeros stop. The knee is 0.04
-on all three files and on a synthetic constant run; the default is 0.05.
-
-## Cost
-
-| Kernel | Per-byte cost | Bounded by |
-|---|---|---|
-| Filterbank | 25 multiply-adds, and one more pass over the 25 bands when a multi-byte character completes. | Fixed |
-| Entropy | O(1) incremental | Fixed |
-| Novelty | O(1) amortized | `novelty_window` |
-| Period | O(1) amortized | The adaptive `period_hop` under a fixed operation budget. |
-| Change-point | O(1) | Fixed |
-
-Each frame carries a decaying state of every byte before it. An input of 512 KiB or more is still
-walked in runs across the cores: each run begins some bytes early from a guess of that state, and is
-kept only where the state it reached at its first byte is, bit for bit, the one the run before it
-left; a run that misses is walked again. The field is the one walk's bit for bit. A shorter input is
-read in one walk. `Read::spectral_field` keeps the field in an input's lattice.
+| Field | Contents |
+|---|---|
+| `length`, `hop` | The size of the input, and the distance between two frames. |
+| `change_points` | The positions where the kind changes. |
+| `entropy_minimum`, `entropy_mean`, `entropy_maximum` | The smallest, the average and the largest entropy. |
+| `periods` | The distances at which bytes repeat: `period` and `strength`. |
+| `timeline` | One item for each part: `offset`, `length`, `texture`, `entropy`, `period` and `novelty`. |
+| `regions` | With `classify`, one item for each part: `offset`, `length`, `kind` and `period`. |
+| `frames` | One item for each frame: `offset`, `texture`, `entropy`, `period`, `novelty` and `mix`. |
+| `supertokens` | One item for each unit: `offset`, `text`, `tokens`, `mean_entropy`, `period` and `period_strength`. |

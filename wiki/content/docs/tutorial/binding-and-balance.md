@@ -1,136 +1,376 @@
 ---
-title: Binding and balance
-linkTitle: Binding and balance
+title: Save values and match brackets
+linkTitle: Saved values, brackets
 weight: 30
 ---
 
-Bind a token to a register and require a later token to equal it, and match balanced brackets as
-one atom. Both run in one pass with no backtracking.
+In this chapter, you take single values out of a match, compare a value with an earlier one, and find complete pairs of brackets.
 
-## Bind and compare
+## Save a value
 
-`A:name` binds what `A` matched to the register `name`; `=name` later matches a token equal to
-it. A word repeated:
+The log from the [first chapter](../getting-started/) again:
+
+```console
+$ cat shop.log
+2026-03-02 08:00:01 INFO GET /cart 200 120ms from 10.0.0.7
+2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
+2026-03-02 08:01:30 INFO GET /cart 200 95ms from 10.0.0.7
+2026-03-02 08:01:44 WARN POST /order 200 2100ms from 10.0.0.31
+2026-03-02 08:02:10 INFO GET /help 200 80ms from 10.0.0.12
+2026-03-02 08:03:02 ERROR POST /order 500 1800ms from 10.0.0.12
+```
+
+Who waited longer than one second, and for which page? Write `:` and a name after a token, and TREX saves its text under this name.
+This pattern saves `page`, `took` and `client`:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '\W:x =x' --text 'the the cat'
-[0..7] "the the"  captures: x="the"
+$ trex scan '\L:page \N \R{>1s}:took .*? \I:client' shop.log --format '${client} waited ${took} for ${page}'
+10.0.0.12 waited 1450ms for /order
+10.0.0.31 waited 2100ms for /order
+10.0.0.12 waited 1800ms for /order
 ```
+
+`trex scan` prints the matches and not the lines. `--format` prints one line for each match, and `${client}` is a saved value.
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let pat = trex::parse(r"\W:x =x").expect("valid pattern");
-let text = b"the the cat";
-let m = &trex::captures(&pat, text, &trex::scan(&pat, text))[0];
-assert_eq!((&text[m.start..m.end], m.group("x", text)), (&b"the the"[..], Some(&b"the"[..])));
+let log = b"2026-03-02 08:00:01 INFO GET /cart 200 120ms from 10.0.0.7
+2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
+2026-03-02 08:01:30 INFO GET /cart 200 95ms from 10.0.0.7
+2026-03-02 08:01:44 WARN POST /order 200 2100ms from 10.0.0.31
+2026-03-02 08:02:10 INFO GET /help 200 80ms from 10.0.0.12
+2026-03-02 08:03:02 ERROR POST /order 500 1800ms from 10.0.0.12
+";
+let slow = trex::parse(r"\L:page \N \R{>1s}:took .*? \I:client").expect("a valid pattern");
+let matches = trex::captures(&slow, log, &trex::scan(&slow, log));
+assert_eq!(matches.len(), 3);
+assert_eq!(matches[0].group("client", log), Some(&b"10.0.0.12"[..]));
+assert_eq!(matches[0].group("took", log), Some(&b"1450ms"[..]));
+assert_eq!(matches[0].group("page", log), Some(&b"/order"[..]));
 ```
+
+`trex::scan` finds the matches, and `trex::captures` adds the saved values. `group` returns one value.
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
 >>> import trex
->>> m = trex.Pattern(r"\W:x =x").find("the the cat")
->>> m.text, m["x"]
-('the the', 'the')
+>>> log = open("shop.log").read()
+>>> slow = trex.Pattern(r"\L:page \N \R{>1s}:took .*? \I:client")
+>>> for found in slow.scan(log):
+...     print(found["client"], "waited", found["took"], "for", found["page"])
+10.0.0.12 waited 1450ms for /order
+10.0.0.31 waited 2100ms for /order
+10.0.0.12 waited 1800ms for /order
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch '\W:x =x' -InputObject 'the the cat' | ForEach-Object { $_.Text + ' / ' + $_.Captures.x }
-the the / the
+PS> $slow = Select-TrexMatch '\L:page \N \R{>1s}:took .*? \I:client' -Path ./shop.log
+PS> $slow | ForEach-Object { "$($_.Captures.client) waited $($_.Captures.took) for $($_.Captures.page)" }
+10.0.0.12 waited 1450ms for /order
+10.0.0.31 waited 2100ms for /order
+10.0.0.12 waited 1800ms for /order
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-`=shape name`, `=case name` and the other groups compare up to a symmetry: `\W:w =shape w` pairs
-`cat` with `bat` ([match up to a symmetry](../../how-to/match-up-to-a-symmetry/)).
+## Make a table
 
-## Balanced brackets
-
-The lexer pairs `()`, `[]` and `{}`, so a balanced group at any depth is the one atom `\B`, and
-`\B(P)`, `\B[P]`, `\B{P}` a group of one kind whose inside matches `P`. With a binding, a tag
-pair whose closing name must equal its opening one:
+The saved values of all matches make a table, with one column for each name:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '\B' --text 'f(a, b) g(c)'
-[1..7] "(a, b)"
-[9..12] "(c)"
-
-$ trex scan '<\W:t>.*</=t>' --text '<div>hi</div> <b>x</span>'
-[0..13] "<div>hi</div>"  captures: t="div"
+$ trex scan '\L:page \N:status \R:took .*? \I:client' shop.log --fields
+record  lines  page    status  took    client
+1       1      /cart   200     120ms   10.0.0.7
+2       2      /order  500     1450ms  10.0.0.12
+3       3      /cart   200     95ms    10.0.0.7
+4       4      /order  200     2100ms  10.0.0.31
+5       5      /help   200     80ms    10.0.0.12
+6       6      /order  500     1800ms  10.0.0.12
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let found = |pat: &str, text: &str| -> Vec<String> {
-    let p = trex::parse(pat).expect("valid pattern");
-    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
-};
-assert_eq!(found(r"\B", "f(a, b) g(c)"), ["(a, b)", "(c)"]);
-assert_eq!(found(r"<\W:t>.*</=t>", "<div>hi</div> <b>x</span>"), ["<div>hi</div>"]);
+let log = b"2026-03-02 08:00:01 INFO GET /cart 200 120ms from 10.0.0.7
+2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
+";
+let request = trex::parse(r"\L:page \N:status \R:took .*? \I:client").expect("a valid pattern");
+let mut rows = Vec::new();
+for found in trex::captures(&request, log, &trex::scan(&request, log)) {
+    let row = ["page", "status", "took", "client"].map(|name| found.group(name, log).unwrap());
+    rows.push(row.map(|value| String::from_utf8_lossy(value).into_owned()));
+}
+assert_eq!(rows, [["/cart", "200", "120ms", "10.0.0.7"], ["/order", "500", "1450ms", "10.0.0.12"]]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [m.text for m in trex.Pattern(r"\B").scan("f(a, b) g(c)")]
-['(a, b)', '(c)']
->>> [m.text for m in trex.Pattern(r"<\W:t>.*</=t>").scan("<div>hi</div> <b>x</span>")]
-['<div>hi</div>']
+>>> request = trex.Pattern(r"\L:page \N:status \R:took .*? \I:client")
+>>> for found in request.scan(log):
+...     print(found.captures)
+{'client': '10.0.0.7', 'page': '/cart', 'status': '200', 'took': '120ms'}
+{'client': '10.0.0.12', 'page': '/order', 'status': '500', 'took': '1450ms'}
+{'client': '10.0.0.7', 'page': '/cart', 'status': '200', 'took': '95ms'}
+{'client': '10.0.0.31', 'page': '/order', 'status': '200', 'took': '2100ms'}
+{'client': '10.0.0.12', 'page': '/help', 'status': '200', 'took': '80ms'}
+{'client': '10.0.0.12', 'page': '/order', 'status': '500', 'took': '1800ms'}
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch '\B' -InputObject 'f(a, b) g(c)' -Raw
-(a, b)
-(c)
+PS> Get-Content -Path ./shop.log | ConvertFrom-TrexText '\L:page \N:status \R:took .*? \I:client' | Format-Table
 
-PS> Select-TrexMatch '<\W:t>.*</=t>' -InputObject '<div>hi</div> <b>x</span>' -Raw
-<div>hi</div>
+page   status took   client
+----   ------ ----   ------
+/cart  200    120ms  10.0.0.7
+/order 500    1450ms 10.0.0.12
+/cart  200    95ms   10.0.0.7
+/order 200    2100ms 10.0.0.31
+/help  200    80ms   10.0.0.12
+/order 500    1800ms 10.0.0.12
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-`<b>x</span>` does not match, since `span` is not `b`.
+## Use a saved value again
 
-## Look ahead for a literal
+`=word` matches a token only if it is equal to the saved value `word`. This finds words that are written twice by mistake:
 
-`~"lit"` holds where the literal occurs somewhere ahead, and `!~"lit"` where it does not:
+```console
+$ cat page.html
+<h1>Your cart</h1>
+<p>Thank you for for your order.</p>
+<b>Total: 42 EUR</i>
+```
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '\W ~"END"' --text 'begin middle END'
-[0..5] "begin"
-[6..12] "middle"
+$ trex '\W:word =word' page.html
+<p>Thank you for for your order.</p>
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let pat = trex::parse(r#"\W ~"END""#).expect("valid pattern");
-let text = "begin middle END";
-let found: Vec<&str> = trex::scan(&pat, text.as_bytes()).iter().map(|s| &text[s.range()]).collect();
-assert_eq!(found, ["begin", "middle"]);
+let line = b"<p>Thank you for for your order.</p>";
+let twice = trex::parse(r"\W:word =word").expect("a valid pattern");
+let found = trex::captures_first(&twice, line).expect("a match");
+assert_eq!(&line[found.span().range()], b"for for");
+assert_eq!(found.group("word", line), Some(&b"for"[..]));
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [m.text for m in trex.Pattern('\\W ~"END"').scan("begin middle END")]
-['begin', 'middle']
+>>> page = open("page.html").read()
+>>> for line in trex.Pattern(r"\W:word =word").grep(page):
+...     print(line.text)
+<p>Thank you for for your order.</p>
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch '\W ~"END"' -InputObject 'begin middle END' -Raw
-begin
-middle
+PS> Get-Content -Path ./page.html | Where-Object { Test-TrexMatch '\W:word =word' $_ }
+<p>Thank you for for your order.</p>
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-## Where next
+The two tokens do not have to be next to each other. The next pattern saves the name of an HTML tag, skips the text, and then expects
+an end tag with the same name:
 
-[Axes and tools](../axes-and-tools/) reads scale, recurrence and structure, and rewrites what a
-pattern finds.
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '<\W:tag> .* </=tag>' page.html --format '${tag}: ${0}'
+h1: <h1>Your cart</h1>
+p: <p>Thank you for for your order.</p>
+```
+
+`${0}` is the whole match.
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let page = "<h1>Your cart</h1>
+<p>Thank you for for your order.</p>
+<b>Total: 42 EUR</i>
+";
+let element = trex::parse(r"<\W:tag> .* </=tag>").expect("a valid pattern");
+let found: Vec<&str> = trex::scan(&element, page.as_bytes()).iter().map(|found| &page[found.range()]).collect();
+assert_eq!(found, ["<h1>Your cart</h1>", "<p>Thank you for for your order.</p>"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> for found in trex.Pattern(r"<\W:tag> .* </=tag>").scan(page):
+...     print(found["tag"], found.text)
+h1 <h1>Your cart</h1>
+p <p>Thank you for for your order.</p>
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '<\W:tag> .* </=tag>' -Path ./page.html -Format '${tag}: ${0}'
+h1: <h1>Your cart</h1>
+p: <p>Thank you for for your order.</p>
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+The third line is not in the result, because `</i>` does not end `<b>`.
+
+## Match a pair of brackets
+
+Brackets can contain other brackets:
+
+```console
+$ cat cart.py
+def total(cart):
+    price = fetch(cart.url, retries(3))
+    return round(price * 1.19, 2)
+```
+
+A regular expression has a problem with them:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex -o 'fetch\(.*?\)' cart.py
+fetch(cart.url, retries(3)
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let line = "    price = fetch(cart.url, retries(3))";
+let call = trex::parse_bytes(r"fetch\(.*?\)").expect("a valid regular expression");
+let found = trex::scan(&call, line.as_bytes());
+assert_eq!(&line[found[0].range()], "fetch(cart.url, retries(3)");
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> code = open("cart.py").read()
+>>> trex.Pattern(r"fetch\(.*?\)").find(code).text
+'fetch(cart.url, retries(3)'
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch 'fetch\(.*?\)' -Path ./cart.py -Raw
+fetch(cart.url, retries(3)
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+The match ends at the first `)`, which belongs to `retries`. In a TREX pattern, `\B` is a complete pair of brackets with everything
+inside:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex -o '"fetch" \B' cart.py
+fetch(cart.url, retries(3))
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let line = "    price = fetch(cart.url, retries(3))";
+let call = trex::parse(r#""fetch" \B"#).expect("a valid pattern");
+let found = trex::scan(&call, line.as_bytes());
+assert_eq!(&line[found[0].range()], "fetch(cart.url, retries(3))");
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> trex.Pattern(r'"fetch" \B').find(code).text
+'fetch(cart.url, retries(3))'
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '"fetch" \B' -Path ./cart.py -Raw
+fetch(cart.url, retries(3))
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+A pattern in brackets after `\B` describes the inside. This one finds a call of `round`, and saves the number after the last comma:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '"round" \B(.* , \N:digits)' cart.py --format '${digits} digits'
+2 digits
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let line = b"    return round(price * 1.19, 2)";
+let round = trex::parse(r#""round" \B(.* , \N:digits)"#).expect("a valid pattern");
+let found = trex::captures_first(&round, line).expect("a match");
+assert_eq!(found.group("digits", line), Some(&b"2"[..]));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> trex.Pattern(r'"round" \B(.* , \N:digits)').find(code)["digits"]
+'2'
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Select-TrexMatch '"round" \B(.* , \N:digits)' -Path ./cart.py).Captures.digits
+2
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+| Pattern | Meaning |
+|---|---|
+| `\B` | A pair of `( )`, `[ ]` or `{ }`. |
+| `\B(P)`, `\B[P]`, `\B{P}` | One of these pairs. Its complete inside fits the pattern `P`. |
+
+[Brackets and structures](../../reference/pattern-syntax/structures/) shows how to search inside them.
+
+## Try it
+
+Print the client and the page of each request that failed. A failed request has a status from 500 to 599:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '\L:page \N{500..599} .*? \I:client' shop.log --format '${client}: ${page}'
+10.0.0.12: /order
+10.0.0.12: /order
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let line = b"2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12";
+let failed = trex::parse(r"\L:page \N{500..599} .*? \I:client").expect("a valid pattern");
+let found = trex::captures_first(&failed, line).expect("a match");
+assert_eq!(found.group("client", line), Some(&b"10.0.0.12"[..]));
+assert_eq!(found.group("page", line), Some(&b"/order"[..]));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> for found in trex.Pattern(r"\L:page \N{500..599} .*? \I:client").scan(log):
+...     print(found["client"], found["page"])
+10.0.0.12 /order
+10.0.0.12 /order
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '\L:page \N{500..599} .*? \I:client' -Path ./shop.log -Format '${client}: ${page}'
+10.0.0.12: /order
+10.0.0.12: /order
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+The [next chapter](../axes-and-tools/) shows how to find unusual values that you cannot describe in a pattern.

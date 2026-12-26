@@ -4,98 +4,120 @@ linkTitle: The axes
 weight: 15
 ---
 
-A pattern asks what each token is: a number, a word, a bracket group. An axis reads what the
-input does at each position: how large a value is against the values beside it, how deep the
-brackets around it run, whether its content has been seen before. TREX has thirteen, each a
-reading taken at every position and kept by byte offset, so every axis answers for the same
-place and a pattern can ask any of them there.
+An axis measures one property at every place of a text, such as the size of a number or the depth of the brackets. The
+[reference](../../reference/axes/) shows how to use each axis. This page explains what they compare, and how similar axes differ.
 
-## What an axis is
+## Which units an axis reads
 
-An axis reads one grain of the input: its bytes, its tokens, or the
-[supertokens](../architecture/#supertokens) its tokens group into.
-It takes its reading at every position in one pass, and marks the points where the reading
-turns: a jump, a peak, a fracture, a reversal, a contested point, a change point, a cut. The
-[reference pages](../../reference/axes/) give each axis's readings, events and cost.
+Each axis has a usual unit:
 
-Each is read on its own by a command, a cmdlet, a function in Python's `trex.axes` and a Rust
-module, and most inside a pattern as well.
+| Usual unit | Axes |
+|---|---|
+| Bytes | Spectral, observation, seam, redundancy, memory, siblings |
+| Tokens | Magnitude, flow, context, echo, orbit, shape, stress, relation, gravity |
+| Times | Clock |
+| Lines, sentences and paragraphs | Units |
 
-## The thirteen
+- Bytes are useful for data that has no words, such as a picture, or a text without spaces.
+- Tokens are useful for logs, tables and code. A number is one token, no matter how many digits it has.
 
-| Axis | Grain | Reads at each position | What it alone reads |
-|---|---|---|---|
-| [Spectral](../../reference/axes/spectral/) | Byte | The byte-class mix at five timescales, entropy, byte period, novelty. | A fixed-width file's record width, 19 bytes, where shape reads one silhouette. |
-| [Observation](../../reference/axes/observation/) | Byte | The entropy behind, ahead and around, and how far they disagree. | The line break where code turns into a base64 blob, nine bytes before spectral's cut. |
-| [Seam](../../reference/axes/seam/) | Byte, token, supertoken | Where the input before a point stops predicting the input after it. | The six words in `thebirdsflyoverthehouses`, one token to the lexer. |
-| [Redundancy](../../reference/axes/redundancy/) | Byte | The longest run from here that also starts at an earlier byte, and the copies a greedy parse takes. | `abcdabcdabcdabcd` copying 12 of its 16 bytes where a shuffle of the same letters copies none. |
-| [Shape](../../reference/axes/shape/) | Token | Each token's silhouette, the period it repeats at, the template regions. | Rows of different widths repeating `N , N , N`. |
-| [Orbit](../../reference/axes/orbit/) | Token | Each token's representative under case, notation or word shape. | `ERROR`, `Error` and `error` as one token. |
-| [Magnitude](../../reference/axes/magnitude/) | Token | The order of magnitude, its change, the energy of the window behind. | `max_bytes` six orders above the values beside it. |
-| [Stress](../../reference/axes/stress/) | Token | Bracket depth, how long the brackets have stayed open, where they release. | An argument list held open 17 tokens. |
-| [Flow](../../reference/axes/flow/) | Token | The slope, direction and momentum of a per-token signal. | A climb with no single jump in it, and where it turns. |
-| [Echo](../../reference/axes/echo/) | Token | Whether a token's content returns, how often, how far, how regularly. | The session opened and never closed. |
-| [Relation](../../reference/axes/relation/) | Token pairs | Enclosure, binding, adjacency and reuse between tokens, and the loops they make. | Two scopes equal up to renaming. |
-| [Gravity](../../reference/axes/gravity/) | Byte, token, supertoken | How much more or less often each type follows another at each gap than chance, and how hard a unit's past pushes it away. | `sda` and `sdb` in a log that puts a number after every other `=`. |
-| [Context](../../reference/axes/context/) | Token | The other readings folded over what a token is read against. | `latency = 12000` against the values `latency` had before. |
-| [Memory](../../reference/axes/memory/) | Byte, token | How many bits a unit tells of the unit 1, 2, 4, ... places on, and the Hurst exponent of the units' values. | A code file's bytes still telling the byte 262,144 places on fifty times what chance does. |
+Most axes have the option `--grain` for another unit: `byte`, `token` or `super`. A *supertoken* is a group of tokens that TREX reads as
+one unit, such as a call or a list.
 
-Each reference page opens with the worked case in the last column, measured against the axes
-that read the same input alike.
+## How far an axis looks
 
-## How they differ
+| Axis | Compares a place with |
+|---|---|
+| Magnitude | The numbers directly before it. |
+| Clock | The time before it. |
+| Flow, spectral | The text shortly before it. |
+| Observation, seam | The text on both sides. |
+| Context | The earlier values that you choose, such as those with the same name. |
+| Stress | The brackets that are open at this place. |
+| Shape | The tokens at regular distances from it. |
+| Gravity | The tokens before it, with counts from the whole text. |
+| Echo, units, redundancy, relation, orbit | All places of the text. |
+| Memory | Places at growing distances, up to a quarter of the text. |
+| Siblings | The same place in other files. |
 
-Three distinctions separate axes that look alike.
+So echo finds a word again after any distance. Spectral shows only that the text changes at a place.
 
-Grain. Spectral, observation, seam and redundancy read bytes, so they read what the lexer
-cannot split, a blob or a binary file. The token axes read a field as one unit whatever its width. Spectral's
-period is of byte values and shape's of token silhouettes, so a fixed-width file has a period for
-the first and rows of varying width have one for the second. Gravity reads whichever grain it is
-asked for, and learns a field of its own at each.
+## Which axis for a number
 
-Direction. Spectral reads each byte from the bytes before it, so a change shows in its reading a
-few bytes late. Observation compares the past with the future at each byte, and seam reads both
-directions at each cut. Gravity's strain reads a unit against the units before it, and its bound
-weighs the pairs on both sides of a cut.
+| Question | Axis |
+|---|---|
+| Is this number much larger than the one before? | Magnitude |
+| Is it large for this name or this column? | Context |
+| Do several numbers in a row rise or fall? | Flow |
 
-Reach. Magnitude, flow, spectral and observation read a window around or behind the position.
-Echo and relation read the whole input, so a value's return and a name's scope are found at any
-distance, and redundancy finds a run's earlier copy anywhere before it. Gravity learns from the whole input which types pull one another, and reads a unit
-against those within 64 bytes, 32 tokens or 16 supertokens of it. Stress carries every bracket
-still open, and context folds a window and five histories a token is related to. Memory reads how
-far the dependence itself reaches, at distances out to a quarter of the input.
+The number 95000 is a jump after 1200, but it is normal for a column with sizes in bytes. In such a file, use context.
 
-## How they combine
+## Which axis for repeated text
 
-With a pattern. Most axes have an anchor or a predicate a pattern names beside its atoms:
-`\M{>k}` for magnitude, `@nested>k` for stress, `@ambiguous` for observation, `@seam` for seam,
-`@novel` and `@echoed` for echo, `\F{...}` for spectral, `(?orbit:G ...)` for orbit, `@strain`,
-`@bound` and `@kin` for gravity, and the relative forms `\N{>+1:...}` for context. They compose
-like any atom; a word two brackets deep whose content recurs elsewhere:
+| What is repeated | Axis |
+|---|---|
+| A word or a value | Echo |
+| A whole line, sentence or paragraph | Units |
+| Any row of bytes, also a part of a line | Redundancy |
+| The same value in another spelling | Orbit |
+| The form of the lines, with other values | Shape |
+
+## Which axis for a change in the text
+
+| Question | Axis |
+|---|---|
+| What kind of text is each part, such as code or prose? | Spectral |
+| At which place does another kind of text start? | Observation |
+| Where does a text without spaces divide into words or records? | Seam |
+| Which token does not fit the ones before it? | Gravity |
+
+Spectral reads only the text before a place, so it shows a change some characters late. Observation compares both sides, so it finds the
+place itself.
+
+## Which axis for the length of a record
+
+| Data | Axis |
+|---|---|
+| Every record has the same number of bytes | Spectral |
+| Every record has the same tokens, but values of different lengths | Shape |
+| Unknown data | Memory |
+
+## Two axes in one pattern
+
+Many axes are conditions in a pattern, and one pattern can use several axes. This is the log of a queue:
 
 ```console
-$ trex scan '@nested>=2 @echoed \W' --text 'x = 1; f(x, g(x, y))'
-[14..15] "x"
+$ cat queue.log
+2026-03-02 08:00:00 queue 3 jobs
+2026-03-02 08:00:10 queue 4 jobs
+2026-03-02 08:00:20 queue 3 jobs
+2026-03-02 08:04:20 queue 41000 jobs
+2026-03-02 08:04:30 queue 4 jobs
+2026-03-02 08:09:30 queue 5 jobs
 ```
 
-With each other. Flow reads the trend of another axis's reading, magnitude by default and stress
-or token length on request. Echo and shape read their keys under an orbit group. Context folds
-magnitude, stress, spectral, echo, observation, seam and flow. Seam can take spectral's change
-points at its cuts, and the region classification reads spectral texture, the lexer's encoded
-tokens and shape period together.
+It has two pauses and one large number. This pattern finds the place where both occur together:
 
 ```console
-$ trex flow --signal stress --text 'f(g(h(x))) k(y)'
-trex flow (signal stress): 15 bytes, 14 tokens, 1 reversal(s)
-  peak momentum: 6 (rising)
-
-$ trex echo --group case --text 'ERROR disk full; Error disk full; error disk full'
-trex echo: 49 bytes, 19 tokens (9 keyed, 3 distinct), novelty 33.3%, echo rate 100.0%
-  strongest echoes (top 3 of 3; first occurrence, count, period, gaps):
-    ERROR                x3     period ~17 B  beat (spread 0.000)
-    disk                 x3     period ~17 B  beat (spread 0.000)
-    full                 x3     period ~17 B  beat (spread 0.000)
+$ trex scan '\T:before [^\T]*? \T{>+1m:before}:after "queue" \N{>+1:phase}:jobs' queue.log --format '${after}: ${jobs} jobs'
+2026-03-02 08:04:20: 41000 jobs
 ```
 
-The [axes reference](../../reference/axes/#where-each-axis-is-read) lists where each axis is read:
-its command, cmdlet, Python function, Rust module and pattern form.
+| Part | Meaning |
+|---|---|
+| `\T:before [^\T]*?` | A time, and the rest of its line. |
+| `\T{>+1m:before}:after` | The next time, if it is more than one minute later. |
+| `\N{>+1:phase}:jobs` | A number that is at least ten times as large as the usual one at this place in the line. |
+
+[Conditions on measurements](../../reference/pattern-syntax/axis-conditions/) lists the conditions of all axes.
+
+## One axis for the values of another
+
+Flow can also measure the depth of the brackets, and echo can compare words without regard to upper and lower case:
+
+| Command | Shows |
+|---|---|
+| `trex flow --signal stress FILE` | Where the nesting of brackets grows and shrinks. |
+| `trex flow --signal length FILE` | Where the tokens become longer or shorter. |
+| `trex echo --group case FILE` | Repeated words, with `ERROR` and `error` as the same word. |
+| `trex shape --group case FILE` | The form of the lines, without regard to case. |

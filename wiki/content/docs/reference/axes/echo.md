@@ -1,266 +1,369 @@
 ---
-title: The echo axis
+title: Echo axis
 linkTitle: Echo
 weight: 90
 ---
 
-The echo axis checks whether each token's content occurs elsewhere in the input: how many
-times, how far back it last appeared, and whether its occurrences come at a regular spacing. A
-token whose content appears once is novel; one whose content recurs is an echo. Punctuation and
-brackets recur by grammar rather than by content, so the axis leaves them unkeyed.
+The echo axis counts how often each word, number or other value occurs in a text. It also shows which values are new, and
+which ones return at regular distances.
 
-Source: [`src/echo.rs`](https://github.com/Variably-Constant/trex/blob/main/src/echo.rs).
+Use it to find a word that occurs only once in a log, a message that repeats, or a value that must be unique but is not.
+Punctuation and brackets are not counted.
 
-## What it reads that nothing else does
-
-```text
-ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net
+```console
+$ cat queue.log
+09:00:00 poll queue empty
+09:00:10 poll queue empty
+09:00:20 poll queue 1 job
+09:00:21 Job 4411 started
+09:00:24 job 4411 FAILED
+09:00:30 poll queue empty
+09:00:40 poll queue 1 job
+09:00:41 Job 4412 started
+09:00:45 job 4412 done
 ```
 
-Every word here is short and lowercase or uppercase, so magnitude and shape read them alike.
-Echo reads their content: `disk` occurs three times at a near-regular spacing, `ERROR`, `full`,
-`slow` and `net` twice, and `WARN`, `down` and the rest once. With case folded, `ERROR` and
-`error` are one piece of content occurring three times. The same reading finds a repeated
-message in a log, a name a file reuses, or a value that should have been unique.
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex echo queue.log --top 4
+trex echo: 230 bytes, 76 tokens (38 keyed, 20 distinct), novelty 52.6%, echo rate 71.1%
+  strongest echoes (top 4 of 9; first occurrence, count, period, gaps):
+    poll                 x5      random (spread 0.570)
+    queue                x5      random (spread 0.570)
+    job                  x4     period ~47 B  beat (spread 0.249)
+    empty                x3      random (spread 0.597)
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let field = trex::echo::analyze_bytes(b"09:00:00 poll queue empty
+09:00:10 poll queue empty
+09:00:20 poll queue 1 job
+09:00:21 Job 4411 started
+09:00:24 job 4411 FAILED
+09:00:30 poll queue empty
+09:00:40 poll queue 1 job
+09:00:41 Job 4412 started
+09:00:45 job 4412 done
+");
+assert_eq!((field.keyed, field.distinct), (38, 20));
+assert_eq!((field.novelty() * 1000.0).round(), 526.0);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> import trex
+>>> report = trex.axes.echo(path="queue.log")
+>>> report.keyed, report.distinct, round(report.novelty, 3)
+(38, 20, 0.526)
+>>> [(echo.key, echo.count) for echo in report.echoes[:4]]
+[('poll', 5), ('queue', 5), ('job', 4), ('empty', 3)]
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexEcho -Path ./queue.log).Echoes | Select-Object -First 4 | Format-Table Key, Count, Period, Recurrence
 
-Every example on this page reads that line.
+Key   Count Period Recurrence
+---   ----- ------ ----------
+poll      5        random
+queue     5        random
+job       4 47.33  beat
+empty     3        random
+```
+{{< /tab >}}
+{{< /tabs >}}
 
-## The readings
+## Read the report
 
-| Reading | Meaning |
+| In the report | Meaning |
 |---|---|
-| Count | How many times the token's content occurs in the input. |
-| Back-lag | The bytes back to its previous occurrence. |
-| Novel | The token is the first occurrence of its content. |
-| Period | The mean spacing of a content's occurrences, where the spacings vary by at most `max_period_cv` of their mean, 0.3 by default. |
-| Spread | How far a content's spacings vary: their standard deviation over their mean, from exact sums, where it has two spacings or more. |
-| Gaps | What the spread reads as: `beat` up to 0.3, `random` up to 1, `bursts` above 1. |
-| Novelty | The share of keyed tokens that are novel. |
-| Echo rate | The share of keyed tokens whose content occurs more than once. |
+| `38 keyed` | The number of counted tokens. |
+| `20 distinct` | The number of different values. |
+| `novelty 52.6%` | The share of tokens that occur for the first time. |
+| `echo rate 71.1%` | The share of tokens whose value occurs two times or more. |
+| `strongest echoes` | The values that occur most often. `--top 4` limits the list. |
+| `period ~47 B` | The value returns about every 47 bytes. See [Regular distances](#regular-distances). |
 
-The key is the token's text, read exactly by default, which is the `identity` group. Another
-group reads it up to a symmetry or a representation: `case` folds case, `shape` reads its pattern
-of letters and digits, `e8` its profile of character kinds, `numeric` its value, and `ip`, `url`,
-`time`, `path`, `fold` and `notation` fold the different ways of writing an address, a URL, a
-time, a path, accented or wide text and a symbol. A typed relation keys a token by the part of it
-the relation reads, so under `subnet/24` every address of a network is one key. The
-[orbit](../orbit/#the-groups) page shows what each group folds.
+## Find new, rare and frequent values
 
-## Reading the axis
-
-The summary counts the tokens, the keyed ones and the distinct contents, gives the novelty and
-the echo rate, and lists the strongest echoes:
+These conditions use the counts in a pattern. The word after the condition, here `\W`, is the kind of token to find:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex echo --text 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
-trex echo: 79 bytes, 33 tokens (15 keyed, 9 distinct), novelty 60.0%, echo rate 73.3%
-  strongest echoes (top 5 of 5; first occurrence, count, period, gaps):
-    disk                 x3     period ~16 B  beat (spread 0.273)
-    ERROR                x2    
-    full                 x2    
-    slow                 x2    
-    net                  x2    
+$ trex scan '@echo=1 \W' queue.log -H
+queue.log:5:19: "FAILED"
+queue.log:9:19: "done"
+$ trex scan '@echo:nth=2 \W' queue.log -H
+queue.log:2:10: "poll"
+queue.log:2:15: "queue"
+queue.log:2:21: "empty"
+queue.log:5:10: "job"
+queue.log:8:10: "Job"
+queue.log:8:19: "started"
+$ trex scan '@novel \W' queue.log -H
+queue.log:1:10: "poll"
+queue.log:1:15: "queue"
+queue.log:1:21: "empty"
+queue.log:3:23: "job"
+queue.log:4:10: "Job"
+queue.log:4:19: "started"
+queue.log:5:19: "FAILED"
+queue.log:9:19: "done"
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let field = trex::echo::analyze_bytes(b"ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net");
-assert_eq!((field.frames.len(), field.keyed, field.distinct), (33, 15, 9));
+let log = "09:00:00 poll queue empty
+09:00:10 poll queue empty
+09:00:20 poll queue 1 job
+09:00:21 Job 4411 started
+09:00:24 job 4411 FAILED
+09:00:30 poll queue empty
+09:00:40 poll queue 1 job
+09:00:41 Job 4412 started
+09:00:45 job 4412 done
+";
+let found = |pattern: &str| -> Vec<&str> {
+    let pattern = trex::parse(pattern).expect("valid pattern");
+    trex::scan(&pattern, log.as_bytes()).iter().map(|span| &log[span.range()]).collect()
+};
+assert_eq!(found(r"@echo=1 \W"), ["FAILED", "done"]);
+assert_eq!(found(r"@echo:nth=2 \W"), ["poll", "queue", "empty", "job", "Job", "started"]);
+assert_eq!(found(r"@novel \W"), ["poll", "queue", "empty", "job", "Job", "started", "FAILED", "done"]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> import trex.axes
->>> r = trex.axes.echo("ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net")
->>> r.tokens, r.keyed, r.distinct, round(r.novelty, 3), round(r.echo_rate, 3)
-(33, 15, 9, 0.6, 0.733)
->>> [(e.key, e.count) for e in r.echoes]
-[('disk', 3), ('ERROR', 2), ('full', 2), ('slow', 2), ('net', 2)]
+>>> log = trex.read("queue.log")
+>>> [m.text for m in trex.Pattern(r"@echo=1 \W").scan(log)]
+['FAILED', 'done']
+>>> [m.text for m in trex.Pattern(r"@echo:nth=2 \W").scan(log)]
+['poll', 'queue', 'empty', 'job', 'Job', 'started']
+>>> [m.text for m in trex.Pattern(r"@novel \W").scan(log)]
+['poll', 'queue', 'empty', 'job', 'Job', 'started', 'FAILED', 'done']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> $line = 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
-PS> (Measure-TrexEcho $line).Echoes | Format-Table Key, Count, Period, Offset
+PS> Select-TrexMatch '@echo=1 \W' -Path ./queue.log | Format-Table LineNumber, Text
 
-Key   Count Period Offset
----   ----- ------ ------
-disk      3  16.50      6
-ERROR     2             0
-full      2            11
-slow      2            22
-net       2            56
+LineNumber Text
+---------- ----
+         5 FAILED
+         9 done
+
+PS> (Select-TrexMatch '@echo:nth=2 \W' -Path ./queue.log -Raw) -join ' '
+poll queue empty job Job started
+
+PS> (Select-TrexMatch '@novel \W' -Path ./queue.log -Raw) -join ' '
+poll queue empty job Job started FAILED done
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-`--top K` sizes the ranked lists, eight by default; the reports carry every echo.
+`FAILED` and `done` occur only once, and they show how each job ended.
 
-### Every token's reading
+| Condition | Matches a token |
+|---|---|
+| `@novel` | Where its value occurs for the first time. |
+| `@echoed` | Whose value occurs two times or more. |
+| `@echo>4`, `@echo=1`, `@echo<3` | Whose value occurs more than 4 times, once, or less than 3 times. |
+| `@echo:nth=2`, `@echo:nth=-1` | At the second or at the last occurrence of its value. |
 
-`--field` lists each keyed token's count, its back-lag and whether it is novel, and `--limit N`
-stops the list after `N` tokens and counts the rest. `-Detail` in PowerShell and `detail=True` in
-Python add a frame at every token:
+To choose the number in `@echo>4`, look at the counts in the report first. The guide
+[Find repeated or new values](../../../how-to/find-what-looks-wrong/find-repeated-or-new-values/) also compares a text with an
+older file.
+
+## Ignore upper and lower case
+
+`job` and `Job` are two values in the first report. `--group case` counts them as one value. In a pattern,
+`(?orbit:case ...)` does the same:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex echo --field --limit 4 --text 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
-trex echo: 79 bytes, 33 tokens (15 keyed, 9 distinct), novelty 60.0%, echo rate 73.3%
-  strongest echoes (top 5 of 5; first occurrence, count, period, gaps):
-    disk                 x3     period ~16 B  beat (spread 0.273)
-    ERROR                x2    
-    full                 x2    
-    slow                 x2    
-    net                  x2    
+$ trex echo queue.log --group case --top 2
+trex echo: 230 bytes, 76 tokens (38 keyed, 19 distinct), novelty 50.0%, echo rate 71.1%
+  strongest echoes (top 2 of 8; first occurrence, count, period, gaps):
+    job                  x6      random (spread 0.659)
+    poll                 x5      random (spread 0.570)
+$ trex scan '(?orbit:case @echo>5 \W)' queue.log -H
+queue.log:3:23: "job"
+queue.log:4:10: "Job"
+queue.log:5:10: "job"
+queue.log:7:23: "job"
+queue.log:8:10: "Job"
+queue.log:9:10: "job"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::echo::{EchoConfig, analyze_with};
+
+let log = "09:00:00 poll queue empty
+09:00:10 poll queue empty
+09:00:20 poll queue 1 job
+09:00:21 Job 4411 started
+09:00:24 job 4411 FAILED
+09:00:30 poll queue empty
+09:00:40 poll queue 1 job
+09:00:41 Job 4412 started
+09:00:45 job 4412 done
+";
+let config = EchoConfig { orbit: trex::OrbitGroup::Case(trex::CaseFold::Simple), ..EchoConfig::default() };
+let field = analyze_with(&trex::tokutil::lex_sig(log.as_bytes()), log.as_bytes(), &config);
+assert_eq!(field.distinct, 19);
+
+let pattern = trex::parse(r"(?orbit:case @echo>5 \W)").expect("valid pattern");
+let found: Vec<&str> = trex::scan(&pattern, log.as_bytes()).iter().map(|span| &log[span.range()]).collect();
+assert_eq!(found, ["job", "Job", "job", "job", "Job", "job"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [(echo.key, echo.count) for echo in trex.axes.echo(log, group="case").echoes[:2]]
+[('job', 6), ('poll', 5)]
+>>> [m.text for m in trex.Pattern(r"(?orbit:case @echo>5 \W)").scan(log)]
+['job', 'Job', 'job', 'job', 'Job', 'job']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexEcho -Path ./queue.log -Group case).Echoes | Select-Object -First 2 | Format-Table Key, Count
+
+Key  Count
+---  -----
+job      6
+poll     5
+
+PS> (Select-TrexMatch '(?orbit:case @echo>5 \W)' -Path ./queue.log -Raw) -join ' '
+job Job job job Job job
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+[Orbit](../orbit/) lists the other groups, such as `numeric` for equal numbers, `subnet/24` for addresses of one network, and
+`domain` for email addresses of one domain.
+
+## Regular distances
+
+A program that writes a status line regularly leaves a text that returns at equal distances. The report compares the distances
+between the occurrences of each value. The spread is their standard deviation divided by their average:
+
+| Spread | Word in the report | Meaning |
+|---|---|---|
+| Up to 0.3 | `beat` | The distances are almost equal. |
+| 0.3 to 1 | `random` | There is no rhythm. |
+| More than 1 | `bursts` | The value occurs in groups with long distances between the groups. |
+
+In `queue.log`, the word `job` is at the bytes 74, 113, 177 and 216. The distances are 39, 64 and 39 bytes, so the average is
+47 and the spread is 0.249. That is a `beat`, and `@echo:period` finds it:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '@echo:period \W' queue.log -H
+queue.log:3:23: "job"
+queue.log:5:10: "job"
+queue.log:7:23: "job"
+queue.log:9:10: "job"
+$ trex echo queue.log --top 3 --max-period-cv 0.1
+trex echo: 230 bytes, 76 tokens (38 keyed, 20 distinct), novelty 52.6%, echo rate 71.1%
+  strongest echoes (top 3 of 9; first occurrence, count, period, gaps):
+    poll                 x5      random (spread 0.570)
+    queue                x5      random (spread 0.570)
+    job                  x4      beat (spread 0.249)
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::echo::{EchoConfig, Recurrence, analyze_with};
+
+let log = b"09:00:00 poll queue empty
+09:00:10 poll queue empty
+09:00:20 poll queue 1 job
+09:00:21 Job 4411 started
+09:00:24 job 4411 FAILED
+09:00:30 poll queue empty
+09:00:40 poll queue 1 job
+09:00:41 Job 4412 started
+09:00:45 job 4412 done
+";
+let tokens = trex::tokutil::lex_sig(log);
+let field = analyze_with(&tokens, log, &EchoConfig::default());
+let job = field.frames.iter().find(|frame| frame.start == 74).expect("the first job");
+assert_eq!((job.dispersion(), job.recurrence()), (Some(0.249), Some(Recurrence::Beat)));
+
+let strict = EchoConfig { max_period_cv: 0.1, ..EchoConfig::default() };
+assert!(analyze_with(&tokens, log, &strict).frames.iter().all(|frame| frame.period == 0.0));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> job = report.echoes[2]
+>>> job.key, round(job.period, 1), round(job.dispersion, 3), job.recurrence
+('job', 47.3, 0.249, 'beat')
+>>> trex.axes.echo(log, max_period_cv=0.1).echoes[2].period is None
+True
+>>> {m.text for m in trex.Pattern(r"@echo:period \W").scan(log)}
+{'job'}
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Measure-TrexEcho -Path ./queue.log).Echoes | Where-Object Period | Format-Table Key, Count, Period, Dispersion
+
+Key Count Period Dispersion
+--- ----- ------ ----------
+job     4  47.33       0.25
+
+PS> @((Measure-TrexEcho -Path ./queue.log -MaxPeriodCv 0.1).Echoes | Where-Object Period).Count
+0
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+`--max-period-cv` sets the largest spread for a period. With 0.1, `job` has no period, because 0.249 is more than 0.1. Use a
+smaller number to find only exact intervals, and a larger one for a rhythm with small pauses. `@echo:period` in a pattern always
+uses 0.3.
+
+## Every token and every line
+
+`--field` prints each token with its count. `back` is the distance to its last occurrence, in bytes. `--grain super` counts the
+new and the repeated tokens of each unit, which is a line in a log:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex echo queue.log --top 1 --field --limit 6
+trex echo: 230 bytes, 76 tokens (38 keyed, 20 distinct), novelty 52.6%, echo rate 71.1%
+  strongest echoes (top 1 of 9; first occurrence, count, period, gaps):
+    poll                 x5      random (spread 0.570)
   per-token (token -> count | back-lag | novel):
-    ERROR                x2    back=      - novel
-    disk                 x3    back=      - novel
-    full                 x2    back=      - novel
-    WARN                 x1    back=      - novel
-    ... (+11 more tokens; raise --limit)
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let text = b"ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net";
-let field = trex::echo::analyze_bytes(text);
-let second_disk = field.frames.iter().find(|f| f.start == 27).expect("the second disk");
-assert_eq!((second_disk.count, second_disk.back_lag.map(|lag| lag.get())), (3, Some(21)));
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> d = trex.axes.echo("ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net", detail=True)
->>> [(f.text, f.offset, f.count, f.nth, f.previous) for f in d.frames if f.text == "disk"]
-[('disk', 6, 3, 1, None), ('disk', 27, 3, 2, 6), ('disk', 39, 3, 3, 27)]
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> (Measure-TrexEcho $line -Detail).Frames | Where-Object Text -eq 'disk' | Format-Table Offset, Count, Nth, Previous
-
-Offset Count Nth Previous
------- ----- --- --------
-     6     3   1
-    27     3   2 6
-    39     3   3 27
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-### Reading up to a group
-
-`--group case` keys each token with its case folded, so `ERROR` and `error`, and `WARN` and
-`warn`, are each one content. The distinct count falls and the echo rate rises:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex echo --group case --top 3 --text 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
-trex echo: 79 bytes, 33 tokens (15 keyed, 7 distinct), novelty 46.7%, echo rate 93.3%
-  strongest echoes (top 3 of 6; first occurrence, count, period, gaps):
-    ERROR                x3      random (spread 0.320)
-    disk                 x3     period ~16 B  beat (spread 0.273)
-    full                 x2    
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let case = trex::OrbitGroup::Case(trex::CaseFold::Simple);
-let cfg = trex::echo::EchoConfig { orbit: case, ..trex::echo::EchoConfig::default() };
-let text = b"ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net";
-let field = trex::echo::analyze_with(&trex::tokutil::lex_sig(text), text, &cfg);
-assert_eq!(field.distinct, 7);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> c = trex.axes.echo("ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net", group="case")
->>> c.group, c.distinct, [(e.key, e.count) for e in c.echoes][:2]
-('case', 7, [('ERROR', 3), ('disk', 3)])
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Measure-TrexEcho $line -Group case | Select-Object Group, Distinct | Format-List
-
-Group    : case
-Distinct : 7
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-### Structural rhyme
-
-`--structure` keys each [supertoken](../../../explanation/architecture/#supertokens) by its role and its
-token-kind silhouette, so two units that differ only in their names and values are one structure.
-Six distinct words, every one novel, and one recurring structure:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex echo --structure --text 'alpha: one
-bravo: two
-delta: six'
-trex echo: 32 bytes, 14 tokens (6 keyed, 6 distinct), novelty 100.0%, echo rate 0.0%
-  structural rhyme (top 1 of 1 recurring supertoken structures):
-    kv:W:W                       x3    period ~11 B
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let text = b"alpha: one\nbravo: two\ndelta: six";
-let structures = trex::echo::analyze_super_with(text, &trex::echo::EchoConfig::default());
-assert_eq!(structures.len(), 1);
-assert_eq!(structures[0].count, 3);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> s = trex.axes.echo("alpha: one\nbravo: two\ndelta: six", structure=True)
->>> [(e.key, e.count) for e in s.structures]
-[('kv:W:W', 3)]
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> (Measure-TrexEcho "alpha: one`nbravo: two`ndelta: six" -Structure).Structures | Format-Table Key, Count
-
-Key    Count
----    -----
-kv:W:W     3
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-### Each supertoken
-
-`--grain super` adds each [supertoken](../../explanation/architecture/#supertokens)'s reading,
-read over its tile: the supertoken and the bytes back to the one before it, the first tile from
-the input's start and the last to its end. A tile's reading is its significant tokens, the keyed
-ones among them that are the first occurrence of their key, and the keyed ones whose key occurs
-more than once, read under the same group as the whole input. Below, `GET` and `a` are new in
-the first line and both recur, `b` is new in the second, and `POST` in the third; the tiles' counts
-add up to the input's. The listing shows about 24 supertokens spread evenly, or the first `N`
-with `--limit N`.
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex echo --grain super --text 'GET /a
-GET /b
-POST /a'
-trex echo (super grain): 21 bytes, 14 tokens (6 keyed, 4 distinct), 3 supertokens, novelty 66.7%, echo rate 66.7%
-  strongest echoes (top 2 of 2; first occurrence, count, period, gaps):
-    GET                  x2    
-    a                    x2    
-  each supertoken over its tile (tokens, first occurrences, echoed), every 1 of 3:
-    @     0  GET /a         n=3    novel=2    echoed=2
-    @     7  GET /b         n=3    novel=1    echoed=1
-    @    14  POST /a        n=3    novel=1    echoed=1
+    09:00:00             x1    back=      - novel
+    poll                 x5    back=      - novel
+    queue                x5    back=      - novel
+    empty                x3    back=      - novel
+    09:00:10             x1    back=      - novel
+    poll                 x5    back=     26
+    ... (+32 more tokens; raise --limit)
+$ trex echo queue.log --top 1 --grain super
+trex echo (super grain): 230 bytes, 76 tokens (38 keyed, 20 distinct), 9 supertokens, novelty 52.6%, echo rate 71.1%
+  strongest echoes (top 1 of 9; first occurrence, count, period, gaps):
+    poll                 x5      random (spread 0.570)
+  each supertoken over its tile (tokens, first occurrences, echoed), every 1 of 9:
+    @     0  09:00:00 poll  n=4    novel=4    echoed=3
+    @    26  09:00:10 poll  n=4    novel=1    echoed=3
+    @    52  09:00:20 poll  n=5    novel=3    echoed=4
+    @    78  09:00:21 Job 4 n=4    novel=4    echoed=3
+    @   104  09:00:24 job 4 n=4    novel=2    echoed=2
+    @   129  09:00:30 poll  n=4    novel=1    echoed=3
+    @   155  09:00:40 poll  n=5    novel=1    echoed=4
+    @   181  09:00:41 Job 4 n=4    novel=2    echoed=3
+    @   207  09:00:45 job 4 n=4    novel=2    echoed=2
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -268,206 +371,135 @@ trex echo (super grain): 21 bytes, 14 tokens (6 keyed, 4 distinct), 3 supertoken
 use trex::ast::Grain;
 use trex::lattice::Input;
 
-let input = Input::new(b"GET /a\nGET /b\nPOST /a");
-let read = input.read();
-let tiles = read.echo_profiles(Grain::Super);
-let novel: Vec<u32> = (0..tiles.chunks()).map(|k| tiles.run(k, k + 1).novel).collect();
-assert_eq!(novel, [2, 1, 1]);
+let log = Input::new(b"09:00:00 poll queue empty
+09:00:10 poll queue empty
+09:00:20 poll queue 1 job
+09:00:21 Job 4411 started
+09:00:24 job 4411 FAILED
+09:00:30 poll queue empty
+09:00:40 poll queue 1 job
+09:00:41 Job 4412 started
+09:00:45 job 4412 done
+");
+let read = log.read();
+let second = read.echo_field().frames.iter().filter(|frame| frame.nth == 2).count();
+assert_eq!(second, 9);
+let lines = read.echo_profiles(Grain::Super);
+assert_eq!(lines.chunks(), 9);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [(s.text, s.novel, s.echoed) for s in trex.axes.echo("GET /a\nGET /b\nPOST /a", grain="super").supertokens]
-[('GET /a', 2, 2), ('GET /b', 1, 1), ('POST /a', 1, 1)]
+>>> frames = trex.axes.echo(log, detail=True).frames
+>>> [(frame.offset, frame.nth, frame.previous) for frame in frames if frame.text == "job"]
+[(74, 1, None), (113, 2, 74), (177, 3, 113), (216, 4, 177)]
+>>> lines = trex.axes.echo(log, grain="super").supertokens
+>>> [(line.novel, line.text) for line in lines if line.novel > 3]
+[(4, '09:00:00 poll queue empty'), (4, '09:00:21 Job 4411 started')]
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Measure-TrexEcho "GET /a`nGET /b`nPOST /a" -Grain Super).Supertokens | Format-Table Offset, Text, Novel, Echoed
+PS> (Measure-TrexEcho -Path ./queue.log -Detail).Frames | Where-Object Text -ceq 'job' | Format-Table Offset, Nth, Previous
 
-Offset Text    Novel Echoed
------- ----    ----- ------
-     0 GET /a      2      2
-     7 GET /b      1      1
-    14 POST /a     1      1
+Offset Nth Previous
+------ --- --------
+    74   1
+   113   2 74
+   177   3 113
+   216   4 177
+
+PS> (Measure-TrexEcho -Path ./queue.log -Grain Super).Supertokens | Where-Object Novel -gt 3 | Format-Table Novel, Text
+
+Novel Text
+----- ----
+    4 09:00:00 poll queue empty
+    4 09:00:21 Job 4411 started
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-In PowerShell `-Grain Super` fills `Supertokens`, and in Python `grain="super"` fills
-`supertokens`: each supertoken's offset in the input's own units and its text, with its tile's
-tokens, first occurrences and echoed tokens. A `Trex.Input` or a `trex.Input` keeps the
-supertokens, and `Read::echo_profiles(Grain::Super)` keeps their tiles' readings under the lexer's
-own keys in Rust.
+A line with many new values shows a new kind of event. Here the first line of `queue.log` and the first job have four new values.
+[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units, and explains
+`every 1 of 9`.
 
-## Choosing a threshold
+## Repeated structures
 
-**The period.** A content is periodic when its spacings are steady enough: their standard
-deviation at most `max_period_cv` of their mean. `disk` recurs after 21 bytes and then after 12,
-a mean of 16.5 with a deviation of 4.5, which is 0.27 of the mean, inside the default 0.3. Lower
-the cut to demand a steadier rhythm, raise it to admit a looser one; at 0 only exactly regular
-spacings count, and `disk` loses its period:
+`--structure` compares the form of the units in place of their values. Two units with the same kinds of tokens are one
+structure:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex echo --max-period-cv 0 --top 1 --text 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
-trex echo: 79 bytes, 33 tokens (15 keyed, 9 distinct), novelty 60.0%, echo rate 73.3%
-  strongest echoes (top 1 of 5; first occurrence, count, period, gaps):
-    disk                 x3      beat (spread 0.273)
+$ trex echo queue.log --top 1 --structure
+trex echo: 230 bytes, 76 tokens (38 keyed, 20 distinct), novelty 52.6%, echo rate 71.1%
+  strongest echoes (top 1 of 9; first occurrence, count, period, gaps):
+    poll                 x5      random (spread 0.570)
+  structural rhyme (top 1 of 3 recurring supertoken structures):
+    plain:TWNW                   x4
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let cfg = trex::echo::EchoConfig { max_period_cv: 0.0, ..trex::echo::EchoConfig::default() };
-let text = b"ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net";
-let field = trex::echo::analyze_with(&trex::tokutil::lex_sig(text), text, &cfg);
-assert!(field.frames.iter().all(|f| f.period == 0.0), "no content keeps a period");
+let structures = trex::echo::analyze_super_with(b"09:00:00 poll queue empty
+09:00:10 poll queue empty
+09:00:20 poll queue 1 job
+09:00:21 Job 4411 started
+09:00:24 job 4411 FAILED
+09:00:30 poll queue empty
+09:00:40 poll queue 1 job
+09:00:41 Job 4412 started
+09:00:45 job 4412 done
+", &trex::echo::EchoConfig::default());
+assert_eq!(structures.iter().map(|s| s.count).max(), Some(4));
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [(e.key, e.period) for e in trex.axes.echo("ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net", max_period_cv=0).echoes][:1]
-[('disk', None)]
+>>> [(form.key, form.count) for form in trex.axes.echo(log, structure=True).structures]
+[('plain:TWNW', 4), ('plain:TWWW', 3), ('plain:TWWNW', 2)]
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> ((Measure-TrexEcho $line -MaxPeriodCv 0).Echoes | Select-Object -First 1).Period -eq $null
-True
+PS> (Measure-TrexEcho -Path ./queue.log -Structure).Structures | Format-Table Key, Count
+
+Key         Count
+---         -----
+plain:TWNW      4
+plain:TWWW      3
+plain:TWWNW     2
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-The comparison is inclusive: spacings that vary by exactly the cut are periodic.
+Each letter is one token: `T` is a time, `W` a word and `N` a number. The form `TWNW` is the form of the four lines about a job.
 
-**The gaps.** A content with two spacings or more reads how far they vary whatever the cut: the
-spread, their standard deviation over their mean, from the exact sums of the spacings and of
-their squares. Up to 0.3 the spacings keep a beat, the bound the period takes by default; up to 1
-they spread as random spacings do; above 1 the content comes in bursts. Under
-`--max-period-cv 0` `disk` loses its period and keeps its beat, 0.273. Under `--group case`
-`ERROR` and `error` are one content at bytes 0, 33 and 50, spacings of 33 and 17, a spread of
-0.320: random, with no period. A content seen once or twice has fewer than two spacings and no
-spread.
+## Options
 
-{{< tabs >}}
-{{< tab name="Rust" >}}
-```rust
-let text = b"ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net";
-let field = trex::echo::analyze_bytes(text);
-let disk = field.frames.iter().find(|f| f.keyed && &text[f.start as usize..f.end as usize] == b"disk").expect("disk is keyed");
-assert_eq!(disk.dispersion(), Some(0.273));
-assert_eq!(disk.recurrence(), Some(trex::echo::Recurrence::Beat));
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> [(e.key, e.recurrence, round(e.dispersion, 3)) for e in trex.axes.echo("ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net").echoes if e.dispersion is not None]
-[('disk', 'beat', 0.273)]
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> (Measure-TrexEcho $line).Echoes | Where-Object Recurrence | Format-Table Key, Count, Recurrence, Dispersion
+| Command line | Python | PowerShell | Effect |
+|---|---|---|---|
+| `--top N` | Not available | Not available | Prints N values. The default is 8. Python and PowerShell return every value. |
+| `--group G` | `group=` | `-Group` | Ignores a difference, such as `case`. |
+| `--max-period-cv N` | `max_period_cv=` | `-MaxPeriodCv` | The largest spread for a period. The default is 0.3. |
+| `--structure` | `structure=True` | `-Structure` | Counts the forms of the units. |
+| `--field` | `detail=True` | `-Detail` | Adds every token. |
 
-Key  Count Recurrence Dispersion
----  ----- ---------- ----------
-disk     3 beat             0.27
-```
-{{< /tab >}}
-{{< /tabs >}}
+[Axis commands](../../cli/axis-commands/) has the options that most axes have.
 
-**A count.** `@echo>k` takes the contents that occur more than `k` times, so read the counts the
-summary lists and put `k` below the count of the repetition you are after: here `@echo>2` keeps
-`disk` alone, and under `(?orbit:case ...)` `ERROR` and `error` join it.
+## Fields of the report
 
-## Declarations
+The names in PowerShell are the same in Pascal case, such as `EchoRate`:
 
-A declared shape or kind changes what a token is, and so changes the content echo keys: a message
-declared as one token recurs as a whole rather than word by word. Every axis that reads tokens
-takes the declarations a scan takes: `--lib`, `--shape`, `--shape-after`, `--kind`, `--let` and
-`--declare` on the command line, `-Library` in PowerShell and `lib=` in Python
-([pattern files](../../pattern-files/)); the [magnitude](../magnitude/#declarations) page shows
-one at work.
+| Field | Contents |
+|---|---|
+| `tokens`, `keyed`, `distinct` | The number of tokens, of counted tokens, and of different values. |
+| `novel`, `echoed` | The number of first occurrences, and of tokens whose value occurs two times or more. |
+| `novelty`, `echo_rate` | The same as a share of the counted tokens. |
+| `echoes` | One item for each repeated value: `key`, `count`, `period`, `dispersion`, `recurrence` and `offset`. |
+| `structures` | The same for each repeated form. |
+| `frames` | One item for each token: `offset`, `text`, `count`, `nth` and `previous`. |
+| `supertokens` | One item for each unit: `offset`, `text`, `tokens`, `novel` and `echoed`. |
+| `group` | The group. |
 
-## In a pattern
-
-`@novel` holds on the first occurrence of a token's content and `@echoed` on content that recurs
-elsewhere, before or after. `@echo>k`, `@echo=k` and `@echo<k` read the count; `@echo:nth=k` tests
-which occurrence this one is, counting from one, and `nth=-1` counts back from the last;
-`@echo:period` holds on a periodic content. A scope `(?orbit:G ...)` around an anchor counts up
-to that group, and `@echoed:@other.log` reads a second input. The
-[pattern syntax](../../pattern-syntax/#axis-predicates-and-anchors) page has every form.
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '@echo>2 \W' --text 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
-[6..10] "disk"
-[27..31] "disk"
-[39..43] "disk"
-
-$ trex scan '(?orbit:case @echo>2 \W)' --text 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
-[0..5] "ERROR"
-[6..10] "disk"
-[27..31] "disk"
-[33..38] "error"
-[39..43] "disk"
-[50..55] "ERROR"
-
-$ trex scan '@echo:nth=2 \W' --text 'ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net'
-[27..31] "disk"
-[44..48] "full"
-[50..55] "ERROR"
-[71..75] "slow"
-[76..79] "net"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let text = "ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net";
-let found = |pat: &str| -> Vec<&str> {
-    let p = trex::parse(pat).expect("valid pattern");
-    trex::scan(&p, text.as_bytes()).iter().map(|s| &text[s.range()]).collect()
-};
-assert_eq!(found(r"@echo>2 \W"), ["disk", "disk", "disk"]);
-assert_eq!(found(r"(?orbit:case @echo>2 \W)"), ["ERROR", "disk", "disk", "error", "disk", "ERROR"]);
-assert_eq!(found(r"@echo:nth=2 \W"), ["disk", "full", "ERROR", "slow", "net"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> import trex
->>> text = "ERROR disk full; WARN slow disk; error disk full; ERROR net down; warn slow net"
->>> [m.text for m in trex.Pattern(r"@echo>2 \W").scan(text)]
-['disk', 'disk', 'disk']
->>> [m.text for m in trex.Pattern(r"@echo:nth=2 \W").scan(text)]
-['disk', 'full', 'ERROR', 'slow', 'net']
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '@echo>2 \W' -InputObject $line -Raw
-disk
-disk
-disk
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-## Data model
-
-`EchoFrame`, one token's reading: its span `start..end`, whether it is `keyed`, its content's
-`count`, `back_lag` and `fwd_lag` (the bytes to the previous and the next occurrence, none at
-either end), `nth` (which occurrence it is) and `period` (the content's mean spacing where it is
-periodic, 0 otherwise). `EchoField` holds a frame at every token with `keyed`, `distinct`,
-`novel` and `echoed` counts, and `novelty()` and `echo_rate()`; `EchoConfig` holds `orbit` (the
-group, `Identity` by default), `min_len` (1) and `max_period_cv` (0.3). `analyze_with(tokens, bytes, &cfg)` reads under it, and
-`analyze_super_with(bytes, &cfg)` returns the recurring supertoken structures.
-
-## Algorithm
-
-One pass keys each token's content, under the group's canonical form where one is named, in a
-map from key to its occurrences; a second pass reads each token's count, back-lag and novelty
-from the map. A content's period is the mean of its successive spacings where their coefficient
-of variation is at most `max_period_cv`.
+`dispersion` is the spread, and `recurrence` is `beat`, `random` or `bursts`.

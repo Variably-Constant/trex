@@ -25,32 +25,34 @@ $ pip install trex-re
 
 ## Inputs and offsets
 
-Every scan takes a `str` or `bytes`, or a `trex.Input` holding one, a buffer or a
-file. A `str` is scanned as its UTF-8 bytes and reported in characters, so `s[m.start:m.end] == m.text`; `bytes` are scanned and
-reported as bytes. A match also carries `byte_start` and `byte_end`, its UTF-8 byte
-offsets, whatever the input was. Results come back in the input's type: `str` for
-`str`, `bytes` for `bytes`.
+You can search a `str`, `bytes`, or a `trex.Input` made from a text, a buffer or a file.
+
+- In a `str`, the position of a match counts characters, so `s[m.start:m.end] == m.text`.
+- In `bytes`, the position counts bytes.
+- `byte_start` and `byte_end` count bytes of the UTF-8 text for both.
+- The result has the type of the input: a `str` gives `str`, and `bytes` give `bytes`.
 
 ## API
 
-The [Python reference](https://wiki.variablyconstant.com/trex/reference/python/) gives every
-class and function with its arguments. The module covers:
+The [Python reference](https://wiki.variablyconstant.com/trex/reference/python/) describes every
+class and function with its arguments. These are its pages:
 
-- [Patterns](https://wiki.variablyconstant.com/trex/reference/python/#pattern): `Pattern` and `parse` compile one, which finds, scans, greps, rewrites with a template or a callable, redacts, splits, counts and groups, over a text or the files `path=` names, and rewrites files in place or as a diff.
-- [Matches](https://wiki.variablyconstant.com/trex/reference/python/#match): each `Match` has its span in the input's units and in bytes, its text, its registers, their typed values and kinds, and `explain` and `format`.
-- [Inputs](https://wiki.variablyconstant.com/trex/reference/python/#input): `Input` holds a text, a buffer or a mapped file with the readings made of it, so several calls over one text lex it once.
-- [Pattern sets and streams](https://wiki.variablyconstant.com/trex/reference/python/#patternset-and-streamscanner): `PatternSet` asks many patterns over one lex, and `StreamScanner` scans input pushed in chunks.
-- [Libraries and rules](https://wiki.variablyconstant.com/trex/reference/python/#library): `Library` holds the shapes, kinds, patterns, lenses and rules of pattern files, checks the rules, fixes what they find and follows files as they grow.
-- [Detection and tokens](https://wiki.variablyconstant.com/trex/reference/python/#detection): `detect` names what an input is and the regions inside it, `tokens` lists the tokens or supertokens it reads as, and `lenses` lists the lenses that can read it.
-- [Records, templates and inference](https://wiki.variablyconstant.com/trex/reference/python/#functions): `query`, `records`, `templates` and `infer` read an input's records, the templates they share and a pattern from examples.
-- [Files and following](https://wiki.variablyconstant.com/trex/reference/python/#functions): `files`, `read`, `head`, `tail`, `lines`, `follow`, `follow_lines`, `follow_rewrite` and `follow_redact`.
-- [Grammars, encoders, indexes and filters](https://wiki.variablyconstant.com/trex/reference/python/#grammars-encoders-indexes-and-filters): `Grammar`, `Bpe`, `Index` and `Prefilter`.
-- [The axes](https://wiki.variablyconstant.com/trex/reference/python/#axes): `trex.axes` reads the seventeen property axes, one function each, from `magnitude` and `stress` to `siblings` and `units`, each returning a report of its readings.
-- [Settings](https://wiki.variablyconstant.com/trex/reference/python/#functions): `set_now`, `set_tz_offset`, `set_date_order`, `set_lattice_memory`, `scan_stats`, `version` and `device_available`.
+- [Pattern](https://wiki.variablyconstant.com/trex/reference/python/pattern/): `Pattern` and `parse` compile a pattern, which finds, counts, splits and groups the matches in a text.
+- [Match](https://wiki.variablyconstant.com/trex/reference/python/match/): the position of a match, its text, its saved names and their typed values.
+- [Changes and masks](https://wiki.variablyconstant.com/trex/reference/python/changes/): `rewrite` with a template or a function, `redact`, and changes to files with a preview as a diff.
+- [Files](https://wiki.variablyconstant.com/trex/reference/python/files/): searches and records in files, `files`, `read`, `head`, `tail`, `lines`, and the functions that follow a growing file.
+- [Pattern sets and streams](https://wiki.variablyconstant.com/trex/reference/python/sets-and-streams/): `PatternSet` searches for many patterns at once, and `StreamScanner` searches input that arrives in pieces.
+- [Declarations and rules](https://wiki.variablyconstant.com/trex/reference/python/declarations-and-rules/): `Library` reads pattern files, adds your own tokens to a pattern, and checks and corrects files with rules.
+- [Tokens and file types](https://wiki.variablyconstant.com/trex/reference/python/tokens-and-file-types/): `tokens` lists the tokens of a text, `detect` names its type, `templates` lists the forms of its lines, and `infer` makes a pattern from examples.
+- [Input](https://wiki.variablyconstant.com/trex/reference/python/input/): `Input` keeps a text, a buffer or a mapped file with its tokens, so several searches read it once.
+- [Grammars, encoders, indexes and filters](https://wiki.variablyconstant.com/trex/reference/python/tools/): `Grammar`, `Bpe`, `Index` and `Prefilter`.
+- [Axes](https://wiki.variablyconstant.com/trex/reference/python/axes/): `trex.axes` has one function for each of the seventeen axes, such as `magnitude`, `stress` and `units`, and each function returns a report.
+- [Settings](https://wiki.variablyconstant.com/trex/reference/python/#settings): `set_now`, `set_tz_offset`, `set_date_order`, `set_lattice_memory`, `version` and `device_available`.
 
-Scans release the interpreter lock while they run, except over an `Input` holding a buffer or
-a mapped file. The pattern language is documented in the
-[pattern syntax reference](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/).
+Other Python threads run during a search, except when the input is an `Input` made from a buffer
+or a mapped file. The
+[pattern syntax reference](https://wiki.variablyconstant.com/trex/reference/pattern-syntax/)
+describes the pattern language.
 
 ## Building
 
@@ -62,9 +64,9 @@ $ pip install maturin
 $ maturin build --release -m python/Cargo.toml
 ```
 
-PyPI carries a wheel for Windows (`win_amd64`), Linux (`manylinux_2_28_x86_64`) and macOS
-(`macosx_11_0_arm64`), each installed and its suite run when it is built; the Windows wheel's
-library, `trex.pyd`, carries an Authenticode signature by Variably Constant. PyPI takes no
-FreeBSD wheel, so pip builds one there from the source distribution; a wheel built on FreeBSD
-15.0 passes the same suite. A host without a CUDA
-driver runs the CPU engine; the device is probed once and its absence is not an error.
+PyPI has a wheel for Windows (`win_amd64`), Linux (`manylinux_2_28_x86_64`) and macOS
+(`macosx_11_0_arm64`). Each one is installed and passes the test suite when it is built. The
+library in the Windows wheel, `trex.pyd`, has an Authenticode signature by Variably Constant.
+PyPI accepts no FreeBSD wheels, so pip builds TREX there from the source distribution. A wheel
+built on FreeBSD 15.0 passes the same test suite. On a computer without a CUDA driver, TREX runs
+on the CPU, and the missing driver is not an error.

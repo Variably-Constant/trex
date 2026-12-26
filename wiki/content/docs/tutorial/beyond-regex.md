@@ -1,723 +1,530 @@
 ---
-title: Beyond regex
-linkTitle: Beyond regex
+title: More pattern tools
+linkTitle: More pattern tools
 weight: 50
 ---
 
-The rest of the regex surface, spelled over tokens, then the constructs with no regex
-counterpart. The [pattern syntax](../../reference/pattern-syntax/) is the complete table.
+This chapter has more forms of patterns, for example for the end of a line, for the text around a match, and for the characters of a
+word. The sections do not depend on each other, so read the ones that you need. The
+[reference](../../reference/pattern-syntax/) lists all forms.
 
-## Position anchors
+## The start and the end of a line
 
-`^` and `$` hold at the first and last significant token of a line. `\A` and `\z` are the same
-for the whole input. `\W \z` matches the word before the last token: `\z` holds at `gamma`, and
-the word atom matches the token before it.
+This is the log of a program that makes a backup every night:
 
-`\G` makes each match begin exactly where the previous one ended, so the run stops at the first
-gap instead of skipping it. `\K` requires everything to its left and reports only what follows,
-a lookbehind of any width:
+```console
+$ cat backup.log
+02:00:00 backup of /srv/shop started
+02:00:41 backup of /srv/shop done
+02:01:00 backup of /srv/mail started
+02:01:12 copy failed, trying again
+02:01:55 backup of /srv/mail done
+02:02:00 backup of /srv/wiki started
+02:02:09 copy failed, trying again
+02:02:31 backup of /srv/wiki failed
+```
+
+Which backup failed? The word `failed` alone finds too much, because the program also prints it before it copies a file again. In the
+second pattern, `$` is the place before the last token of a line:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '\A \W' --text 'alpha beta gamma'
-[0..5] "alpha"
-
-$ trex scan '\W \z' --text 'alpha beta gamma'
-[6..10] "beta"
-
-$ trex scan '\G \N' --text '1 2 x 3 4'
-[0..1] "1"
-[2..3] "2"
-
-$ trex scan '\N' --text '1 2 x 3 4'
-[0..1] "1"
-[2..3] "2"
-[6..7] "3"
-[8..9] "4"
-
-$ trex scan '"key" ":" \W' --text 'key: value key: other'
-[0..10] "key: value"
-[11..21] "key: other"
-
-$ trex scan '"key" ":" \K \W' --text 'key: value key: other'
-[5..10] "value"
-[16..21] "other"
+$ trex failed backup.log
+02:01:12 copy failed, trying again
+02:02:09 copy failed, trying again
+02:02:31 backup of /srv/wiki failed
+$ trex '$ "failed"' backup.log
+02:02:31 backup of /srv/wiki failed
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let found = |pat: &str, text: &str| -> Vec<String> {
-    let p = trex::parse(pat).expect("valid pattern");
-    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
+let log = "02:02:00 backup of /srv/wiki started
+02:02:09 copy failed, trying again
+02:02:31 backup of /srv/wiki failed
+";
+let lines = |pattern: &str| -> Vec<&str> {
+    let pattern = trex::parse(pattern).expect("a valid pattern");
+    log.lines().filter(|line| trex::is_match(&pattern, line.as_bytes())).collect()
 };
-assert_eq!(found(r"\A \W", "alpha beta gamma"), ["alpha"]);
-assert_eq!(found(r"\W \z", "alpha beta gamma"), ["beta"]);
-assert_eq!(found(r"\G \N", "1 2 x 3 4"), ["1", "2"]);
-assert_eq!(found(r"\N", "1 2 x 3 4"), ["1", "2", "3", "4"]);
-assert_eq!(found(r#""key" ":" \W"#, "key: value key: other"), ["key: value", "key: other"]);
-assert_eq!(found(r#""key" ":" \K \W"#, "key: value key: other"), ["value", "other"]);
+assert_eq!(lines(r#""failed""#), ["02:02:09 copy failed, trying again", "02:02:31 backup of /srv/wiki failed"]);
+assert_eq!(lines(r#"$ "failed""#), ["02:02:31 backup of /srv/wiki failed"]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
 >>> import trex
->>> found = lambda p, t: [m.text for m in trex.Pattern(p).scan(t)]
->>> found(r"\A \W", "alpha beta gamma"), found(r"\W \z", "alpha beta gamma")
-(['alpha'], ['beta'])
->>> found(r"\G \N", "1 2 x 3 4"), found(r"\N", "1 2 x 3 4")
-(['1', '2'], ['1', '2', '3', '4'])
->>> found(r'"key" ":" \W', "key: value key: other"), found(r'"key" ":" \K \W', "key: value key: other")
-(['key: value', 'key: other'], ['value', 'other'])
+>>> log = open("backup.log").read()
+>>> for line in trex.Pattern('"failed"').grep(log):
+...     print(line.text)
+02:01:12 copy failed, trying again
+02:02:09 copy failed, trying again
+02:02:31 backup of /srv/wiki failed
+>>> for line in trex.Pattern('$ "failed"').grep(log):
+...     print(line.text)
+02:02:31 backup of /srv/wiki failed
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch '\A \W' -InputObject 'alpha beta gamma' -Raw
-alpha
+PS> Get-Content -Path ./backup.log | Where-Object { Test-TrexMatch '"failed"' $_ }
+02:01:12 copy failed, trying again
+02:02:09 copy failed, trying again
+02:02:31 backup of /srv/wiki failed
 
-PS> Select-TrexMatch '\W \z' -InputObject 'alpha beta gamma' -Raw
-beta
+PS> Get-Content -Path ./backup.log | Where-Object { Test-TrexMatch '$ "failed"' $_ }
+02:02:31 backup of /srv/wiki failed
+```
+{{< /tab >}}
+{{< /tabs >}}
 
-PS> Select-TrexMatch '\G \N' -InputObject '1 2 x 3 4' -Raw
-1
-2
+`^` is the place before the first token of a line. [Positions](../../reference/pattern-syntax/positions/) lists the others, such as
+the start of the whole text.
 
-PS> Select-TrexMatch '\N' -InputObject '1 2 x 3 4' -Raw
-1
-2
+## Text before and after a match
+
+Which folders have a complete backup? `~(A)` checks the text after a place. This text must match A, but it does not become a part of
+the result:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex -o '\L ~("done")' backup.log
+/srv/shop
+/srv/mail
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let log = "02:00:00 backup of /srv/shop started
+02:00:41 backup of /srv/shop done
+02:02:00 backup of /srv/wiki started
+02:02:31 backup of /srv/wiki failed
+";
+let complete = trex::parse(r#"\L ~("done")"#).expect("a valid pattern");
+let folders: Vec<&str> = trex::scan(&complete, log.as_bytes()).iter().map(|found| &log[found.range()]).collect();
+assert_eq!(folders, ["/srv/shop"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [found.text for found in trex.Pattern(r'\L ~("done")').scan(log)]
+['/srv/shop', '/srv/mail']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '\L ~("done")' -Path ./backup.log -Raw
+/srv/shop
+/srv/mail
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+With `!` in front, the text must not match. The next pattern finds a backup without an end. It saves a folder that has the word
+`started` after it, and then checks that the same folder with the word `done` does not follow in the next 40 tokens:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '\L:folder "started" !~>40(=folder "done")' backup.log --format '${folder}'
+/srv/wiki
+```
+
+The end of a backup is in a later line. `trex scan` compares the whole file, so it can find that line. The default command compares
+each line alone.
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let log = b"02:01:00 backup of /srv/mail started
+02:01:12 copy failed, trying again
+02:01:55 backup of /srv/mail done
+02:02:00 backup of /srv/wiki started
+02:02:09 copy failed, trying again
+02:02:31 backup of /srv/wiki failed
+";
+let open = trex::parse(r#"\L:folder "started" !~>40(=folder "done")"#).expect("a valid pattern");
+let matches = trex::captures(&open, log, &trex::scan(&open, log));
+assert_eq!(matches.len(), 1);
+assert_eq!(matches[0].group("folder", log), Some(&b"/srv/wiki"[..]));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> open_backup = trex.Pattern(r'\L:folder "started" !~>40(=folder "done")')
+>>> [found["folder"] for found in open_backup.scan(log)]
+['/srv/wiki']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> (Select-TrexMatch '\L:folder "started" !~>40(=folder "done")' -Path ./backup.log).Captures.folder
+/srv/wiki
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+| Condition | The match continues only if |
+|---|---|
+| `~(A)` | A follows directly. |
+| `~>40(A)` | A starts at one of the next 40 tokens. |
+| `~<(A)` | A is directly before this place. |
+| `~"text"` | The rest of the text contains `text`. |
+| `!~(A)` | A does not follow. Each condition has this opposite. |
+
+[Conditions on the surroundings](../../reference/pattern-syntax/conditions-on-the-surroundings/) shows more examples.
+
+## Names for structures
+
+Some structures are frequent in code and in data, so TREX has names for them:
+
+| Name | Matches |
+|---|---|
+| `@call` | A name and round brackets, as in `load(4)`. |
+| `@block` | Curly brackets with their content. |
+| `@list` | Values with commas between them. |
+| `@assignment` | A name and `=`. |
+
+This example finds the function calls in a small script:
+
+```console
+$ cat cart.js
+const items = [12, 40, 7];
+if (isEmpty(cart)) { showMessage("The cart is empty."); }
+if (hasCoupon(cart)) { applyCoupon(cart.owner, 10); }
+```
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex -o '@call' cart.js
+if (isEmpty(cart))
+showMessage("The cart is empty.")
+if (hasCoupon(cart))
+applyCoupon(cart.owner, 10)
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let code = "const items = [12, 40, 7];
+if (isEmpty(cart)) { showMessage(\"The cart is empty.\"); }
+if (hasCoupon(cart)) { applyCoupon(cart.owner, 10); }
+";
+let call = trex::parse("@call").expect("a valid pattern");
+let calls: Vec<&str> = trex::scan(&call, code.as_bytes()).iter().map(|found| &code[found.range()]).collect();
+assert_eq!(calls[..2], ["if (isEmpty(cart))", "showMessage(\"The cart is empty.\")"]);
+assert_eq!(calls[2..], ["if (hasCoupon(cart))", "applyCoupon(cart.owner, 10)"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> code = open("cart.js").read()
+>>> for found in trex.Pattern("@call").scan(code):
+...     print(found.text)
+if (isEmpty(cart))
+showMessage("The cart is empty.")
+if (hasCoupon(cart))
+applyCoupon(cart.owner, 10)
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '@call' -Path ./cart.js -Raw
+if (isEmpty(cart))
+showMessage("The cart is empty.")
+if (hasCoupon(cart))
+applyCoupon(cart.owner, 10)
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+`if (...)` has the form of a call, but it is not one. TREX uses only the signs in the text and has no rules for a programming
+language. The next section removes `if` from the result.
+
+## Sets of tokens
+
+A set in square brackets matches one token. `[\W -- "if"]` is any word except `if`, and `\B` is a pair of brackets with its content:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex -o '[\W -- "if"] \B' cart.js
+isEmpty(cart)
+showMessage("The cart is empty.")
+hasCoupon(cart)
+applyCoupon(cart.owner, 10)
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let code = "if (isEmpty(cart)) { showMessage(\"The cart is empty.\"); }\n";
+let call = trex::parse(r#"[\W -- "if"] \B"#).expect("a valid pattern");
+let calls: Vec<&str> = trex::scan(&call, code.as_bytes()).iter().map(|found| &code[found.range()]).collect();
+assert_eq!(calls, ["isEmpty(cart)", "showMessage(\"The cart is empty.\")"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> for found in trex.Pattern(r'[\W -- "if"] \B').scan(code):
+...     print(found.text)
+isEmpty(cart)
+showMessage("The cart is empty.")
+hasCoupon(cart)
+applyCoupon(cart.owner, 10)
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '[\W -- "if"] \B' -Path ./cart.js -Raw
+isEmpty(cart)
+showMessage("The cart is empty.")
+hasCoupon(cart)
+applyCoupon(cart.owner, 10)
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+| Set | Matches one token that |
+|---|---|
+| `["ERROR" "WARN"]` | Is `ERROR` or `WARN`. |
+| `[^"GET"]` | Is not `GET`. |
+| `[\W -- "if"]` | Is a word, but not `if`. |
+| `[\W && \h]` | Is a word that has only hex digits. |
+
+A regular expression also uses square brackets. If your pattern is only a set of words, name its kind, or TREX reads it as a regular
+expression:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex -t -o '["isEmpty" "hasCoupon"]' cart.js
+isEmpty
+hasCoupon
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let code = "if (isEmpty(cart)) { showMessage(\"The cart is empty.\"); }\n";
+let check = trex::parse(r#"["isEmpty" "hasCoupon"]"#).expect("a valid pattern");
+let found = trex::scan(&check, code.as_bytes());
+assert_eq!(&code[found[0].range()], "isEmpty");
+```
+
+`trex::parse` reads every pattern as a TREX pattern, and `trex::parse_bytes` reads it as a regular expression.
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [found.text for found in trex.Pattern('["isEmpty" "hasCoupon"]', tokens=True).scan(code)]
+['isEmpty', 'hasCoupon']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> $check = New-TrexPattern '["isEmpty" "hasCoupon"]' -Tokens
+PS> Select-TrexMatch $check -Path ./cart.js -Raw
+isEmpty
+hasCoupon
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+## The characters of a word
+
+Which functions check something? In this script, their names start with `is` or `has`. A regular expression between backticks describes
+the characters of one token:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex -o '`(is|has)[A-Z]\w*`' cart.js
+isEmpty
+hasCoupon
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let code = "if (isEmpty(cart)) { showMessage(\"The cart is empty.\"); }
+if (hasCoupon(cart)) { applyCoupon(cart.owner, 10); }
+";
+let check = trex::parse(r"`(is|has)[A-Z]\w*`").expect("a valid pattern");
+let names: Vec<&str> = trex::scan(&check, code.as_bytes()).iter().map(|found| &code[found.range()]).collect();
+assert_eq!(names, ["isEmpty", "hasCoupon"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [found.text for found in trex.Pattern(r"`(is|has)[A-Z]\w*`").scan(code)]
+['isEmpty', 'hasCoupon']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '`(is|has)[A-Z]\w*`' -Path ./cart.js -Raw
+isEmpty
+hasCoupon
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+The expression must fit the whole token. The word `is` in the message does not fit, because no capital letter follows in it.
+[The characters of a token](../../reference/pattern-syntax/characters/) lists the signs.
+
+## The longer choice
+
+`|` takes the first choice that matches. `||` takes the longer one. In a manual, a number can have a unit after it:
+
+```console
+$ cat manual.txt
+Stop the service and wait 5 minutes.
+Copy the files.
+Start the service, wait 30 seconds, and check it 3 times.
+```
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex -o '\N | \N \W' manual.txt
+5
+30
 3
-4
-
-PS> Select-TrexMatch '"key" ":" \W' -InputObject 'key: value key: other' -Raw
-key: value
-key: other
-
-PS> Select-TrexMatch '"key" ":" \K \W' -InputObject 'key: value key: other' -Raw
-value
-other
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-## Looking around
-
-`~(P)` asserts that `P` matches at the current position without consuming it; `!~(P)` asserts
-it does not. `~<(P)` and `!~<(P)` look backward, and need a `P` of bounded length:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '\W ~(\N)' --text 'x 1 y z 2'
-[0..1] "x"
-[6..7] "z"
-
-$ trex scan '\W !~(\N)' --text 'x 1 y z 2'
-[4..5] "y"
-
-$ trex scan '~<(\N) \W' --text 'x 1 y z 2'
-[4..5] "y"
+$ trex -o '\N || \N \W' manual.txt
+5 minutes
+30 seconds
+3 times
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let found = |pat: &str, text: &str| -> Vec<String> {
-    let p = trex::parse(pat).expect("valid pattern");
-    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
+let manual = "Start the service, wait 30 seconds, and check it 3 times.";
+let find = |pattern: &str| -> Vec<&str> {
+    let pattern = trex::parse(pattern).expect("a valid pattern");
+    trex::scan(&pattern, manual.as_bytes()).iter().map(|found| &manual[found.range()]).collect()
 };
-assert_eq!(found(r"\W ~(\N)", "x 1 y z 2"), ["x", "z"]);
-assert_eq!(found(r"\W !~(\N)", "x 1 y z 2"), ["y"]);
-assert_eq!(found(r"~<(\N) \W", "x 1 y z 2"), ["y"]);
+assert_eq!(find(r"\N | \N \W"), ["30", "3"]);
+assert_eq!(find(r"\N || \N \W"), ["30 seconds", "3 times"]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> found(r"\W ~(\N)", "x 1 y z 2"), found(r"\W !~(\N)", "x 1 y z 2"), found(r"~<(\N) \W", "x 1 y z 2")
-(['x', 'z'], ['y'], ['y'])
+>>> manual = open("manual.txt").read()
+>>> [found.text for found in trex.Pattern(r"\N | \N \W").scan(manual)]
+['5', '30', '3']
+>>> [found.text for found in trex.Pattern(r"\N || \N \W").scan(manual)]
+['5 minutes', '30 seconds', '3 times']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch '\W ~(\N)' -InputObject 'x 1 y z 2' -Raw
-x
-z
-
-PS> Select-TrexMatch '\W !~(\N)' -InputObject 'x 1 y z 2' -Raw
-y
-
-PS> Select-TrexMatch '~<(\N) \W' -InputObject 'x 1 y z 2' -Raw
-y
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-The literal guard `~"lit"` from [binding and balance](../binding-and-balance/#look-ahead-for-a-literal)
-is the cheap case: a presence question over the forward window that a prefilter answers without
-a positional scan.
-
-## Three kinds of choice
-
-`|` is a regex's alternation: the first branch that can match wins. `||` prefers the longest
-overall match. `|>` commits to the first branch that matches and never reconsiders it, which is
-a PEG's ordered choice:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '("a" | "a" "b") "c"' --text 'a b c'
-[0..5] "a b c"
-
-$ trex scan '("a" |> "a" "b") "c"' --text 'a b c'
-no match
-
-$ trex scan '\W | \W \W' --text 'a b'
-[0..1] "a"
-[2..3] "b"
-
-$ trex scan '\W || \W \W' --text 'a b'
-[0..3] "a b"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let found = |pat: &str, text: &str| -> Vec<String> {
-    let p = trex::parse(pat).expect("valid pattern");
-    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
-};
-assert_eq!(found(r#"("a" | "a" "b") "c""#, "a b c"), ["a b c"]);
-assert!(found(r#"("a" |> "a" "b") "c""#, "a b c").is_empty());
-assert_eq!(found(r"\W | \W \W", "a b"), ["a", "b"]);
-assert_eq!(found(r"\W || \W \W", "a b"), ["a b"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> found('("a" | "a" "b") "c"', "a b c"), found('("a" |> "a" "b") "c"', "a b c")
-(['a b c'], [])
->>> found(r"\W | \W \W", "a b"), found(r"\W || \W \W", "a b")
-(['a', 'b'], ['a b'])
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '("a" | "a" "b") "c"' -InputObject 'a b c' -Raw
-a b c
-
-PS> @(Select-TrexMatch '("a" |> "a" "b") "c"' -InputObject 'a b c').Count
-0
-
-PS> Select-TrexMatch '\W | \W \W' -InputObject 'a b' -Raw
-a
-b
-
-PS> Select-TrexMatch '\W || \W \W' -InputObject 'a b' -Raw
-a b
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-## Atomic groups and possessive quantifiers
-
-`(?>P)` keeps only the match `P` prefers; nothing after it can make `P` give a token back.
-`P*+`, `P++` and `P?+` are the same thing spelled on a quantifier:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '\N+ \N' --text '1 2 3'
-[0..5] "1 2 3"
-
-$ trex scan '(?>\N+) \N' --text '1 2 3'
-no match
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let found = |pat: &str, text: &str| -> Vec<String> {
-    let p = trex::parse(pat).expect("valid pattern");
-    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
-};
-assert_eq!(found(r"\N+ \N", "1 2 3"), ["1 2 3"]);
-assert!(found(r"(?>\N+) \N", "1 2 3").is_empty());
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> found(r"\N+ \N", "1 2 3"), found(r"(?>\N+) \N", "1 2 3")
-(['1 2 3'], [])
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '\N+ \N' -InputObject '1 2 3' -Raw
-1 2 3
-
-PS> @(Select-TrexMatch '(?>\N+) \N' -InputObject '1 2 3').Count
-0
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-## Matching up to a symmetry
-
-A scope applies a symmetry to every literal inside it: `(?orbit:case ...)` is a regex's `(?i)`,
-and `(?orbit:shape ...)` and `(?orbit:notation ...)` fold word shape and mathematical notation
-the same way:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '"cat"' --text 'Cat CAT dog cat'
-[12..15] "cat"
-
-$ trex scan '(?orbit:case "cat")' --text 'Cat CAT dog cat'
-[0..3] "Cat"
-[4..7] "CAT"
-[12..15] "cat"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let found = |pat: &str, text: &str| -> Vec<String> {
-    let p = trex::parse(pat).expect("valid pattern");
-    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
-};
-assert_eq!(found(r#""cat""#, "Cat CAT dog cat"), ["cat"]);
-assert_eq!(found(r#"(?orbit:case "cat")"#, "Cat CAT dog cat"), ["Cat", "CAT", "cat"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> found('"cat"', "Cat CAT dog cat"), found('(?orbit:case "cat")', "Cat CAT dog cat")
-(['cat'], ['Cat', 'CAT', 'cat'])
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '"cat"' -InputObject 'Cat CAT dog cat' -Raw
-cat
-
-PS> Select-TrexMatch '(?orbit:case "cat")' -InputObject 'Cat CAT dog cat' -Raw
-Cat
-CAT
-cat
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-## Token classes
-
-A class is a set of single-token atoms: union `[\N \W]`, complement `[^\N]`, intersection
-`[\W && \h]`, subtraction `[\W -- "if"]`:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '[\W && \h]' --text 'deadbeef xyz cafe'
-[0..8] "deadbeef"
-[13..17] "cafe"
-
-$ trex scan '[\W -- "if"]' --text 'if x if y'
-[3..4] "x"
-[8..9] "y"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let found = |pat: &str, text: &str| -> Vec<String> {
-    let p = trex::parse(pat).expect("valid pattern");
-    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
-};
-assert_eq!(found(r"[\W && \h]", "deadbeef xyz cafe"), ["deadbeef", "cafe"]);
-assert_eq!(found(r#"[\W -- "if"]"#, "if x if y"), ["x", "y"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> found(r"[\W && \h]", "deadbeef xyz cafe"), found(r'[\W -- "if"]', "if x if y")
-(['deadbeef', 'cafe'], ['x', 'y'])
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '[\W && \h]' -InputObject 'deadbeef xyz cafe' -Raw
-deadbeef
-cafe
-
-PS> Select-TrexMatch '[\W -- "if"]' -InputObject 'if x if y' -Raw
-x
-y
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-## Inside a token
-
-A byte-pattern between backticks matches the characters of one whole token. `\p{L}` matches
-any letter, in any script:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '`\p{L}+`' --text 'héllo wörld 123'
-[0..6] "héllo"
-[7..13] "wörld"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let pat = trex::parse(r"`\p{L}+`").expect("valid pattern");
-let text = "héllo wörld 123";
-let found: Vec<&str> = trex::scan(&pat, text.as_bytes()).iter().map(|s| &text[s.range()]).collect();
-assert_eq!(found, ["héllo", "wörld"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> found(r"`\p{L}+`", "héllo wörld 123")
-['héllo', 'wörld']
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '`\p{L}+`' -InputObject 'héllo wörld 123' -Raw
-héllo
-wörld
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-`\d`, `\a`, `\u`, `\l` and `\h` match one ASCII digit, letter, uppercase letter, lowercase
-letter or hex digit, and a class can hold them, so `[\u\d]` is an uppercase letter or a digit:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '`[\u\d]{2,}`' --text 'codes AB12, Q7, x9 and IDs'
-[6..10] "AB12"
-[12..14] "Q7"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let pat = trex::parse(r"`[\u\d]{2,}`").expect("valid pattern");
-let text = "codes AB12, Q7, x9 and IDs";
-let found: Vec<&str> = trex::scan(&pat, text.as_bytes()).iter().map(|s| &text[s.range()]).collect();
-assert_eq!(found, ["AB12", "Q7"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> found(r"`[\u\d]{2,}`", "codes AB12, Q7, x9 and IDs")
-['AB12', 'Q7']
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '`[\u\d]{2,}`' -InputObject 'codes AB12, Q7, x9 and IDs' -Raw
-AB12
-Q7
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-A class also takes POSIX names such as `[:alnum:]`. A byte-pattern always matches the whole
-token, so it needs no `^` or `$`. [Byte-patterns](../../reference/pattern-syntax/#byte-patterns)
-lists every escape and POSIX name, and the parse errors.
-
-## When a regex is the job
-
-Everything above reads tokens: each atom matches whole tokens, and a byte-pattern between
-backticks stays inside one. Sometimes the job is a plain regular expression instead, a match that
-starts in the middle of a word or runs across the space between two. A raw search reads the
-byte-pattern language over the input's bytes and adds what a regex has beyond it: `^` and `$` at
-each line, capturing groups, lookaround, back-references and atomic groups. Ask for one with
-`--bytes` on the command line, `trex::parse_bytes` in Rust, `bytes=True` in Python and `-Bytes`
-in PowerShell.
-
-Here `(\w+)` captures a word and `\1` asks for the same bytes again, so the search finds a word
-written twice:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan --bytes '\b(\w+) \1\b' --text 'the the cat sat sat on'
-[0..7] "the the"  captures: 1="the"
-[12..19] "sat sat"  captures: 1="sat"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let pat = trex::parse_bytes(r"\b(\w+) \1\b").expect("valid pattern");
-let text = "the the cat sat sat on";
-let found: Vec<&str> = trex::scan(&pat, text.as_bytes()).iter().map(|s| &text[s.range()]).collect();
-assert_eq!(found, ["the the", "sat sat"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> [m.text for m in trex.Pattern(r"\b(\w+) \1\b", bytes=True).scan("the the cat sat sat on")]
-['the the', 'sat sat']
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '\b(\w+) \1\b' -InputObject 'the the cat sat sat on' -Bytes -Raw
-the the
-sat sat
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-A raw search reports leftmost-first matches, as Perl, Python's `re` and Rust's `regex` do, but
-it never backtracks: like the token engine, it follows every way a match can go at once,
-lookaround and back-references included. It reads a file as its own bytes, so it finds a byte sequence in a
-binary file too, and `trex grep -P` runs one over files and prints lines as GNU grep does.
-[A raw search](../../reference/pattern-syntax/#a-raw-search) lists everything it takes.
-
-## Shapes you declare
-
-When your data has a kind the lexer does not know, a ticket id or a part number, declare it: a
-name and a bounded byte-pattern, tried before the built-in recognizers and matched by name.
-[Your own atoms](../your-own-atoms/) covers declaring, testing and sharing them in full:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '\{ticket}' --shape 'ticket = `[A-Z]{2,4}-\d{1,4}`' --text 'see AB-12 and XYZ-9 now'
-[4..9] "AB-12"
-[14..19] "XYZ-9"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let mut shapes = trex::ShapeSet::new();
-shapes.declare_text("shape ticket = `[A-Z]{2,4}-\\d{1,4}`").expect("a declaration that parses");
-let pat = trex::parser::parse_with_shapes(r"\{ticket}", &shapes).expect("valid pattern");
-let text = "see AB-12 and XYZ-9 now";
-let found: Vec<&str> = trex::scan_with_shapes(&pat, text.as_bytes(), &shapes).iter().map(|s| &text[s.range()]).collect();
-assert_eq!(found, ["AB-12", "XYZ-9"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> _ = open("ticket.trex", "w").write("shape ticket = `[A-Z]{2,4}-\\d{1,4}`\n")
->>> [m.text for m in trex.Pattern(r"\{ticket}", lib="ticket.trex").scan("see AB-12 and XYZ-9 now")]
-['AB-12', 'XYZ-9']
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Register-TrexAtom ticket '[A-Z]{2,4}-\d{1,4}'
-PS> Select-TrexMatch '\{ticket}' -InputObject 'see AB-12 and XYZ-9 now' -Raw
-AB-12
-XYZ-9
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-## Anchors on supertokens
-
-Above tokens are [supertokens](../../explanation/architecture/#supertokens), such as a call, a binding, a
-key/value entry or a list, read from punctuation and bracket shape and never from a language's
-keywords. `@super` holds at the first token of a supertoken, and `@super:role` where the
-supertoken containing the token has that role. A number inside a binding is a value and a number
-inside a call is an argument:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '@super:call \W' --text 'x = 1 ; foo(a, b) ; y : 2'
-[8..11] "foo"
-
-$ trex scan '@super:assign \N' --text 'x = 1 ; foo(a, b) ; y : 2'
-[4..5] "1"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let found = |pat: &str, text: &str| -> Vec<String> {
-    let p = trex::parse(pat).expect("valid pattern");
-    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
-};
-assert_eq!(found(r"@super:call \W", "x = 1 ; foo(a, b) ; y : 2"), ["foo"]);
-assert_eq!(found(r"@super:assign \N", "x = 1 ; foo(a, b) ; y : 2"), ["1"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> found(r"@super:call \W", "x = 1 ; foo(a, b) ; y : 2"), found(r"@super:assign \N", "x = 1 ; foo(a, b) ; y : 2")
-(['foo'], ['1'])
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '@super:call \W' -InputObject 'x = 1 ; foo(a, b) ; y : 2' -Raw
-foo
-
-PS> Select-TrexMatch '@super:assign \N' -InputObject 'x = 1 ; foo(a, b) ; y : 2' -Raw
-1
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-The predictive anchors take a grain too. `@seam`, which is `@seam:token`, cuts where the
-sequence of token kinds stops predicting itself, a break in the shape of a statement rather than
-in a word; `@seam:byte` cuts where the bytes do, and `@seam:super` where the supertoken roles do:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '@seam:token \W' --text 'let x = 1 ; let y = 2 ; print x ; print y ;'
-[4..5] "x"
-[34..39] "print"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let pat = trex::parse(r"@seam:token \W").expect("valid pattern");
-let text = "let x = 1 ; let y = 2 ; print x ; print y ;";
-let found: Vec<&str> = trex::scan(&pat, text.as_bytes()).iter().map(|s| &text[s.range()]).collect();
-assert_eq!(found, ["x", "print"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> found(r"@seam:token \W", "let x = 1 ; let y = 2 ; print x ; print y ;")
-['x', 'print']
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '@seam:token \W' -InputObject 'let x = 1 ; let y = 2 ; print x ; print y ;' -Raw
-x
-print
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-## Thresholds read from the stream
-
-A threshold can be read from the stream at every token instead of written in the pattern as
-`\N{>6}` is: from the window of tokens before the token, its column in a periodic record, or the
-earlier values bound to a key. `\N{>+1}` is a number an order of magnitude above the mean of the
-window before it:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '\N{>+1}' --text 'v 1 2 3 1 2 3 5000 2 3'
-[14..18] "5000"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let pat = trex::parse(r"\N{>+1}").expect("valid pattern");
-let text = "v 1 2 3 1 2 3 5000 2 3";
-assert_eq!(&text[trex::scan(&pat, text.as_bytes())[0].range()], "5000");
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> found(r"\N{>+1}", "v 1 2 3 1 2 3 5000 2 3")
-['5000']
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '\N{>+1}' -InputObject 'v 1 2 3 1 2 3 5000 2 3' -Raw
-5000
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-`@phase:k` is column `k` of a periodic record, with no delimiter named: the period is read from
-the record itself. `\N{>+2:phase}` is a value two orders above its own column:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '@phase:2 \N' --text 'a , 1 , x ; b , 2 , y ; c , 3 , z ; d , 4 , w ;'
-[4..5] "1"
-[16..17] "2"
-[28..29] "3"
-[40..41] "4"
-
-$ trex scan '\N{>+2:phase}' --text 'a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;'
-[30..34] "9000"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let found = |pat: &str, text: &str| -> Vec<String> {
-    let p = trex::parse(pat).expect("valid pattern");
-    trex::scan(&p, text.as_bytes()).iter().map(|s| text[s.range()].to_string()).collect()
-};
-assert_eq!(found(r"@phase:2 \N", "a , 1 , x ; b , 2 , y ; c , 3 , z ; d , 4 , w ;"), ["1", "2", "3", "4"]);
-assert_eq!(found(r"\N{>+2:phase}", "a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;"), ["9000"]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> found(r"@phase:2 \N", "a , 1 , x ; b , 2 , y ; c , 3 , z ; d , 4 , w ;")
-['1', '2', '3', '4']
->>> found(r"\N{>+2:phase}", "a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;")
-['9000']
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '@phase:2 \N' -InputObject 'a , 1 , x ; b , 2 , y ; c , 3 , z ; d , 4 , w ;' -Raw
-1
-2
+PS> Select-TrexMatch '\N | \N \W' -Path ./manual.txt -Raw
+5
+30
 3
-4
 
-PS> Select-TrexMatch '\N{>+2:phase}' -InputObject 'a , 10 , x ; b , 12 , y ; c , 9000 , z ; d , 11 , w ;' -Raw
-9000
+PS> Select-TrexMatch '\N || \N \W' -Path ./manual.txt -Raw
+5 minutes
+30 seconds
+3 times
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-With a key bound to a register, `\N{>+1:k}` is a value an order above every value bound to that
-key before. The sizes below are large but bound to another key, so only the latency that breaks
-its own history matches:
+## A regular expression in a pattern
+
+Which hosts needed more than one second for a reply?
+
+```console
+$ cat ping.log
+08:00 web-1.shop.example 12ms
+08:00 db-1.shop.example 1400ms
+08:01 web-2.shop.example 9ms
+08:01 db-1.shop.example 1650ms
+```
+
+A host name such as `db-1.shop.example` consists of several tokens, because it contains `-` and `.`. Describe it by its characters:
+`(?bytes:A)` is a regular expression A as one part of a TREX pattern. The other part compares the duration by its value:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '"latency":k "=" \N{>+1:k}' --text 'latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;'
-[64..79] "latency = 12000"  captures: k="latency"
+$ trex scan '(?bytes:[\w.-]+):host \R{>1s}:took' ping.log --format '${host} needed ${took}'
+db-1.shop.example needed 1400ms
+db-1.shop.example needed 1650ms
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let pat = trex::parse(r#""latency":k "=" \N{>+1:k}"#).expect("valid pattern");
-let text = b"latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;";
-let m = &trex::captures(&pat, text, &trex::scan(&pat, text))[0];
-assert_eq!((&text[m.start..m.end], m.group("k", text)), (&b"latency = 12000"[..], Some(&b"latency"[..])));
+let log = b"08:00 web-1.shop.example 12ms
+08:00 db-1.shop.example 1400ms
+";
+let slow = trex::parse(r"(?bytes:[\w.-]+):host \R{>1s}:took").expect("a valid pattern");
+let matches = trex::captures(&slow, log, &trex::scan(&slow, log));
+assert_eq!(matches[0].group("host", log), Some(&b"db-1.shop.example"[..]));
+assert_eq!(matches[0].group("took", log), Some(&b"1400ms"[..]));
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> m = trex.Pattern(r'"latency":k "=" \N{>+1:k}').find("latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;")
->>> m.text, m["k"]
-('latency = 12000', 'latency')
+>>> replies = open("ping.log").read()
+>>> for found in trex.Pattern(r"(?bytes:[\w.-]+):host \R{>1s}:took").scan(replies):
+...     print(found["host"], "needed", found["took"])
+db-1.shop.example needed 1400ms
+db-1.shop.example needed 1650ms
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch '"latency":k "=" \N{>+1:k}' -InputObject 'latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;' | ForEach-Object { $_.Text + ' / ' + $_.Captures.k }
-latency = 12000 / latency
+PS> Select-TrexMatch '(?bytes:[\w.-]+):host \R{>1s}:took' -Path ./ping.log -Format '${host} needed ${took}'
+db-1.shop.example needed 1400ms
+db-1.shop.example needed 1650ms
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-The [how-to on outliers](../../how-to/find-outliers/) works through these on a log, and the
-[context reference](../../reference/axes/context/) says which tokens each context folds.
+This table helps you to choose:
 
-## Next
+| You search for | Use |
+|---|---|
+| Certain characters, also inside a word | A regular expression. |
+| A value, a pair of brackets or a saved name | A TREX pattern. |
+| Both in one match | A TREX pattern with `(?bytes:A)`. |
 
-[Your own atoms](../your-own-atoms/) declares the kinds your data has that TREX does not ship.
-The [pattern syntax reference](../../reference/pattern-syntax/) is the complete table, and the
-[explanation](../../explanation/) says why none of it backtracks.
+## Try it
+
+The backup program copied some files again. At which times? Print only the time of each of these lines:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex -o '^ \T ~("copy")' backup.log
+02:01:12
+02:02:09
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let log = "02:02:00 backup of /srv/wiki started
+02:02:09 copy failed, trying again
+02:02:31 backup of /srv/wiki failed
+";
+let again = trex::parse(r#"^ \T ~("copy")"#).expect("a valid pattern");
+let found = trex::scan(&again, log.as_bytes());
+assert_eq!(&log[found[0].range()], "02:02:09");
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [found.text for found in trex.Pattern(r'^ \T ~("copy")').scan(log)]
+['02:01:12', '02:02:09']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '^ \T ~("copy")' -Path ./backup.log -Raw
+02:01:12
+02:02:09
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+In the [next chapter](../your-own-atoms/), you give names to the values in your own files.

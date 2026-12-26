@@ -6,12 +6,14 @@ sidebar:
   open: true
 ---
 
-The TREX documentation follows the [Diátaxis](https://diataxis.fr/) structure. Four sections,
-each answering a different reader question.
+The documentation has four sections:
 
-{{< cards >}}
-  {{< card link="tutorial/" title="Tutorial" subtitle="From a first scan to binding, balance, the axes and the rest of the pattern language." icon="academic-cap" >}}
-  {{< card link="how-to/" title="How-To" subtitle="One task each: extract fields, rename matches, find tables, segment without delimiters, and more." icon="book-open" >}}
-  {{< card link="reference/" title="Reference" subtitle="The pattern syntax, every task and axis, and the command line, Rust, Python and PowerShell surfaces." icon="document-text" >}}
-  {{< card link="explanation/" title="Explanation" subtitle="How TREX reads input and runs a match: tokens, the two engines, dual-grain scanning, the modules." icon="light-bulb" >}}
-{{< /cards >}}
+| Section | Use it to |
+|---|---|
+| [Tutorial](tutorial/) | Learn TREX step by step, from the installation to names for your own formats. |
+| [Guides](how-to/) | Solve a task, such as a search in a folder, a table from a log, or a mask for private data. |
+| [Reference](reference/) | Look up a pattern, an option of a command, or a function in Rust, Python or PowerShell. |
+| [Explanation](explanation/) | Read how TREX works, and how it differs from regular expressions. |
+
+If TREX is new to you, start with [Getting started](tutorial/getting-started/). For a search in a file or a folder, read
+[Search with the default command](how-to/search-files/the-default-command/).
