@@ -618,10 +618,10 @@ impl Palette {
         }
         if let Some(rest) = spec.strip_prefix("capture:") {
             let (name, rest) = rest.split_once(':').ok_or_else(|| {
-                format!("{spec:?} names a register and nothing to paint it; write capture:NAME:fg:COLOR")
+                format!("{spec:?} gives no color for the saved name; write capture:NAME:fg:COLOR")
             })?;
             if name.is_empty() {
-                return Err(format!("{spec:?} names no register; write capture:NAME:fg:COLOR"));
+                return Err(format!("{spec:?} gives no saved name; write capture:NAME:fg:COLOR"));
             }
             // A second spec for one register builds on the first, so
             // `capture:host:fg:blue` then `capture:host:style:bold` is one

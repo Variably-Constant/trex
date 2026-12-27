@@ -1,16 +1,16 @@
 [package]
 name = "trex-pwrs"
-version = "0.4.1"
+version = "0.5.0"
 authors = ["Mark Newton"]
 edition = "2024"
 rust-version = "1.98"
 description = """TREX (Token Regular EXpression) is a regex-shaped pattern language over typed \
 tokens. The lexer reads the input once into typed tokens and a pattern matches over them: a \
 whole number, word, quoted string, IP address, URL, email address, timestamp, version and 17 \
-more kinds are one atom each, and the whitespace between tokens is never written. A capture binds a named register that a \
-later token must equal, a balanced bracket group matches whole, and matching does not \
-backtrack. Seventeen property axes read what the input does at each position, and a pattern \
-can ask any of them there."""
+more kinds are one atom each, and the whitespace between tokens is never written. A pattern \
+can save a text under a name and require it again later, a balanced bracket group matches \
+whole, and matching does not backtrack. Seventeen property axes measure the input at each \
+position, and a pattern can use most of them as a condition."""
 license = "MIT"
 repository = "https://github.com/Variably-Constant/trex"
 keywords = ["powershell", "regex", "tokens", "pattern-matching", "text-search", "cmdlet"]
@@ -23,10 +23,12 @@ publish = false
 company = "Variably Constant"
 copyright = "(c) 2026 Mark Newton"
 license-uri = "https://github.com/Variably-Constant/trex/blob/main/LICENSE-MIT"
-release-notes = """This version is the first signed one. The module's manifest, scripts and \
-Windows libraries carry an Authenticode signature by Variably Constant, timestamped, and \
-Trex.cat, signed the same way, covers every file of the module, the Linux and macOS libraries \
-among them. What the module does is 0.4.0's. What changed is listed in \
+release-notes = """Some patterns find other matches than in 0.4.1, so read the breaking changes in \
+the changelog first. A word without quotes is that whole word, a quoted text can have several \
+tokens, and a declared shape matches whole words only, unless it has -Prefix. A relative condition \
+such as {>+5s} compares values, and not the lengths of the texts. A compressed file is read as the \
+text in it, and the parts of a program or a database that is given by name are searched without \
+-Binary. Protect-TrexText also searches inside quotes. Every change is listed in \
 https://github.com/Variably-Constant/trex/blob/main/CHANGELOG.md."""
 
 # The module's native library. Its name is the file every platform folder

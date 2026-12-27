@@ -126,13 +126,15 @@ Save the output in a file, and search that file as usual.
 
 ### Read the records without changing the file
 
-`--record-start` gives the pattern for the start of a record. This command prints the second record:
+`--record-start` gives the pattern for the start of a record. `trex scan` then searches records in place of lines, and
+prints the ones that have a match for `-e`:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex lines 2..2 --record-start '\T' joined.log
+$ trex scan --any -e '"slow"' --record-start '\T' joined.log
 2026-03-02T21:59:40Z db-01 query slow 812ms
+2026-03-02T22:04:51Z db-01 query slow 1450ms
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -143,9 +145,10 @@ let joined = b"2026-03-02T21:58:12Z web-01 started 2026-03-02T21:59:40Z db-01 qu
 ";
 let start = trex::parse(r"\T").expect("valid pattern");
 let records = RecordUnit::Start(start).records(joined).expect("records");
-assert_eq!(records.len(), 5);
-let (from, to) = records[1];
-assert_eq!(joined[from..to].trim_ascii(), b"2026-03-02T21:59:40Z db-01 query slow 812ms");
+let word = trex::parse(r#""slow""#).expect("valid pattern");
+let slow: Vec<&[u8]> = records.iter().map(|&(from, to)| joined[from..to].trim_ascii()).filter(|record| trex::is_match(&word, record)).collect();
+assert_eq!((records.len(), slow.len()), (5, 2));
+assert_eq!(slow[0], b"2026-03-02T21:59:40Z db-01 query slow 812ms");
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -163,7 +166,7 @@ PS> (Find-TrexRecord '"slow"' -Path ./joined.log -RecordStart '\T').Text
 {{< /tab >}}
 {{< /tabs >}}
 
-The Python and PowerShell examples also search the records, and return only the ones with `slow` in them.
+To print records by their number, use `trex lines`. `trex lines 2..2 --record-start '\T' joined.log` prints the second one.
 
 ## Records with a fixed layout
 
@@ -465,11 +468,6 @@ PS> Get-Content ./jobs.log | Edit-TrexText '(\T "job"):start' '\n${start}'
 ```
 {{< /tab >}}
 {{< /tabs >}}
-
-### A record search prints the whole file
-
-`trex scan --any -e '"slow"' --record-start '\T' joined.log` finds the right records, but it prints every
-line that has one of them. Here that is the whole file. Add `--json` to get the text of each record.
 
 ## Next steps
 

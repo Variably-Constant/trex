@@ -47,5 +47,5 @@ The feature `tandem` is on by default. A program that needs only the CPU can lea
 
 ```toml
 [dependencies]
-trex-re = { version = "0.4.1", default-features = false }
+trex-re = { version = "0.5.0", default-features = false }
 ```

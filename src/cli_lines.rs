@@ -81,7 +81,7 @@ fn usage(which: Listing, asked: bool) {
 /// A count of records, as a listing takes it.
 fn count_of(name: &str, value: &str) -> Result<usize, String> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("trex {name}: the number of records comes first, as in `trex {name} 10 FILE`, not {value:?}"));
+        return Err(format!("trex {name}: the number of records comes first, as in `trex {name} 10 FILE`, not '{value}'"));
     }
     value.parse::<usize>().map_err(|e| format!("trex {name}: {value}: {e}"))
 }
@@ -328,6 +328,7 @@ fn read_words(which: Listing, args: &[String]) -> Result<Words, Unread> {
             "trex {name}: -f reads on as a file grows, past the end of what is printed, and a head or a range with a last record ends before the file does; follow a tail or a range A.."
         )));
     }
+    walk.contents = trex::files::Contents::for_search(binary);
     Ok(Words { select, inputs: positionals, record, numbered, follow, with_filename, binary, walk, color, colors })
 }
 
@@ -360,7 +361,7 @@ fn list(which: Listing, words: Words, unit: &trex::records::RecordUnit, painter:
     let headed = with_filename.unwrap_or_else(|| a_directory || inputs.several());
     // Lines print with their numbers where -n asks and never with offsets,
     // so a tail is not placed.
-    let asked = Asked { numbers: numbered, binary, ..Asked::default() };
+    let asked = Asked { numbers: numbered, binary, growing: follow, ..Asked::default() };
     let mut failed = !walk_errors.is_empty();
     let mut printed_any = false;
     let mut followees: Vec<Followee> = Vec::new();
@@ -426,7 +427,7 @@ fn list(which: Listing, words: Words, unit: &trex::records::RecordUnit, painter:
                 path: path.clone(),
                 label,
                 offset: part.input_len,
-                decoder: Incremental::after(part.encoding),
+                decoder: part.decoder(),
                 next_line: part.line_base.map(|before| before + printed_lines + 1),
                 pending: part.text[complete..].to_vec(),
             });
@@ -434,10 +435,11 @@ fn list(which: Listing, words: Words, unit: &trex::records::RecordUnit, painter:
         // The members of an archive are listed once, since the file that can
         // change is the archive; said once for each archive.
         if follow
-            && let Source::Member { container, .. } = src
+            && let Source::Member { container, path, .. } = src
             && !archives_listed.contains(container)
         {
-            crate::out::say!("trex: {}: the members of an archive are listed once and not followed", container.display());
+            let what = if path.is_empty() { "a compressed file is" } else { "the members of an archive are" };
+            crate::out::say!("trex: {}: {what} listed once and not followed", container.display());
             archives_listed.push(container.clone());
         }
     }
@@ -541,38 +543,38 @@ struct Followee {
 }
 
 impl Followee {
-    /// Print what the file gained, `text` decoded: as it arrives, or, where
-    /// the lines are numbered, each line once its newline arrives.
+    /// What there is to print once `text`, the next of the file's text, has
+    /// arrived: the text as it is, or, where the lines are numbered, the lines
+    /// whose ends are here.
+    fn ready(&mut self, text: Vec<u8>, numbered: bool) -> Vec<u8> {
+        if !numbered {
+            return text;
+        }
+        self.pending.extend_from_slice(&text);
+        let ended = self.pending.iter().rposition(|&b| b == b'\n').map_or(0, |last| last + 1);
+        self.pending.drain(..ended).collect()
+    }
+
+    /// What there is still to print of a file that was truncated, replaced or
+    /// removed, the line it was receiving among it. What arrives next begins the
+    /// file then under its name.
+    fn rest(&mut self, numbered: bool) -> Vec<u8> {
+        let cut_short = std::mem::replace(&mut self.decoder, Incremental::from_start()).finish();
+        let mut rest = self.ready(cut_short, numbered);
+        rest.append(&mut self.pending);
+        rest
+    }
+
+    /// Print `text`, its lines numbered from the file's next line where the
+    /// lines are numbered.
     fn print(&mut self, text: &[u8], numbered: bool, painter: &trex::paint::Painter) -> std::io::Result<()> {
         if !numbered {
             return write_raw(text);
         }
-        self.pending.extend_from_slice(text);
-        let Some(last) = self.pending.iter().rposition(|&b| b == b'\n') else {
-            return Ok(());
-        };
-        let lines: Vec<u8> = self.pending.drain(..=last).collect();
-        self.number(&lines, painter);
-        Ok(())
-    }
-
-    /// Print `lines`, whole lines of the file, numbered from its next line.
-    fn number(&mut self, lines: &[u8], painter: &trex::paint::Painter) {
-        let index = LineIndex::new(lines).within(Some(0), self.next_line.map(|next| next - 1));
-        trex::report::numbered_lines(lines, &index, painter, &mut |l| crate::out::line(l));
+        let index = LineIndex::new(text).within(Some(0), self.next_line.map(|next| next - 1));
+        trex::report::numbered_lines(text, &index, painter, &mut |l| crate::out::line(l));
         self.next_line = self.next_line.map(|next| next + index.lines());
-    }
-
-    /// The file was truncated, replaced or removed: print the line it was
-    /// still receiving, and read the file now under its name from the start,
-    /// its first line the first.
-    fn restart(&mut self, numbered: bool, painter: &trex::paint::Painter) {
-        if numbered && !self.pending.is_empty() {
-            let partial = std::mem::take(&mut self.pending);
-            self.number(&partial, painter);
-        }
-        self.next_line = Some(1);
-        self.decoder = Incremental::from_start();
+        Ok(())
     }
 }
 
@@ -606,34 +608,38 @@ fn follow_listing(mut files: Vec<Followee>, numbered: bool, headed: bool, painte
             }
         };
         let f = &mut files[i];
-        match change {
+        let grew = matches!(change, Change::Appended { .. });
+        let text = match change {
             Change::Appended { bytes, .. } => {
                 let text = f.decoder.decode(&bytes);
-                if text.is_empty() {
-                    continue;
-                }
-                if headed && last != i {
-                    crate::out::line("");
-                    crate::out::line(&trex::report::listing_header(&f.label, painter));
-                    last = i;
-                }
-                if let Err(e) = f.print(&text, numbered, painter) {
-                    crate::out::say!("trex: cannot write the standard output: {e}");
-                    return ExitCode::FAILURE;
-                }
+                f.ready(text, numbered)
             }
             Change::Truncated => {
                 crate::out::say!("trex: {}: truncated; printing it from its start", f.label);
-                f.restart(numbered, painter);
+                f.rest(numbered)
             }
             Change::Replaced => {
                 crate::out::say!("trex: {}: replaced by another file; printing that from its start", f.label);
-                f.restart(numbered, painter);
+                f.rest(numbered)
             }
             Change::Gone => {
                 crate::out::say!("trex: {}: removed; waiting for a file under its name", f.label);
-                f.restart(numbered, painter);
+                f.rest(numbered)
             }
+        };
+        if !text.is_empty() {
+            if headed && last != i {
+                crate::out::line("");
+                crate::out::line(&trex::report::listing_header(&f.label, painter));
+                last = i;
+            }
+            if let Err(e) = f.print(&text, numbered, painter) {
+                crate::out::say!("trex: cannot write the standard output: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        if !grew {
+            f.next_line = Some(1);
         }
     }
 }

@@ -272,6 +272,6 @@ pwrs::export_module! {
         structure::Texture,
         structure::RegionKind,
     ],
-    on_load: notes::keep_notes,
+    on_load: settings::load,
     on_unload: notes::release_notes,
 }

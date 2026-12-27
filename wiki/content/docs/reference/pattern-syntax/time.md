@@ -149,7 +149,8 @@ The setting in a program applies to all later searches. This table shows how to 
 | `\T{<+500ms:first}` | A time less than 500 ms after `first`, or before it. |
 | `\T{<-30m:first}` | A time more than 30 minutes before `first`. |
 
-Both times need a date. For times such as `12:30`, these conditions find nothing.
+Two times without a date are compared by the shortest way on the clock, also at midnight. `00:01` is two minutes after
+`23:59`, and `13:30` is 11 hours and 30 minutes before `01:00`. A time with a date and one without a date never match.
 
 This pattern finds two lines with a gap of more than 10 minutes between them:
 

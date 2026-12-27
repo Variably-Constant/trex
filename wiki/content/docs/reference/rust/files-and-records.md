@@ -34,7 +34,7 @@ for file in &files {
 assert_eq!(places, [(2, 16)]);
 ```
 
-`read_source` returns the bytes of the file. `encoding::decode` changes UTF-16 and UTF-32 into UTF-8, and removes a byte order mark. It leaves all other bytes unchanged.
+`read_source` returns the bytes of the file. `encoding::decode` changes UTF-16 and UTF-32 into UTF-8, and removes a byte order mark. It leaves all other bytes unchanged. `encoding::read_text(path)` reads and converts one text file, and returns an error for a file that is not text.
 
 | Field of `WalkOptions` | Effect |
 |---|---|
@@ -43,13 +43,20 @@ assert_eq!(places, [(2, 16)]);
 | `hidden` | Takes hidden files too. |
 | `no_ignore` | Also takes the files that a `.gitignore` file excludes. |
 | `follow` | Follows symbolic links. |
-| `no_open` | Does not open archives. |
-| `archives_only` | Opens archives, but not programs, databases and media files. |
+| `no_open` | Does not open archives, compressed files and other files with parts. |
+| `archives_only` | Opens archives and compressed files, but not programs, databases and media files. |
+| `contents` | `Contents::Text`, the default, reads a compressed file as the text inside, and the rows of a table as lines. `Contents::Stored` reads the bytes in the file. |
 | `sort` | The order of the files. |
 
-`files::Walk` is an iterator over the same files. Use it for a large folder.
+`files::Walk` is an iterator over the same files. Use it for a large folder. `files::input_at` returns the one file at a path,
+such as `app.log.gz` or `release.zip/docs/README.md`.
 
-`source.name()` is the name of a file. A file in an archive is named after both, such as `release.zip/docs/README.md`.
+| Method of a `Source` | Result |
+|---|---|
+| `name()` | The name. A file in an archive is named after both, such as `release.zip/docs/README.md`. |
+| `is_binary(&bytes)` | `true` if a search leaves it out. A part of a program or a database that you named is not left out. |
+| `by_texts()` | A part of a program with each of its texts on a line, or `None`. |
+| `written_to()` | The path for a changed text, or an error for a file inside another file. |
 
 ## Read a part of a file
 

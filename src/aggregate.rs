@@ -83,6 +83,11 @@ pub struct Column {
     pub kind: TokenKind,
 }
 
+/// Why a register whose kind differs between matches has no column, as every
+/// surface says it after the name.
+pub const SEVERAL_KINDS: &str = "it can have values of several kinds, as a run of tokens, an alternation, a class such \
+                                 as \\{qty} and two patterns of a set do; save a token of one kind, as in \\{quantity}:q";
+
 /// Why a column cannot be computed, found before any input is read. Each
 /// surface words it in its own terms: a flag on the command line, a
 /// parameter in PowerShell, a keyword in Python.
@@ -93,13 +98,77 @@ pub enum ColumnError {
     NotOneRegister { agg: Agg, spec: String },
     /// The pattern binds no register of that name.
     NotBound { agg: Agg, register: String },
-    /// The register binds a run, a repetition or an alternation, whose kind
-    /// differs between matches.
+    /// The register can bind tokens of several kinds, which have no value in
+    /// common: [`SEVERAL_KINDS`].
     NoSingleKind { agg: Agg, register: String },
     /// The kind cannot carry the aggregate: no arithmetic on it, or no order.
     NotAdmitted { agg: Agg, register: String, kind: TokenKind },
     /// A linear percentile over a kind that cannot be interpolated.
     LinearOnOrdered { register: String, kind: TokenKind },
+}
+
+impl std::fmt::Display for ColumnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let named = |agg: Agg| match agg {
+            Agg::Sum => "a sum".to_string(),
+            Agg::Avg => "an average".to_string(),
+            Agg::Min => "a minimum".to_string(),
+            Agg::Max => "a maximum".to_string(),
+            Agg::Pct(p) => format!("the percentile {p}"),
+        };
+        match self {
+            ColumnError::NotOneRegister { agg, spec } => {
+                write!(f, "{} takes one saved name, as `size` or `${{size}}`, not '{spec}'", named(*agg))
+            }
+            ColumnError::NotBound { agg, register } => {
+                write!(f, "{} of `{register}` is not possible: the pattern saves nothing as {register}", named(*agg))
+            }
+            ColumnError::NoSingleKind { agg, register } => write!(
+                f,
+                "{} of `{register}` is not possible: {SEVERAL_KINDS}",
+                named(*agg)
+            ),
+            ColumnError::NotAdmitted { agg, register, kind } => write!(
+                f,
+                "{} of `{register}` is not possible: its kind is {}, and {}",
+                named(*agg),
+                kind.name(),
+                kinds_admitted(*agg)
+            ),
+            ColumnError::LinearOnOrdered { register, kind } => write!(
+                f,
+                "a linear percentile of `{register}` is not possible: its kind is {}, and nothing between two of \
+                 them can be computed; use nearest, lower or hybrid",
+                kind.name()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ColumnError {}
+
+/// Why a kind that does not admit `agg` is refused, and which kinds admit it.
+#[must_use]
+pub fn kinds_admitted(agg: Agg) -> &'static str {
+    if agg.needs_arithmetic() {
+        "adding one is not defined. Numeric kinds are number, bytesize, duration, money, percent, quantity, and the \
+         samples and values of other file formats"
+    } else {
+        "it has no value to order. Ordered kinds are the numeric ones plus timestamp, version and address"
+    }
+}
+
+/// What a message says after the name of a column of `agg` that has no value
+/// for some of the `shown` rows a table writes: how many rows, and the first of
+/// them with the reason. `without` is those rows, each its key and the values
+/// it collected, and `None` comes back where there are none. A row whose
+/// matches bound no value has nothing to add or to order, and is not one of
+/// them.
+#[must_use]
+pub fn no_value(agg: Agg, without: &[(&[u8], &Collected)], shown: usize) -> Option<String> {
+    let (key, held) = without.first()?;
+    let rows = if shown == 1 { String::new() } else { format!(" for {} of {shown} keys", without.len()) };
+    Some(format!("has no value{rows}: '{}' {}", String::from_utf8_lossy(key), held.why_none(agg)))
 }
 
 /// The single register `spec` names, written as a report reference
@@ -487,6 +556,23 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_column_names_its_register_and_the_reason() {
+        let k = kinds(r"\W:host \N:n \T:at \V:ver (\W \W):pair \{qty}:size");
+        for (agg, spec, message) in [
+            (Agg::Sum, "${n}/${n}", "a sum takes one saved name, as `size` or `${size}`, not '${n}/${n}'"),
+            (Agg::Avg, "sizes", "an average of `sizes` is not possible: the pattern saves nothing as sizes"),
+            (Agg::Min, "pair", "a minimum of `pair` is not possible: it can have values of several kinds, as a run of tokens"),
+            (Agg::Sum, "size", "a sum of `size` is not possible: it can have values of several kinds, as a run of tokens, an alternation, a class such as \\{qty}"),
+            (Agg::Sum, "at", "a sum of `at` is not possible: its kind is timestamp, and adding one is not defined"),
+            (Agg::Max, "host", "a maximum of `host` is not possible: its kind is word, and it has no value to order"),
+            (Agg::Pct(95), "ver", "a linear percentile of `ver` is not possible: its kind is version, and nothing between"),
+        ] {
+            let refused = columns(&[(agg, spec.to_string())], &k, Percentile::Linear).expect_err("the column is refused");
+            assert!(refused.to_string().starts_with(message), "{refused}");
+        }
+    }
+
+    #[test]
     fn a_table_counts_each_key_and_keeps_only_the_values_bound() {
         let input = b"a 3 b 5 a 4 c - a 2";
         let src = r"\W:k (\N:n)?";
@@ -519,6 +605,63 @@ mod tests {
         assert_eq!(sum(&rows[0]).as_deref(), Some("9"));
         assert_eq!(sum(&rows[1]).as_deref(), Some("5"));
         assert!(rows[2].values[0].is_none(), "c's match bound no n, which is not a zero");
+    }
+
+    #[test]
+    fn a_column_without_a_value_has_a_reason() {
+        let why = |src: &str, agg: Agg, input: &[u8]| {
+            let of_v = columns(&[(agg, "v".to_string())], &kinds(src), Percentile::Linear).expect("the kind of v admits it");
+            let kind = of_v[0].kind;
+            let mut table = Table::new(of_v);
+            for m in found(src, input) {
+                table.add(m.group("k", input).expect("every match binds k"), &m, input);
+            }
+            let rows = table.rows(Order::Key);
+            let without: Vec<(&[u8], &Collected)> = rows
+                .iter()
+                .filter_map(|row| {
+                    let (style, form) = (ValueStyle::new(), QuotientForm::Repetend);
+                    let held = row.values[0]?;
+                    let value = held.report(agg, kind, style, form, Percentile::Linear, crate::Clock::current());
+                    value.is_none().then_some((row.key, held))
+                })
+                .collect();
+            no_value(agg, &without, rows.len())
+        };
+        let number = r"\W:k \N:v";
+        let long = b"a 1234567890123456789012345678901234567890 a 2";
+        for (src, agg, input, reason) in [
+            (
+                r"\W:k \{quantity}:v",
+                Agg::Sum,
+                &b"a 5 kg a 3 GHz b 2 kg"[..],
+                "has no value for 1 of 2 keys: 'a' has quantities of different families, as mass and frequency; add \
+                 {family:mass} to the pattern to use one family",
+            ),
+            (
+                r"\W:k \T:v",
+                Agg::Max,
+                b"a 10:00:01 a 11:30:05",
+                "has no value: 'a' has times without a date, which have no order",
+            ),
+            (
+                number,
+                Agg::Sum,
+                b"a 1e999999999 a 1 b 2",
+                "has no value for 1 of 2 keys: 'a' has values so far apart that their exact sum needs more than a \
+                 million digits",
+            ),
+            (number, Agg::Avg, long, "has no value: 'a' has a sum with too many digits for an exact average"),
+            (
+                number,
+                Agg::Pct(50),
+                long,
+                "has no value: 'a' has values with too many digits for an exact value between two of them",
+            ),
+        ] {
+            assert_eq!(why(src, agg, input).as_deref(), Some(reason), "{agg:?} of {src}");
+        }
+        assert_eq!(why(number, Agg::Sum, b"a 1 b 2"), None);
     }
 
     #[test]

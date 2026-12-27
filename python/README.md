@@ -1,9 +1,9 @@
 # TREX for Python
 
-The [TREX](https://github.com/Variably-Constant/trex) engine as a Python module: a
-regex-shaped pattern language whose alphabet is typed tokens (numbers, words, quoted
-strings, IPs, URLs, emails, timestamps, balanced bracket groups, and the rest), with
-long-distance binding, typed value predicates, and no catastrophic backtracking.
+The [TREX](https://github.com/Variably-Constant/trex) engine as a Python module. TREX is a
+regex-shaped pattern language over typed tokens, such as numbers, words, quoted strings, IP
+addresses, URLs, email addresses, timestamps and balanced bracket groups. A pattern can save a
+text and require it again later, and it can compare values. Matching does not backtrack.
 
 ```console
 $ pip install trex-re
@@ -67,6 +67,7 @@ $ maturin build --release -m python/Cargo.toml
 PyPI has a wheel for Windows (`win_amd64`), Linux (`manylinux_2_28_x86_64`) and macOS
 (`macosx_11_0_arm64`). Each one is installed and passes the test suite when it is built. The
 library in the Windows wheel, `trex.pyd`, has an Authenticode signature by Variably Constant.
+
 PyPI accepts no FreeBSD wheels, so pip builds TREX there from the source distribution. A wheel
 built on FreeBSD 15.0 passes the same test suite. On a computer without a CUDA driver, TREX runs
 on the CPU, and the missing driver is not an error.

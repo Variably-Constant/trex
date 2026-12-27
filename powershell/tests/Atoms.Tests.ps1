@@ -57,9 +57,9 @@ Describe 'Session atoms' {
     }
 
     It 'refuses a byte-pattern escape, group flag or class backslash it does not define' {
-        { Register-TrexAtom limb -Shape '\e{4}' -ErrorAction Stop } | Should -Throw '*is not a byte-pattern escape*'
+        { Register-TrexAtom limb -Shape '\e{4}' -ErrorAction Stop } | Should -Throw '*is not an escape of a regular expression*'
         { Register-TrexAtom limb -Shape '(?s:.){4}' -ErrorAction Stop } | Should -Throw '*means nothing inside a token*'
-        { Register-TrexAtom limb -Shape '[\e]{4}' -ErrorAction Stop } | Should -Throw '*is not an escape a byte-pattern class takes*'
+        { Register-TrexAtom limb -Shape '[\e]{4}' -ErrorAction Stop } | Should -Throw '*is not an escape in a class*'
         { Register-TrexAtom limb -Shape '[\x00-\xff]{4}' -ErrorAction Stop } | Should -Throw '*not from a character to a byte*'
         { Register-TrexAtom limb -Shape '\u0041' -ErrorAction Stop } | Should -Throw '*write the character itself*'
         { Register-TrexAtom limb -Shape '[[:alphanum:]]{4}' -ErrorAction Stop } | Should -Throw '*is not a POSIX class*'
@@ -114,7 +114,7 @@ Describe 'Session atoms' {
     It 'compiles against them through New-TrexPattern, and not through the constructor' {
         Register-TrexAtom ticket -Shape '[A-Z]{2,4}-\d{1,4}'
         (New-TrexPattern '\{ticket}').IsMatch('see AB-12') | Should -BeTrue
-        { [Trex.Pattern]::new('\{ticket}') } | Should -Throw '*unknown named atom*'
+        { [Trex.Pattern]::new('\{ticket}') } | Should -Throw '*unknown name \{ticket}*'
     }
 
     It 'starts a runspace of its own with none' {
@@ -222,7 +222,7 @@ Describe 'Libraries' {
         $lib = New-TrexLibrary -Declaration 'shape ticket = `[A-Z]{2,4}-\d{1,4}`'
         $lib.Names | Should -Be @('ticket')
         (Select-TrexMatch '\{ticket}' -InputObject 'see AB-12' -Library $lib).Text | Should -BeExactly 'AB-12'
-        { Select-TrexMatch '\{ticket}' -InputObject 'see AB-12' -ErrorAction Stop } | Should -Throw '*unknown named atom*'
+        { Select-TrexMatch '\{ticket}' -InputObject 'see AB-12' -ErrorAction Stop } | Should -Throw '*unknown name \{ticket}*'
     }
 
     It 'takes declarations through Register-TrexAtom -Library' {

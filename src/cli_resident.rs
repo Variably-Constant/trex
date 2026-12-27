@@ -54,7 +54,7 @@ pub(crate) fn run_resident(args: &[String]) -> ExitCode {
         ["on"] => match trex::resident::switch(false) {
             Ok(file) => {
                 println!("turned on: {} is gone", file.display());
-                if std::env::var_os("TREX_RESIDENT").is_some_and(|value| value == "off") {
+                if trex::resident::turned_off_by() == Some(trex::resident::Off::Environment) {
                     println!("TREX_RESIDENT=off still keeps this process's runs from one");
                 }
                 ExitCode::SUCCESS

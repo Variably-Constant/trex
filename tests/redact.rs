@@ -75,6 +75,24 @@ fn an_address_ending_a_sentence_is_masked() {
     }
 }
 
+/// An address with letters beyond ASCII is masked whole, and the text in
+/// another script directly beside an address stays readable.
+#[test]
+fn an_address_with_letters_of_any_script_is_masked_whole() {
+    let text = "mail jürgen@müller.de, 请联系ann@example.com谢谢";
+    let cases: [(&[&str], &str); 4] = [
+        (&["\\E"], "mail ****************, 请联系***************谢谢"),
+        (&["\\E:e", "--keep", "e:domain"], "mail *******müller.de, 请联系****example.com谢谢"),
+        (&["\\E", "--mask", "shape"], "mail aaaaaa@aaaaaa.aa, 请联系aaa@aaaaaaa.aaa谢谢"),
+        (&["\\E", "--mask", "pseudonym"], "mail EMAIL_1, 请联系EMAIL_2谢谢"),
+    ];
+    for (options, masked) in cases {
+        let out = trex(&[&["redact"][..], options, &["--text", text]].concat());
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out), masked, "{options:?}");
+    }
+}
+
 #[test]
 fn the_mask_is_a_character_per_character_or_a_token_per_run() {
     let text = "paid with 4111 1111 1111 1111 today";
@@ -114,13 +132,119 @@ fn a_keep_that_names_nothing_to_keep_in_place_is_refused() {
     assert!(stderr(&out).contains("transforms the text"), "{}", stderr(&out));
     let out = trex(&["redact", "\\E:e", "--keep", "nosuch:domain", "--text", "bob@x.com"]);
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("no such capture"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("the pattern saves nothing as nosuch"), "{}", stderr(&out));
     let out = trex(&["redact", "\\E:e", "--keep", "e:last0", "--text", "bob@x.com"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("last0 names no characters"), "{}", stderr(&out));
     let out = trex(&["redact", "\\E:e", "--mask", "", "--text", "bob@x.com"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("mask is empty"), "{}", stderr(&out));
+}
+
+/// A part that no value of the capture's kind has is refused before a match is
+/// written, in a redaction and in every template.
+#[test]
+fn a_part_that_the_kind_does_not_have_is_refused() {
+    for (pattern, keep, says) in [
+        ("\\{card}:c", "c:host", "`c` is a value of kind creditcard, which has no part `host`"),
+        ("\\E:e", "e:octet1", "its parts are user, domain;"),
+        ("\\I:i", "i:domain", "its parts are octetN, groupN;"),
+    ] {
+        let out = trex(&["redact", pattern, "--keep", keep, "--text", DOC]);
+        assert!(!out.status.success(), "{keep}");
+        assert!(stderr(&out).contains(says), "{keep}: {}", stderr(&out));
+        assert_eq!(stdout(&out), "", "{keep}");
+    }
+    for args in [
+        &["rewrite", "\\{card}:c", "${c:host}"][..],
+        &["scan", "\\{card}:c", "--format", "${c:host}"],
+        &["count-by", "\\{card}:c", "${c:host}"],
+        &["top", "\\{card}:c", "${c:host}"],
+        &["uniq", "\\{card}:c", "${c:host}"],
+    ] {
+        let out = trex(&[args, &["--text", DOC]].concat());
+        assert!(!out.status.success(), "{args:?}");
+        assert!(stderr(&out).contains("kind creditcard, which has no part `host`"), "{args:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), "", "{args:?}");
+    }
+}
+
+/// Where only the match shows how the value is written, a value without the
+/// kept part is masked as a whole, and one note names the part.
+#[test]
+fn a_value_without_the_kept_part_is_masked_and_a_note_says_so() {
+    let pattern = "(\\E | \\N):v";
+    let note = "trex redact: --keep v:domain: a value does not have this part, so all of the value is masked\n";
+    let run = |text: &str| {
+        let out = trex(&["redact", pattern, "--keep", "v:domain", "--text", text]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        (stdout(&out), stderr(&out))
+    };
+    assert_eq!(run("ann@example.com 4111 77"), ("****example.com **** **".to_string(), note.to_string()));
+    assert_eq!(run("ann@example.com"), ("****example.com".to_string(), String::new()));
+}
+
+/// A redaction also reads the text inside quotes, to any depth, so the values of
+/// a JSON line are masked. A scan and a rewrite take such a text as one token.
+#[test]
+fn a_redaction_reads_inside_quoted_strings() {
+    let mask = |args: &[&str], text: &str| {
+        let out = trex(&[&["redact"], args, &["--text", text]].concat());
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert_eq!(stderr(&out), "", "{args:?}");
+        stdout(&out)
+    };
+    for (text, masked) in [
+        (r#"{"email":"ann@example.com","ip":"10.0.0.7"}"#, r#"{"email":"***************","ip":"********"}"#),
+        ("{'email': 'ann@example.com'}", "{'email': '***************'}"),
+        (r#"{"body":"{\"email\":\"ann@example.com\"}"}"#, r#"{"body":"{\"email\":\"***************\"}"}"#),
+        (
+            r#"bob@x.com said "mail ann@x.com or 'eve@x.com'" at 10.1.2.3"#,
+            r#"********* said "mail ********* or '*********'" at ********"#,
+        ),
+    ] {
+        assert_eq!(mask(&["\\E | \\I"], text), masked);
+    }
+    let line = r#"{"email":"ann@example.com"}"#;
+    assert_eq!(mask(&["\\E:e", "--keep", "e:domain"], line), r#"{"email":"****example.com"}"#);
+    assert_eq!(mask(&["\\E", "--mask", "pseudonym"], r#"ann@x.com "ann@x.com" "bob@x.com""#), r#"EMAIL_1 "EMAIL_1" "EMAIL_2""#);
+    // A match that has a quoted string in it is masked as a whole.
+    assert_eq!(mask(&["\"email\" \":\" \\Q | \\E"], r#"email:"ann@example.com" "ann@example.com""#), format!("{} \"{}\"", "*".repeat(23), "*".repeat(15)));
+    assert_eq!(stdout(&trex(&["scan", "\\E", "--text", line])), "no match\n");
+    assert_eq!(stdout(&trex(&["rewrite", "\\E", "x", "--text", line])), line);
+}
+
+/// The same over a file of many pieces, each read on its own.
+#[test]
+fn a_redaction_reads_inside_the_strings_of_a_large_file() {
+    use std::fmt::Write;
+    let dir = std::env::temp_dir().join(format!("trex/redact-large-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let (mut lines, mut masked) = (String::new(), String::new());
+    for i in 0..20_000 {
+        writeln!(lines, r#"{{"id":{i},"email":"user{i}@example.com","note":"none"}}"#).expect("a string takes text");
+        let stars = "*".repeat(format!("user{i}@example.com").len());
+        writeln!(masked, r#"{{"id":{i},"email":"{stars}","note":"none"}}"#).expect("a string takes text");
+    }
+    let path = dir.join("users.jsonl");
+    std::fs::write(&path, &lines).expect("write file");
+    let out = trex(&["redact", "\\E", &path.to_string_lossy()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out) == masked, "a line of the large file is not masked");
+    std::fs::remove_dir_all(&dir).expect("remove temp dir");
+}
+
+/// A condition on the rest of the input has no answer for the text of a string
+/// read alone, so only the text outside of quotes is masked, and a note says so.
+#[test]
+fn a_condition_on_the_input_leaves_quoted_text_and_says_so() {
+    let run = |text: &str| {
+        let out = trex(&["redact", "@novel \\E", "--text", text]);
+        (stdout(&out), stderr(&out))
+    };
+    let note = "trex redact: @novel compares with the rest of the input, so the text inside quotes is not searched; without this condition it is\n";
+    assert_eq!(run(r#"ann@x.com "ann@x.com""#), (r#"********* "ann@x.com""#.to_string(), note.to_string()));
+    assert_eq!(run("ann@x.com ann@x.com"), ("********* ann@x.com".to_string(), String::new()));
 }
 
 #[test]

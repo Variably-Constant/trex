@@ -25,6 +25,28 @@ use super::{ByteModels, context_key};
 /// onto that map reads it onto keys it was never about.
 type U64Map<V> = HashMap<u64, V, std::hash::BuildHasherDefault<crate::tokutil::IdHash>>;
 
+/// The orbit the mixer's shape context folds tokens by: `TREX_SHAPE=1` turns
+/// the context on, and `TREX_SHAPE_ORBIT` names the orbit, `case` where it names
+/// none. `None` where `TREX_SHAPE` is `0`, blank or not set.
+///
+/// # Errors
+///
+/// Another value of `TREX_SHAPE`, and a name that is no orbit's.
+pub(crate) fn shape_from_env() -> Result<Option<crate::orbit::OrbitGroup>, String> {
+    use crate::environment::text_of;
+    use crate::orbit::{CaseFold, OrbitGroup};
+    let on = match text_of("TREX_SHAPE")?.as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        Some(value) => return Err(format!("TREX_SHAPE is {value:?}; it takes 0 or 1")),
+    };
+    let group = match text_of("TREX_SHAPE_ORBIT")? {
+        None => OrbitGroup::Case(CaseFold::Simple),
+        Some(name) => OrbitGroup::parse(&name).ok_or_else(|| format!("TREX_SHAPE_ORBIT is {name:?}; it takes an orbit such as identity, case, notation or shape"))?,
+    };
+    Ok(if on { Some(group) } else { None })
+}
+
 /// Per-order context models for the id coder (the BPE token stream).
 type IdModels = Vec<HashMap<Vec<usize>, (HashMap<usize, u32>, u32)>>;
 
@@ -1885,23 +1907,9 @@ fn logistic_mix_core<P: PriorLookup + ?Sized>(
     // raises its weight only where it helps. Off unless `TREX_SHAPE=1`: on
     // prose, code and CSV it measures neutral to slightly negative, the byte
     // models already carrying the structure it sees.
-    let shape_on = match std::env::var("TREX_SHAPE") {
-        Ok(v) => v == "1",
-        Err(std::env::VarError::NotPresent) => false,
-        Err(e) => panic!("TREX_SHAPE cannot be read: {e}"),
-    };
-    let shape_ctx: Vec<u64> = if shape_on {
-        // The silhouette can be taken over an orbit quotient
-        // (TREX_SHAPE_ORBIT=identity|case|notation|shape); default Case folds
-        // case before keying, the new orbit-over-shape composition axis. A value
-        // that cannot be read or names no group stops the run rather than
-        // coding under a group nobody asked for.
-        let group = match std::env::var("TREX_SHAPE_ORBIT") {
-            Err(std::env::VarError::NotPresent) => crate::orbit::OrbitGroup::Case(crate::orbit::CaseFold::Simple),
-            Err(e) => panic!("TREX_SHAPE_ORBIT cannot be read: {e}"),
-            Ok(s) => crate::orbit::OrbitGroup::parse(&s)
-                .unwrap_or_else(|| panic!("TREX_SHAPE_ORBIT={s:?} names no orbit group")),
-        };
+    let shape_by = shape_from_env().unwrap_or_else(|why| panic!("{why}"));
+    let shape_on = shape_by.is_some();
+    let shape_ctx: Vec<u64> = if let Some(group) = shape_by {
         let toks = crate::lexer::lex(input);
         let cls: Vec<u32> = toks
             .iter()
@@ -2550,8 +2558,11 @@ mod tests {
             input.extend_from_slice(format!("let t{i} = \"first\\\r\nsecond\" ;\r\n").as_bytes());
         }
         let held = input.len();
+        // The last lines of the lexer's source, its tests, are full of quotes.
         let source: &[u8] = include_bytes!("../lexer.rs");
-        input.extend_from_slice(&source[..source.len().min(60_000)]);
+        let tail = source.len().saturating_sub(20_000);
+        let line = source[tail..].iter().position(|&b| b == b'\n').map_or(tail, |k| tail + k + 1);
+        input.extend_from_slice(&source[line..]);
         let toks = rhythm_tokens(&input);
         let mut kinds: Vec<u32> = toks.iter().map(|t| t.kind.code()).collect();
         kinds.sort_unstable();

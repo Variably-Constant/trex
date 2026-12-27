@@ -424,7 +424,7 @@ a sign that one line does not fit the others.
 $ trex stress total.js --grain super --layer line
 trex stress (super grain, line layer): 81 bytes, 29 tokens, 3 supertokens, max depth 5, 4 peak(s), 1 fracture(s)
   peak load: 53 (depth 4, strain 7)
-  each supertoken over its tile (tokens, deepest and mean depth), every 1 of 3:
+  each supertoken over its tile (tokens, deepest and mean depth), all 3:
     @     0  function total n=6    d=  1 mean= 0.17
     @    25  return round(s n=22   d=  5 mean= 2.77
     @    79  }              n=1    d=  0 mean= 0.00
@@ -469,8 +469,7 @@ Tokens MaxDepth MeanDepth Text
 {{< /tabs >}}
 
 `n` is the number of tokens in the line, `d` the largest depth, and `mean` the average depth.
-[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units, and explains
-`every 1 of 3`.
+[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units.
 
 ## Options
 

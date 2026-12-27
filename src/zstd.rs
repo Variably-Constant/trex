@@ -1267,6 +1267,108 @@ fn frame_room(bytes: &mut Buffer, place: &Placement, stated: Option<u64>, most: 
     Ok(())
 }
 
+/// What the header of a frame says.
+struct FrameHeader {
+    /// Where the header ends and the first block begins.
+    end: usize,
+    window: u64,
+    content_size: Option<u64>,
+    checksum: bool,
+    /// The most bytes that a block of the frame makes.
+    block_max: usize,
+}
+
+/// The header of the frame at byte `at` of `data`, frame `ordinal` of the
+/// file.
+///
+/// # Errors
+///
+/// A header cut short or with its reserved bit set, and a dictionary named.
+fn frame_header(data: &[u8], at: usize, ordinal: usize) -> Result<FrameHeader, String> {
+    let cut = || format!("frame {ordinal} at byte {at} is cut short in its header");
+    let descriptor = *data.get(at + 4).ok_or_else(cut)?;
+    if descriptor & 0x08 != 0 {
+        return Err(format!("frame {ordinal} at byte {at} has its reserved header bit set"));
+    }
+    let single_segment = descriptor & 0x20 != 0;
+    let mut end = at + 5;
+    let mut window = 0u64;
+    if !single_segment {
+        let wd = *data.get(end).ok_or_else(cut)?;
+        let exponent = u64::from(wd >> 3);
+        let mantissa = u64::from(wd & 7);
+        let base = 1u64 << (10 + exponent);
+        window = base + (base / 8) * mantissa;
+        end += 1;
+    }
+    let number = |bytes: &[u8]| bytes.iter().rev().fold(0u64, |n, &b| (n << 8) | u64::from(b));
+    let did = data.get(end..end + [0usize, 1, 2, 4][usize::from(descriptor & 3)]).ok_or_else(cut)?;
+    end += did.len();
+    let fcs_size = match descriptor >> 6 {
+        0 => usize::from(single_segment),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let fcs = data.get(end..end + fcs_size).ok_or_else(cut)?;
+    end += fcs_size;
+    let content_size = match fcs_size {
+        0 => None,
+        2 => Some(number(fcs) + 256),
+        _ => Some(number(fcs)),
+    };
+    let dictionary = number(did);
+    if dictionary != 0 {
+        return Err(format!("frame {ordinal} at byte {at} names dictionary {dictionary}, which is not read"));
+    }
+    if single_segment
+        && let Some(size) = content_size
+    {
+        window = size;
+    }
+    Ok(FrameHeader { end, window, content_size, checksum: descriptor & 0x04 != 0, block_max: window.min(128 * 1024) as usize })
+}
+
+/// Whether the frame at the start of `data` reads as far as the block with
+/// the first `want` bytes that it makes, or to its last block where it makes
+/// fewer.
+pub(crate) fn head_reads(data: &[u8], want: usize) -> bool {
+    read_head(data, want).is_ok()
+}
+
+/// Reads the blocks that [`head_reads`] asks for.
+///
+/// # Errors
+///
+/// What [`decode`] refuses of the header and of these blocks, and an empty
+/// block that is not the frame's last.
+fn read_head(data: &[u8], want: usize) -> Result<(), String> {
+    let FrameHeader { end: mut p, window, block_max, .. } = frame_header(data, 0, 1)?;
+    let (mut out, mut state) = (Buffer::new(), FrameState::new(0, window));
+    while out.len() < want {
+        let Some(&[a, b, c]) = data.get(p..).and_then(|rest| rest.first_chunk::<3>()) else {
+            return Err(format!("no block header at byte {p}"));
+        };
+        let word = u32::from_le_bytes([a, b, c, 0]);
+        let (last, kind, size) = (word & 1 == 1, (word >> 1) & 3, (word >> 3) as usize);
+        let Some(content) = data.get(p + 3..p + 3 + if kind == 1 { 1 } else { size }) else {
+            return Err(format!("the block at byte {p} is cut short"));
+        };
+        match kind {
+            0 | 1 if size > block_max || (size == 0 && !last) => return Err(format!("a block of {size} bytes at byte {p}")),
+            0 => out.extend_from_slice(content),
+            1 => out.extend(std::iter::repeat_n(content[0], size)),
+            2 => compressed_block(content, &mut state, &mut out, block_max)?,
+            _ => return Err(format!("a block of the reserved type at byte {p}")),
+        }
+        if last {
+            break;
+        }
+        p += 3 + content.len();
+    }
+    Ok(())
+}
+
 /// The bytes the Zstandard frames at the start of `data` hold.
 ///
 /// # Errors
@@ -1318,58 +1420,8 @@ fn decode_with(data: &[u8], place: &Placement) -> Result<Decoded, String> {
         }
         let frame_at = pos;
         let ordinal = decoded.frames.len() + 1;
-        let Some(&descriptor) = data.get(pos + 4) else {
-            return Err(format!("frame {ordinal} at byte {frame_at} is cut short in its header"));
-        };
-        if descriptor & 0x08 != 0 {
-            return Err(format!("frame {ordinal} at byte {frame_at} has its reserved header bit set"));
-        }
-        let fcs_flag = descriptor >> 6;
-        let single_segment = descriptor & 0x20 != 0;
-        let checksum = descriptor & 0x04 != 0;
-        let did_size = [0usize, 1, 2, 4][usize::from(descriptor & 3)];
-        let fcs_size = match fcs_flag {
-            0 => usize::from(single_segment),
-            1 => 2,
-            2 => 4,
-            _ => 8,
-        };
-        let mut p = pos + 5;
-        let mut window = 0u64;
-        if !single_segment {
-            let Some(&wd) = data.get(p) else {
-                return Err(format!("frame {ordinal} at byte {frame_at} is cut short in its header"));
-            };
-            let exponent = u64::from(wd >> 3);
-            let mantissa = u64::from(wd & 7);
-            let base = 1u64 << (10 + exponent);
-            window = base + (base / 8) * mantissa;
-            p += 1;
-        }
-        let Some(did) = data.get(p..p + did_size) else {
-            return Err(format!("frame {ordinal} at byte {frame_at} is cut short in its header"));
-        };
-        let dictionary = did.iter().enumerate().fold(0u32, |acc, (i, &b)| acc | (u32::from(b) << (8 * i)));
-        p += did_size;
-        let Some(fcs) = data.get(p..p + fcs_size) else {
-            return Err(format!("frame {ordinal} at byte {frame_at} is cut short in its header"));
-        };
-        let content_size = match fcs_size {
-            0 => None,
-            2 => Some(u64::from(u16::from_le_bytes([fcs[0], fcs[1]])) + 256),
-            _ => Some(fcs.iter().enumerate().fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << (8 * i)))),
-        };
-        p += fcs_size;
-        if dictionary != 0 {
-            return Err(format!("frame {ordinal} at byte {frame_at} names dictionary {dictionary}, which is not read"));
-        }
-        if single_segment
-            && let Some(size) = content_size
-        {
-            window = size;
-        }
+        let FrameHeader { end: mut p, window, content_size, checksum, block_max } = frame_header(data, frame_at, ordinal)?;
         decoded.out.advance(0, (p - frame_at) * 8);
-        let block_max = (window.min(128 * 1024)) as usize;
         // A block takes four bytes at the least and makes no more than the
         // frame's largest, so the input past the header bounds the size
         // believed.
@@ -1777,6 +1829,24 @@ mod tests {
         assert_eq!(decode(&reserved).expect_err("reserved"), "frame 1 at byte 0 has its reserved header bit set");
         assert_eq!(decode(b"plain text").expect_err("magic"), "no Zstandard frame at byte 0");
         assert!(decode(&bytes_of(BIG)[..40]).expect_err("cut").contains("cut short"));
+    }
+
+    /// A frame's head reads whatever comes after its first blocks, and does
+    /// not read where the magic is before other bytes.
+    #[test]
+    fn a_head_reads_where_the_first_blocks_do() {
+        for hex in [PLAIN, CHECKSUM, NO_SIZE, ZEROS, RLE, EMPTY, BIG] {
+            assert!(head_reads(&bytes_of(hex), 512), "{hex}");
+        }
+        assert!(!head_reads(&bytes_of(BIG)[..40], 512), "a first block cut short");
+        let raw = |size: u32| (size << 3).to_le_bytes()[..3].to_vec();
+        let long = [bytes_of("28b52ffd0058"), raw(600), vec![7; 600], raw(600), vec![7; 100]].concat();
+        assert!(head_reads(&long, 512));
+        assert!(!head_reads(&long, 700), "the second block is cut short");
+        let code = [0x74, 0x0A, 0x48, 0x8B, 0xC8, 0xE8, 0x11, 0x22, 0x33, 0x44, 0x48, 0x83];
+        for after in [&[0; 40][..], b"the magic in a message of a program", &code] {
+            assert!(!head_reads(&[&MAGIC.to_le_bytes()[..], after].concat(), 512), "{after:?}");
+        }
     }
 
     /// The bytes of the file `TREX_ZSTD_FIXTURE` names.

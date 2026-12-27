@@ -59,6 +59,8 @@ impl std::fmt::Display for Overflow {
     }
 }
 
+impl std::error::Error for Overflow {}
+
 /// Records held as rules, one of them the start, which the grammar expands
 /// to.
 #[derive(Clone, Debug)]

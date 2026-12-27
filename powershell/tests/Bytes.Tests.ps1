@@ -53,10 +53,10 @@ Describe 'A raw search' {
     }
 
     It 'refuses what it cannot take, naming why' {
-        { New-TrexPattern 'a' -Decode } | Should -Throw '*takes -Bytes*'
+        { New-TrexPattern 'a' -Decode } | Should -Throw '*goes with -Bytes*'
         { New-TrexPattern 'a' -Bytes -Library (New-TrexLibrary) } | Should -Throw '*-Bytes takes no -Library*'
-        { New-TrexPattern 'a' -Library (New-TrexLibrary -Bytes) } | Should -Throw '*raw searches*'
-        { Select-TrexMatch (New-TrexPattern '"a"') -Bytes -InputObject 'a' } | Should -Throw '*token pattern*New-TrexPattern -Bytes*'
+        { New-TrexPattern 'a' -Library (New-TrexLibrary -Bytes) } | Should -Throw '*has regular expressions*'
+        { Select-TrexMatch (New-TrexPattern '"a"') -Bytes -InputObject 'a' } | Should -Throw '*TREX pattern*New-TrexPattern -Bytes*'
         { New-TrexLibrary -Bytes -FromSession } | Should -Throw '*-Bytes takes no -FromSession*'
         { Select-TrexMatch -Bytes 'a' -Path $PSScriptRoot -Index } | Should -Throw '*-Bytes takes no -Index*'
     }
@@ -597,6 +597,6 @@ Describe 'A span of bytes in a followed file' {
 
     It 'still refuses a span beside a token assertion' {
         $f = Get-ScratchFile 'guarded.log' ([System.Text.Encoding]::UTF8.GetBytes("a 1`n"))
-        { Select-TrexMatch '\{bytes:a} ~>2(\N)' -Path $f -Follow } | Should -Throw '*no match of these patterns is final*'
+        { Select-TrexMatch '\{bytes:a} ~>2(\N)' -Path $f -Follow } | Should -Throw 'a condition on the text around a match needs the whole input, and a followed file has no end; *'
     }
 }

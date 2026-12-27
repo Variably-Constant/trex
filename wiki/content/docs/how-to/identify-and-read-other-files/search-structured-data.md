@@ -282,12 +282,52 @@ The Python and PowerShell examples also add up the column `total`.
 
 ## A second example: a database
 
-An SQLite file is a set of tables. List them first:
+An SQLite file is a set of tables. A search reads each row as a line, with a tab between two cells:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan --files --binary shop.db
+$ trex refunded shop.db
+shop.db/orders:4411	2	120	refunded	damaged in transit
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::files::{WalkOptions, collect, read_source};
+
+let refunded = trex::parse("refunded").expect("valid pattern");
+let (tables, _) = collect(&["tests/documented/shop.db".to_string()], &WalkOptions::default());
+let mut rows = Vec::new();
+for table in &tables {
+    let text = String::from_utf8(read_source(table).expect("the table is read")).expect("a text");
+    rows.extend(text.lines().filter(|row| trex::is_match(&refunded, row.as_bytes())).map(String::from));
+}
+assert_eq!(rows, ["4411\t2\t120\trefunded\tdamaged in transit"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> for line in trex.Pattern("refunded").grep(path="shop.db"):
+...     print(line.path, line.number, line.text.split("\t"))
+shop.db/orders 2 ['4411', '2', '120', 'refunded', 'damaged in transit']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> foreach ($m in Select-TrexMatch refunded -Path ./shop.db) {
+>>     '{0}, row {1}' -f (Split-Path $m.Path -Leaf), $m.LineNumber
+>> }
+orders, row 2
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+The line does not show the names of the columns. `trex tokens` does. List the tables first:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan --files shop.db
 shop.db/sqlite_schema
 shop.db/customers
 shop.db/orders
@@ -304,13 +344,13 @@ assert_eq!(names, ["shop.db/sqlite_schema", "shop.db/customers", "shop.db/orders
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> trex.files("shop.db", binary=True)
+>>> trex.files("shop.db")
 ['shop.db/sqlite_schema', 'shop.db/customers', 'shop.db/orders']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Get-TrexFile ./shop.db -Binary).Path
+PS> (Get-TrexFile ./shop.db).Path
 C:\Temp\demo\shop.db/sqlite_schema
 C:\Temp\demo\shop.db/customers
 C:\Temp\demo\shop.db/orders
@@ -336,11 +376,12 @@ $ trex tokens shop.db/orders | head -7
 {{< tab name="Rust" >}}
 ```rust
 use trex::engine::scan_reading;
-use trex::files::{Source, WalkOptions, collect};
+use trex::files::{Contents, Source, WalkOptions, collect};
 use trex::lens::{parse, read_member};
 
 let path = "tests/documented/shop.db/orders".to_string();
-let (files, _) = collect(&[path], &WalkOptions::default());
+let stored = WalkOptions { contents: Contents::Stored, ..WalkOptions::default() };
+let (files, _) = collect(&[path], &stored);
 let Source::Member { bytes, fields, .. } = &files[0] else { panic!("a table") };
 let lens = parse("detect").expect("a lens");
 let orders = read_member(bytes, &lens, &trex::ShapeSet::new(), fields).expect("rows");
@@ -400,11 +441,12 @@ $ trex tokens shop.db/orders | trex ' text .*column=note$'
 {{< tab name="Rust" >}}
 ```rust
 use trex::engine::scan_reading;
-use trex::files::{Source, WalkOptions, collect};
+use trex::files::{Contents, Source, WalkOptions, collect};
 use trex::lens::{parse, read_member};
 
 let path = "tests/documented/shop.db/orders".to_string();
-let (files, _) = collect(&[path], &WalkOptions::default());
+let stored = WalkOptions { contents: Contents::Stored, ..WalkOptions::default() };
+let (files, _) = collect(&[path], &stored);
 let Source::Member { bytes, fields, .. } = &files[0] else { panic!("a table") };
 let lens = parse("detect").expect("a lens");
 let orders = read_member(bytes, &lens, &trex::ShapeSet::new(), fields).expect("rows");
@@ -486,13 +528,8 @@ A complete JSON file has the type `json`.
 ### A pattern with a path is refused
 
 Only Rust searches with patterns such as `\{member}{path=/database/timeout}`. The command line, Python and PowerShell
-print an error that starts with `the pattern reads a stream's layout`. List the values and select them by their path,
-as this guide does.
-
-### A search of a database gives wrong text
-
-`trex scan` reads the stored bytes of a database, and a match can contain bytes of the cell before it. Use
-`trex tokens` for a database.
+print the error `the pattern is for structured data, such as JSON, and the input is read as text`. List the values and
+select them by their path, as this guide does.
 
 ## Next steps
 

@@ -96,7 +96,7 @@ fn a_paragraph_a_file_and_a_pattern_define_the_record() {
     let out = dir.trex(&["scan", "--all", "-e", "\\I", "-e", "\\E", "--record", "file", "-L", "a.log", "b.log"]);
     assert_eq!(stdout(&out), "b.log\n");
     let out = trex(&["scan", "--any", "-e", "\\E", "--record-span", "\\B(.*)", "--text", "a (x 1) b (y bob@x.com) c\n"]);
-    assert_eq!(stdout(&out), "a (x 1) b (y bob@x.com) c\n");
+    assert_eq!(stdout(&out), "(y bob@x.com)\n");
     let out = trex(&["scan", "--any", "-e", "\\N{>=3}", "--record", "unit:assign", "--text", "x = 1\nfoo(3)\ny = 3\n"]);
     assert_eq!(stdout(&out), "y = 3\n");
     let out = trex(&["scan", "--any", "-e", "\\N{>=3}", "--record", "period", "--text", "a 1\nb 2\nc 3\nd 4\n"]);
@@ -106,6 +106,25 @@ fn a_paragraph_a_file_and_a_pattern_define_the_record() {
         assert!(out.status.success(), "{unit}: {}", stderr(&out));
         assert!(stdout(&out).trim().parse::<usize>().is_ok(), "{unit}: {}", stdout(&out));
     }
+}
+
+/// Several records of one line print apart, a record over several lines starts
+/// and ends where its text does, and a record inside a printed one is not
+/// printed again.
+#[test]
+fn a_record_prints_its_own_text() {
+    let joined = "t1 up t2 slow 9 t3 down t4 slow 7\n";
+    let query = ["scan", "--any", "-e", "\"slow\"", "--record-start", "`t\\d`"];
+    let out = trex(&[&query[..], &["--text", joined]].concat());
+    assert_eq!(stdout(&out), "t2 slow 9 \nt4 slow 7\n");
+    let dir = Dir::new("parts");
+    dir.write("a.log", joined).write("b.log", "t1 slow\n");
+    let out = dir.trex(&[&query[..], &["a.log", "b.log"]].concat());
+    assert_eq!(stdout(&out), "a.log:1:t2 slow 9 \na.log:1:t4 slow 7\nb.log:1:t1 slow\n");
+    let out = trex(&["scan", "--any", "-e", "\\N", "--record-span", "\\B(.*)", "--text", "x (1\n2) y (z)\n\nw (3)\n"]);
+    assert_eq!(stdout(&out), "(1\n2)\n--\n(3)\n");
+    let out = trex(&["scan", "--any", "-e", "\\N", "--record", "block", "--text", "f(a, [1, 2]) + [3]\n"]);
+    assert_eq!(stdout(&out), "(a, [1, 2])\n[3]\n");
 }
 
 #[test]

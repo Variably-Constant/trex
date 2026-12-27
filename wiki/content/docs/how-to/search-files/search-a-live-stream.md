@@ -135,21 +135,21 @@ prints the match. In a log with few lines, the match then appears late.
 
 ## Read the output of another program
 
-Many tools print a live log themselves. Send their output to `trex scan`:
+Many tools print a live log themselves. Send their output to `trex`:
 
 ```sh
-kubectl logs -f web | trex scan '\R{>1s}'
+kubectl logs -f web | trex '\R{>1s}'
 ```
 
-Each match is printed when its line is complete. A PowerShell cmdlet reads the output of another program in the same
-way. Your own program reads its standard input line by line: `sys.stdin` in Python, `std::io::stdin()` in Rust. These
-examples have two lines of text in its place:
+Each line with a match is printed as soon as it is complete. A PowerShell command reads the output of another program in
+the same way. Your own program reads its standard input line by line: `sys.stdin` in Python, `std::io::stdin()` in Rust.
+These examples have two lines of text in its place:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ printf '09:14:02 GET /orders took 120ms\n09:14:05 GET /orders took 2400ms\n' | trex scan '\R{>1s}' --format 'line ${line}: ${0}'
-line 2: 2400ms
+$ printf '09:14:02 GET /orders took 120ms\n09:14:05 GET /orders took 2400ms\n' | trex '\R{>1s}'
+09:14:05 GET /orders took 2400ms
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -158,36 +158,31 @@ use std::io::BufRead;
 
 let input = std::io::Cursor::new("09:14:02 GET /orders took 120ms\n09:14:05 GET /orders took 2400ms\n");
 let slow = trex::parse(r"\R{>1s}").expect("valid pattern");
-let mut found = Vec::new();
-for (number, line) in (1..).zip(input.lines()) {
-    let line = line.expect("a line");
-    for m in trex::scan(&slow, line.as_bytes()) {
-        found.push(format!("line {number}: {}", &line[m.range()]));
-    }
-}
-assert_eq!(found, ["line 2: 2400ms"]);
+let lines = input.lines().map(|line| line.expect("a line"));
+let found: Vec<String> = lines.filter(|line| trex::is_match(&slow, line.as_bytes())).collect();
+assert_eq!(found, ["09:14:05 GET /orders took 2400ms"]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
 >>> import io
+>>> slow = trex.Pattern(r"\R{>1s}")
 >>> piped = io.StringIO("09:14:02 GET /orders took 120ms\n09:14:05 GET /orders took 2400ms\n")
->>> for number, line in enumerate(piped, start=1):
-...     for m in trex.Pattern(r"\R{>1s}").scan(line):
-...         print(f"line {number}: {m.text}")
-line 2: 2400ms
+>>> for line in piped:
+...     if slow.is_match(line):
+...         print(line, end="")
+09:14:05 GET /orders took 2400ms
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> '09:14:02 GET /orders took 120ms', '09:14:05 GET /orders took 2400ms' | Select-TrexMatch '\R{>1s}' -Format 'line ${line}: ${0}'
-line 2: 2400ms
+PS> '09:14:02 GET /orders took 120ms', '09:14:05 GET /orders took 2400ms' | Where-Object { Test-TrexMatch '\R{>1s}' $_ }
+09:14:05 GET /orders took 2400ms
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-Use `trex scan` and not the default command after a pipe that stays open. The default command prints
-its lines when the input ends.
+The default command compares each line alone. For a match that continues on the next line, use `trex scan` after the pipe.
 
 ## Search pieces inside your own program
 

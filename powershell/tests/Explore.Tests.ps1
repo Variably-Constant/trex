@@ -49,8 +49,8 @@ Describe 'Get-TrexToken' {
         [System.IO.File]::WriteAllText($file, "TTEuNSAtLjU=`n")
         (Get-TrexToken -Path $file -Lens 'base64? compress').Text | Should -Be @('M', '1.5', '-.5')
         $lib = New-TrexLibrary
-        Register-TrexAtom tag -Shape '#\h{6}' -Library $lib
-        (Get-TrexToken 'fill #6e2b0f' -Lens compress -Library $lib).Kind | Should -Be @('word', 'tag')
+        Register-TrexAtom swatch -Shape '#\h{6}' -Library $lib
+        (Get-TrexToken 'fill #6e2b0f' -Lens compress -Library $lib).Kind | Should -Be @('word', 'swatch')
     }
 
     It 'refuses a lens it does not know, and warns when a lens cannot read the input' {
@@ -748,6 +748,21 @@ Describe 'Get-TrexRecordShape' {
         $paragraphs | ForEach-Object Count | Should -Be @(1, 1)
     }
 
+    It 'names the tokens that the session or -Library declares' {
+        Unregister-TrexAtom -All
+        $log = "OPS-1203 opened for anna`nOPS-1204 opened for ben`n"
+        (Get-TrexRecordShape $log).Readable | Should -BeExactly 'OPS-<number> opened for <word>'
+        $names = New-TrexLibrary
+        Register-TrexAtom ticket -Shape 'OPS-\d{1,6}' -Library $names
+        $shape = Get-TrexRecordShape $log -Library $names
+        $shape.Readable | Should -BeExactly '<ticket> opened for <word>'
+        $shape.Pattern | Should -BeExactly '\{ticket} "opened" "for" \W'
+        @(Select-TrexMatch $shape.Pattern $log -Library $names).Count | Should -Be 2
+        Register-TrexAtom ticket -Shape 'OPS-\d{1,6}'
+        (Get-TrexRecordShape $log).Readable | Should -BeExactly '<ticket> opened for <word>'
+        Unregister-TrexAtom -All
+    }
+
     It 'marks a shape novel where the other input has none that accepts its records' {
         $old = Join-Path $TestDrive 'old.log'
         Write-TrexTestFile -Path $old -Text "GET /a 200`nGET /b 404`n"
@@ -898,7 +913,9 @@ Describe 'ConvertFrom-TrexText' {
         }
         $built = $text -split "`n" | ConvertTo-TrexPattern -Marked $template
         $built.Fields.StartsRecord | Should -Be @($true, $false)
-        @($built.Records).Count | Should -Be 5
+        # The input has every line of the template's first record, and not the
+        # phone number of its second one.
+        $built.Records.Values.phone | Should -Be @('206-987-4321', '425-123-6789', $null, '425-888-7766')
         @($text -split "`n" | ConvertFrom-TrexText $built).Count | Should -Be 3
     }
 
@@ -947,6 +964,12 @@ Describe 'ConvertFrom-TrexText' {
         $built = 'Wise Owl, 87; Big Bird, 5' | ConvertTo-TrexPattern -Marked '{Name*:Phoebe Cat}, {[int]age:6}; {Name*:Lucky Shot}, {[int]age:12}'
         $built.Fields.Repeats | Should -Be @($true, $true)
         @('Elmo Red, 3; Oscar Grouch, 9' | ConvertFrom-TrexText $built).Name | Should -Be @('Elmo Red', 'Oscar Grouch')
+        # The fields and the records can have the same separator.
+        $commas = @('Carla, 6, Dan, 5' | ConvertFrom-TrexText -Marked '{Name*:Ann Lee}, {[int]age:6}, {Name*:Bob}, {[int]age:12}')
+        $commas.Name | Should -Be @('Carla', 'Dan')
+        $commas.age | Should -Be @(6, 5)
+        { 'Carla, 6, Dan, 5' | ConvertTo-TrexPattern -Marked '{name:Ann}, {age:6}, {name:Bob}, {age:12}' } |
+            Should -Throw '*marks age between two values of name; if each name starts a new record*'
     }
 
     It 'writes a mark inside a mark as a property of an object holding the outer text, each cast' {

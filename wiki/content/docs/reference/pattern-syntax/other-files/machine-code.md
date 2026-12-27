@@ -11,7 +11,7 @@ its functions:
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan --files --binary libreport.so
+$ trex scan --files libreport.so
 libreport.so/.text
 libreport.so/.rodata
 libreport.so/.shstrtab

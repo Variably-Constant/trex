@@ -459,6 +459,50 @@ PS> Set-TrexClock -SystemClock
 TREX does not check the signature, because that needs the secret key of the website. A match shows what is
 written in the token, not that the token is valid.
 
+### Find login tokens without a signature
+
+A token with the value `none` for `alg` in its header has no signature, so anyone can write one. A server must not accept it.
+This line of a log has such a token:
+
+```console
+$ cat unsigned.txt
+eve eyJhbGciOiJub25lIn0.eyJzdWIiOiJldmUiLCJyb2xlIjoiYWRtaW4iLCJleHAiOjE3NzI1MzU2MDB9.
+```
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '\W:user \{jwt}{alg:none}' unsigned.txt --format '${line}: ${user}'
+1: eve
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let logins = b"eve eyJhbGciOiJub25lIn0.eyJzdWIiOiJldmUiLCJyb2xlIjoiYWRtaW4iLCJleHAiOjE3NzI1MzU2MDB9.
+";
+let unsigned = trex::parse(r"\W:user \{jwt}{alg:none}").expect("valid pattern");
+let found = trex::captures(&unsigned, logins, &trex::scan(&unsigned, logins));
+assert_eq!(found[0].group("user", logins), Some(&b"eve"[..]));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> unsigned = trex.Pattern(r"\W:user \{jwt}{alg:none}")
+>>> [m["user"] for m in unsigned.scan(open("unsigned.txt").read())]
+['eve']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Get-Content ./unsigned.txt | ConvertFrom-TrexText '\W:user \{jwt}{alg:none}'
+
+user
+----
+eve
+```
+{{< /tab >}}
+{{< /tabs >}}
+
 ## Common mistakes
 
 ### A short value is not found
@@ -504,48 +548,8 @@ password
 
 ### The words have other capital letters
 
-`{text:*private key*}` does not find `PRIVATE KEY`, and `-i` does not change that. Use the same capital
-letters as the decoded text, or search for both forms with `-e`.
-
-### A login token without a signature is not found
-
-`\{jwt}` needs text in all three parts, and a token without a signature ends after its second dot. Such a
-token has `"alg":"none"` in its header, which is `JhbGciOiJub25l` in base64:
-
-```console
-$ cat unsigned.txt
-eve eyJhbGciOiJub25lIn0.eyJzdWIiOiJldmUiLCJyb2xlIjoiYWRtaW4iLCJleHAiOjE3NzI1MzU2MDB9.
-```
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex -F 'JhbGciOiJub25l' unsigned.txt
-eve eyJhbGciOiJub25lIn0.eyJzdWIiOiJldmUiLCJyb2xlIjoiYWRtaW4iLCJleHAiOjE3NzI1MzU2MDB9.
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let logins = "eve eyJhbGciOiJub25lIn0.eyJzdWIiOiJldmUiLCJyb2xlIjoiYWRtaW4iLCJleHAiOjE3NzI1MzU2MDB9.
-";
-let unsigned = trex::parse_bytes("JhbGciOiJub25l").expect("valid pattern");
-assert!(trex::is_match(&unsigned, logins.as_bytes()));
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> unsigned = trex.Pattern("JhbGciOiJub25l", bytes=True)
->>> [line.number for line in unsigned.grep(open("unsigned.txt").read())]
-[1]
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> (Select-TrexMatch 'JhbGciOiJub25l' -Path ./unsigned.txt -Bytes).LineNumber
-1
-```
-{{< /tab >}}
-{{< /tabs >}}
+`{text:*private key*}` does not find `PRIVATE KEY`. Add `-i` to the command, and TREX ignores capital letters
+in the condition too. Inside a pattern, `(?orbit:case ...)` does the same.
 
 ### A word in an email is not found
 

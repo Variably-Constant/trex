@@ -12,10 +12,10 @@
 //!
 //! This index keeps, for each file, a summary small enough to read for the
 //! whole tree at once: which token kinds its lex made, a filter over the
-//! words it holds, the range its numbers span and the range its timestamps
-//! span. A pattern that needs a kind the file lacks, a word it does not
-//! hold, a number larger than its largest or an instant later than its
-//! latest cannot match it, and the file is skipped without being opened.
+//! words and signs in it, the range of its numbers and the range of its
+//! timestamps. A pattern that needs a kind or a word that the file lacks, a
+//! number larger than its largest or an instant later than its latest cannot
+//! match it, and the file is skipped without being opened.
 //! Measured over TREX's own source (`benches/index_pruning.rs`): 50x for
 //! `\E`, 23x for `\T`, 12x for `\I`, 9x for `\N{>=100000}`, 2x for a rare
 //! word, and 0.99 to 1.02x where it prunes nothing, at 320 bytes a file.
@@ -25,9 +25,12 @@
 //! A summary may answer "cannot match" only when that is certain, and "might
 //! match" in every other case. A wrong "might" costs one wasted read; a wrong
 //! "cannot" is a missed match and a broken scan. So a kind mask is exact, a
-//! word filter is a Bloom filter whose only error is a false present, the
-//! ranges are exact, and every analysis of a pattern below is conservative:
-//! where it cannot prove a file is needed it says it is.
+//! word filter is a Bloom filter whose only error is a false present, a range
+//! has every value that any clock and date order gives, and every analysis of
+//! a pattern below is conservative: where it cannot prove a file is needed it
+//! says it is. A pattern asks only for what a summary records: a bound on a
+//! duration or a literal that is an address refuses no file, since a summary
+//! has neither.
 //!
 //! ## Staleness
 //!
@@ -46,7 +49,7 @@ pub const INDEX_FILE: &str = ".trex-index";
 
 /// What the file begins with, so a file that is not an index, or is one an
 /// older TREX wrote, is refused rather than read as one.
-const MAGIC: &[u8; 8] = b"trexidx\x03";
+const MAGIC: &[u8; 8] = b"trexidx\x04";
 
 /// The number of 64-bit words in a kind mask: enough for every built-in
 /// kind's code and the library and declared codes above them, which run to
@@ -86,17 +89,20 @@ pub struct Summary {
     words: [u64; FILTER_WORDS],
     /// The least and greatest number the file holds.
     numbers: Option<(f64, f64)>,
-    /// The earliest and latest instant the file holds, in seconds since the
-    /// epoch.
+    /// The earliest and latest instant of the timestamps that name a zone, in
+    /// seconds since the epoch.
     times: Option<(i64, i64)>,
+    /// The same for the timestamps with no zone, read in UTC: a scan reads
+    /// them in the offset it is given.
+    local_times: Option<(i64, i64)>,
 }
 
 /// The bytes one summary takes in the file: the mask, the filter, and each
 /// range with a byte saying whether it is there.
-const SUMMARY_BYTES: usize = MASK_WORDS * 8 + FILTER_WORDS * 8 + 1 + 16 + 1 + 16;
+const SUMMARY_BYTES: usize = MASK_WORDS * 8 + FILTER_WORDS * 8 + 3 * 17;
 
 impl Summary {
-    /// The summary of one file's bytes.
+    /// The summary of one file's text, decoded as a scan decodes it.
     ///
     /// The lex is the default one: a library kind is produced only for a
     /// pattern that names it, so the mask records the built-in kinds, and a
@@ -108,7 +114,7 @@ impl Summary {
         let mut words = [0u64; FILTER_WORDS];
         let mut numbers: Option<(f64, f64)> = None;
         let mut times: Option<(i64, i64)> = None;
-        let clock = crate::typed::Clock::current();
+        let mut local_times: Option<(i64, i64)> = None;
         for t in crate::lexer::lex(input) {
             let code = t.kind.code() as usize;
             if code < MASK_WORDS * 64 {
@@ -142,22 +148,20 @@ impl Summary {
                     });
                 }
                 TokenKind::Timestamp => {
-                    if let Some(secs) = std::str::from_utf8(text)
-                        .ok()
-                        .and_then(crate::typed::parse_civil)
-                        .and_then(|c| c.epoch(clock))
-                        .map(|(secs, _)| secs)
-                    {
-                        times = Some(match times {
-                            None => (secs, secs),
-                            Some((lo, hi)) => (lo.min(secs), hi.max(secs)),
+                    // Read as a predicate reads it. A time with no date
+                    // satisfies no bound that has one, so it adds nothing.
+                    if let Some(at) = crate::typed::instants(&String::from_utf8_lossy(text)) {
+                        let range = if at.zoned { &mut times } else { &mut local_times };
+                        *range = Some(match *range {
+                            None => (at.earliest, at.latest),
+                            Some((lo, hi)) => (lo.min(at.earliest), hi.max(at.latest)),
                         });
                     }
                 }
                 _ => {}
             }
         }
-        Summary { kinds, words, numbers, times }
+        Summary { kinds, words, numbers, times, local_times }
     }
 
     /// Whether the file holds a token of `kind`. A code past the mask counts
@@ -187,10 +191,22 @@ impl Summary {
         self.numbers.is_none_or(|(_, hi)| hi >= least)
     }
 
-    /// Whether the file holds an instant at or after `earliest`.
+    /// Whether the file might hold an instant at or after `earliest`, its
+    /// timestamps with no zone read in the offset [`crate::typed::Clock`] has
+    /// now. A file with no dated timestamp answers true, which leaves the
+    /// refusal to the kind mask.
     #[must_use]
     pub fn any_instant_from(&self, earliest: i64) -> bool {
-        self.times.is_none_or(|(_, hi)| hi >= earliest)
+        self.latest_instant(crate::typed::Clock::current().tz_offset).is_none_or(|latest| latest >= earliest)
+    }
+
+    /// The latest instant that can be in the file, with a timestamp of no zone
+    /// read `tz_offset` seconds east of UTC; `None` for a file with no dated
+    /// timestamp.
+    fn latest_instant(&self, tz_offset: i32) -> Option<i64> {
+        let zoned = self.times.map(|(_, latest)| latest);
+        let local = self.local_times.map(|(_, latest)| latest.saturating_sub(i64::from(tz_offset)));
+        zoned.max(local)
     }
 
     fn write_into(&self, out: &mut Vec<u8>) {
@@ -211,15 +227,17 @@ impl Summary {
                 out.extend_from_slice(&[0u8; 16]);
             }
         }
-        match self.times {
-            Some((lo, hi)) => {
-                out.push(1);
-                out.extend_from_slice(&lo.to_le_bytes());
-                out.extend_from_slice(&hi.to_le_bytes());
-            }
-            None => {
-                out.push(0);
-                out.extend_from_slice(&[0u8; 16]);
+        for range in [self.times, self.local_times] {
+            match range {
+                Some((lo, hi)) => {
+                    out.push(1);
+                    out.extend_from_slice(&lo.to_le_bytes());
+                    out.extend_from_slice(&hi.to_le_bytes());
+                }
+                None => {
+                    out.push(0);
+                    out.extend_from_slice(&[0u8; 16]);
+                }
             }
         }
     }
@@ -241,10 +259,11 @@ impl Summary {
         let at = base + FILTER_WORDS * 8;
         let pair = |at: usize| (f64::from_bits(word(at)), f64::from_bits(word(at + 8)));
         let numbers = (bytes[at] == 1).then(|| pair(at + 1));
-        let at = at + 17;
         #[allow(clippy::cast_possible_wrap)]
-        let times = (bytes[at] == 1).then(|| (word(at + 1) as i64, word(at + 9) as i64));
-        Some(Summary { kinds, words, numbers, times })
+        let instants = |at: usize| (bytes[at] == 1).then(|| (word(at + 1) as i64, word(at + 9) as i64));
+        let times = instants(at + 17);
+        let local_times = instants(at + 34);
+        Some(Summary { kinds, words, numbers, times, local_times })
     }
 }
 
@@ -317,7 +336,7 @@ impl Index {
     fn entry_of(path: &Path) -> Option<Entry> {
         let (size, modified) = stat(path)?;
         let bytes = std::fs::read(path).ok()?;
-        Some(Entry { size, modified, summary: Summary::of(&bytes) })
+        Some(Entry { size, modified, summary: Summary::of(&crate::encoding::decode(bytes)) })
     }
 
     /// `path` as this index keys it: under the root, or as given where the
@@ -331,8 +350,8 @@ impl Index {
         self.entries.insert(key, entry);
     }
 
-    /// Record `path`'s summary, computed from bytes a scan has already read,
-    /// so an index built during a scan costs no second read.
+    /// Record `path`'s summary, computed from the text a scan has already read
+    /// and decoded, so an index built during a scan costs no second read.
     pub fn observe(&mut self, path: &Path, bytes: &[u8]) {
         if let Some((size, modified)) = stat(path) {
             self.insert(path, Entry { size, modified, summary: Summary::of(bytes) });
@@ -557,7 +576,12 @@ fn atom_needs(atom: &Atom, needs: &mut Needs) {
         Atom::KindMag(k, _) => kind(*k),
         Atom::KindPred(k, pred) => {
             kind(*k);
-            if let Some(least) = pred.least_value() {
+            // A summary has the range of the file's plain numbers alone, so a
+            // bound on another kind's value, such as a duration's, is one it
+            // cannot answer.
+            if *k == TokenKind::Number
+                && let Some(least) = pred.least_value()
+            {
                 needs.least_number = Some(needs.least_number.map_or(least, |n: f64| n.max(least)));
             }
             if *k == TokenKind::Timestamp
@@ -567,15 +591,27 @@ fn atom_needs(atom: &Atom, needs: &mut Needs) {
                     Some(needs.earliest_instant.map_or(earliest, |t: i64| t.max(earliest)));
             }
         }
-        // A literal is a word the file must hold, but only under the
-        // identity orbit: under a symmetry the text in the file may be
-        // spelled differently from the text in the pattern.
+        // A literal is the whole text of one token of the file, but only
+        // under the identity orbit: under a symmetry the text in the file may
+        // be spelled differently from the text in the pattern.
         Atom::Literal(text, orbit)
-            if *orbit == crate::orbit::OrbitGroup::Identity && !needs.words.contains(text) =>
+            if *orbit == crate::orbit::OrbitGroup::Identity && !needs.words.contains(text) && is_word_or_sign(text) =>
         {
             needs.words.push(text.clone());
         }
         _ => {}
+    }
+}
+
+/// Whether `text` is one word or one sign, the tokens whose text a summary's
+/// filter has. An address, a number or a text of several tokens is not, so a
+/// literal that is one asks nothing of a summary.
+fn is_word_or_sign(text: &str) -> bool {
+    match crate::lexer::lex(text.as_bytes()).as_slice() {
+        [only] => {
+            matches!(only.kind, TokenKind::Word | TokenKind::Punct) && only.start == 0 && only.end as usize == text.len()
+        }
+        _ => false,
     }
 }
 
@@ -633,6 +669,169 @@ mod tests {
         assert!(refuses("\\N{>=100000}"));
         assert!(!refuses("\\I"));
         assert!(!refuses("\\W \"=\" \\N"));
+    }
+
+    /// The text of a token of any kind, searched for as a literal, refuses no
+    /// file that has the token.
+    #[test]
+    fn a_literal_of_any_kind_refuses_no_file_that_has_it() {
+        for text in [
+            "11:40:12 WARN request took 2.4 s with 3 retries",
+            "limit 64 MB used 80 MB after 12 days",
+            "from 10.0.0.7 port 443 at 2026-03-04T10:00:00Z",
+            "paid $250.00 for 3 items on 2026-03-04",
+            "load 95% on 4 cores, 12.5 kg",
+            "see https://shop.example:8443/cart for 2 items",
+            "running v14.2.1 with 3 workers in C:\\work\\app.log",
+            "id 550e8400-e29b-41d4-a716-446655440000 and 0xff00 and 7",
+            "mail ops@shop.example about \"disk full\" on 2 hosts",
+            "2001:db8::1 and 192.168.0.0/16 from aa:bb:cc:dd:ee:ff",
+            "deadbeefcafebabe 1_000_000 3e4 -7 +5 x = y == z",
+            "caf\u{e9} na\u{ef}ve \u{4e2d}\u{6587} 5",
+        ] {
+            let s = summary(text);
+            for t in crate::lexer::lex(text.as_bytes()) {
+                if t.kind == TokenKind::Whitespace {
+                    continue;
+                }
+                let own = &text[t.start()..t.end()];
+                let literal = Pattern::Atom(Atom::Literal(own.to_string(), crate::orbit::OrbitGroup::Identity));
+                assert!(!crate::scan(&literal, text.as_bytes()).is_empty(), "{own} is not found in {text}");
+                assert!(!Needs::of(&literal).refused_by(&s), "{own} refuses {text}");
+            }
+        }
+    }
+
+    /// A bound on a value of any kind refuses no file that has such a value,
+    /// whatever plain numbers are beside it.
+    #[test]
+    fn a_bound_of_any_kind_refuses_no_file_that_matches() {
+        for (text, source) in [
+            ("request took 2400ms with 3 retries", "\\R{>1s}"),
+            ("used 80MB after 12 days", "\\Z{>60MB}"),
+            ("paid $250.00 for 3 items", "\\${>100}"),
+            ("load 95% on 4 cores", "\\{percent}{>50}"),
+            ("chapter 5 at 12.5 kg", "\\{quantity}{>10kg}"),
+            ("v14.2.1 with 3 workers", "\\V{>14.0}"),
+            ("https://shop.example:8443/cart has 2 items", "\\U{port>8000}"),
+            ("10.0.0.7 has 2 ports", "\\I{in:10.0.0.0/8}"),
+            ("5120 jobs in 2 queues", "\\N{>1000}"),
+            ("2026-03-04T10:00:00Z and 3", "\\T{>2026-03-01}"),
+        ] {
+            let pattern = crate::parse(source).expect("pattern parses");
+            assert!(!crate::scan(&pattern, text.as_bytes()).is_empty(), "{source} finds nothing in {text}");
+            assert!(!Needs::of(&pattern).refused_by(&summary(text)), "{source} refuses {text}");
+        }
+    }
+
+    /// The latest instant of a file is the latest that any offset, clock or
+    /// order of day and month gives its timestamps.
+    #[test]
+    fn a_timestamp_counts_as_the_latest_instant_it_can_be() {
+        let instant = |s: &str| {
+            let civil = crate::typed::parse_civil(s).expect("a timestamp");
+            civil.epoch(crate::typed::Clock::fixed(0, 0)).expect("a dated timestamp").0
+        };
+        let five_hours_west = -5 * 3600;
+        for (text, latest) in [
+            ("at 2026-03-04T10:00:00Z", Some(instant("2026-03-04T10:00:00Z"))),
+            ("at 2026-03-04 10:00:00", Some(instant("2026-03-04T15:00:00Z"))),
+            ("2026-03-04T10:00:00Z, then 2026-03-04 08:00:00", Some(instant("2026-03-04T13:00:00Z"))),
+            ("on 03/04/2026", Some(instant("2026-04-03T05:00:00Z"))),
+            ("on 25/04/2026", Some(instant("2026-04-25T05:00:00Z"))),
+            ("Mar  4 10:00:00 host app", Some(i64::MAX)),
+            ("10:00:00 start", None),
+        ] {
+            let s = summary(text);
+            assert!(s.has_kind(TokenKind::Timestamp), "{text} has a timestamp");
+            assert_eq!(s.latest_instant(five_hours_west), latest, "{text}");
+        }
+    }
+
+    /// An age with a part of a second reaches back a whole one: an age below
+    /// 1.5 s takes an instant 1.4 s before now, and the whole second of that
+    /// instant is two seconds before now.
+    #[test]
+    fn an_age_with_a_part_of_a_second_reaches_back_a_whole_one() {
+        let now = crate::typed::Clock::fixed(1_772_618_400, 0);
+        for (source, seconds) in [("\\T{age<1.5s}", 2), ("\\T{age<10s}", 10), ("\\T{age<=250ms}", 1)] {
+            let Pattern::Atom(Atom::KindPred(_, pred)) = crate::parse(source).expect("pattern parses") else {
+                panic!("{source} is one token with a condition");
+            };
+            assert_eq!(pred.earliest(now), Some(now.now_secs - seconds), "{source}");
+        }
+    }
+
+    /// A file is summarized by the text a scan reads, so a file in UTF-16 is
+    /// refused by its text and not by its bytes.
+    #[test]
+    fn a_file_in_utf_16_is_summarized_by_its_text() {
+        let dir = std::env::temp_dir().join(format!("trex/index-utf16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the temp dir");
+        let path = dir.join("wide.log");
+        let mut wide = vec![0xff, 0xfe];
+        wide.extend("host 10.0.0.1 failed".encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&path, wide).expect("write the file");
+        let index = Index::build(&dir, std::slice::from_ref(&path));
+        for (source, refused) in [("\"failed\"", false), ("\\I", false), ("\\E", true)] {
+            let pattern = crate::parse(source).expect("pattern parses");
+            assert_eq!(index.refuses(&pattern, &path), refused, "{source}");
+        }
+        std::fs::remove_file(&path).expect("remove the file");
+        std::fs::remove_dir(&dir).expect("remove the temp dir");
+    }
+
+    #[test]
+    fn an_index_of_another_version_is_no_index() {
+        let mut bytes = Index::under(Path::new("")).to_bytes();
+        assert!(Index::from_bytes(&bytes).is_some_and(|index| index.is_empty()));
+        bytes[MAGIC.len() - 1] -= 1;
+        assert!(Index::from_bytes(&bytes).is_none());
+    }
+
+    /// Every token of another kind in the files and folders at `left`, read
+    /// alone, is not one word or one sign. Returns the count of such tokens.
+    fn tokens_of_other_kinds(mut left: Vec<PathBuf>) -> usize {
+        let mut tokens = 0;
+        while let Some(path) = left.pop() {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(&path).expect("the folder reads") {
+                    left.push(entry.expect("an entry").path());
+                }
+                continue;
+            }
+            let input = crate::encoding::decode(std::fs::read(&path).expect("the file reads"));
+            for t in crate::lexer::lex(&input) {
+                if matches!(t.kind, TokenKind::Word | TokenKind::Punct | TokenKind::Whitespace) {
+                    continue;
+                }
+                // The text of a literal is a string, so a token that is not
+                // UTF-8 is the text of none.
+                let own = String::from_utf8_lossy(&input[t.start()..t.end()]);
+                if own.contains('\u{fffd}') {
+                    continue;
+                }
+                assert!(!is_word_or_sign(&own), "{}: {own} is of kind {:?}", path.display(), t.kind);
+                tokens += 1;
+            }
+        }
+        tokens
+    }
+
+    /// A summary's filter has the words and the signs, and a literal is taken
+    /// for one of them by its text alone.
+    #[test]
+    fn a_token_of_another_kind_is_no_word_when_read_alone() {
+        let documented = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("documented");
+        assert!(tokens_of_other_kinds(vec![documented]) > 1_000);
+    }
+
+    #[test]
+    #[ignore = "a check over the files and folders TREX_LEX_FILES names, separated by ;"]
+    fn a_token_of_another_kind_in_the_files_named_is_no_word_when_read_alone() {
+        let named = std::env::var("TREX_LEX_FILES").expect("TREX_LEX_FILES names files and folders");
+        let tokens = tokens_of_other_kinds(named.split(';').map(PathBuf::from).collect());
+        println!("{tokens} tokens of another kind");
     }
 
     #[test]

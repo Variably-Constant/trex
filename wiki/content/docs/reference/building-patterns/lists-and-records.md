@@ -228,7 +228,8 @@ Carla Diaz 206-555-0100
 
 - A record starts at each line that has the value with `*`. The lines after it belong to the same record.
 - Lines before the first record belong to no record.
-- The command, Rust and Python also list the record of the marked example. `ConvertFrom-TrexText` lists only the input.
+- The command, Rust and Python also list the record of the marked example, if the input does not have it.
+  `ConvertFrom-TrexText` lists only the input.
 
 To save the whole record as one value too, put a mark with `*` around all of its lines. The first line needs another mark:
 
@@ -320,5 +321,50 @@ Wed Ben Okafor     2
 {{< /tab >}}
 {{< /tabs >}}
 
-The day is outside the records, so every record of the line has it. Both marked records need the same names in the same
-order.
+The day is outside the records, so every record of the line has it.
+
+- Both marked records need the same names in the same order.
+- The text between two records can be the same as the text between two values, as in `Anna, 8, Ben, 4`.
+- After the last record of a line, the separator can be there or not.
+- A line in another form has no values. TREX still builds the pattern for the other lines.
+- Values directly next to each other need the same kinds of tokens as the marked ones, so that TREX can see where one ends.
+
+Without the `*`, TREX cannot know that a second name begins a new record. The message shows what to write:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex infer --mark '{name:Anna}, {hours:8}, {name:Ben}, {hours:4}' 'Carla, 6, Dan, 5'
+trex infer: line 1 marks hours between two values of name; if each name starts a new record, write `*` after its name, as in {name*:text}
+  line 1: Anna, 8, Ben, 4
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::infer::build::{BuildError, Mint, Spec, build};
+
+let marked = trex::infer::marks::parse_lines("{name:Anna}, {hours:8}, {name:Ben}, {hours:4}").expect("valid marks");
+let lines = ["Carla, 6, Dan, 5".to_string()];
+let shapes = trex::ShapeSet::new();
+let spec = Spec { lines: &lines, marked: &marked, hints: &[], counters: &[], shapes: &shapes, unanchored: false, mint: Mint::Inline };
+let error = build(&spec).expect_err("no start of a record");
+assert_eq!(error, BuildError::Between { field: "name".into(), other: "hours".into(), line: 0 });
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> try:
+...     trex.infer(["Carla, 6, Dan, 5"], marked=["{name:Anna}, {hours:8}, {name:Ben}, {hours:4}"])
+... except ValueError as error:
+...     print(str(error).split(";")[0])
+line 1 marks hours between two values of name
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> $marks = '{name:Anna}, {hours:8}, {name:Ben}, {hours:4}'
+PS> try { 'Carla, 6, Dan, 5' | ConvertTo-TrexPattern -Marked $marks } catch { $_.Exception.Message.Split(';')[0] }
+line 1 marks hours between two values of name
+```
+{{< /tab >}}
+{{< /tabs >}}

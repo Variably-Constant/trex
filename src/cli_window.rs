@@ -101,7 +101,8 @@ pub(crate) struct Part {
     /// Whether the bytes read hold a NUL byte with no byte order mark
     /// declaring them text.
     pub(crate) binary: bool,
-    /// How long the input was, in its own bytes, when it was read.
+    /// How much of the input was read, in its own bytes, from which a follow of
+    /// it goes on.
     pub(crate) input_len: usize,
     /// The encoding the input's opening declared.
     pub(crate) encoding: trex::encoding::Encoding,
@@ -125,6 +126,16 @@ impl Part {
     /// continues or prints its offsets asks for it.
     pub(crate) fn base(&self) -> usize {
         self.byte_base.expect("a part is placed wherever its command continues or prints its offsets")
+    }
+
+    /// The decoder for what the input gains after this part, read as the part
+    /// was: a part read undecoded is followed by the bytes as they are.
+    pub(crate) fn decoder(&self) -> trex::encoding::Incremental {
+        if self.undecoded {
+            trex::encoding::Incremental::after(self.encoding)
+        } else {
+            trex::encoding::Incremental::resuming(self.encoding, self.input_len)
+        }
     }
 
     /// `text`, an inline input, cut to what `select` names under `unit`.
@@ -176,6 +187,12 @@ pub(crate) fn read_part(src: &Source, select: Option<Select>, unit: &RecordUnit,
     use trex::encoding::Encoding;
 
     let undecoded = asked.undecoded;
+    // A file followed whole is read as a window of it is, which ends before a
+    // character that the file's end cuts.
+    let (select, unit) = match select {
+        None if asked.growing => (Some(Select::WHOLE), &RecordUnit::Line),
+        select => (select, unit),
+    };
     let Some(select) = select else {
         let raw = read_source(src)?;
         let binary = is_binary(&raw);
@@ -186,6 +203,9 @@ pub(crate) fn read_part(src: &Source, select: Option<Select>, unit: &RecordUnit,
             (false, true) => raw,
             (false, false) => trex::encoding::decode(raw),
         };
+        if *src == Source::Stdin {
+            crate::cli_grep::watch(&text);
+        }
         return Ok(Part { text, byte_base: Some(0), line_base: Some(0), binary, input_len, encoding, undecoded });
     };
     let window = match src {
@@ -193,7 +213,23 @@ pub(crate) fn read_part(src: &Source, select: Option<Select>, unit: &RecordUnit,
         Source::Stdin => trex::window::read_stream(std::io::stdin().lock(), select, unit, asked)?,
         Source::Member { bytes, .. } => trex::window::read_stream(&bytes[..], select, unit, asked)?,
     };
+    if *src == Source::Stdin {
+        crate::cli_grep::watch(&window.bytes);
+    }
     Ok(Part { undecoded, ..Part::from(window) })
+}
+
+/// [`read_part`] for a command that searches: a part of a program or a database
+/// that was given by name is text, with every NUL byte in it, and is not marked
+/// binary.
+///
+/// # Errors
+///
+/// As [`read_part`].
+pub(crate) fn read_part_to_search(src: &Source, select: Option<Select>, unit: &RecordUnit, asked: Asked) -> std::io::Result<Part> {
+    let named = src.is_named_part();
+    let part = read_part(src, select, unit, Asked { binary: asked.binary || named, ..asked })?;
+    Ok(Part { binary: part.binary && !named, ..part })
 }
 
 /// The part of an input an edit is confined to: the window the flags name,

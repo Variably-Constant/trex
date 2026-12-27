@@ -119,19 +119,24 @@ pub fn is_tar(bytes: &[u8]) -> bool {
 }
 
 /// Whether `head`, the first 512 bytes of a file or all of a shorter one,
-/// says the file may be a file archive: a ZIP, tar or 7z archive, or a gzip,
-/// xz, bzip2, Zstandard, lzip or compress file, which may hold one.
+/// says the file is compressed as one stream of bytes: a gzip, xz, bzip2,
+/// Zstandard, lzip or compress file.
 #[must_use]
-pub fn may_be_archive(head: &[u8]) -> bool {
-    is_zip(head)
-        || is_tar(head)
-        || head.starts_with(&[0x1F, 0x8B])
-        || crate::sevenzip::is_7z(head)
+pub fn is_compressed(head: &[u8]) -> bool {
+    head.starts_with(&[0x1F, 0x8B])
         || crate::xz::is_xz(head)
         || crate::bzip2::is_bzip2(head)
         || crate::zstd::is_zstd(head)
         || crate::lzip::is_lzip(head)
         || crate::compress_z::is_compress(head)
+}
+
+/// Whether `head`, the first 512 bytes of a file or all of a shorter one,
+/// says the file may be a file archive: a ZIP, tar or 7z archive, or a
+/// compressed file, as [`is_compressed`] says, which may have one in it.
+#[must_use]
+pub fn may_be_archive(head: &[u8]) -> bool {
+    is_zip(head) || is_tar(head) || crate::sevenzip::is_7z(head) || is_compressed(head)
 }
 
 /// Whether `head`, the first 512 bytes of a file or all of a shorter one,
@@ -828,23 +833,30 @@ fn tar_in(b: &[u8], run: RunOf<'_>) -> Result<Opened, String> {
 /// What [`open`] refuses of a file archive.
 #[must_use]
 pub fn open_archive(bytes: &[u8]) -> Option<Result<Opened, String>> {
-    open_archive_in(bytes, &|run| Bytes::copied(&bytes[run]))
+    open_archive_in(bytes, &|run| Bytes::copied(&bytes[run]), false)
 }
 
 /// The members of `bytes` as [`open_archive`] reads them, each that is a range
 /// of `bytes` sharing them.
 #[must_use]
 pub(crate) fn open_archive_shared(bytes: &Bytes) -> Option<Result<Opened, String>> {
-    open_archive_in(bytes, &|run| Ok(bytes.run(run)))
+    open_archive_in(bytes, &|run| Ok(bytes.run(run)), false)
+}
+
+/// The members of `bytes` as [`open_archive_shared`] reads them, and a compressed
+/// file with no archive in it as [`open_decoded`] does.
+#[must_use]
+pub(crate) fn open_archive_decoded(bytes: &Bytes) -> Option<Result<Opened, String>> {
+    open_archive_in(bytes, &|run| Ok(bytes.run(run)), true)
 }
 
 /// The members of `bytes` as [`open_archive`] reads them, each that is a range
-/// of `bytes` as `run` gives it.
-fn open_archive_in(bytes: &[u8], run: RunOf<'_>) -> Option<Result<Opened, String>> {
+/// of `bytes` as `run` gives it, and `alone` as [`open_in`] takes it.
+fn open_archive_in(bytes: &[u8], run: RunOf<'_>, alone: bool) -> Option<Result<Opened, String>> {
     if !may_be_archive(bytes) {
         return None;
     }
-    open_in(bytes, run).filter(|opened| !opened.as_ref().is_ok_and(|o| o.kind == "sqlite"))
+    open_in(bytes, run, alone).filter(|opened| !opened.as_ref().is_ok_and(|o| o.kind == "sqlite"))
 }
 
 /// The members of `bytes` where they are a container: a ZIP archive, a tar
@@ -875,7 +887,7 @@ fn open_archive_in(bytes: &[u8], run: RunOf<'_>) -> Option<Result<Opened, String
 /// decode.
 #[must_use]
 pub fn open(bytes: &[u8]) -> Option<Result<Opened, String>> {
-    open_in(bytes, &|run| Bytes::copied(&bytes[run]))
+    open_in(bytes, &|run| Bytes::copied(&bytes[run]), false)
 }
 
 /// The members of `bytes` as [`open`] reads them, each that is a range of
@@ -883,13 +895,41 @@ pub fn open(bytes: &[u8]) -> Option<Result<Opened, String>> {
 /// member and an executable's section.
 #[must_use]
 pub(crate) fn open_shared(bytes: &Bytes) -> Option<Result<Opened, String>> {
-    open_in(bytes, &|run| Ok(bytes.run(run)))
+    open_in(bytes, &|run| Ok(bytes.run(run)), false)
+}
+
+/// The members of `bytes` as [`open_shared`] reads them. A compressed file with no
+/// container in it, such as `app.log.gz`, has one member, the bytes it decodes to,
+/// whose path is empty.
+#[must_use]
+pub(crate) fn open_decoded(bytes: &Bytes) -> Option<Result<Opened, String>> {
+    open_in(bytes, &|run| Ok(bytes.run(run)), true)
+}
+
+/// Whether `kind`, that of an [`Opened`], is a file archive or a compressed file,
+/// whose members are files of their own, and not one file with parts, such as a
+/// program or a database.
+#[must_use]
+pub(crate) fn has_files(kind: &str) -> bool {
+    matches!(kind, "zip" | "tar" | "7z" | "gzip" | "lzip" | "xz" | "compress" | "bzip2" | "zstd")
+}
+
+/// What a compressed file of the kind `kind` opens as, `inside` being the bytes it
+/// decodes to: the members of the container that those are, or where they are none
+/// and `alone` asks for it, those bytes as one member with an empty path.
+fn open_inside(inside: Bytes, kind: &'static str, alone: bool) -> Option<Result<Opened, String>> {
+    if names_a_container(&inside) {
+        return open_shared(&inside);
+    }
+    let member = Member { path: String::new(), bytes: inside, fields: Vec::new() };
+    alone.then(|| Ok(Opened { kind, members: vec![member], errors: Vec::new() }))
 }
 
 /// The members of `bytes` as [`open`] reads them, each that is a range of
 /// `bytes` as `run` gives it. The members of a container inside a compressed
-/// file share the decoded bytes.
-fn open_in(bytes: &[u8], run: RunOf<'_>) -> Option<Result<Opened, String>> {
+/// file share the decoded bytes. `alone` says whether a compressed file with no
+/// container in it opens too, as [`open_decoded`] opens one.
+fn open_in(bytes: &[u8], run: RunOf<'_>, alone: bool) -> Option<Result<Opened, String>> {
     if is_zip(bytes) {
         return Some(zip_in(bytes, run));
     }
@@ -966,21 +1006,22 @@ fn open_in(bytes: &[u8], run: RunOf<'_>) -> Option<Result<Opened, String>> {
         return Some(crate::stl::members(bytes));
     }
     // A gzip file is read to the bytes the tests of a ZIP, a tar and a SQLite
-    // database read, and inflated on from there only where they name one;
-    // any other gzip file is left to be read whole where its bytes are read.
+    // database read, and inflated on from there only where they name one, or
+    // where the file opens alone. Any other gzip file is left to be read whole
+    // where its bytes are read.
     if bytes.starts_with(&[0x1F, 0x8B]) {
         let head = match crate::inflate::gunzip_head(bytes, HEAD) {
             Ok(head) => head,
             Err(e) => return Some(Err(e.to_string())),
         };
-        if !names_a_container(head.head()) {
+        if !alone && !names_a_container(head.head()) {
             return None;
         }
         let inflated = match crate::inflate::gunzip_rest(bytes, head) {
             Ok(inflated) => inflated,
             Err(e) => return Some(Err(e.to_string())),
         };
-        return open_shared(&inflated.into());
+        return open_inside(inflated.into(), "gzip", alone);
     }
     if crate::sevenzip::is_7z(bytes) {
         return Some(crate::sevenzip::members(bytes));
@@ -992,28 +1033,28 @@ fn open_in(bytes: &[u8], run: RunOf<'_>) -> Option<Result<Opened, String>> {
             Ok(head) => head,
             Err(why) => return Some(Err(why.into())),
         };
-        if !names_a_container(head.head()) {
+        if !alone && !names_a_container(head.head()) {
             return None;
         }
         let unpacked = match crate::lzip::rest(bytes, head) {
             Ok(unpacked) => unpacked,
             Err(why) => return Some(Err(why.into())),
         };
-        return open_shared(&unpacked.into());
+        return open_inside(unpacked.into(), "lzip", alone);
     }
     if crate::xz::is_xz(bytes) {
         let head = match crate::xz::head(bytes, HEAD) {
             Ok(head) => head,
             Err(why) => return Some(Err(why.into())),
         };
-        if !names_a_container(head.head()) {
+        if !alone && !names_a_container(head.head()) {
             return None;
         }
         let unpacked = match crate::xz::rest(bytes, head) {
             Ok(unpacked) => unpacked,
             Err(why) => return Some(Err(why.into())),
         };
-        return open_shared(&unpacked.into());
+        return open_inside(unpacked.into(), "xz", alone);
     }
     // A compress file is read to the bytes the tests of a ZIP, a tar and a
     // SQLite database read, and decoded on from there only where they name
@@ -1024,33 +1065,29 @@ fn open_in(bytes: &[u8], run: RunOf<'_>) -> Option<Result<Opened, String>> {
             Ok(head) => head,
             Err(e) => return Some(Err(e.to_string())),
         };
-        if !names_a_container(head.head()) {
+        if !alone && !names_a_container(head.head()) {
             return None;
         }
         let unpacked = match crate::compress_z::decode_rest(bytes, head) {
             Ok(unpacked) => unpacked.out.bytes,
             Err(e) => return Some(Err(e.to_string())),
         };
-        return open_shared(&unpacked.into());
+        return open_inside(unpacked.into(), "compress", alone);
     }
     // A bzip2 or Zstandard file containing a ZIP, a tar or a SQLite database
     // opens as the gzip one does; one that does not decode is reported as
     // such.
-    let unpacked = if crate::bzip2::is_bzip2(bytes) {
-        crate::bzip2::decode(bytes).map(|d| d.out.bytes)
+    let (unpacked, kind) = if crate::bzip2::is_bzip2(bytes) {
+        (crate::bzip2::decode(bytes).map(|d| d.out.bytes), "bzip2")
     } else if crate::zstd::is_zstd(bytes) {
-        crate::zstd::decode(bytes).map(|d| d.out.bytes)
+        (crate::zstd::decode(bytes).map(|d| d.out.bytes), "zstd")
     } else {
         return None;
     };
-    let inner = match unpacked {
-        Ok(inner) => inner,
-        Err(why) => return Some(Err(why)),
-    };
-    if names_a_container(&inner) {
-        return open_shared(&inner.into());
+    match unpacked {
+        Ok(inside) => open_inside(inside.into(), kind, alone),
+        Err(why) => Some(Err(why)),
     }
-    None
 }
 
 /// Whether the bytes a compressed file starts with, as many as [`HEAD`] or

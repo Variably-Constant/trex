@@ -27,15 +27,14 @@ use crate::common::{arg_err, read_err, shape_err};
 #[psenum(name = "Trex.AtomForm")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AtomForm {
-    /// A bounded byte-pattern the lexer tries before its built-in
-    /// recognizers, so where it matches it wins.
+    /// A regular expression with a longest length, tried before the kinds TREX
+    /// has, so where it matches it wins.
     #[default]
     Shape,
-    /// A bounded byte-pattern the lexer tries only where no built-in
-    /// recognizer matched.
+    /// A regular expression with a longest length, tried only where none of
+    /// the kinds TREX has matches.
     ShapeAfter,
-    /// A pattern whose every match, after the lex, becomes one token of
-    /// this kind.
+    /// A pattern whose every match becomes one token of this kind.
     Kind,
     /// A pattern read in place wherever the name appears.
     Pattern,
@@ -74,7 +73,7 @@ pub struct TrexAtom {
     pub name: String,
     /// What the declaration declares.
     pub form: AtomForm,
-    /// The byte-pattern or pattern the declaration gives.
+    /// The regular expression or the pattern the declaration gives.
     pub definition: String,
     /// Where it was declared: `session`, `library`, the pattern file's
     /// path, or `shipped` for the library TREX carries.
@@ -328,8 +327,9 @@ pub(crate) fn like(name: &str, pattern: &str) -> bool {
     go(&n, &p)
 }
 
-/// Declares an atom a pattern reads by name as `\{name}`: a byte shape, a
-/// kind fused from a pattern, or a named sub-pattern.
+/// Declares an atom that a pattern reads by name as `\{name}`: a shape of
+/// characters, a kind of token that a pattern describes, or a pattern with a
+/// name.
 ///
 /// With no -Library the atom is declared for this PowerShell session, and
 /// every later cmdlet that takes a pattern reads it. -Accepts and -Rejects
@@ -346,16 +346,19 @@ pub struct RegisterTrexAtom {
     /// and underscores.
     #[param(mandatory, position = 0, validate_pattern = "^[A-Za-z0-9_]+$")]
     pub name: String,
-    /// A bounded byte-pattern the lexer tries at each position before its
-    /// built-in recognizers, such as `[A-Z]{2,4}-\d{1,4}` or `npm_[\a\d]{36}`;
-    /// an unbounded `*`, `+` or `{m,}` is refused.
+    /// A regular expression that is tried at each position before the kinds
+    /// TREX has, such as `[A-Z]{2,4}-\d{1,4}` or `npm_[\a\d]{36}`. It needs a
+    /// longest length, so `*`, `+` and `{m,}` are refused.
     #[param(mandatory, position = 1, set = "Shape")]
     pub shape: String,
-    /// Tries the shape only where no built-in recognizer matched.
+    /// Tries the shape only where none of the kinds TREX has matches.
     #[param(set = "Shape")]
     pub after: bool,
-    /// A pattern whose every match, after the lex, becomes one token of
-    /// this kind.
+    /// Lets the shape be the start of a longer word. Without it a shape
+    /// matches whole words only.
+    #[param(set = "Shape")]
+    pub prefix: bool,
+    /// A pattern whose every match becomes one token of this kind.
     #[param(mandatory, set = "Kind")]
     pub kind: String,
     /// A pattern read in place wherever `\{name}` appears.
@@ -393,6 +396,7 @@ impl Cmdlet for RegisterTrexAtom {
             name: &self.name,
             form: form.trex(),
             definition: &definition,
+            prefix: self.prefix,
             accepts: &self.accepts,
             rejects: &self.rejects,
         };
@@ -907,12 +911,13 @@ pub struct NewTrexLibrary {
     /// Starts from a copy of the session's atoms.
     #[param]
     pub from_session: bool,
-    /// Makes a library of raw searches: each `let` and `rule` line it declares
-    /// reads a byte-pattern matched anywhere in the input, and Invoke-TrexRule
-    /// reads a file for it as -Bytes reads one. It declares no shape or kind.
+    /// Makes a library of regular expressions: each `let` and `rule` line it
+    /// declares has one, which matches anywhere in the input, and
+    /// Invoke-TrexRule reads a file for it as -Bytes reads one. It declares no
+    /// shape or kind.
     #[param]
     pub bytes: bool,
-    /// With -Bytes, reads a file decoded, as a token pattern's scan reads
+    /// With -Bytes, reads a file decoded, as the scan of a TREX pattern reads
     /// one, in place of its own bytes.
     #[param]
     pub decode: bool,
@@ -924,7 +929,7 @@ impl Cmdlet for NewTrexLibrary {
         if raw.is_some() && self.from_session {
             return Err(arg_err(
                 "TrexBytes",
-                "-Bytes takes no -FromSession; a raw search reads bytes, not tokens, so a declaration names nothing it reads",
+                "-Bytes takes no -FromSession; a regular expression reads bytes, not tokens, so it cannot use a declaration",
             ));
         }
         let held = if self.from_session { session_if_any(ps)? } else { None };

@@ -556,6 +556,7 @@ Persistence : 1.09376532498397
 | `--order K` | `order=` | `-Order` | The number of characters to compare. |
 | `--english` | `english=True` | `-English` | Compares with a small English text. |
 | Always printed | `lean=True` | `-Lean` | Adds the side that is harder to predict. |
+| `--segment` | Always returned | Always returned | Prints the parts. The command does this without the option too. |
 | `--recover [FILE]` | Not available | Not available | Tests the settings. Without a file, TREX makes a text of 400 words. |
 | `--max-bytes N` | Not available | Not available | The part of the file for `--recover`. The default is 131,072 bytes. |
 | `--words N`, `--seed N` | Not available | Not available | The number and the choice of words for the text that TREX makes. |

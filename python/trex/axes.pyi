@@ -1119,6 +1119,8 @@ class MemoryReport:
     @property
     def grain(self) -> str: ...
     @property
+    def layer(self) -> str | None: ...
+    @property
     def supertokens(self) -> list[MemorySupertoken]: ...
     def to_dict(self) -> dict[str, Any]: ...
 
@@ -1742,7 +1744,18 @@ def seam(
     clause_marks: _ClauseMarks | None = None,
     partition: _Partition | None = None,
 ) -> SeamReport: ...
-def memory(text: _Input | None = None, *, path: _Path | None = None, grain: _Grain = "byte", lib: _Lib | None = None) -> MemoryReport: ...
+def memory(
+    text: _Input | None = None,
+    *,
+    path: _Path | None = None,
+    grain: _Grain = "byte",
+    lib: _Lib | None = None,
+    layer: _Layer | None = None,
+    sentence_marks: _SentenceMarks | None = None,
+    line_ends: _LineEnds | None = None,
+    clause_marks: _ClauseMarks | None = None,
+    partition: _Partition | None = None,
+) -> MemoryReport: ...
 def redundancy(
     text: _Input | None = None,
     *,

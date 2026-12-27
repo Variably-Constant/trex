@@ -298,6 +298,7 @@ DEBUG=false
 {{< tab name="CLI" >}}
 ```console
 $ trex '\F{entropy>0.8}' app.env
+trex: each line is read alone here, and \F depends on other lines; to read whole files, give --spans
 API_KEY=q7Rz0LwX4vT9sYb2NcJ8uKd5HfGm3PaE6iVtBxQo1ZyWlCrS
 ```
 {{< /tab >}}
@@ -328,8 +329,9 @@ API_KEY=q7Rz0LwX4vT9sYb2NcJ8uKd5HfGm3PaE6iVtBxQo1ZyWlCrS
 {{< /tab >}}
 {{< /tabs >}}
 
-TREX measures the entropy of the last 64 bytes. In a search over the complete file, the line after the key also matches, because
-the last 64 bytes still include the key. Compare each line alone, as in this example, or name the kind of token too:
+TREX measures the entropy of the last 64 bytes. The message means that the default command compares each line alone, which
+is right for this search. Over the complete file, the line after the key also matches, because the last 64 bytes still
+include the key. To search the complete file, name the kind of token too:
 `trex scan '[\{base64} && \F{entropy>0.8}]' app.env`.
 
 To choose the number, print the entropy with `--bands` for a normal file, and use a number above its largest value.
@@ -466,7 +468,7 @@ trex spectral (super grain, line layer): 97 bytes, 3 supertokens, 7 frames (hop 
   texture timeline (merged regions, cut at change-points):
     [       0..32      ] mixed  H=0.00 per=0 nov=0.06
     [      32..97      ] code   H=0.68 per=0 nov=1.00
-  each supertoken over its tile (tokens, mean entropy, strongest period), every 1 of 3:
+  each supertoken over its tile (tokens, mean entropy, strongest period), all 3:
     @     0  ============== n=32   H=0.00 per=  0 strength=0.00
     @    33  the quick brow n=6    H=0.44 per=  0 strength=0.00
     @    64  x7QzLp3vKd9wRt n=1    H=0.81 per=  0 strength=0.00
@@ -513,7 +515,7 @@ MeanEntropy Text
 {{< /tabs >}}
 
 `H` is the average entropy of the line. [The units of
-`--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units, and explains `every 1 of 3`.
+`--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units.
 
 ## Options
 

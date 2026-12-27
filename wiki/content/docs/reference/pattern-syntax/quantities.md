@@ -102,15 +102,17 @@ A condition finds only quantities of the same family: `\{qty}{>5kg}` never finds
 
 ## Units
 
+The three tables have every unit. Any other unit is a word, so `3 days` is the number `3` and the word `days`.
+
 | Family | Units |
 |---|---|
-| `mass` | `mg`, `g`, `kg`, `t`, `oz`, `lb` |
-| `length` | `mm`, `cm`, `m`, `km`, `in`, `ft`, `yd`, `mi`, `nmi` |
-| `area` | `cm²`, `m²`, `m2`, `km²`, `ha`, `acre`, `ft²` |
-| `volume` | `ml`, `L`, `cc`, `m³`, `m3`, `gal`, `qt` |
-| `temperature` | `°C`, `°F`, `K` |
-| `time` | `ns`, `us`, `ms`, `s`, `sec`, `min`, `h`, `hr`, `d`, `w`, `y` |
-| `speed` | `m/s`, `km/h`, `mph`, `kn` |
+| `mass` | `pg`, `ng`, `µg`, `mg`, `g`, `kg`, `t`, `kt`, `Mt`, `oz`, `lb`, `lbs` |
+| `length` | `nm`, `µm`, `mm`, `cm`, `dm`, `m`, `km`, `in`, `ft`, `yd`, `mi`, `nmi` |
+| `area` | `mm²`, `cm²`, `m²`, `km²`, `ha`, `in²`, `ft²`, `yd²`, `mi²`, `acre`, `acres` |
+| `volume` | `mm³`, `cm³`, `m³`, `in³`, `ft³`, `cc`, `ml`, `cl`, `dl`, `l`, `mL`, `cL`, `dL`, `L`, `gal`, `qt` |
+| `temperature` | `°C`, `℃`, `°F`, `℉`, `K` |
+| `time` | `ps`, `ns`, `µs`, `ms`, `s`, `sec`, `secs`, `min`, `mins`, `h`, `hr`, `hrs`, `d`, `w`, `y` |
+| `speed` | `mm/s`, `cm/s`, `m/s`, `km/s`, `km/h`, `kmh`, `kph`, `mph`, `ft/s`, `kn` |
 | `ratio` | `%`, `‰`, `ppm`, `ppb` |
 | `angle` | `°`, `deg` |
 
@@ -118,35 +120,35 @@ Computers and networks:
 
 | Family | Units |
 |---|---|
-| `data` | `B`, `KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, `TiB` |
-| `datarate` | `bps`, `kbps`, `Mbps`, `Gbps`, `Mbit/s`, `MB/s`, `MiB/s` |
+| `data` | `B`, `kB`, `KB`, `MB`, `GB`, `TB`, `PB`, `EB`, `KiB`, `MiB`, `GiB`, `TiB`, `PiB`, `EiB`, `kb`, `mb`, `gb`, `tb`, `pb`, `Kb`, `Mb`, `Gb`, `Tb` |
+| `datarate` | `bit/s`, `kbit/s`, `Mbit/s`, `Gbit/s`, `bps`, `kbps`, `Kbps`, `Mbps`, `Gbps`, `Tbps`, `B/s`, `kB/s`, `KB/s`, `MB/s`, `GB/s`, `TB/s`, `KiB/s`, `MiB/s`, `GiB/s` |
 | `throughput` | `req/s`, `rps`, `qps`, `tps`, `ops/s`, `iops`, `fps`, `pps` |
-| `frequency` | `Hz`, `kHz`, `MHz`, `GHz`, `rpm` |
+| `frequency` | `mHz`, `Hz`, `kHz`, `MHz`, `GHz`, `THz`, `rpm` |
 | `resolution` | `dpi`, `ppi` |
 
 Electricity, physics and chemistry:
 
 | Family | Units |
 |---|---|
-| `voltage` | `mV`, `V`, `kV` |
-| `current` | `mA`, `A`, `kA` |
-| `resistance` | `ohm`, `Ω`, `kΩ`, `MΩ` |
-| `power` | `mW`, `W`, `kW`, `MW`, `hp` |
-| `energy` | `J`, `kJ`, `Wh`, `kWh`, `cal`, `kcal`, `eV`, `BTU` |
-| `charge` | `mAh`, `Ah`, `C` |
-| `capacitance` | `pF`, `nF`, `µF`, `F` |
+| `voltage` | `µV`, `mV`, `V`, `kV`, `MV` |
+| `current` | `pA`, `nA`, `µA`, `mA`, `A`, `kA` |
+| `resistance` | `mΩ`, `Ω`, `kΩ`, `MΩ`, `GΩ`, `mohm`, `ohm`, `ohms`, `kohm`, `Mohm` |
+| `power` | `µW`, `mW`, `W`, `kW`, `MW`, `GW`, `TW`, `hp` |
+| `energy` | `mJ`, `J`, `kJ`, `MJ`, `GJ`, `TJ`, `cal`, `kcal`, `Wh`, `kWh`, `MWh`, `GWh`, `TWh`, `eV`, `keV`, `MeV`, `GeV`, `TeV`, `BTU`, `Btu` |
+| `charge` | `mAh`, `Ah`, `kAh`, `C` |
+| `capacitance` | `pF`, `nF`, `µF`, `mF`, `F` |
 | `inductance` | `nH`, `µH`, `mH`, `H` |
-| `pressure` | `Pa`, `hPa`, `kPa`, `bar`, `psi`, `atm`, `mmHg` |
-| `force` | `N`, `kN`, `lbf`, `kgf` |
-| `torque` | `Nm`, `kNm` |
+| `pressure` | `Pa`, `hPa`, `kPa`, `MPa`, `GPa`, `bar`, `mbar`, `psi`, `atm`, `mmHg` |
+| `force` | `mN`, `N`, `kN`, `MN`, `lbf`, `kgf` |
+| `torque` | `Nm`, `N·m`, `kNm`, `kN·m` |
 | `level` | `dB` |
 | `powerlevel` | `dBm` |
 | `luminous` | `lm` |
 | `illuminance` | `lx` |
-| `amount` | `mmol`, `mol` |
+| `amount` | `nmol`, `µmol`, `mmol`, `mol`, `kmol` |
 
-Upper and lower case are different in a unit: `mW` is a milliwatt and `MW` is a megawatt. `KB` is 1000 bytes and `KiB` is
-1024. The sign for micro is `µ` or `u`.
+Upper and lower case are different in a unit: `mW` is a milliwatt and `MW` is a megawatt. `KB` is 1000 bytes, `KiB` is 1024,
+and `Mb` is also a megabyte. The sign for micro is `µ` or `u`. A raised number can also be a digit, as in `m2`.
 
 ## A space before the unit
 
@@ -159,6 +161,7 @@ Upper and lower case are different in a unit: `mW` is a milliwatt and `MW` is a 
 | `5 in`, `3 gal`, `1 bar`, `2 cal` | The same, because these units are also other words. |
 | `-40°C` | A quantity with its sign. |
 | `10-20kg` | The number `10`, a dash and `20kg`. |
+| `5 min=3` | The number `5`, the word `min`, `=` and `3`. A word directly before `=` is the name of a field. |
 
 A word of the same family is a word such as `long` for a length, `waited` for a time and `temp` for a temperature. It is at
 most 32 tokens before or after the number:

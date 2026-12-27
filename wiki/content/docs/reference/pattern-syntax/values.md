@@ -133,6 +133,9 @@ An address, a network and a version also have conditions of their own:
 | `\V{major=2}`, `\V{major=1,minor>=4}` | A part of the version: `major`, `minor` or `patch`. |
 | `\V{pre:rc*}` | A version before a release, such as `2.0.0-rc1`. |
 
+Some servers write an IPv4 address in IPv6 form, such as `::ffff:10.0.0.7`. TREX compares it as `10.0.0.7`, so
+`\I{in:10.0.0.0/8}` matches it. Only `{v4}` and `{v6}` compare the form in which the address is written.
+
 ## Kinds with named parts
 
 Some kinds have several parts, and a condition always names one:
@@ -158,7 +161,7 @@ Details of some parts:
 | `len` of a quoted text | The quotes count too, so the length of `"ok"` is 4. |
 | `issuer` | One of `visa`, `mastercard`, `amex`, `discover`, `jcb`, `diners`, `mir`, `unionpay` and `maestro`. |
 | `host`, `domain`, `scheme`, `issuer`, `algo` | TREX ignores upper and lower case. |
-| `path`, `query`, `user`, `dir`, `name`, `ext` | Upper and lower case are different. |
+| `path`, `query`, `user`, `dir`, `name`, `ext` | Upper and lower case are different. With `-i` or `(?orbit:case ...)` around the pattern, TREX ignores them. |
 
 `\{base64}` and `\{jwt}` have conditions on their contents. See [Encoded text](../encoded-text/).
 

@@ -34,7 +34,7 @@ $ trex templates jobs.log
 | `--json` | Prints the forms as JSON. |
 | `--text TEXT` | Reads this text. |
 | `--head N`, `--tail N`, `--lines A..B` | Reads only this part of each file. |
-| `--lib`, `--kind`, `--shape`, `--shape-after`, `--let`, `--declare` | [Declarations](../scan/#declarations) for the pattern of `--record-start` or `--record-span`. |
+| `--lib`, `--kind`, `--shape`, `--shape-after`, `--let`, `--declare` | [Declarations](../scan/#declarations). A form then has the names of [your tokens](../../building-patterns/templates/#declared-tokens). |
 | `--hidden`, `--no-ignore`, `--binary`, `--no-open` | The files to read, as in [`trex scan`](../scan/#files). |
 
 Each form in the JSON output has these parts:

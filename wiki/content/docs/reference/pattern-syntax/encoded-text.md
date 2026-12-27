@@ -66,7 +66,7 @@ The first search finds a text in the decoded value. The second one finds random 
 
 | Condition | The decoded value |
 |---|---|
-| `{text:*key*}` | Is like this text. `*` is any text, and upper and lower case are different. |
+| `{text:*key*}` | Is like this text. `*` is any text. Upper and lower case are different, and `-i` ignores them. |
 | `{bits>4.5}` | Has more than 4.5 bits of entropy in each byte, so it looks random. The scale is 0 to 8. |
 | `{texture:code}` | Is like program code. The other names are `prose`, `math` and `data`. |
 | `{period=16}` | Repeats a pattern every 16 bytes. |

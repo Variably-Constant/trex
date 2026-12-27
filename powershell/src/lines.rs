@@ -7,7 +7,7 @@ use pwrs::prelude::*;
 
 use crate::common::{OffsetUnit, arg_err};
 use crate::matching::{files_of, next_file};
-use crate::window::{Read, read_source, select_of};
+use crate::window::{Part, Read, select_of};
 
 /// One line of an input.
 #[psclass(name = "Trex.Line", show = "{LineNumber}:{Text}")]
@@ -42,7 +42,9 @@ pub struct TrexLine {
 ///
 /// -Follow writes the lines each file gains as it grows, after its tail or
 /// its open range, through truncation and rotation, which it writes as a
-/// warning, until the pipeline is stopped.
+/// warning, until the pipeline is stopped. A last line without a line ending is
+/// written once the ending arrives, or once the file is truncated, replaced or
+/// removed.
 ///
 /// # Examples
 /// Get-TrexLine -Path app.log -Tail 20
@@ -102,8 +104,9 @@ pub struct GetTrexLine {
     /// Reads files an ignore rule excludes.
     #[param(set = ["Path", "LiteralPath"])]
     pub no_ignore: bool,
-    /// Reads an archive or an executable as one input rather than each of
-    /// its members as an input of its own, named a.zip/dir/file or
+    /// Reads an archive, a compressed file or an executable as the bytes that
+    /// it is. Otherwise a compressed file is the text inside it, and each
+    /// member of the others is an input of its own, named a.zip/dir/file or
     /// app.exe/.text.
     #[param(set = ["Path", "LiteralPath"])]
     pub no_open: bool,
@@ -119,8 +122,9 @@ pub struct GetTrexLine {
 impl GetTrexLine {
     /// Write the lines of `read`, the part of the input at `path` read, as
     /// Trex.Line objects or, with -Passthru, as strings, each line's text
-    /// without its ending.
-    fn write(&self, ps: &Pipeline<'_>, read: &Read, path: &str) -> PsResult<()> {
+    /// without its ending. Of a file that is `followed`, a last line without
+    /// its ending is left to the [`Followee`], which writes it once it is whole.
+    fn write(&self, ps: &Pipeline<'_>, read: &Read, path: &str, followed: bool) -> PsResult<()> {
         let index = read.index();
         // A string is a line even when it is empty, as each line Get-Content
         // yields is, where the window reaches it; an empty file has none.
@@ -132,7 +136,7 @@ impl GetTrexLine {
             };
             usize::from(reaches)
         } else {
-            index.lines()
+            index.lines() - usize::from(followed && ended_lines(&read.bytes) < read.bytes.len())
         };
         for line in 0..lines {
             let (s, e) = index.line_span(line);
@@ -174,13 +178,10 @@ impl Cmdlet for GetTrexLine {
     }
 
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        let unit = self.counted()?.clone();
+        let part = Part { select: self.select, unit: self.counted()?.clone(), raw: None };
         if self.path.is_empty() && self.literal_path.is_empty() {
-            let read = match crate::remembered::given_or_read(&self.input, "InputObject", crate::remembered::Handed::of(&self.input_object, &self.piped_line))? {
-                crate::remembered::Remembered::Kept(kept) => Read::of_kept(kept, self.select, &unit)?,
-                crate::remembered::Remembered::Plain(own) => Read::of_text(&own, self.select, &unit)?,
-            };
-            return self.write(ps, &read, "");
+            let read = part.of_given(crate::remembered::Handed::of(&self.input_object, &self.piped_line), &self.input)?;
+            return self.write(ps, &read, "", false);
         }
         // An input given by position lands on -Path, which reads a string.
         for path in &self.path {
@@ -192,6 +193,7 @@ impl Cmdlet for GetTrexLine {
             hidden: self.hidden,
             no_ignore: self.no_ignore,
             no_open: self.no_open,
+            contents: trex::files::Contents::for_search(self.binary),
             ..Default::default()
         };
         let a_directory = given.iter().any(|p| std::path::Path::new(p).is_dir());
@@ -207,7 +209,13 @@ impl Cmdlet for GetTrexLine {
             let shown = source.name();
             // A Trex.Line carries its number, which a tail counts the lines
             // ahead of it for; the strings of -Passthru carry none.
-            let read = match read_source(&source, self.select, &unit, self.binary, !self.passthru, None) {
+            let placed = !self.passthru;
+            let read = if self.follow {
+                part.read_to_follow(&source, self.binary, placed)
+            } else {
+                part.read(&source, self.binary, placed)
+            };
+            let read = match read {
                 Ok(Some(read)) => read,
                 Ok(None) => {
                     ps.warning(&crate::common::binary_notice(&shown))?;
@@ -225,7 +233,8 @@ impl Cmdlet for GetTrexLine {
                 ps.write(format!("==> {shown} <=="))?;
                 self.headed_any = true;
             }
-            self.write(ps, &read, &shown)?;
+            let followed = self.follow && matches!(source, trex::files::Source::File(_));
+            self.write(ps, &read, &shown, followed)?;
             if !self.follow {
                 continue;
             }
@@ -233,12 +242,10 @@ impl Cmdlet for GetTrexLine {
                 trex::files::Source::File(path) => self.followed.push(Followee::after(path, shown, &read)),
                 // The members of an archive are listed once, since the file
                 // that can change is the archive; said once for each archive.
-                trex::files::Source::Member { container, .. } => {
+                trex::files::Source::Member { container, path, .. } => {
                     if !self.archives_listed.contains(&container) {
-                        ps.warning(&format!(
-                            "{}: the members of an archive are listed once and not followed",
-                            container.display()
-                        ))?;
+                        let what = if path.is_empty() { "a compressed file is" } else { "the members of an archive are" };
+                        ps.warning(&format!("{}: {what} listed once and not followed", container.display()))?;
                         self.archives_listed.push(container);
                     }
                 }
@@ -270,47 +277,43 @@ impl Cmdlet for GetTrexLine {
                 continue;
             };
             let f = &mut self.followed[i];
-            match change {
+            let lines = match change {
                 trex::follow::Followed::Appended { bytes, .. } => {
                     let text = f.decoder.decode(&bytes);
-                    for (number, line) in f.take_lines(&text) {
-                        if headed && last != i {
-                            ps.write(String::new())?;
-                            ps.write(format!("==> {} <==", f.shown))?;
-                            last = i;
-                        }
-                        if self.passthru {
-                            ps.write(line)?;
-                            continue;
-                        }
-                        let Some(number) = number else {
-                            return Err(PsError::new(
-                                ErrorCategory::InvalidOperation,
-                                "TrexUnnumbered",
-                                "the lines ahead of the tail were not counted, and a Trex.Line carries its number",
-                            )
-                            .with_exception("System.InvalidOperationException"));
-                        };
-                        ps.write(TrexLine {
-                            path: f.shown.clone(),
-                            line_number: number,
-                            text: line,
-                            bytes: PsObject::default(),
-                        })?;
-                    }
+                    f.take_lines(&text)
                 }
                 trex::follow::Followed::Truncated => {
                     ps.warning(&format!("{}: truncated; reading it from its start", f.shown))?;
-                    f.restart();
+                    f.restart()
                 }
                 trex::follow::Followed::Replaced => {
                     ps.warning(&format!("{}: replaced by another file; reading that from its start", f.shown))?;
-                    f.restart();
+                    f.restart()
                 }
                 trex::follow::Followed::Gone => {
                     ps.warning(&format!("{}: removed; waiting for a file under its name", f.shown))?;
-                    f.restart();
+                    f.restart()
                 }
+            };
+            for (number, line) in lines {
+                if headed && last != i {
+                    ps.write(String::new())?;
+                    ps.write(format!("==> {} <==", f.shown))?;
+                    last = i;
+                }
+                if self.passthru {
+                    ps.write(line)?;
+                    continue;
+                }
+                let Some(number) = number else {
+                    return Err(PsError::new(
+                        ErrorCategory::InvalidOperation,
+                        "TrexUnnumbered",
+                        "the lines ahead of the tail were not counted, and a Trex.Line carries its number",
+                    )
+                    .with_exception("System.InvalidOperationException"));
+                };
+                ps.write(TrexLine { path: f.shown.clone(), line_number: number, text: line, bytes: PsObject::default() })?;
             }
         }
         Ok(())
@@ -333,17 +336,18 @@ struct Followee {
 }
 
 impl Followee {
-    /// The file at `path` followed from where `read`, the part of it written,
-    /// ends.
+    /// The file at `path` followed from where `read`, the part of it read,
+    /// ends. A last line of that part without its ending is the line the file
+    /// is still receiving.
     fn after(path: std::path::PathBuf, shown: String, read: &Read) -> Followee {
         let lines_read = trex::byte_simd::count_byte(&read.bytes, b'\n');
         Followee {
             path,
             shown,
             offset: read.input_len,
-            decoder: trex::encoding::Incremental::after(read.encoding),
+            decoder: trex::encoding::Incremental::resuming(read.encoding, read.input_len),
             next_line: read.line_base.map(|ahead| (ahead + lines_read + 1) as i64),
-            pending: Vec::new(),
+            pending: read.bytes[ended_lines(&read.bytes)..].to_vec(),
         }
     }
 
@@ -352,24 +356,37 @@ impl Followee {
     /// line still arriving is kept for the next.
     fn take_lines(&mut self, text: &[u8]) -> Vec<(Option<i64>, String)> {
         self.pending.extend_from_slice(text);
-        let Some(last) = self.pending.iter().rposition(|&b| b == b'\n') else {
-            return Vec::new();
-        };
-        let done: Vec<u8> = self.pending.drain(..=last).collect();
-        let mut out = Vec::new();
-        for line in done.split(|&b| b == b'\n').take(trex::byte_simd::count_byte(&done, b'\n')) {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            out.push((self.next_line, String::from_utf8_lossy(line).into_owned()));
-            self.next_line = self.next_line.map(|n| n + 1);
-        }
-        out
+        let done: Vec<u8> = self.pending.drain(..ended_lines(&self.pending)).collect();
+        done.split_inclusive(|&b| b == b'\n').map(|line| self.numbered(line)).collect()
     }
 
-    /// The file was truncated, replaced or removed: the file now under its
-    /// name is read from its start, its first line the first.
-    fn restart(&mut self) {
-        self.pending.clear();
-        self.next_line = Some(1);
-        self.decoder = trex::encoding::Incremental::from_start();
+    /// `line` as it is written: its number where the lines are counted, and its
+    /// text without its ending.
+    fn numbered(&mut self, line: &[u8]) -> (Option<i64>, String) {
+        let number = self.next_line;
+        self.next_line = number.map(|n| n + 1);
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        (number, String::from_utf8_lossy(line).into_owned())
     }
+
+    /// The file was truncated, replaced or removed: the line it was still
+    /// receiving, as far as it was written; and the file now under its name is
+    /// read from its start, its first line the first.
+    fn restart(&mut self) -> Vec<(Option<i64>, String)> {
+        let cut_short = std::mem::replace(&mut self.decoder, trex::encoding::Incremental::from_start()).finish();
+        let mut lines = self.take_lines(&cut_short);
+        let last = std::mem::take(&mut self.pending);
+        if !last.is_empty() {
+            lines.push(self.numbered(&last));
+        }
+        self.next_line = Some(1);
+        lines
+    }
+}
+
+/// How many of the bytes of `text` are lines with their endings: all but a last
+/// line whose ending is not written yet.
+fn ended_lines(text: &[u8]) -> usize {
+    text.iter().rposition(|&b| b == b'\n').map_or(0, |last| last + 1)
 }

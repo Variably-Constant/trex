@@ -157,6 +157,8 @@ impl std::fmt::Display for MarkError {
     }
 }
 
+impl std::error::Error for MarkError {}
+
 /// A mark's header, `[type]name*:`, read from just after its `{`: the hint
 /// with the type's name as written, the name, whether it begins a record,
 /// and the byte length of the header.
@@ -322,7 +324,10 @@ pub fn field_marks(src: &str) -> Result<Vec<FieldMark>, MarkError> {
         if !named {
             return Err(err(
                 open,
-                format!("{{{body}}} names no field; a name is alphanumerics and underscores, dots joining a field inside another"),
+                format!(
+                    "{{{body}}} is no name for a field; a name starts with a letter or an underscore and has only letters, \
+                     digits and underscores, with a dot before the name of a field inside another field"
+                ),
             ));
         }
         if accessor.as_deref().is_some_and(str::is_empty) {

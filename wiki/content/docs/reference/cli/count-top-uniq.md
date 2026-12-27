@@ -58,4 +58,4 @@ Repeat an option for more columns. [Aggregates](../../aggregates/) explains perc
 | `--record UNIT`, `--record-start PATTERN`, `--record-span PATTERN` | The unit that `--head` and `--tail` count. |
 | `--lib`, `--kind`, `--shape`, `--shape-after`, `--let`, `--declare` | [Declarations](../scan/#declarations). |
 | `--hidden`, `--no-ignore`, `--binary` | Also reads hidden, ignored or binary files. |
-| `--no-open` | Reads an archive or a program as one file. |
+| `--no-open` | Reads an archive, a compressed file or a program as the bytes that it is. |

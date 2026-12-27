@@ -5,7 +5,8 @@
 //! trace replaces: a row measured at sixteen milliseconds and a row measured at
 //! three can enter the same function and leave by different rungs.
 //!
-//! Off unless `TREX_TRACE` is set in the environment, read once per process.
+//! Off unless `TREX_TRACE` turns it on in the environment, read once per
+//! process.
 //!
 //! One line is one call into one ladder, never one token: a scan over a million
 //! tokens prints a single line. That also makes it wrong for a benchmark, which
@@ -23,18 +24,20 @@ use std::time::Duration;
 
 use crossbeam_queue::SegQueue;
 
-/// Whether `TREX_TRACE` has been read: 0 before, 1 when it was absent, 2 when
-/// it was set. Two threads that both read it first read the same value.
+/// Whether `TREX_TRACE` has been read: 0 before, 1 when it leaves the trace
+/// off, 2 when it turns it on. Two threads that both read it first read the
+/// same value.
 static ON: AtomicU8 = AtomicU8::new(0);
 
-/// Whether the trace is on, read once from `TREX_TRACE`.
+/// Whether the trace is on, read once from `TREX_TRACE`: `0`, a blank value and
+/// no variable leave it off, and any other value turns it on.
 #[must_use]
 pub fn on() -> bool {
     match ON.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var_os("TREX_TRACE").is_some();
+            let on = std::env::var_os("TREX_TRACE").is_some_and(|value| !value.is_empty() && value != "0");
             ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
         }

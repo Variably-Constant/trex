@@ -245,7 +245,7 @@ def test_a_callable_replacement_reads_the_match_and_its_typed_slices():
         p.find(text)["nope:domain"]
     with pytest.raises(ValueError, match="unknown accessor"):
         p.find(text)["e:bogus"]
-    with pytest.raises(ValueError, match="binds 1 capture"):
+    with pytest.raises(ValueError, match="the pattern saves only 1"):
         p.find(text)["2"]
 
 
@@ -404,6 +404,26 @@ def test_a_number_in_any_notation_is_one_token_read_by_its_value():
     assert [t.text for t in trex.tokens("1,000 1e3a")] == ["1", ",", "000", "1", "e3a"]
 
 
+def test_a_quoted_text_of_several_tokens_matches_as_written():
+    text = "x = 5, y  = 6 -> z"
+    assert [m.text for m in trex.Pattern('"->"').scan(text)] == ["->"]
+    # One space in the quotes is exactly one space of the text.
+    assert [m.start for m in trex.Pattern('" = "').scan(text)] == [1]
+    assert [m.start for m in trex.Pattern('\\W "=" \\N').scan(text)] == [0, 7]
+    m = trex.Pattern('"x = ":left \\N:right').find(text)
+    assert (m.text, m["left"], m["right"]) == ("x = 5", "x = ", "5")
+    assert [m.text for m in trex.Pattern('["->" "="]').scan(text)] == ["=", "=", "->"]
+    assert trex.Pattern('"x = "').rewrite("x: ", text) == "x: 5, y  = 6 -> z"
+    assert [(i, m.text) for i, m in trex.PatternSet(['"->"', '"x = "']).scan(text)] == [(1, "x = "), (0, "->")]
+    with pytest.raises(ValueError, match="takes no ~ with a number"):
+        trex.Pattern('"disk full"~1')
+    # A text that is no pattern of either kind is one in quotes, as escape writes it.
+    with pytest.raises(ValueError, match='To find this text itself, put it in quotes: "{{ user }}"'):
+        trex.Pattern("{{ user }}")
+    assert trex.escape('say "hi" \\o') == '"say \\"hi\\" \\\\o"'
+    assert trex.Pattern(trex.escape("{{ user }}")).find("hello {{ user }}").text == "{{ user }}"
+
+
 def test_the_date_order_decides_a_slash_date_both_readings_hold():
     p = trex.Pattern(r"\T:t")
     fields = "${t:year}-${t:month}-${t:day}"
@@ -422,15 +442,15 @@ def test_the_lattice_memory_takes_a_size_a_fraction_or_bytes_and_leaves_matches_
     p = trex.Pattern(r"\N")
     text = "a 1 b 22 c 333"
     try:
-        for memory in ("4GiB", "512MiB", "1/16", "0", 1 << 30, 0):
+        for memory in ("2GB", "4GiB", "512MiB", "1/16", "0", 1 << 30, 0):
             trex.set_lattice_memory(memory)
             assert [m.text for m in p.scan(text)] == ["1", "22", "333"]
-        for bad in ("4GB", "1/0", "lots"):
+        for bad in ("4G", "1/0", "lots"):
             with pytest.raises(ValueError, match="1/16"):
                 trex.set_lattice_memory(bad)
         with pytest.raises(ValueError, match="whole count"):
             trex.set_lattice_memory(-1)
-        with pytest.raises(TypeError, match="4GiB"):
+        with pytest.raises(TypeError, match="2GB"):
             trex.set_lattice_memory(2.5)
     finally:
         trex.set_lattice_memory("1/16")
@@ -766,6 +786,18 @@ def test_templates_mine_records_of_a_unit_across_files(tmp_path):
         trex.templates()
 
 
+def test_templates_name_the_tokens_a_library_declares():
+    log = "OPS-1203 opened for anna\nOPS-1204 opened for ben\n"
+    assert [t["readable"] for t in trex.templates(log)] == ["OPS-<number> opened for <word>"]
+    lib = trex.Library()
+    lib.shape("ticket", r"OPS-\d{1,6}")
+    (form,) = trex.templates(log, lib=lib)
+    assert (form["count"], form["readable"]) == (2, "<ticket> opened for <word>")
+    # The pattern finds the lines under the same library.
+    assert form["pattern"] == r'\{ticket} "opened" "for" \W'
+    assert len(trex.Pattern(form["pattern"], lib=lib).scan(log)) == 2
+
+
 def test_templates_refuse_a_binary_file_named_alone(tmp_path):
     blob = tmp_path / "blob.log"
     blob.write_bytes(b"user bob logged in\x00\n")
@@ -1046,6 +1078,38 @@ def test_file_redactions_name_a_value_the_same_in_every_file(tmp_path):
         p.redact_file(tmp_path, keep="z:octet1")
 
 
+def test_a_redaction_reads_inside_quotes(tmp_path):
+    p = trex.Pattern(r"\E")
+    record = '{"email":"ann@example.com","note":"to \\"bob@example.com\\""}\n'
+    masked = record.replace("ann@example.com", "*" * 15).replace("bob@example.com", "*" * 15)
+    assert p.scan(record) == [] and p.rewrite("x", record) == record
+    assert p.redact(record) == masked
+    assert p.redact(record.encode()) == masked.encode()
+    assert trex.Pattern(r"\E:e").redact('"ann@x.com"', keep="e:domain") == '"****x.com"'
+    log = tmp_path / "app.log"
+    log.write_bytes(record.encode())
+    assert f"+{masked}" in p.redact_diff(log)
+    seen = []
+    assert p.redact_file(log, review=lambda c: seen.append(c) or c.text.startswith("bob"), explain=True) == 1
+    assert [(c.text, c.explanation["tokens"]) for c in seen] == [
+        ("ann@example.com", [("email", "ann@example.com")]),
+        ("bob@example.com", [("email", "bob@example.com")]),
+    ]
+    assert p.redact_file(log) == 1
+    assert log.read_bytes() == masked.encode()
+    grown = trex.follow_redact(p, log, tail=0)
+    with log.open("ab") as more:
+        more.write(record.encode())
+    assert next(grown) == masked.rstrip("\n")
+    # A text in quotes is read alone, so `@novel`, which compares a match with
+    # the rest of the input, leaves it as it is, with a warning.
+    novel =trex.Pattern(r"@novel \E")
+    with pytest.warns(trex.TrexWarning, match="@novel compares with the rest of the input, so the text inside quotes"):
+        assert novel.redact('ann@x.com "ann@x.com"') == '********* "ann@x.com"'
+    with pytest.raises(ValueError, match="@novel needs the whole input, and a followed file has no end"):
+        trex.follow_redact(novel, log)
+
+
 def test_follow_lines_gives_each_line_a_file_gains(tmp_path):
     log = tmp_path / "app.log"
     log.write_bytes(b"a 1\nb 2\n")
@@ -1246,6 +1310,20 @@ def test_infer_builds_a_pattern_for_marked_and_hinted_fields(tmp_path):
         {"Name": "Wise Owl", "age": "87"},
         {"Name": "Big Bird", "age": "5"},
     ]
+    # The fields and the records can have the same separator, and a line of
+    # another shape has no values.
+    commas = trex.infer(["Carla, 6, Dan, 5", "no comma here"], marked=["{Name*:Ann Lee}, {age:6}, {Name*:Bob}, {age:12}"])
+    assert [r["values"] for r in commas.records][2:] == [{"Name": "Carla", "age": "6"}, {"Name": "Dan", "age": "5"}]
+    assert commas.rows[2]["values"] == {"Name": None, "age": None}
+    # A marked line that the input has too gives its records once.
+    assert len(trex.infer(["Ann Lee, 6, Bob, 12"], marked=["{Name*:Ann Lee}, {age:6}, {Name*:Bob}, {age:12}"]).records) == 2
+    for marked, message in [
+        ("{name:Ann}, {age:6}, {name:Bob}, {age:12}", r"write `\*` after its name"),
+        ("with {who:Anna Berg} {who:Cher}", "side by side"),
+        ("of {n:end of day} of {n:noon} ok", "nothing shows where the value ends"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            trex.infer(["Carla, 6, Dan, 5"], marked=[marked])
 
     # A library value class is suggested until an against line needs it.
     levels = trex.infer(["WARN disk 7"], marked=["{level:ERROR} disk {n:5}"])
@@ -1313,13 +1391,13 @@ def test_group_by_counts_each_key_and_aggregates_its_registers():
 def test_group_by_refuses_a_column_before_reading():
     p = trex.Pattern(r"\W:w \V:v \N:n")
     text = "x v1.2.3 3"
-    with pytest.raises(ValueError, match="sum= over w, which binds a word"):
+    with pytest.raises(ValueError, match="sum= over w is not possible: its kind is word"):
         p.group_by("${w}", text, sum="w")
-    with pytest.raises(ValueError, match="names size, which the pattern does not bind"):
+    with pytest.raises(ValueError, match="the pattern saves nothing as size"):
         p.group_by("${w}", text, max="size")
-    with pytest.raises(ValueError, match="takes one register"):
+    with pytest.raises(ValueError, match="takes one saved name"):
         p.group_by("${w}", text, sum="${n}/${n}")
-    with pytest.raises(ValueError, match="cannot interpolate a version"):
+    with pytest.raises(ValueError, match="over v is not possible: its kind is version"):
         p.group_by("${w}", text, percentiles={"v": 50}, percentile_method="linear")
     with pytest.raises(ValueError, match="sum= names"):
         p.group_by("${w}", text, sum=["n", "${n}"])
@@ -1397,21 +1475,21 @@ def test_a_library_declares_what_a_pattern_reads(tmp_path):
 
     # A file is included, its rules listed, and removed with what it declares.
     defs = tmp_path / "defs.trex"
-    defs.write_text('let tag = \\W\nrule todo note "a TODO here" = "TODO"\n')
+    defs.write_text('let label = \\W\nrule todo note "a TODO here" = "TODO"\n')
     lib.include(defs)
     assert lib.files == [str(defs.resolve())]
-    assert lib.names == ["ticket", "pair", "tag", "todo"]
+    assert lib.names == ["ticket", "pair", "label", "todo"]
     (rule,) = lib.rules
     assert (rule.name, rule.severity, rule.message, rule.pattern, rule.fix) == ("todo", "note", "a TODO here", '"TODO"', None)
     assert rule.to_dict()["line"] == 2
-    with pytest.raises(ValueError, match="tag is declared by"):
-        lib.remove("tag")
+    with pytest.raises(ValueError, match="label is declared by"):
+        lib.remove("label")
     with pytest.raises(ValueError, match="no atom named nope"):
         lib.remove("nope", "pair")
     assert "pair" in lib
     lib.remove(defs, "pair")
     assert lib.names == ["ticket"] and lib.files == []
-    assert trex.Library.load(defs).names == ["tag", "todo"]
+    assert trex.Library.load(defs).names == ["label", "todo"]
     lib.clear()
     assert len(lib) == 0
 
@@ -1791,6 +1869,47 @@ def test_a_grammar_parses_counts_and_lists_tilings(tmp_path):
         trex.Grammar("nonsense")
     with pytest.raises(ValueError, match="declares no rule"):
         trex.Grammar("s := number", start="nope")
+    with pytest.raises(ValueError, match=r"^grammar error at line 1: <itme> names no rule; did you mean <item>\?$"):
+        trex.Grammar("list := <itme>+\nitem := number")
+    with pytest.raises(ValueError, match="^grammar error at line 2: the rule item is already declared at line 1"):
+        trex.Grammar("item := number\nitem := ident")
+    with pytest.raises(ValueError, match="^grammar error: grammar has no rules$"):
+        trex.Grammar("# a comment")
+
+
+def test_a_text_that_a_grammar_accepts_has_a_tree_in_any_order_of_the_alternatives():
+    for rule in ['pair := number | number "," number', 'pair := number "," number | number']:
+        assert trex.Grammar(rule).parse("1, 2").expression == "(pair 1 , 2)"
+
+
+def test_the_nodes_of_a_parse_tree():
+    lists = trex.Grammar('list := <list> "," number | number')
+
+    def token(text):
+        return {"path": None, "rule": None, "text": text, "children": [], "expression": text}
+
+    pair = lists.parse("1, 2")
+    first = {"path": None, "rule": "list", "text": "1", "children": [token("1")], "expression": "1"}
+    children = [first, token(","), token("2")]
+    assert pair.to_dict() == {"path": None, "rule": "list", "text": "1 , 2", "children": children, "expression": "(list 1 , 2)"}
+    assert [child.to_dict() for child in pair.children] == children
+    assert repr(pair) == "ParseNode('(list 1 , 2)')"
+    # A node is equal to itself, and to no other node.
+    assert pair.children[1] == pair.children[1]
+    assert len({pair, pair.children[0], pair.children[0]}) == 2
+    assert pair.children[0] != pair.children[0].children[0]
+    assert pair != lists.parse("1, 2")
+
+    # The tree of a list is as deep as the list is long.
+    elements = 20_000
+    node = lists.parse(", ".join(["7"] * elements))
+    assert node.text.count("7") == elements
+    assert node.expression.startswith("(list (list (list ") and node.expression.count("(") == elements - 1
+    depth = 1
+    while len(node.children) == 3:
+        node = node.children[0]
+        depth += 1
+    assert (depth, node.text) == (elements, "7")
 
 
 def test_a_bpe_learns_encodes_saves_and_loads(tmp_path):
@@ -1875,9 +1994,9 @@ def test_tokens_read_as_the_lexer_reads_them(tmp_path):
     assert [t.kind for t in trex.tokens("see XYZ-9 now", lib=lib)] == ["word", "ticket", "word"]
     assert repr(trex.tokens("x 3")) == "[Token(kind='word', start=0, end=1, text='x'), Token(kind='number', start=2, end=3, text='3')]"
     assert repr(lib) == "Library(names=['ticket'])"
-    with pytest.raises(ValueError, match="is not a byte-pattern escape"):
+    with pytest.raises(ValueError, match="is not an escape of a regular expression"):
         trex.Library().shape("limb", r"\e{4}")
-    with pytest.raises(ValueError, match="is not an escape a byte-pattern class takes"):
+    with pytest.raises(ValueError, match="is not an escape in a class"):
         trex.Library().declare(r"shape limb = `[\e]{4}`")
     with pytest.raises(ValueError, match="not from a character to a byte"):
         trex.Library().declare(r"shape limb = `[\x00-\xff]{4}`")
@@ -1932,8 +2051,8 @@ def test_a_lens_reads_the_input_before_the_tokens(tmp_path):
     payload.write_bytes(b"TTEuNSAtLjU=\n")
     assert [t.text for t in trex.tokens(path=payload, lens="base64? compress")] == ["M", "1.5", "-.5"]
     lib = trex.Library()
-    lib.shape("tag", r"#\h{6}")
-    assert [(t.kind, t.text) for t in trex.tokens("fill #6e2b0f", lens="compress", lib=lib)] == [("word", "fill"), ("tag", "#6e2b0f")]
+    lib.shape("swatch", r"#\h{6}")
+    assert [(t.kind, t.text) for t in trex.tokens("fill #6e2b0f", lens="compress", lib=lib)] == [("word", "fill"), ("swatch", "#6e2b0f")]
     with pytest.raises(ValueError, match="there is no lens named gzipped"):
         trex.tokens("x", lens="gzipped")
     # A lens that cannot read the input warns, naming the lens and the input,
@@ -2821,6 +2940,35 @@ def test_the_pair_field_types_tokens_by_their_text_under_a_group():
         trex.axes.gravity(text, group="nope")
 
 
+def test_the_pair_field_through_a_kept_input_reads_what_the_text_gives():
+    # Over a trex.Input the readings at each grain, and those over the role
+    # cut's and a text layer's units, are read from its lattice, the second
+    # call from what the first kept; a partition's units are read over the lex
+    # it keeps. Each gives what the same text gives with no Input.
+    text = ("One is here, two (is) there. Three [is] apart!\n2026-12-10 08:00:01 start\n\n" * 30) + "Last one 42."
+    held = trex.Input(text)
+
+    def reading(report):
+        frames = [f.to_dict() for f in report.frames]
+        return (report.grain, report.layer, report.units, report.types, frames, [c.to_dict() for c in report.classes])
+
+    cases = [
+        {"grain": "byte"},
+        {"grain": "token"},
+        {"grain": "super"},
+        {"grain": "super", "layer": "role"},
+        {"grain": "super", "layer": "sentence"},
+        {"grain": "super", "layer": "line"},
+        {"grain": "super", "partition": [(0, 40), (40, len(text))]},
+        {"grain": "token", "group": "case"},
+    ]
+    for _ in range(2):
+        for given in cases:
+            kept = reading(trex.axes.gravity(held, detail=True, **given))
+            assert kept == reading(trex.axes.gravity(text, detail=True, **given)), given
+            assert kept[2] > 1, given
+
+
 def test_the_context_axis_reads_each_token_against_its_fold():
     text = "latency = 100 ; latency = 120 ; size = 5000000 ; latency = 90 ; latency = 12000 ;"
     c = trex.axes.context(text, fold="key", detail=True)
@@ -2981,18 +3129,19 @@ def test_the_memory_axis_reads_how_far_bytes_and_tokens_depend_on_the_ones_befor
 
 
 def test_the_memory_axis_reads_each_supertoken_over_its_tile():
-    # Three supertokens, a line each: each tile runs back to the end of the one
-    # before, the first from the input's start and the last to its end.
+    # The role cut's three supertokens, a line each, named with layer="role",
+    # since detection reads these lines as prose and their one sentence would
+    # be the unit: each tile runs back to the end of the one before, the first
+    # from the input's start and the last to its end.
     text = "abcdabcd\nefghefgh\nabcdabcd"
     whole = trex.axes.memory(text)
-    units = trex.axes.memory(text, grain="super")
-    assert (units.grain, whole.grain, whole.supertokens) == ("super", "byte", [])
+    units = trex.axes.memory(text, grain="super", layer="role")
+    assert (units.grain, units.layer, whole.grain, whole.layer, whole.supertokens) == ("super", "role", "byte", None, [])
     # The whole input reads the same at every grain.
     for grain in ("token", "super"):
         assert trex.axes.memory(text, grain=grain).bytes.to_dict() == whole.bytes.to_dict()
         assert trex.axes.memory(text, grain=grain).tokens.to_dict() == whole.tokens.to_dict()
-    # Memory reads the role cut at the supertoken grain, as redundancy does
-    # when the role cut is named.
+    # With the role cut named, memory reads the units redundancy reads.
     assert [(s.offset, s.text) for s in units.supertokens] == [(s.offset, s.text) for s in trex.axes.redundancy(text, grain="super", layer="role").supertokens]
     ends = [s.offset + len(s.text) for s in units.supertokens]
     tiles = list(zip([0] + ends[:-1], ends[:-1] + [len(text)]))
@@ -3006,8 +3155,17 @@ def test_the_memory_axis_reads_each_supertoken_over_its_tile():
     assert sum(s.bytes.units for s in units.supertokens) == whole.bytes.units
     assert sum(s.tokens.units for s in units.supertokens) == whole.tokens.units
     # A trex.Input reads the same supertokens.
-    kept = trex.axes.memory(trex.Input(text), grain="super")
+    kept = trex.axes.memory(trex.Input(text), grain="super", layer="role")
     assert [s.to_dict() for s in kept.supertokens] == [s.to_dict() for s in units.supertokens]
+    # A layer named reads its own units, here the text's three lines; a
+    # trex.Input joins each line's reading from its kept chunks, to the same
+    # reading.
+    lines = trex.axes.memory(text, grain="super", layer="line")
+    assert (lines.layer, [s.offset for s in lines.supertokens]) == ("line", [0, 9, 18])
+    kept_lines = trex.axes.memory(trex.Input(text), grain="super", layer="line")
+    assert [s.to_dict() for s in kept_lines.supertokens] == [s.to_dict() for s in lines.supertokens]
+    with pytest.raises(ValueError, match="read the supertoken grain"):
+        trex.axes.memory(text, layer="line")
     with pytest.raises(ValueError, match="grain takes"):
         trex.axes.memory(text, grain="line")
 
@@ -3687,14 +3845,20 @@ def test_errors_and_module_facts():
     assert isinstance(trex.device_available(), bool)
 
 
-def test_a_pattern_reading_a_layout_is_refused():
-    # A pattern here reads text through no cut, so one that reads a layout, a
-    # unit atom of structured data or a sample stream's frame among them, is
-    # refused naming the reading, alone or as a member of a set.
-    for source in (r"\{member}{name=age}", r"@frame \{sample}"):
-        with pytest.raises(ValueError, match="a JSON text"):
+def test_a_pattern_for_another_kind_of_file_is_refused():
+    # A search here reads text, so a pattern for structured data or for sound
+    # is refused by name, alone or as a member of a set.
+    said = "the pattern is for {}, and the input is read as text; trex.tokens lists the contents of such a file"
+    for source, file in [
+        (r"\{member}{name=age}", "structured data, such as JSON"),
+        (r"\{string}", "structured data, such as JSON"),
+        (r"@super:member \N", "structured data, such as JSON"),
+        (r"@frame \{sample}", "sound"),
+    ]:
+        with pytest.raises(ValueError) as refused:
             trex.Pattern(source)
-    with pytest.raises(ValueError, match="a JSON text"):
+        assert str(refused.value) == said.format(file), source
+    with pytest.raises(ValueError, match="for structured data"):
         trex.PatternSet([r"\N", r"\{record}"])
     assert trex.Pattern(r"\N").is_match("7")
 
@@ -4295,30 +4459,31 @@ def test_no_call_lets_the_lock_go_while_it_reads_a_buffer():
 
 
 def test_a_pattern_given_no_hint_is_read_by_inference_and_says_why():
-    # A source given no hint is read as `trex PATTERN` reads it: a byte search
-    # where only a byte search's signs are in it, a token pattern where a
-    # token pattern's are, a bare word as the token equal to it, and a byte
-    # sigil as the byte search inside it. `reading` names the grammar and
-    # `reason` says why, with the hint for the other.
+    # A pattern given no hint is read as the command line's default command
+    # reads it: as a regular expression where it has the signs of one, as a
+    # trex pattern where it has the signs of one, one word as that whole word,
+    # and text between slashes as the regular expression inside them.
+    # `reading` names the kind and `reason` says why, with the hint for the
+    # other kind.
     edges = trex.Pattern(r"[A-Z][a-z]+ed\b")
     assert edges.reading == "bytes"
-    assert "only to a byte search" in edges.reason and "tokens=True" in edges.reason
-    # A byte search finds a match inside a word, where a token pattern reads
-    # whole tokens.
+    assert "of a regular expression" in edges.reason and "tokens=True" in edges.reason
+    # A regular expression finds a match inside a word, where a trex pattern
+    # reads whole tokens.
     assert [m.text for m in edges.scan("xWalked")] == ["Walked"]
     numbers = trex.Pattern(r"\W \N")
     assert numbers.reading == "tokens" and "bytes=True" in numbers.reason
     word = trex.Pattern("alpha")
-    assert word.reading == "tokens" and "bare word" in word.reason
+    assert word.reading == "tokens" and "one word matches that whole word" in word.reason
     sigil = trex.Pattern("/ab/i")
     assert sigil.reading == "bytes" and sigil.is_match("xABy")
 
 
-def test_a_hint_names_the_grammar_whatever_the_source_says():
+def test_a_hint_names_the_kind_of_pattern_whatever_its_form():
     assert trex.Pattern(r"[A-Z][a-z]+ed\b", tokens=True).reading == "tokens"
     raw = trex.Pattern("alpha", bytes=True)
-    assert raw.reading == "bytes" and raw.reason.startswith("bytes=True names the grammar")
-    with pytest.raises(ValueError, match="two grammars"):
+    assert raw.reading == "bytes" and raw.reason == "bytes=True is given; for a TREX pattern, give tokens=True"
+    with pytest.raises(ValueError, match="two kinds of pattern"):
         trex.Pattern("alpha", bytes=True, tokens=True)
     # trex.parse and a set read each source as Pattern does.
     assert trex.parse(r"[A-Z][a-z]+ed\b").reading == "bytes"

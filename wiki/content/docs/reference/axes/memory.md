@@ -41,7 +41,7 @@ trex memory: 1467 bytes, 239 tokens
     chance: 0.104065 bits, I(1) of the tokens in a shuffled order
     remembers: 32 tokens back, the farthest d where I(d) is more than twice chance
     decay: fewer than two distances from d = 32 with I(d) above zero
-    Hurst exponent: 0.681 over windows of 4 to 32 tokens (fits 0.95; 4 sizes)
+    Hurst exponent: 0.663 over windows of 4 to 32 tokens (fits 0.96; 4 sizes)
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -198,7 +198,7 @@ license_key = "q7Rz0LwX4vT9sYb2NcJ8uKd5HfGm3PaE6iVtBxQo"
 ```console
 $ trex memory theme.ini --grain super
 ... the report for the whole file ...
-  each supertoken over its tile (bytes and significant tokens: units, I(1) in bits and the Hurst exponent), every 1 of 4:
+  each supertoken over its tile (bytes and significant tokens: units, I(1) in bits and the Hurst exponent), all 4:
     @     0  line = "------ bytes n=49    i1=0.945  hurst=2.762  tokens n=3     i1=none   hurst=none
     @    51  border = "+--+ bytes n=53    i1=1.564  hurst=0.231  tokens n=3     i1=none   hurst=none
     @   104  stripes = "red bytes n=53    i1=2.517  hurst=0.781  tokens n=3     i1=none   hurst=none
@@ -251,13 +251,82 @@ The command line prints the length of each unit as `n`, and the value for the di
 random text too. So use the field `remembers`, which Rust, Python and PowerShell return. It is empty for the license key, because
 no character of a random text depends on an earlier one.
 
-[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) explains `every 1 of 4`.
+For a longer file, the command line prints
+[a selection of the units](../../cli/axis-commands/#the-units-of---grain-super).
+
+### Choose another unit
+
+Without a choice, TREX measures the lines of a log, the sentences of a prose text, and the supertokens of any other file.
+`--layer` sets the unit. In this file, each job has a line with one repeated word and a line with a random key:
+
+```console
+$ cat jobs.txt
+start start start start start start
+id 7f3a9c2e41b8d065
+
+stop stop stop stop stop stop
+id c84d1f07a9e26b53
+```
+
+`--layer line` measures each line, so the two kinds of lines have different values:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex memory jobs.txt --grain super --layer line
+... the report for the whole file ...
+  each supertoken over its tile (bytes and significant tokens: units, I(1) in bits and the Hurst exponent), all 4:
+    @     0  start start st bytes n=35    i1=1.969  hurst=0.185  tokens n=6     i1=0.000  hurst=none
+    @    36  id 7f3a9c2e41b bytes n=20    i1=4.645  hurst=none   tokens n=3     i1=none   hurst=none
+    @    57  stop stop stop bytes n=31    i1=2.481  hurst=none   tokens n=6     i1=0.000  hurst=none
+    @    87  id c84d1f07a9e bytes n=21    i1=4.735  hurst=none   tokens n=2     i1=none   hurst=none
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::dependence::{TokenUnits, read_span};
+
+let text = "start start start start start start\nid 7f3a9c2e41b8d065\n\nstop stop stop stop stop stop\nid c84d1f07a9e26b53\n";
+let units = TokenUnits::read(&trex::lexer::lex(text.as_bytes()), text.as_bytes());
+let key = text.find("id").expect("the first key");
+let words = read_span(text.as_bytes(), &units, 0, key - 1).bytes;
+let random = read_span(text.as_bytes(), &units, key, key + 19).bytes;
+assert_eq!((words.remembers, random.remembers), (Some(8), None));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> for unit in trex.axes.memory(path="jobs.txt", grain="super", layer="line").supertokens:
+...     print(unit.bytes.remembers, unit.text[:20])
+8 start start start st
+None id 7f3a9c2e41b8d065
+4 stop stop stop stop 
+None id c84d1f07a9e26b53
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> $units = (Measure-TrexMemory -Path ./jobs.txt -Grain Super -Layer Line).Supertokens
+PS> $units | Format-Table Offset, @{ Name = 'Remembers'; Expression = { $_.Bytes.Remembers } }, Text
+
+Offset Remembers Text
+------ --------- ----
+     0         8 start start start start start start
+    36           id 7f3a9c2e41b8d065
+    57         4 stop stop stop stop stop stop
+    87           id c84d1f07a9e26b53
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+With `--layer paragraph`, each job is one unit, and the two kinds of lines are measured together.
 
 ## Options
 
 | Command line | Python | PowerShell | Effect |
 |---|---|---|---|
 | `--grain super` | `grain="super"` | `-Grain Super` | Adds each supertoken. |
+| `--layer NAME` | `layer=` | `-Layer` | The units: `role`, `line`, `sentence`, `clause`, `paragraph`, `document`, `record` or `partition`. |
 | `--limit N` | Not available | Not available | Prints at most N distances and N supertokens. |
 
 [Axis commands](../../cli/axis-commands/) has the declarations that all axes accept.

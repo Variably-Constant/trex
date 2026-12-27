@@ -65,9 +65,59 @@ the session. `Unregister-TrexAtom` removes it.
 ## Rules
 
 - A shape must have a longest possible length. `\d{1,8}` is correct, and `\d+` is an error.
-- A shape can match the first part of a longer word. `` `\d{1,2}[A-F]` `` finds `12A` in `12AB`.
+- A shape matches whole words only. `` `C\d{5}` `` matches `C00042`, and finds nothing in `C0004217`.
 - If two shapes match at the same place, TREX uses the longer match. If both have the same length, it uses the shape that
   is declared first.
+
+## The start of a longer word
+
+Some formats have no space or sign after them, such as a code before a check digit. The word `prefix` after the regular
+expression allows a shape to be the start of a longer word:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex tokens --shape 'code = `C\d{5}`' --text 'C0004217'
+[0..8] word "C0004217"
+$ trex tokens --shape 'code = `C\d{5}` prefix' --text 'C0004217'
+[0..6] code "C00042"
+[6..8] number "17"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::{Precedence, ShapeSet, parser::parse_with_shapes, scan_with_shapes};
+
+let count = |declaration: &str| {
+    let mut names = ShapeSet::new();
+    names.declare(declaration, Precedence::Before).expect("a declaration");
+    let code = parse_with_shapes(r"\{code}", &names).expect("valid pattern");
+    scan_with_shapes(&code, b"C0004217", &names).len()
+};
+assert_eq!((count(r"code = `C\d{5}`"), count(r"code = `C\d{5}` prefix")), (0, 1));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> whole, start = trex.Library(), trex.Library()
+>>> whole.shape("code", r"C\d{5}")
+>>> start.shape("code", r"C\d{5}", prefix=True)
+>>> [t.text for t in trex.tokens("C0004217", lib=whole)]
+['C0004217']
+>>> [t.text for t in trex.tokens("C0004217", lib=start)]
+['C00042', '17']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Register-TrexAtom code -Shape 'C\d{5}' -Prefix
+PS> (Get-TrexToken 'C0004217').Text -join ', '
+C00042, 17
+
+PS> Unregister-TrexAtom code
+```
+{{< /tab >}}
+{{< /tabs >}}
 
 ## Before or after the kinds that TREX has
 

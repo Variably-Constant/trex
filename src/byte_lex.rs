@@ -335,11 +335,11 @@ fn scheme_byte() -> ByteClass {
         .union(ByteClass::just(b'-'))
 }
 
-/// The bytes that end a URL's body: the five ASCII whitespace bytes, the
-/// double quote and the two angle brackets.
+/// The bytes that end a URL's body, `lexer::ends_a_url`'s: the space and the
+/// control bytes, the double quote and the two angle brackets.
 fn url_stop() -> ByteClass {
-    let mut stop = ByteClass::none();
-    for b in b" \t\n\x0c\r\"<>" {
+    let mut stop = ByteClass::range(0x00, 0x20).union(ByteClass::just(0x7F));
+    for b in b"\"<>" {
         stop.add(*b);
     }
     stop
@@ -602,6 +602,9 @@ fn mac_separators() -> ByteClass {
 /// scanner also takes a separator with no letter or digit after it as the
 /// text's punctuation. That needs the second byte past the address, and a
 /// trailing condition here reads one, so this refuses every separator there.
+/// And the scanner refuses the last six pairs of a longer list, for which it
+/// reads the pairs before them; this reads no byte before an address, so it
+/// takes them.
 #[must_use]
 pub fn mac() -> ByteNfa {
     let mut b = Builder::new();
@@ -661,6 +664,8 @@ fn hexcolor_piece(b: &mut Builder) -> Piece {
 /// the binary `i` is lower case only, so `1.5GiB` is a byte size and `1.5GIB` is
 /// a number beside a word. The `b` is required rather than implied by the
 /// magnitude, which is what leaves a bare `10M` a number beside a word as well.
+/// The lexer reads a rate, `10MB/s`, as one quantity, a kind that is not built
+/// here, so to this automaton its front is a byte size.
 #[must_use]
 pub fn bytesize() -> ByteNfa {
     let mut b = Builder::new();
@@ -696,6 +701,8 @@ fn duration_pair_lead() -> ByteClass {
 /// after a unit is the same trailing condition the whole run carries: `5string`
 /// is not a short duration followed by a word, it is not a duration at all,
 /// because the byte that refuses the longest reading refuses every shorter one.
+/// The front of a speed, `5m/s`, is a duration to this automaton, as the front
+/// of a rate is a byte size to [`bytesize`]'s.
 #[must_use]
 pub fn duration() -> ByteNfa {
     let mut b = Builder::new();
@@ -789,7 +796,8 @@ fn url_ending_after(b: &mut Builder, open: u8, close: u8) -> Piece {
     b.then(opened, closed)
 }
 
-/// A JSON Web Token: three `.`-separated base64url segments, led by `eyJ`.
+/// A JSON Web Token: three `.`-separated base64url segments, led by `eyJ`, the
+/// last of them empty where the token has no signature.
 ///
 /// The shape `lexer::try_jwt` has. The `eyJ` is the marker and the reason this
 /// takes no ordinary dotted identifier: it is the base64url of a JSON object's
@@ -818,20 +826,16 @@ fn jwt_piece(b: &mut Builder) -> Piece {
     let header = b.then(marker, rest_run);
 
     let first_dot = b.class(ByteClass::just(b'.'));
-    let payload = jwt_segment(b);
+    let payload_byte = b.class(base64url_byte());
+    let payload = b.plus(payload_byte);
     let second_dot = b.class(ByteClass::just(b'.'));
-    let signature = jwt_segment(b);
+    let signature_byte = b.class(base64url_byte());
+    let signature = b.star(signature_byte);
 
     let through_first = b.then(header, first_dot);
     let through_payload = b.then(through_first, payload);
     let through_second = b.then(through_payload, second_dot);
     b.then(through_second, signature)
-}
-
-/// One base64url segment: at least one of its bytes.
-fn jwt_segment(b: &mut Builder) -> Piece {
-    let byte = b.class(base64url_byte());
-    b.plus(byte)
 }
 
 /// The byte size's shape, without the acceptance that carries its trailing
@@ -1107,22 +1111,26 @@ mod tests {
         assert!(seen > 100, "the input holds URLs to check: {seen}");
     }
 
-    /// A token needs its marker and all three segments.
+    /// A token needs its marker, its payload and both dots; its signature may be
+    /// empty.
     ///
     /// Two dots are the shape and `eyJ` is the marker, and the marker is the
     /// half worth testing: `abc.def.ghi` has the shape exactly and is not a
     /// token, which is the whole of why this never takes a dotted identifier.
     #[test]
-    fn a_token_needs_its_marker_and_three_segments() {
+    fn a_token_needs_its_marker_its_payload_and_both_dots() {
         let nfa = jwt();
-        let cases: [(&[u8], Option<usize>); 8] = [
+        let cases: [(&[u8], Option<usize>); 11] = [
             (b"eyJa.b.c", Some(8)),
             (b"eyJhbGci.eyJzdWIi.SflKxw", Some(24)),
             (b"eyJa-b_c.d.e", Some(12)),
             (b"eyJa.b.c.d", Some(8)),
+            (b"eyJa.b.", Some(7)),
+            (b"eyJa.b., next", Some(7)),
+            (b"eyJa.b..", Some(7)),
             (b"abc.def.ghi", None),
-            (b"eyJa.b.", None),
             (b"eyJa.b", None),
+            (b"eyJa..c", None),
             (b"eyj.b.c", None),
         ];
         for (run, want) in cases {
@@ -1141,7 +1149,9 @@ mod tests {
     fn the_automaton_ends_a_token_where_the_lexer_does() {
         let mut s = String::new();
         for i in 0..40 {
-            s.push_str(&format!("auth = eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ{i}9.Sfl-Kx_w{i} ;\n"));
+            // Every other token has no signature.
+            let signature = if i % 2 == 0 { format!("Sfl-Kx_w{i}") } else { String::new() };
+            s.push_str(&format!("auth = eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ{i}9.{signature} ;\n"));
         }
         let input = s.into_bytes();
         let toks = crate::lexer::lex(&input);

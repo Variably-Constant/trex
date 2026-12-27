@@ -87,6 +87,40 @@ Describe 'Token grammars' {
         { New-TrexGrammar "a := number`nnot a rule" -ErrorAction Stop } | Should -Throw '*line 2*'
         { New-TrexGrammar 'a := number' -Start b -ErrorAction Stop } | Should -Throw '*declares no rule*'
         { Invoke-TrexGrammar $arith '1' -Count -Best -ErrorAction Stop } | Should -Throw '*give one*'
+        { New-TrexGrammar "list := <itme>+`nitem := number" -ErrorAction Stop } |
+            Should -Throw 'grammar error at line 1: <itme> names no rule; did you mean <item>?'
+        { New-TrexGrammar "item := number`nitem := ident" -ErrorAction Stop } |
+            Should -Throw 'grammar error at line 2: the rule item is already declared at line 1*'
+    }
+
+    It 'gives a tree for each text the grammar accepts, in any order of the alternatives' {
+        foreach ($rule in 'pair := number | number "," number', 'pair := number "," number | number') {
+            (Invoke-TrexGrammar $rule '1, 2').Expression | Should -BeExactly '(pair 1 , 2)'
+        }
+    }
+
+    It 'gives the nodes of a tree that is as deep as its text is long' {
+        $pair = Invoke-TrexGrammar 'list := <list> "," number | number' '1, 2'
+        $pair.Children.Rule | Should -Be @('list', '', '')
+        $pair.Children.Text | Should -Be @('1', ',', '2')
+        $pair.Children[0].Expression | Should -BeExactly '1'
+        "$pair" | Should -BeExactly '(list 1 , 2)'
+
+        $elements = 3000
+        $node = Invoke-TrexGrammar 'list := number "," <list> | number' ((@('7') * $elements) -join ', ')
+        $depth = 1
+        while ($node.Children.Count -eq 3) {
+            $node = $node.Children[2]
+            $depth++
+        }
+        $depth | Should -Be $elements
+        $node.Text | Should -BeExactly '7'
+    }
+
+    It 'reads a grammar file in UTF-16, which Windows PowerShell 5.1 writes' {
+        $file = Join-Path $TestDrive 'arith.grammar'
+        [System.IO.File]::WriteAllText($file, $arithSource, [System.Text.Encoding]::Unicode)
+        (New-TrexGrammar -Path $file).Rules | Should -Be @('expr', 'term', 'factor')
     }
 
     It 'constructs from script as [Trex.Grammar]::new' {

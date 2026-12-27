@@ -188,6 +188,48 @@ impl Family {
             Family::Resolution => "dpi",
         }
     }
+
+    /// The base-ten order of a value of the family, which is the size that the
+    /// magnitude axis gives it; `base` is the value in the base unit. A time is
+    /// read in milliseconds, a ratio in percent, a frequency in hertz, a
+    /// pressure in pascals, a speed in meters per second, a temperature in
+    /// degrees Celsius, and any other family in its base unit. Ten decibels are
+    /// a factor of ten, so the order of a level is a tenth of it. `None` for
+    /// zero, except for a level.
+    pub(crate) fn order(self, base: &Decimal) -> Option<f64> {
+        let in_units_of = |unit: f64| base.log10().map(|order| order - unit.log10());
+        match self {
+            Family::Time => in_units_of(1e6),
+            Family::Ratio => in_units_of(1e7),
+            Family::Frequency => in_units_of(60.0),
+            Family::Pressure => in_units_of(64_516.0),
+            Family::Speed => in_units_of(3_600.0),
+            Family::Temperature => base.as_f64().map(|f| ((f - 32.0) / 1.8).abs()).filter(|&c| c > 0.0).map(f64::log10),
+            Family::Level | Family::PowerLevel => base.as_f64().map(|decibels| decibels / 10.0),
+            Family::Mass
+            | Family::Length
+            | Family::Area
+            | Family::Volume
+            | Family::Data
+            | Family::DataRate
+            | Family::Voltage
+            | Family::Current
+            | Family::Power
+            | Family::Resistance
+            | Family::Energy
+            | Family::Charge
+            | Family::Capacitance
+            | Family::Inductance
+            | Family::Force
+            | Family::Torque
+            | Family::Throughput
+            | Family::Angle
+            | Family::LuminousFlux
+            | Family::Illuminance
+            | Family::Amount
+            | Family::Resolution => base.log10(),
+        }
+    }
 }
 
 /// One unit: its symbol as written and its exact factor to the family's
@@ -632,17 +674,35 @@ fn boundary_at(input: &[u8], k: usize) -> bool {
     }
 }
 
+/// Whether `symbol`, which ends at `k` and has a separator before it, is the
+/// name of a field and no unit: it is made of letters and digits, as `ms` and
+/// `m2` are, and `=` follows it, or `:` and a byte that is no whitespace. So
+/// `ms` is a name in `bytes=5120 ms=48` and in `bytes:5120 ms:48`, and the unit
+/// in `after 5 ms: retry`, where the colon is the sentence's.
+fn names_a_field(symbol: &str, input: &[u8], k: usize) -> bool {
+    let has_a_value = match input.get(k) {
+        Some(b'=') => true,
+        Some(b':') => input.get(k + 1).is_some_and(|c| !c.is_ascii_whitespace()),
+        _ => false,
+    };
+    has_a_value && symbol.chars().all(|c| c.is_alphabetic() || c.is_ascii_digit())
+}
+
 /// The longest symbol at `j` the lexer reads in this placement, ending at a
 /// boundary, as its byte length. After a separator only a spaced-reach
-/// symbol is read; attached, an attached-reach one as well.
+/// symbol is read, where it is not the name of a field; attached, an
+/// attached-reach one as well.
 fn symbol_len(input: &[u8], j: usize, spaced: bool) -> Option<usize> {
     let first = *input.get(j)?;
     table().by_first[usize::from(first)]
         .iter()
         .filter(|(_, r)| *r == Reach::Spaced || (!spaced && *r == Reach::Attached))
-        .map(|(u, _)| u.symbol.as_bytes())
-        .find(|sym| input.get(j..j + sym.len()) == Some(*sym) && boundary_at(input, j + sym.len()))
-        .map(<[u8]>::len)
+        .map(|(u, _)| u.symbol)
+        .find(|sym| {
+            let k = j + sym.len();
+            input.get(j..k) == Some(sym.as_bytes()) && boundary_at(input, k) && !(spaced && names_a_field(sym, input, k))
+        })
+        .map(str::len)
 }
 
 /// The length of the spaced-form symbol at `j` with a boundary after it: the
@@ -774,6 +834,16 @@ pub fn split(text: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((value, unit))
+}
+
+/// Whether `text` is one number and one unit after it: a quantity [`parse`]
+/// reads, or a number and a word of letters or signs that the table does not
+/// have, as in `12 USD`. A number followed by more digits is not one.
+pub(crate) fn is_written(text: &str) -> bool {
+    let in_a_unit = |c: char| {
+        c.is_alphabetic() || matches!(c, '%' | '/') || !(c.is_ascii() || c.is_numeric() || c.is_whitespace())
+    };
+    split(text).is_some_and(|(_, unit)| unit.chars().all(in_a_unit) || parse(text).is_some())
 }
 
 /// The quantity written in `text`, in any unit of the table, attached or
@@ -951,6 +1021,52 @@ mod tests {
         assert_eq!(recognize(b"10-20kg", 2), None, "a dash after a digit is a range dash");
         assert_eq!(recognize(b"x-5kg", 1), None);
         assert_eq!(recognize(b"(-5kg)", 1), Some(5));
+    }
+
+    /// In a line of fields, the name after a number is a name, for every unit
+    /// that is spelled as a name can be; the same words in a sentence, and a
+    /// unit attached to its number, are a quantity.
+    #[test]
+    fn a_unit_after_a_space_that_names_a_field_is_no_unit() {
+        let mut names = 0;
+        for unit in UNITS.iter().filter(|u| reach(u.symbol) == Reach::Spaced) {
+            let symbol = unit.symbol;
+            let whole = |text: &str| Some(text.len());
+            for prose in ["", ", next", " later", ": next", ":", ")"] {
+                assert_eq!(end(&format!("5120 {symbol}{prose}")), whole(&format!("5120 {symbol}")), "5120 {symbol}{prose}");
+            }
+            let is_a_name = symbol.chars().all(|c| c.is_alphabetic() || c.is_ascii_digit());
+            names += usize::from(is_a_name);
+            for value in ["=48", "=", ":48", ":x"] {
+                let field = format!("5120 {symbol}{value}");
+                let expected = if is_a_name { None } else { whole(&format!("5120 {symbol}")) };
+                assert_eq!(end(&field), expected, "{field}");
+                let attached = format!("5120{symbol}{value}");
+                assert_eq!(end(&attached), whole(&format!("5120{symbol}")), "{attached}");
+            }
+        }
+        assert!(names > 50, "most units are spelled as a name can be: {names}");
+    }
+
+    #[test]
+    fn a_number_and_one_unit_is_a_written_quantity_and_more_digits_are_not() {
+        for text in ["5kg", "-4.5 kg", "80MB", "10mb", "3h20m", "45%", "12 USD", "7 apples", "9 \u{20ac}", "2 m\u{b2}", "60 km/h"] {
+            assert!(is_written(text), "{text}");
+        }
+        for text in [
+            "4111 1111 1111 1111",
+            "4111-1111-1111-1111",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "10.0.0.7",
+            "2001:db8::7",
+            "2026-03-04",
+            "12ann@example.com",
+            "12 main street",
+            "4111",
+            "kg",
+        ] {
+            assert!(!is_written(text), "{text}");
+        }
     }
 
     #[test]

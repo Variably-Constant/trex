@@ -62,7 +62,8 @@ a b
 {{< /tab >}}
 {{< /tabs >}}
 
-`|` takes the first side that matches, so each word is a match of its own. `||` takes the longer side.
+`|` takes the first side that matches, so each word is a match of its own. `||` takes the longer side. If the rest of the
+pattern does not match after that side, `|` and `||` try the other one.
 
 `|>` takes the first side that matches and never the second one. In this example, the first side is `a`. The next token is
 `b` and not `c`, so there is no match:
@@ -138,19 +139,19 @@ assert_eq!(find(r#""[" .* "]""#, "[a b] c [d]"), ["[a b] c [d]"]);
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [m.text for m in trex.Pattern('"[" .*? "]"', tokens=True).scan("[a b] c [d]")]
+>>> [m.text for m in trex.Pattern('"[" .*? "]"').scan("[a b] c [d]")]
 ['[a b]', '[d]']
->>> [m.text for m in trex.Pattern('"[" .* "]"', tokens=True).scan("[a b] c [d]")]
+>>> [m.text for m in trex.Pattern('"[" .* "]"').scan("[a b] c [d]")]
 ['[a b] c [d]']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch (New-TrexPattern '"[" .*? "]"' -Tokens) -InputObject '[a b] c [d]' -Raw
+PS> Select-TrexMatch '"[" .*? "]"' -InputObject '[a b] c [d]' -Raw
 [a b]
 [d]
 
-PS> Select-TrexMatch (New-TrexPattern '"[" .* "]"' -Tokens) -InputObject '[a b] c [d]' -Raw
+PS> Select-TrexMatch '"[" .* "]"' -InputObject '[a b] c [d]' -Raw
 [a b] c [d]
 ```
 {{< /tab >}}
@@ -255,6 +256,10 @@ cafe
 {{< /tabs >}}
 
 The second pattern finds words that have only hex digits. Put a hyphen or an `&` in quotes, as in `["-"]`.
+
+In `[A B]`, a part can also have several tokens: a text such as `"->"`, or a [supertoken](../structures/) such as `\{assign}`.
+TREX then uses the part with the longest match, so `["a" "a b"]` matches `a b`. In the other three forms, each part is one
+token.
 
 ## Order
 

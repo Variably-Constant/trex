@@ -31,7 +31,7 @@ $ cat app.log
 | `-Library` for [names](../common-parameters/#names) | `Measure-TrexClock`, `Measure-TrexRedundancy`, `Measure-TrexSeam`, `Measure-TrexSiblings`, `Measure-TrexSpectral` |
 | `-Detail`, which adds every token | `Measure-TrexClock`, `Measure-TrexMemory`, `Measure-TrexSiblings`, `Measure-TrexUnits` |
 | `-Grain`, which chooses [what is measured](../common-parameters/#units-of-the-axes) | `Measure-TrexContext`, `Measure-TrexUnits` |
-| `-Layer`, `-Partition`, `-SentenceMarks`, `-LineEnds` and `-ClauseMarks` for the larger [units](../common-parameters/#units-of-the-axes) | `Measure-TrexMemory` |
+| `-Layer`, `-Partition`, `-SentenceMarks`, `-LineEnds` and `-ClauseMarks` for the larger [units](../common-parameters/#units-of-the-axes) | None. |
 
 `-Path` does not read a binary file. Use [New-TrexInput](../matching/#new-trexinput) with `-Map` for it, and then `-Input`.
 

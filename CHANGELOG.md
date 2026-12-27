@@ -18,7 +18,310 @@ place. Documentation lists changes to the documentation alone. Within
 each, changes are listed as Breaking, Added, Changed, Removed and Fixed.
 0.2.0 and earlier list their changes by kind alone.
 
-## Unreleased
+## [0.5.0] - 2026-12-27
+
+### Every surface
+
+#### Breaking
+
+- With no layer named, the memory axis at the supertoken grain reads the
+  units of the default layer, as every other axis does: lines for a log,
+  sentences for prose and the role cut otherwise. It read the role cut's
+  units; `--layer role`, `layer="role"` and `-Layer Role` still do.
+- In a TREX pattern, a word without quotes is that whole word: `ERROR` is
+  the same as `"ERROR"`. It was read letter by letter, so
+  `trex.Pattern("ERROR")`, `Select-TrexMatch ERROR` and a pattern file with
+  such a word found nothing. A quantifier after a word repeats the word.
+- These patterns are errors now: one that uses a name that nothing saves, as
+  `\W =who`, and one with a count in the wrong order, as `\N{3,1}`. The
+  message gives the correct form.
+- A grammar with a reference to a rule that it does not have, with a rule
+  declared twice, or with an empty literal is an error.
+- A declared shape matches whole words only: ``code = `[A-Z]{3}` `` does not
+  match `ABC` in `ABCD`. The word `prefix` after the regular expression lets
+  the shape be the start of a longer word. Python has `prefix=True` for it, and
+  PowerShell `-Prefix`.
+- The magnitude of a duration, a size, a percentage, an amount of money or a
+  quantity is that of its value, whatever its unit: `1.9s` and `1900ms` are
+  equal. It was that of its length as a text.
+- `\M{>3}` leaves out a magnitude of exactly 3, and `\M{<3}` too. `\M{>=3}` and
+  `\M{<=3}` take it.
+- `trex escape`, `trex.escape`, `ConvertTo-TrexLiteral` and `trex::escape` give
+  the text as one quoted text, `"a = b"`, and not a quoted text for each token.
+
+#### Added
+
+- A quoted text of several tokens, such as `"->"` or `"disk full"`, matches
+  exactly that text, with its spaces. It found nothing.
+- Every command reads a compressed file, such as `app.log.gz`, as the text in it,
+  also in a folder. The formats are gzip, xz, bzip2, Zstandard, lzip and
+  compress. `--no-open`, `no_open=True` and `-NoOpen` turn this off for a search,
+  and the standard input is always read as it is.
+- A search of a program or a database that you name reads its parts without
+  `--binary`. Each row of a table is one line, with a tab between two cells, and
+  a match gives the table: `shop.db/orders:2:12`. For the default command and
+  `grep` in Python, each text of a program is a line. In a folder the rule for
+  binary files is as before.
+- A path can name a folder or an archive inside an archive, as
+  `release.zip/config`, and every file in it is read. The commands that measure a
+  text, such as `trex context`, take a path into an archive, too.
+- `TREX_LATTICE_MEMORY` takes a size such as `2GB`.
+- The memory axis takes the layer a caller names at the supertoken grain,
+  on every surface: `trex memory --layer NAME` with `--sentence-marks`,
+  `--line-ends`, `--clause-marks` and `--partition`;
+  `trex.axes.memory(layer=..., sentence_marks=..., line_ends=...,
+  clause_marks=..., partition=...)`, whose report gains `layer`; and
+  `Measure-TrexMemory -Layer` with `-SentenceMarks`, `-LineEnds`,
+  `-ClauseMarks` and `-Partition`, whose report gains `Layer`. A
+  `trex.Input` or a `Trex.Input` reads a text layer's units, and each unit's
+  reading joined from its kept readings.
+
+#### Changed
+
+- A message about a mistake in a pattern gives the position, the reason and
+  the correct form: ``unknown name \{emial}; did you mean \{email}?``. Where
+  the text is also a regular expression, a second line says how to search for
+  it as one. Where it is neither, that line has the pattern in quotes for the
+  text itself.
+- A search that follows a file refuses a pattern that needs the whole input, and
+  names the part that does: a unit such as `\{assign}`, or a condition such as
+  `~"text"`. A pattern with a unit was accepted.
+- A redaction also searches the text inside quotes, as in
+  `{"email":"ann@example.com"}`, so one pattern can mask more than a scan finds.
+  Where a condition compares with the rest of the input, that text is not
+  searched, and a message says so.
+- Two times without a date are compared by the nearest step, also at midnight:
+  `00:01` is two minutes after `23:59`.
+- An IPv4 address in its IPv6 form is the same address for a condition on its
+  value or its network, and for `=ip` and `=subnet`: `::ffff:10.0.0.7` is in
+  `10.0.0.0/8`. `{v4}` and `{v6}` compare the form in which it is written.
+- Messages and help texts say "saved name", as the documentation does, where
+  they said "register" or "capture".
+- A sum or an average of values of different kinds, such as a mass and a
+  frequency, is empty. It was one number without a unit. A message gives the
+  reason, also for a minimum, a maximum and a percentile without a value.
+- `trex infer` and its functions read several records in one line, also where
+  the same separator is between the fields and between the records, and give
+  each record once. Three new errors name what is missing in a marked line.
+- `trex templates` and its functions read the lines with the declared names, so
+  the form of a line has `<ticket>` where it had `OPS-<number>`. The names were
+  only used for the pattern of a record.
+
+#### Fixed
+
+- Redaction: a part to keep that the kind of the value never has, as the host
+  of an email address, is an error. A value of another kind is masked
+  completely, with a message. Both left the whole value readable. The mask
+  `shape` covers the letters and digits of every script.
+- `\E` finds an email address with letters of every script, such as
+  `jürgen@müller.de`, and one that starts with `_`. A text in another script
+  directly beside an address is not a part of it, so `\E` finds
+  `ann@example.com` in `联系ann@example.com谢谢`.
+- A search in an indexed folder reads every file that can match. It left out
+  files for conditions on a duration, money, a percentage, a quantity or a
+  time in another time zone, for a quoted text such as `"10.0.0.5"`, for files
+  in UTF-16 and for texts inside archives.
+- A template writes its own text as it was given, also with letters such as
+  `ü`.
+- `\{jwt}` reads a token without a signature, so `\{jwt}{alg:none}` finds
+  unsigned tokens.
+- `bytes=5120 ms=48` is two numbers with two names, and not a quantity with
+  the next field's name. `10MB/s` is one quantity.
+- `::ffff:10.0.0.7` is one address, the last pairs of a certificate's
+  fingerprint are no address, and a URL ends at a control character.
+- `A || B` takes the longer side also where that side has a choice, an
+  optional part or a repetition. An atomic group and a lazy repetition work
+  for more than 255 rounds.
+- A unit of several tokens, such as `\{assign}`, is read whole: a saved name has
+  its whole text, and a condition on the text before a match sees all of it. A
+  unit can be in a set, as in `[\{assign} "->"]`.
+- `\{money}` has the parts `value` and `unit`, as a quantity does.
+- `${path:name}` gives the file's name also for a path with both `/` and `\`.
+- A declaration cannot take the name of a built-in kind, such as `string` or
+  `tag`.
+- A long run without spaces takes time in proportion to its length. A
+  streamed line gives the same tokens as the whole file.
+- A grammar gives a tree for every text that it accepts, in any order of its
+  alternatives. Long lists do not overflow the stack, and nested parentheses
+  do not take exponential time.
+- `trex detect` and its functions list no formats that are not there: no MPEG
+  audio, AC-3, compressed data, transport stream or font by chance in the code
+  and tables of a program, and no pixels in sound. A region of frames, pages
+  or packets ends with the last one, and a font, a WebAssembly module or a BPG
+  image inside other data ends where it ends. AC-3 streams show their bitrate
+  and channels, and E-AC-3 is read.
+- The deleted rows of a SQLite database: rows of small tables, several rows in
+  one free block, and rows on pages that another table uses now are found. A
+  row that the table still has is not listed as deleted.
+- Files with bytes that are not text: a rewrite keeps these bytes, positions
+  are right on every surface, and a followed file reads a character whole that
+  its end cuts.
+- A diff shows the lines between two changes as unchanged and marks a last
+  line without a line end, so `git apply` takes it. Where the new text is the
+  same as the old one, a message says so.
+- Pattern, grammar, word and model files can be in UTF-16.
+- A wrong value of an environment variable of TREX is one plain error.
+  `TREX_TRACE=0` turns the trace off.
+
+### Command line
+
+#### Added
+
+- The default command searches for the text as you typed it where the text is no
+  valid pattern, such as `{{ user }}`, or where its pattern finds nothing. A
+  message says so, and `-F` searches for the text without it.
+- The default command opens archives, as `trex scan` does, and gives the name of
+  the file in the archive: `logs/old.zip/app.log:2:...`. `--no-open` turns this
+  off. `--first`, `--last` and `--lines` without a pattern print the lines of
+  such a file: `trex --first 5 old.zip/app.log`.
+- `-F` works with `--spans`, `--top`, `--count-by` and `--uniq`.
+- The default command and `trex grep -t` take `--lib`, `--kind`, `--shape`,
+  `--shape-after`, `--let` and `--declare`, as `trex scan` does.
+- `trex -t`, `trex grep -t` and `trex scan` print a message where the TREX
+  pattern is empty, since it matches nothing.
+- A search of single lines prints a message where the pattern has a condition
+  on other lines, or where a match can cover several lines.
+- `trex rewrite` and `trex redact` print a message where nothing matches, and
+  `--require-match` gives exit status 1.
+
+#### Changed
+
+- The default command finds a text of several words, and one such as
+  `os.environ`, in a folder and in piped input as it does in a file. It finds
+  `@staticmethod`, which was an error.
+- The default command and `trex grep` read a pipe line by line, so the matches
+  of a running program appear at once.
+- `--top`, `--count-by` and `--uniq` of the default command count the matches
+  that its lines show.
+- A list of units that has every one of them says `all 9`. It said `every 1 of 9`.
+- `NO_COLOR` turns off the colors of a terminal.
+
+#### Fixed
+
+- A table prints its totals as plain values, such as `155.75` and `2000 g`, and
+  not as JSON with quotation marks.
+- `trex PATTERN --last N` works for piped input and for the working folder.
+- Two inputs for a command that reads one input are an error. Eighteen
+  commands read only the last one. A second `--text` is an error in every
+  command, and so is a path beside `--text` in `trex templates`, `trex top`,
+  `trex count-by` and `trex uniq`, which did not read the path.
+- Five lists of the axis commands follow `--limit`, and each list that a limit
+  cuts says how much it left out.
+- `trex scan logs/old` prints `logs/old/a.log` on Windows, and not
+  `logs/old\a.log`.
+- A record query such as `trex scan --any` prints the text of a record that is a
+  part of a line, and not the whole line.
+- `trex grammar` refuses two result options together, and `--start`, `--prob`
+  and `--dict` where they do nothing. `trex prefilter` with nothing to check
+  is an error.
+- `trex.exe` of a release has the C runtime inside, so it starts on a computer
+  without the Visual C++ runtime. The one of 0.4.0 needed it.
+- The Linux program of a release needs glibc 2.28 or later, as in Debian 10,
+  Ubuntu 20.04 and RHEL 8. The one of 0.4.0 needed glibc 2.39.
+
+### Rust
+
+#### Breaking
+
+- `trex::window::Asked` has the new field `growing`,
+  `trex::infer::build::BuildError` the variants `Between`, `Adjacent` and
+  `Inside`, and `trex::pattern_reading::Why` the variant `NoToken`.
+- `trex::ast::Atom` has the new variant `Text`, a quoted text of several tokens,
+  and `trex::ast::MagPred` the variants `Gt` and `Lt`. `trex::custom::TokenShape`
+  and `trex::declarations::AtomDecl` have the new field `prefix`.
+- `trex::files::WalkOptions` has the new field `contents`, and
+  `trex::files::Source::Member` the field `named`. With the default options a
+  walk gives a compressed file as its text, and a table of a database that was
+  given by name as lines of text; `Contents::Stored` gives the stored bytes.
+- A pattern cannot move the parts out of a `trex::grammar::Node`, which frees
+  its children without recursion. `Node::fold` computes a value from the
+  whole tree, and a pattern can still borrow the parts.
+
+#### Added
+
+- Every error type of the library is a `std::error::Error`, so `?` converts it.
+  `ParseError`, `TemplateError`, `GrammarError`, `aggregate::ColumnError` and
+  `pattern_reading::ReadError` print what is wrong and where.
+- `trex::environment::check` reads every variable of TREX and gives the first
+  wrong one. `trex::encoding::read_text` reads a text file in any Unicode
+  encoding.
+- `Pattern::reads_other_lines` and `Pattern::can_cover_lines` give the reason
+  why a search of single lines can find less than a search of the whole text.
+  `ReadError::only_one_refused` gives the kind of pattern that refused a text
+  where the other kind accepts it.
+- `Template::parse_of_kinds`, `Template::parse_report_of_kinds` and
+  `Keep::parse_list_of_kinds` refuse a part that the kind of a saved value
+  does not have. `Keep::misfits` counts the values without the part, and
+  `Keep::written` gives the part as it was written.
+- `Collected::report_text` writes an aggregate as the plain text of a table.
+  `Collected::mixed_families`, `Collected::why_none`, `aggregate::no_value`,
+  `aggregate::kinds_admitted` and `aggregate::SEVERAL_KINDS` give the reason
+  for a missing value. `TypedValue::text`, and `to_text` of `Decimal`, `Civil`
+  and `Version`, write a value as text.
+- The module `trex::quoted` finds the matches of a pattern inside the quoted
+  strings of an input. `EditStream::push_with_strings`,
+  `EditStream::finish_with_strings` and `streaming::MatchEdits` edit them in a
+  stream, and `streaming::waits_for_the_end` names the part of a pattern that
+  needs the whole input.
+- `files::Contents` says how a walk gives a compressed file and a table.
+  `files::open_file` opens one file, and `files::input_at` gives the one input at
+  a path, also at a path into an archive. `Source::is_named_part`,
+  `Source::is_binary`, `Source::whole_file` and `Source::written_to` say what an
+  input is, and `Source::by_texts` gives a part of a program with each text on a
+  line. `files::names_an_input`, `files::head_admits` and
+  `archive::is_compressed` test a path and the start of a file.
+- `BytePat::never_matches` gives the reason why a regular expression can never
+  match, and `ReadError::refused_by_both` says that a text is no pattern of
+  either kind.
+- `Incremental::resuming`, `Incremental::decode_whole`, `Select::WHOLE`,
+  `Source::is_at`, `encoding::char_end`, `OffsetUnit::count_lossy`,
+  `Change::shown`, `Mining::mine_parts` and `report::painted_part_bytes`.
+
+### Python
+
+#### Changed
+
+- `import trex` raises `ValueError` for a wrong value of a TREX variable.
+- The nodes of a parse tree are made when they are read, and two of them are
+  equal where they are the same node.
+- `trex.files` raises for one named binary file, and a group without a value
+  for an aggregate gives a `TrexWarning`.
+- `trex.read`, `trex.texture`, `trex.Input.from_file` and the axis functions read
+  a compressed file as the text in it. `trex.detect`, `trex.tokens` and
+  `from_file(path, map=True)` read its own bytes.
+- A `trex.Input` keeps the readings of `trex.axes.gravity`, so a second call with
+  the same input is about ten times faster, or more.
+
+#### Fixed
+
+- `trex.read`, `trex.detect` and `trex.head` take the paths that `trex.files`
+  gives for files inside an archive or a program.
+- `grep`, `query` and the file edits find in a file with bytes that are not
+  text what the command finds.
+
+### PowerShell
+
+#### Changed
+
+- `Import-Module Trex` fails for a wrong value of a TREX variable.
+- The cmdlets write a warning for a named binary file, and for a pattern that
+  does not compile the same second line as the command.
+- `New-TrexInput` and the axis cmdlets read a compressed file as the text in it.
+  `New-TrexInput -Map`, `Get-TrexToken` and `Get-TrexDetection` read its own
+  bytes.
+- The download of the module is about 15 MB smaller. Its library for Linux does
+  not contain debug information any more.
+
+#### Fixed
+
+- `Select-TrexMatch -Binary` and the edits find in a file with bytes that are
+  not text what the command finds, and the axis cmdlets read the file's own
+  bytes.
+- `Get-TrexLine -Follow` writes a last line without a line end once and whole.
+- The module loads on a Windows computer without the Visual C++ runtime. The
+  modules of 0.4.0 and 0.4.1 needed it.
+- The module's script files open in Windows PowerShell 5.1 with the right
+  characters.
 
 ### Documentation
 
@@ -8973,6 +9276,7 @@ The first release.
   reports as objects, for PowerShell 7 and Windows PowerShell 5.1.
 - The MIT license.
 
+[0.5.0]: https://github.com/Variably-Constant/trex/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Variably-Constant/trex/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Variably-Constant/trex/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Variably-Constant/trex/releases/tag/v0.2.0

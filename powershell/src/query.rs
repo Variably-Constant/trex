@@ -8,7 +8,7 @@ use trex::files::ReadAs;
 
 use crate::atoms::TrexLibrary;
 use crate::common::{Pager, arg_err, exact_bytes, inside_character, split_character, walk_under};
-use crate::matching::{files_of, next_file};
+use crate::matching::{next_file, resolved, walk_of, warn_unread};
 use crate::pattern::{atoms_under, pattern_arg, raw_read_of};
 use crate::window::{Read, read_array, read_source};
 
@@ -68,9 +68,9 @@ pub struct TrexRecordHit {
 /// records, while -First and -Skip write a page across every input and
 /// -IncludeTotalCount counts them all.
 ///
-/// -Bytes reads each pattern as a raw search, as Select-TrexMatch's does, and
-/// -InputBytes reads a byte[] as a file holding those bytes is read; each
-/// record's Bytes holds the bytes it spans.
+/// -Bytes reads each pattern as a regular expression, as Select-TrexMatch's
+/// does, and -InputBytes reads a byte[] as a file holding those bytes is read;
+/// each record's Bytes holds the bytes it spans.
 ///
 /// # Examples
 /// Find-TrexRecord '"error"', '"disk"' -Path ./app.log -All
@@ -81,7 +81,7 @@ pub struct TrexRecordHit {
 #[cmdlet(verb = "Find", noun = "TrexRecord", supports_paging, alias = "Find-TxRecord", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/records/#find-trexrecord", default_parameter_set = "Piped", output = ["Trex.RecordHit"])]
 #[derive(Default)]
 pub struct FindTrexRecord {
-    /// The patterns a record is held to: TREX source text or Trex.Pattern
+    /// The patterns to find in each record: TREX source text or Trex.Pattern
     /// objects.
     #[param(mandatory, position = 0)]
     pub pattern: Vec<PsObject>,
@@ -105,12 +105,12 @@ pub struct FindTrexRecord {
     /// parameter: piping an array reads each byte as the text of a number.
     #[param(mandatory, set = "InputBytes", allow_empty_collection)]
     pub input_bytes: Option<Vec<u8>>,
-    /// Reads every pattern given as text as a raw search: a byte-pattern
-    /// matched anywhere in the input, which reads a file as its own bytes, a
+    /// Reads every pattern given as text as a regular expression, which
+    /// matches anywhere in the input and reads a file as its own bytes, a
     /// byte order mark among them, binary or not, at byte offsets.
     #[param]
     pub bytes: bool,
-    /// With -Bytes, reads a file decoded, as a token pattern's scan reads
+    /// With -Bytes, reads a file decoded, as the scan of a TREX pattern reads
     /// one, in place of its own bytes.
     #[param]
     pub decode: bool,
@@ -229,7 +229,7 @@ impl FindTrexRecord {
         if let Some(array) = &self.input_bytes {
             return match read_array(array, None, &line, false, self.raw)? {
                 Some(read) => each("", &read).map(|_| ()),
-                None => Ok(()),
+                None => ps.warning(crate::common::BINARY_ARRAY_NOTICE),
             };
         }
         if self.path.is_empty() && self.literal_path.is_empty() {
@@ -240,7 +240,8 @@ impl FindTrexRecord {
             return each("", &read).map(|_| ());
         }
         let (given, literal) = if self.literal_path.is_empty() { (&self.path, false) } else { (&self.literal_path, true) };
-        let mut inputs = files_of(ps, given, literal, &walk_under(trex::files::WalkOptions::default(), self.raw))?;
+        let named = resolved(ps, given, literal)?;
+        let mut inputs = walk_of(ps, &named, &walk_under(trex::files::WalkOptions::default(), self.raw, false))?;
         while let Some(source) = next_file(ps, &mut inputs)? {
             if ps.stopping() {
                 break;
@@ -248,13 +249,13 @@ impl FindTrexRecord {
             if source == trex::files::Source::Stdin {
                 continue;
             }
-            match read_source(&source, None, &line, false, true, self.raw) {
+            match read_source(&source, None, &line, source.is_named_part(), true, self.raw) {
                 Ok(Some(read)) => {
                     if !each(&source.name(), &read)? {
                         break;
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => warn_unread(ps, &source, &named, crate::common::binary_file_notice)?,
                 Err(e) => ps.write_error(&crate::common::going_on(e))?,
             }
         }

@@ -4,7 +4,7 @@
 use pwrs::prelude::*;
 
 use crate::atoms::{TrexLibrary, atoms_for};
-use crate::axes::{Input, Shown, each_given, frames_at, lexed, offsets_in, one, text_of};
+use crate::axes::{Input, Shown, character_spans, each_given, frames_at, lexed, offsets_in, one, text_of};
 use crate::common::arg_err;
 use crate::recurrence::{TrexSegment, segments_of};
 
@@ -1193,23 +1193,12 @@ impl MeasureTrexSeam {
         if self.detail {
             let all: Vec<usize> = (0..bytes.len()).collect();
             let at = offsets_in(shown, &all);
-            // A text's frame carries the character that begins at its byte; a
-            // mapped file's, its byte read as text.
-            let text_of_byte = |b: usize| match input.text.text() {
-                Some(text) => match bytes[b] {
-                    0x80..=0xBF => String::new(),
-                    _ => match text.get(b..).and_then(|rest| rest.chars().next()) {
-                        Some(c) => c.to_string(),
-                        None => String::new(),
-                    },
-                },
-                None => text_of(bytes, (b, b + 1)),
-            };
-            for (b, offset) in at.into_iter().enumerate() {
-                let text = text_of_byte(b);
+            // A text's frame has the character that begins at its byte, and no
+            // text inside one; a mapped file's has its byte read as text.
+            for (b, (offset, span)) in at.into_iter().zip(character_spans(shown)).enumerate() {
                 frames.push(TrexSeamFrame {
                     offset,
-                    text,
+                    text: if span.0 == b { text_of(bytes, span) } else { String::new() },
                     forward: f.fwd_entropy[b],
                     backward: f.bwd_entropy[b],
                     boundary: f.boundary[b],
@@ -1346,6 +1335,9 @@ pub struct TrexMemoryReport {
     pub tokens: PsObject,
     /// The stream read: Byte, Token or Super for the supertokens.
     pub grain: crate::axes::TrexGrain,
+    /// The layer the supertokens are at the Super grain, as -Layer names it;
+    /// empty at another grain.
+    pub layer: String,
     /// Each supertoken's reading over its tile, with -Grain Super.
     pub supertokens: Vec<TrexMemorySupertoken>,
 }
@@ -1395,12 +1387,14 @@ fn dependence_of(reading: &trex::dependence::Dependence, decay_from: u64) -> Tre
 /// exponential. The Hurst exponent reads the units' values, a byte's value
 /// and a token's magnitude, by detrended fluctuation. The whole input reads
 /// the same at every grain; -Grain Super adds each supertoken's reading over
-/// its tile, the supertoken and the bytes back to the one before it.
+/// its tile, the supertoken and the bytes back to the one before it. The
+/// supertokens are the units of the layer named by -Layer.
 ///
 /// # Examples
 /// Measure-TrexMemory ('abcd' * 500)
 /// Measure-TrexMemory -Path ./app.log | Select-Object -ExpandProperty Bytes
 /// (Measure-TrexMemory -Path ./app.log -Grain Super).Supertokens | Select-Object Offset, Text
+/// (Measure-TrexMemory -Path ./notes.txt -Grain Super -Layer Sentence).Supertokens | Select-Object Offset, Text
 #[cmdlet(verb = "Measure", noun = "TrexMemory", alias = "Measure-TxMemory", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/axes/#measure-trexmemory", default_parameter_set = "Piped", output = ["Trex.MemoryReport"])]
 #[derive(Default)]
 pub struct MeasureTrexMemory {
@@ -1429,34 +1423,71 @@ pub struct MeasureTrexMemory {
     /// supertoken's reading over its tile.
     #[param]
     pub grain: Option<crate::axes::TrexGrain>,
+    /// At the Super grain, the units read: when absent, Line where
+    /// detection reads the input as a log, Sentence where it reads prose and
+    /// Role otherwise; Role, the role cut's;
+    /// Line, Sentence, Clause, Paragraph or Document, the text's; Record, the
+    /// records of the cut detection reads the input through; or Partition,
+    /// the units -Partition gives.
+    #[param]
+    pub layer: Option<crate::axes::TrexLayer>,
+    /// The marks a sentence or a clause ends at: NoLowercase when absent.
+    #[param]
+    pub sentence_marks: Option<crate::axes::TrexSentenceMarks>,
+    /// Whether a line end ends a sentence or a clause: NoLowercase when
+    /// absent.
+    #[param]
+    pub line_ends: Option<crate::axes::TrexLineEnds>,
+    /// The marks a clause ends at beside its sentence's end: Every when
+    /// absent.
+    #[param]
+    pub clause_marks: Option<crate::axes::TrexClauseMarks>,
+    /// The caller's own units at the Super grain, each unit's start and end
+    /// in turn, in the input's offsets.
+    #[param]
+    pub partition: Option<Vec<i64>>,
     shapes: Option<trex::ShapeSet>,
 }
 
 impl MeasureTrexMemory {
     fn report(&self, input: Input, shapes: &trex::ShapeSet) -> PsResult<TrexMemoryReport> {
         use crate::axes::TrexGrain;
+        use std::sync::Arc;
+        use trex::lattice::Rung;
         let grain = self.grain.unwrap_or(TrexGrain::Byte);
         let shown = input.text.shown();
         let bytes = shown.bytes;
-        // The reading, and with -Grain Super each supertoken with its tile's
-        // reading: those of a Trex.Input where the lex is the default one, else
+        let layered = crate::axes::unit_layer(grain, self.layer, self.sentence_marks, self.line_ends, self.clause_marks, self.partition.as_deref(), shown)?;
+        // Each unit of the layer over the lex `toks`, with its tile's reading.
+        let tiles_over = |toks: &[trex::token::Token]| {
+            let units = Arc::new(layered.units(toks, bytes));
+            let spans: Vec<(usize, usize)> = trex::supertoken::tile_spans(&units, bytes.len()).collect();
+            let readings = trex::dependence::read_spans(bytes, &trex::dependence::TokenUnits::read(toks, bytes), &spans);
+            (units, readings)
+        };
+        // The reading, and with -Grain Super each unit of the layer with its
+        // tile's reading: a Trex.Input's where the lex is the default one, the
+        // role cut's kept and a text layer's joined from the kept chunks; else
         // read from a lex of the bytes.
         let (reading, tiles) = match input.kept().filter(|_| shapes.is_empty()) {
             Some(kept) => {
                 let whole = kept.whole();
                 let read = whole.read();
-                let tiles = (grain == TrexGrain::Super).then(|| (std::sync::Arc::clone(read.supertokens()), read.supertoken_memory()));
-                (std::sync::Arc::clone(read.memory()), tiles)
+                let tiles = (grain == TrexGrain::Super).then(|| match Rung::of_layer(&layered) {
+                    Some(Rung::Text(text_layer)) => {
+                        let units = Arc::clone(read.text_units(text_layer));
+                        let readings = trex::supertoken::tile_spans(&units, bytes.len()).map(|(start, end)| read.memory_of(start, end)).collect();
+                        (units, readings)
+                    }
+                    Some(_) => (Arc::clone(read.supertokens()), read.supertoken_memory()),
+                    None => tiles_over(&lexed(bytes, shapes, false)),
+                });
+                (Arc::clone(read.memory()), tiles)
             }
             None => {
                 let toks = lexed(bytes, shapes, false);
-                let tiles = (grain == TrexGrain::Super).then(|| {
-                    let units = std::sync::Arc::new(trex::supertoken::supertokens_from(&toks, bytes));
-                    let spans: Vec<(usize, usize)> = trex::supertoken::tile_spans(&units, bytes.len()).collect();
-                    let readings = trex::dependence::read_spans(bytes, &trex::dependence::TokenUnits::read(&toks, bytes), &spans);
-                    (units, readings)
-                });
-                (std::sync::Arc::new(trex::dependence::read(bytes, &toks)), tiles)
+                let tiles = (grain == TrexGrain::Super).then(|| tiles_over(&toks));
+                (Arc::new(trex::dependence::read(bytes, &toks)), tiles)
             }
         };
         let mut supertokens = Vec::new();
@@ -1481,6 +1512,7 @@ impl MeasureTrexMemory {
             bytes: dependence_of(&reading.bytes, trex::dependence::BYTE_DECAY_FROM).into_ps()?,
             tokens: dependence_of(&reading.tokens, trex::dependence::TOKEN_DECAY_FROM).into_ps()?,
             grain,
+            layer: crate::axes::layer_named(grain, &layered),
             supertokens,
             path: input.path,
         })

@@ -3,6 +3,7 @@
 //! tree's index, and presence prefilters over a corpus.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyFileNotFoundError, PyOSError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -13,9 +14,26 @@ use trex::encoding::{OffsetUnit, Offsets};
 use crate::library::repr_of;
 use crate::{Input, PathArg, Pattern};
 
+/// How a function that takes a text or `path=` reads a binary file: the end
+/// of the message that refuses the file's path.
+pub(crate) const MAP_READS_IT: &str = "trex.Input.from_file(path, map=True) reads its bytes";
+
+/// The text of the file at `path`, decoded as a scan reads it.
+///
+/// # Errors
+///
+/// A file that cannot be read, as `OSError`; a file that holds a NUL byte, as
+/// `ValueError`, whose message ends in `way`.
+pub(crate) fn text_at(py: Python<'_>, path: &Path, way: &str) -> PyResult<Vec<u8>> {
+    let raw = crate::bytes_at(py, path)?;
+    if trex::files::is_binary(&raw) {
+        return Err(PyValueError::new_err(format!("{} holds a NUL byte and is binary; {way}", path.display())));
+    }
+    Ok(trex::encoding::decode(raw))
+}
+
 /// One input as the tools read it: `text`, a str or bytes, or the file at
-/// `path`, decoded as a scan reads it, with its name. A file holding a NUL
-/// byte is refused as binary.
+/// `path`, as [`text_at`] reads it, with its name.
 pub(crate) fn one_input(
     py: Python<'_>,
     text: Option<&Bound<'_, PyAny>>,
@@ -23,14 +41,7 @@ pub(crate) fn one_input(
 ) -> PyResult<(Vec<u8>, Option<String>)> {
     match (text, path) {
         (Some(obj), None) => Ok((crate::input::Given::of(obj)?.held(py).into_vec(), None)),
-        (None, Some(path)) => {
-            let name = path.display().to_string();
-            let raw = py.detach(|| std::fs::read(&path)).map_err(|e| PyOSError::new_err(format!("{name}: {e}")))?;
-            if trex::files::is_binary(&raw) {
-                return Err(PyValueError::new_err(format!("{name} holds a NUL byte and is binary")));
-            }
-            Ok((trex::encoding::decode(raw), Some(name)))
-        }
+        (None, Some(path)) => Ok((text_at(py, &path, MAP_READS_IT)?, Some(path.display().to_string()))),
         (Some(_), Some(_)) | (None, None) => {
             Err(PyTypeError::new_err("give the text, a str or bytes, or path=, a file's path; one of them"))
         }
@@ -53,7 +64,7 @@ fn corpus_of(py: Python<'_>, text: Option<&Bound<'_, PyAny>>, path: Option<PathA
                     Err(e) => errors.push(format!("{name}: {e}")),
                     Ok(raw) if trex::files::is_binary(&raw) => {
                         if walked.lone {
-                            return Err(PyValueError::new_err(format!("{name} holds a NUL byte and is binary")));
+                            return Err(PyValueError::new_err(format!("{name} holds a NUL byte and is binary; {MAP_READS_IT}")));
                         }
                     }
                     Ok(raw) => {
@@ -75,78 +86,167 @@ fn corpus_of(py: Python<'_>, text: Option<&Bound<'_, PyAny>>, path: Option<PathA
     }
 }
 
-/// One node of a parse tree: a rule with the nodes it matched, or a token.
-#[pyclass(frozen, module = "trex")]
-pub(crate) struct ParseNode {
-    /// The file the text came from, on the root of a tree parsed from one;
-    /// `None` for a text and for every node under the root.
-    #[pyo3(get)]
+/// A parse tree, each of its nodes after the nodes under it. It can be as deep
+/// as its text is long, so nothing here uses recursion over it.
+struct ParseTree {
+    nodes: Vec<TreeNode>,
+    /// The file the text came from; `None` for a text.
     path: Option<String>,
+}
+
+/// A node of a [`ParseTree`].
+struct TreeNode {
     /// The rule the node matched; `None` for a token.
-    #[pyo3(get)]
     rule: Option<String>,
-    /// The token's text, or for a rule the texts of the tokens under it
-    /// joined by single spaces.
-    #[pyo3(get)]
+    /// The token's text; empty for a rule.
     text: String,
-    /// The nodes the rule matched, in order; none for a token.
-    #[pyo3(get)]
-    children: Vec<Py<ParseNode>>,
-    /// The tree under this node as an S-expression: a token as its text, a
-    /// rule as `(rule child ...)`, and a rule of one child as that child.
-    #[pyo3(get)]
-    expression: String,
+    /// The number of the first node under this one, or of this node where it
+    /// has none.
+    first: usize,
+}
+
+impl ParseTree {
+    fn of(root: &trex::grammar::Node, path: Option<String>) -> ParseTree {
+        let nodes = std::cell::RefCell::new(Vec::new());
+        let add = |rule: Option<&str>, text: &str, first: Option<usize>| {
+            let mut nodes = nodes.borrow_mut();
+            let first = first.unwrap_or(nodes.len());
+            nodes.push(TreeNode { rule: rule.map(str::to_string), text: text.to_string(), first });
+            first
+        };
+        root.fold(|text| add(None, text, None), |rule, firsts: Vec<usize>| add(Some(rule), "", firsts.first().copied()));
+        ParseTree { nodes: nodes.into_inner(), path }
+    }
+
+    /// The numbers of the nodes that the rule at `at` matched, in order.
+    fn children(&self, at: usize) -> Vec<usize> {
+        let mut children = Vec::new();
+        let mut end = at;
+        while end > self.nodes[at].first {
+            children.push(end - 1);
+            end = self.nodes[end - 1].first;
+        }
+        children.reverse();
+        children
+    }
+
+    /// The texts of the tokens at and under the node `at`, joined by single
+    /// spaces.
+    fn text(&self, at: usize) -> String {
+        let tokens = self.nodes[self.nodes[at].first..=at].iter().filter(|node| node.rule.is_none());
+        tokens.map(|token| token.text.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The tree under the node `at`, as the library has it.
+    fn node(&self, at: usize) -> trex::grammar::Node {
+        let mut done = Vec::new();
+        for number in self.nodes[at].first..=at {
+            let next = &self.nodes[number];
+            let node = match &next.rule {
+                None => trex::grammar::Node::Terminal(next.text.clone()),
+                Some(rule) => {
+                    let children = done.split_off(done.len() - self.children(number).len());
+                    trex::grammar::Node::Branch(rule.clone(), children)
+                }
+            };
+            done.push(node);
+        }
+        done.pop().expect("the last node of the range is the node at `at`")
+    }
+}
+
+/// One node of a parse tree: a rule with the nodes it matched, or a token. Two
+/// nodes are equal where they are the same node of the same tree.
+#[pyclass(frozen, eq, hash, module = "trex")]
+pub(crate) struct ParseNode {
+    tree: Arc<ParseTree>,
+    /// The node's number in the tree.
+    at: usize,
+}
+
+impl PartialEq for ParseNode {
+    fn eq(&self, other: &ParseNode) -> bool {
+        Arc::ptr_eq(&self.tree, &other.tree) && self.at == other.at
+    }
+}
+
+impl std::hash::Hash for ParseNode {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.tree).hash(state);
+        self.at.hash(state);
+    }
 }
 
 impl ParseNode {
-    fn of(py: Python<'_>, node: &trex::grammar::Node, path: Option<String>) -> PyResult<ParseNode> {
-        match node {
-            trex::grammar::Node::Terminal(text) => {
-                Ok(ParseNode { path, rule: None, text: text.clone(), children: Vec::new(), expression: node.sexpr() })
-            }
-            trex::grammar::Node::Branch(rule, kids) => {
-                let mut children = Vec::with_capacity(kids.len());
-                let mut texts = Vec::with_capacity(kids.len());
-                for kid in kids {
-                    let child = ParseNode::of(py, kid, None)?;
-                    if !child.text.is_empty() {
-                        texts.push(child.text.clone());
-                    }
-                    children.push(Py::new(py, child)?);
-                }
-                Ok(ParseNode {
-                    path,
-                    rule: Some(rule.clone()),
-                    text: texts.join(" "),
-                    children,
-                    expression: node.sexpr(),
-                })
-            }
-        }
+    /// The root of the tree `root`, parsed from the file at `path` where the
+    /// text came from one.
+    fn root(root: &trex::grammar::Node, path: Option<String>) -> ParseNode {
+        let tree = ParseTree::of(root, path);
+        ParseNode { at: tree.nodes.len() - 1, tree: Arc::new(tree) }
+    }
+
+    /// The node `at` of this node's tree.
+    fn beside(&self, at: usize) -> ParseNode {
+        ParseNode { tree: Arc::clone(&self.tree), at }
     }
 }
 
 #[pymethods]
 impl ParseNode {
+    /// The file the text came from, on the root of a tree parsed from one;
+    /// `None` for a text and for every node under the root.
+    #[getter]
+    fn path(&self) -> Option<&str> {
+        let is_root = self.at + 1 == self.tree.nodes.len();
+        self.tree.path.as_deref().filter(|_path| is_root)
+    }
+
+    /// The rule the node matched; `None` for a token.
+    #[getter]
+    fn rule(&self) -> Option<&str> {
+        self.tree.nodes[self.at].rule.as_deref()
+    }
+
+    /// The token's text, or for a rule the texts of the tokens under it
+    /// joined by single spaces.
+    #[getter]
+    fn text(&self) -> String {
+        self.tree.text(self.at)
+    }
+
+    /// The nodes the rule matched, in order; none for a token.
+    #[getter]
+    fn children(&self) -> Vec<ParseNode> {
+        self.tree.children(self.at).into_iter().map(|at| self.beside(at)).collect()
+    }
+
+    /// The tree under this node as an S-expression: a token as its text, a
+    /// rule as `(rule child ...)`, and a rule of one child as that child.
+    #[getter]
+    fn expression(&self) -> String {
+        self.tree.node(self.at).sexpr()
+    }
+
     /// The node as a plain dict of its fields, the children as dicts of
     /// their own.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("path", &self.path)?;
-        d.set_item("rule", &self.rule)?;
-        d.set_item("text", &self.text)?;
-        let children = self
-            .children
-            .iter()
-            .map(|c| c.bind(py).call_method0("to_dict"))
-            .collect::<PyResult<Vec<_>>>()?;
-        d.set_item("children", children)?;
-        d.set_item("expression", &self.expression)?;
-        Ok(d)
+        let mut done: Vec<Bound<'py, PyDict>> = Vec::new();
+        for at in self.tree.nodes[self.at].first..=self.at {
+            let node = self.beside(at);
+            let children = done.split_off(done.len() - self.tree.children(at).len());
+            let d = PyDict::new(py);
+            d.set_item("path", node.path())?;
+            d.set_item("rule", node.rule())?;
+            d.set_item("text", node.text())?;
+            d.set_item("children", children)?;
+            d.set_item("expression", node.expression())?;
+            done.push(d);
+        }
+        Ok(done.pop().expect("the last node of the range is this one"))
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!("ParseNode({})", repr_of(py, &self.expression)?))
+        Ok(format!("ParseNode({})", repr_of(py, &self.expression())?))
     }
 }
 
@@ -211,8 +311,7 @@ impl Grammar {
     #[new]
     #[pyo3(signature = (source, *, start = None))]
     fn new(source: &str, start: Option<&str>) -> PyResult<Self> {
-        let mut grammar = trex::Grammar::parse(source)
-            .map_err(|e| PyValueError::new_err(format!("grammar error at line {}: {}", e.line, e.msg)))?;
+        let mut grammar = trex::Grammar::parse(source).map_err(|e| PyValueError::new_err(e.to_string()))?;
         if let Some(rule) = start {
             if !grammar.rule_names().contains(&rule) {
                 return Err(PyValueError::new_err(format!("the grammar declares no rule {rule:?}")));
@@ -226,13 +325,15 @@ impl Grammar {
         })
     }
 
-    /// The parse of the text from the start rule, one ordered-choice parse,
-    /// or `None` where it does not parse in full.
+    /// The parse tree of the text from the start rule, or `None` where the
+    /// text does not parse in full. Each rule takes its first alternative
+    /// that matches. Where the parse then ends before the text does, the tree
+    /// is the first one, in the order of the alternatives, that has the whole
+    /// text.
     #[pyo3(signature = (text = None, *, path = None))]
     fn parse(&self, py: Python<'_>, text: Option<&Bound<'_, PyAny>>, path: Option<PathBuf>) -> PyResult<Option<ParseNode>> {
         let (bytes, name) = one_input(py, text, path)?;
-        let node = py.detach(|| self.grammar.parse_input(&bytes));
-        node.map(|n| ParseNode::of(py, &n, name)).transpose()
+        Ok(py.detach(|| self.grammar.parse_input(&bytes).map(|root| ParseNode::root(&root, name))))
     }
 
     /// Whether the text parses in full under any derivation.
@@ -356,7 +457,7 @@ impl Bpe {
     fn load(py: Python<'_>, path: PathBuf) -> PyResult<Bpe> {
         let name = path.display().to_string();
         let model =
-            py.detach(|| std::fs::read_to_string(&path)).map_err(|e| PyOSError::new_err(format!("{name}: {e}")))?;
+            py.detach(|| trex::encoding::read_text(&path)).map_err(|e| PyOSError::new_err(format!("{name}: {e}")))?;
         trex::bpe::Bpe::parse(&model).map(Bpe::of).map_err(|e| PyValueError::new_err(format!("{name}: {e}")))
     }
 
@@ -961,9 +1062,10 @@ fn detection_of(py: Python<'_>, found: &trex::detect::Detection, units: &mut Off
 /// bytes read as, strongest first, each with its evidence and the lens that
 /// reads it, and the regions inside it that read as a type of their own. A
 /// file is read as its bytes are, binary included, kept in memory where they
-/// fit, else copied once into a spill file. The length and a region's span
-/// count characters of a str and bytes otherwise; the evidence, and what a
-/// lens unwraps, count bytes.
+/// fit, else copied once into a spill file. The path can also name a file
+/// inside an archive or a section of a program, as `trex.files` lists it. The
+/// length and a region's span count characters of a str and bytes otherwise;
+/// the evidence, and what a lens unwraps, count bytes.
 #[pyfunction]
 #[pyo3(signature = (text = None, *, path = None))]
 pub(crate) fn detect(py: Python<'_>, text: Option<&Bound<'_, PyAny>>, path: Option<PathBuf>) -> PyResult<Detection> {
@@ -984,10 +1086,14 @@ pub(crate) fn detect(py: Python<'_>, text: Option<&Bound<'_, PyAny>>, path: Opti
             detection_of(py, &found, &mut Offsets::new(bytes, input.unit()))
         }
         (None, Some(p)) => {
+            let source = crate::source_at(py, p, trex::files::Contents::Stored)?;
             let read = py
-                .detach(|| trex::files::read_bytes(&trex::files::Source::File(p.clone())))
+                .detach(|| trex::files::read_bytes(&source))
                 .map_err(|e| PyOSError::new_err(format!("{}: {e}", p.display())))?;
-            let found = py.detach(|| trex::detect::detect(&read));
+            let found = py.detach(|| match &source {
+                trex::files::Source::Member { fields, .. } => trex::detect::detect_member(&read, fields),
+                trex::files::Source::File(_) | trex::files::Source::Stdin => trex::detect::detect(&read),
+            });
             detection_of(py, &found, &mut Offsets::new(&read, OffsetUnit::Bytes))
         }
         (Some(_), Some(_)) | (None, None) => {

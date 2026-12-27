@@ -137,6 +137,8 @@ These conditions compare the values of a supertoken:
 | `depth` | All | The number of objects and lists around it. A member at the top has 1. |
 | `bytes` | All | The number of bytes in the file. |
 
+A member has no condition for its value. Write its name and then the value, as in `\{name}{=logins} \{number}{>1000}`.
+
 ## JSON Lines
 
 A JSON Lines file has one JSON text on each line, and many programs write their logs in this format. Each line is a

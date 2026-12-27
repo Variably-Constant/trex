@@ -335,6 +335,47 @@ fn a_dry_run_prints_the_diff_and_an_in_place_run_writes_every_file() {
     assert_eq!(t.read("blob.bin"), b"seven 7000\0", "binary files are left alone");
 }
 
+/// An edit in which nothing matches says so, and fails under
+/// `--require-match` alone. One that writes a single named file says how many
+/// replacements it made.
+#[test]
+fn an_edit_that_changes_nothing_says_so() {
+    let t = sample_tree("unchanged");
+    let root = t.path().to_string_lossy().into_owned();
+    let log = t.path().join("a.log").to_string_lossy().into_owned();
+    let text = t.read("a.log");
+    let (one, all) = ("no match in ROOT/a.log, so nothing is changed", "no match in 2 files, so nothing is changed");
+    for (args, says) in [
+        (vec!["rewrite", "nowhere", "x", log.as_str(), "--in-place"], one),
+        (vec!["rewrite", "nowhere", "x", log.as_str(), "--dry-run"], one),
+        (vec!["rewrite", "nowhere", "x", log.as_str()], one),
+        (vec!["rewrite", "nowhere", "x", log.as_str(), "-m", "1"], one),
+        (vec!["rewrite", "nowhere", "x", root.as_str(), "--in-place"], all),
+        (vec!["redact", "nowhere", log.as_str(), "--in-place"], one),
+        (vec!["redact", "nowhere", log.as_str()], one),
+        (vec!["redact", "nowhere", root.as_str(), "--dry-run"], all),
+        (vec!["redact", "nowhere", "--text", "five 5"], "no match in the input, so nothing is changed"),
+    ] {
+        let says = format!("trex {}: {says}\n", args[0]);
+        let out = trex(&args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert_eq!(relative(&stderr(&out), t.path()), says, "{args:?}");
+        let out = trex(&[&args[..], &["--require-match"]].concat());
+        assert_eq!(out.status.code(), Some(1), "{args:?} --require-match");
+        assert_eq!(relative(&stderr(&out), t.path()), says, "{args:?} --require-match");
+    }
+    assert_eq!(t.read("a.log"), text, "the file is as it was");
+
+    // A match whose new text is its old text is a match.
+    let out = trex(&["rewrite", "\\N", "${0}", &log, "--require-match"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!((stderr(&out).as_str(), stdout(&out).as_bytes()), ("", text.as_slice()));
+
+    let out = trex(&["rewrite", "\\N{>=1000}", "x", &log, "--in-place", "--require-match"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(relative(&stderr(&out), t.path()), "ROOT/a.log: 1 replacement\n");
+}
+
 #[test]
 fn a_pattern_file_declares_names_and_the_library_answers_without_one() {
     let t = Tree::new("lib");

@@ -68,7 +68,7 @@ fn each_failure_names_its_line_and_the_status_is_failure() {
             "{wrong}:2: rhs accepts \"\\\"bob\\\"\": no match\n\
              \x20 tokens: quoted \"\\\"bob\\\"\"\n\
              {wrong}:2: rhs rejects \"4 2\": matched \"4\" at 0..1\n\
-             {wrong}:3: nosuch cannot be tested: unknown named atom \\{{nosuch}}; it is neither a built-in, a declared shape, kind or sub-pattern, a library entry, nor a supertoken role\n\
+             {wrong}:3: nosuch cannot be tested: unknown name \\{{nosuch}}; TREX has no kind or unit of this name, and nothing declares one\n\
              {wrong}: 2 of 3 tests failed\n"
         )
     );
@@ -258,7 +258,7 @@ fn inline_declarations_read_in_the_order_given_with_lib() {
     assert_eq!(stdout(&out), "[0..9] \"ref AB-12\"\n", "{}", stderr(&out));
     let out = trex(&["scan", "\\{ref}", "--text", "ref AB-12 here", "--kind", kind, "--lib", &lib]);
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("unknown named atom \\{ticket}"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("unknown name \\{ticket}"), "{}", stderr(&out));
 }
 
 #[test]
@@ -275,15 +275,15 @@ fn an_inline_declaration_is_refused_in_the_words_a_library_refuses_its_line() {
     );
     assert_eq!(
         refused(&["--shape", "limb = `\\e{4}`"]),
-        "trex: line 1: \\e is not a byte-pattern escape; the escapes are \\d \\D \\w \\W \\s \\S \\a \\l \\u \\h \
-         \\p{..} \\P{..}, \\n \\t \\r \\f \\v, \\xHH for a byte, \\x{..} for a character, \\b \\B, and \\A \\z \\g{N} \
-         \\k<name> \\k{name} in a raw search; a backslash before punctuation is that punctuation\n"
+        "trex: line 1: \\e is not an escape of a regular expression; the escapes are \\d \\D \\w \\W \\s \\S \\a \\l \\u \
+         \\h \\p{..} \\P{..}, \\n \\t \\r \\f \\v, \\xHH for a byte, \\x{..} for a character, \\b \\B, and \\A \\z \\g{N} \
+         \\k<name> \\k{name} where it is the whole pattern; a backslash before punctuation is that punctuation\n"
     );
     assert_eq!(
         refused(&["--shape", "limb = `^\\d{4}$`"]),
-        "trex: line 1: `^`, `$`, `\\A` and `\\z` are not byte-pattern syntax between backticks, since a \
-         byte-pattern there matches a whole token; write \\^ or \\$ for the character, or the token pattern's own \
-         ^ and $ for a line's start and end\n"
+        "trex: line 1: a regular expression between backticks takes no `^`, `$`, `\\A` or `\\z`, since it always \
+         matches a whole token; write \\^ or \\$ for the character, or ^ and $ outside of the backticks for the start \
+         and the end of a line\n"
     );
     assert_eq!(
         refused(&["--shape", "limb = `(?s:.){4}`"]),
@@ -292,19 +292,19 @@ fn an_inline_declaration_is_refused_in_the_words_a_library_refuses_its_line() {
     );
     assert_eq!(
         refused(&["--shape", "limb = `[\\x00-\\xff]{4}`"]),
-        "trex: line 1: a byte-pattern range runs from one character to another, as [a-z] or [\\x{80}-\\x{FF}], or \
+        "trex: line 1: a range in a class goes from one character to another, as [a-z] or [\\x{80}-\\x{FF}], or \
          from one byte past ASCII to another, as [\\x80-\\xFF], and not from a character to a byte\n"
     );
     let deep = format!("limb = `{}a{}`", "(".repeat(10_000), ")".repeat(10_000));
     assert_eq!(
         refused(&["--shape", deep.as_str()]),
-        format!("trex: line 1: a byte-pattern nests deeper than {} groups\n", trex::parser::NEST_LIMIT),
+        format!("trex: line 1: a regular expression nests deeper than {} groups\n", trex::parser::NEST_LIMIT),
         "ten thousand nested groups are refused rather than overflowing the stack"
     );
     assert_eq!(
         refused(&["--shape", "limb = `\\u0041`"]),
-        "trex: line 1: \\u followed by four hex digits is a Unicode escape in a regex, and a byte-pattern has \
-         none; write the character itself, or (\\u) for an uppercase letter followed by hex digits\n"
+        "trex: line 1: \\u followed by four hex digits is a Unicode escape in other tools, and TREX has none; \
+         write the character itself, or (\\u) for an uppercase letter followed by hex digits\n"
     );
     let opens = "opens no declaration; a line opens with let, kind, shape, shape-after, test, fields, rule or lens";
     assert!(refused(&["--declare", "foo x = y"]).starts_with(&format!("trex: \"foo\" {opens}")));
@@ -316,11 +316,19 @@ fn an_inline_declaration_is_refused_in_the_words_a_library_refuses_its_line() {
     );
     assert_eq!(
         refused(&["--kind", "k = \\N", "--kind", "k = \\W"]),
-        "trex: line 1: a shape or kind with that name exists\n"
+        "trex: line 1: a shape or kind with the name k is declared already\n"
     );
-    assert_eq!(refused(&["--kind"]), "trex: --kind needs a `name = pattern` declaration\n");
-    assert_eq!(refused(&["--shape"]), "trex: --shape needs a `name = `pattern`` declaration\n");
-    assert_eq!(refused(&["--declare"]), "trex: --declare needs a line a pattern file can have\n");
+    assert_eq!(refused(&["--kind"]), "trex: --kind needs a declaration, as in 'pair = \\W \\N'\n");
+    assert_eq!(refused(&["--shape"]), "trex: --shape needs a declaration, as in 'ticket = `OPS-\\d{1,6}`'\n");
+    assert_eq!(refused(&["--declare"]), "trex: --declare needs a declaration, as in 'let pair = \\W \\N'\n");
+    let form = "trex: line 1: a shape is a name, = and a regular expression between backticks, as in ticket = `OPS-\\d{1,6}`\n";
+    for shape in ["ticket", "ticket = OPS-\\d{1,6}"] {
+        assert_eq!(refused(&["--shape", shape]), form, "{shape}");
+    }
+    assert_eq!(refused(&["--kind", "pair"]), "trex: line 1: a kind is a name, = and a pattern, as in pair = \\W \\N\n");
+    assert_eq!(refused(&["--let", "pair"]), "trex: line 1: a let is a name, = and a pattern, as in pair = \\W \\N\n");
+    let missing = refused(&["--lib", "nowhere.trex"]);
+    assert!(missing.starts_with("trex: cannot read the pattern file nowhere.trex: "), "{missing}");
 }
 
 #[test]

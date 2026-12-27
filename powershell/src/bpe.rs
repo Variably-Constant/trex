@@ -142,7 +142,7 @@ impl Cmdlet for ImportTrexBpe {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         for given in &self.path {
             for file in ps.resolve_path(given, false)? {
-                let model = match std::fs::read_to_string(&file) {
+                let model = match trex::encoding::read_text(&file) {
                     Ok(model) => model,
                     Err(e) => {
                         ps.write_error(&read_err(&file, e))?;

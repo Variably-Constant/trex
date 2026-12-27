@@ -17,15 +17,16 @@
 use pwrs::prelude::*;
 
 use crate::atoms::{TrexLibrary, atoms_for};
-use crate::common::{OffsetUnit, arg_err, file_reading_err, reading_err, units_of};
-use crate::matching::{files_of, next_file, read_text};
+use crate::common::{OffsetUnit, arg_err, file_reading_err, reading_err};
+use crate::matching::{next_file, resolved, walk_of, warn_unread};
 
-/// What holds the bytes an axis reads: the module's own text, or what a
-/// `Trex.Input` keeps, lent for as long as the axis reads it and never
-/// copied: its text, or the bytes of a file it maps; or the bytes of a binary
-/// file a lens reads too.
+/// What holds the bytes an axis reads: the module's own text; a text file's
+/// bytes, as [`decoded`] reads them; what a `Trex.Input` keeps, lent for as
+/// long as the axis reads it and never copied: its text, or the bytes of a
+/// file it maps; or the bytes of a binary file a lens reads too.
 pub(crate) enum Text {
     Own(String),
+    Decoded(Vec<u8>),
     Kept(std::sync::Arc<crate::input::Kept>),
     File(trex::spill::Bytes),
 }
@@ -35,26 +36,31 @@ impl Text {
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             Text::Own(text) => text.as_bytes(),
+            Text::Decoded(bytes) => bytes,
             Text::Kept(kept) => kept.bytes(),
             Text::File(bytes) => bytes,
         }
     }
 
-    /// The text, where this has one; `None` for a file's bytes, which an
-    /// axis reads as bytes.
-    pub(crate) fn text(&self) -> Option<&str> {
-        match self {
-            Text::Own(text) => Some(text),
-            Text::Kept(kept) => kept.text(),
-            Text::File(_) => None,
-        }
-    }
-
-    /// The bytes with the unit the axis's offsets count in them.
+    /// The bytes with the unit the axis's offsets count in them: UTF-16 code
+    /// units of a text, bytes of a mapped or a binary file.
     pub(crate) fn shown(&self) -> Shown<'_> {
-        let unit = if self.text().is_some() { OffsetUnit::Utf16 } else { OffsetUnit::Bytes };
+        let unit = match self {
+            Text::Own(_) | Text::Decoded(_) => OffsetUnit::Utf16,
+            Text::Kept(kept) if kept.text().is_some() => OffsetUnit::Utf16,
+            Text::Kept(_) | Text::File(_) => OffsetUnit::Bytes,
+        };
         Shown { bytes: self.bytes(), unit }
     }
+}
+
+/// The bytes of a text file as the `trex` command reads them: decoded where
+/// they are UTF-16 or UTF-32, a UTF-8 mark left out. A byte that is no part of
+/// a UTF-8 character stays as it is, and a report shows it as U+FFFD. `None`
+/// for a binary file.
+pub(crate) fn decoded(source: &trex::files::Source) -> Result<Option<Vec<u8>>, PsError> {
+    let raw = trex::files::read_source(source).map_err(|e| crate::common::read_err(&source.name(), e))?;
+    Ok((!trex::files::is_binary(&raw)).then(|| trex::encoding::decode(raw)))
 }
 
 /// One input an axis reads: the file it came from, empty for a string, its
@@ -83,40 +89,50 @@ impl Input {
     /// The input's length in the units its offsets count: UTF-16 code units
     /// of a text, bytes of a mapped file.
     pub(crate) fn length(&self) -> i64 {
-        match self.text.text() {
-            Some(text) => text.encode_utf16().count() as i64,
-            None => self.text.bytes().len() as i64,
-        }
+        let shown = self.text.shown();
+        shown.unit.count_lossy(shown.bytes) as i64
     }
 
     /// What a `Trex.Input` keeps, where the axis was handed one: an axis with
     /// a form that reads through an input's kept readings takes it.
     pub(crate) fn kept(&self) -> Option<&crate::input::Kept> {
         match &self.text {
-            Text::Own(_) | Text::File(_) => None,
+            Text::Own(_) | Text::Decoded(_) | Text::File(_) => None,
             Text::Kept(kept) => Some(kept),
         }
     }
 }
 
-/// How a cmdlet reads a file a walk found: the input it makes of the file, or
-/// `None` for a file it passes over.
-pub(crate) type ReadFile = fn(&trex::files::Source) -> Result<Option<Input>, PsError>;
+/// How a cmdlet reads the files a walk finds.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadFile {
+    /// What the walk hands over of a compressed file and of a table.
+    contents: trex::files::Contents,
+    /// The input the cmdlet makes of a file, or `None` for a file it passes over.
+    read: fn(&trex::files::Source) -> Result<Option<Input>, PsError>,
+}
 
-/// A file as a scan reads one, its text decoded; a binary file is passed over.
-pub(crate) fn as_text(source: &trex::files::Source) -> Result<Option<Input>, PsError> {
-    Ok(read_text(source, false)?.map(|text| Input { path: source.name(), text: Text::Own(text), file: None }))
+impl ReadFile {
+    /// Text files, the text inside a compressed file among them.
+    pub(crate) const AS_TEXT: ReadFile = ReadFile { contents: trex::files::Contents::Text, read: as_text };
+    /// Every file with its own bytes, which a lens reads.
+    pub(crate) const WITH_ITS_BYTES: ReadFile = ReadFile { contents: trex::files::Contents::Stored, read: with_its_bytes };
+}
+
+/// A text file, as [`decoded`] reads one; `None` for a binary file.
+fn as_text(source: &trex::files::Source) -> Result<Option<Input>, PsError> {
+    Ok(decoded(source)?.map(|bytes| Input { path: source.name(), text: Text::Decoded(bytes), file: None }))
 }
 
 /// A file and its own bytes, which a lens reads: its text decoded, or the
 /// bytes where they are binary.
-pub(crate) fn with_its_bytes(source: &trex::files::Source) -> Result<Option<Input>, PsError> {
+fn with_its_bytes(source: &trex::files::Source) -> Result<Option<Input>, PsError> {
     let path = source.name();
     let bytes = trex::files::read_bytes(source).map_err(|e| crate::common::read_err(&path, e))?;
     let text = if trex::files::is_binary(&bytes) {
         Text::File(bytes.clone())
     } else {
-        Text::Own(String::from_utf8_lossy(&trex::encoding::text_of(&bytes)).into_owned())
+        Text::Decoded(trex::encoding::text_of(&bytes).into_owned())
     };
     let fields = match source {
         trex::files::Source::Member { fields, .. } => fields.clone(),
@@ -157,7 +173,7 @@ pub(crate) fn each_given(
     literal_path: &[String],
     each: impl FnMut(Input) -> PsResult<()>,
 ) -> PsResult<()> {
-    each_given_read(ps, text, input, path, literal_path, as_text, each)
+    each_given_read(ps, text, input, path, literal_path, ReadFile::AS_TEXT, each)
 }
 
 /// [`each_given`] with each file read as `read` reads one.
@@ -199,7 +215,9 @@ pub(crate) fn inputs_while(
         return each(Input { path: String::new(), text: Text::Own(text.to_string()), file: None }).map(|_| ());
     }
     let (given, literal) = if literal_path.is_empty() { (path, false) } else { (literal_path, true) };
-    let mut inputs = files_of(ps, given, literal, &trex::files::WalkOptions::default())?;
+    let named = resolved(ps, given, literal)?;
+    let opts = trex::files::WalkOptions { contents: read.contents, ..trex::files::WalkOptions::default() };
+    let mut inputs = walk_of(ps, &named, &opts)?;
     while let Some(source) = next_file(ps, &mut inputs)? {
         if ps.stopping() {
             break;
@@ -207,13 +225,13 @@ pub(crate) fn inputs_while(
         if source == trex::files::Source::Stdin {
             continue;
         }
-        match read(&source) {
+        match (read.read)(&source) {
             Ok(Some(input)) => {
                 if !each(input)? {
                     break;
                 }
             }
-            Ok(None) => {}
+            Ok(None) => warn_unread(ps, &source, &named, crate::common::binary_file_notice)?,
             Err(e) => ps.write_error(&crate::common::going_on(e))?,
         }
     }
@@ -237,15 +255,16 @@ pub(crate) fn lexed(bytes: &[u8], shapes: &trex::ShapeSet, significant: bool) ->
     if significant { toks.into_iter().filter(|t| t.is_significant()).collect() } else { toks }
 }
 
-pub(crate) use trex::encoding::char_start;
+pub(crate) use trex::encoding::{char_end, char_start};
 
 /// UTF-16 offsets of byte offsets given in any order, found in one pass over
-/// the text; a byte inside a character takes the character's offset.
+/// the text; a byte inside a character takes the character's offset, and
+/// bytes that are no UTF-8 count as the U+FFFD that shows them.
 pub(crate) fn utf16_offsets(bytes: &[u8], offsets: &[usize]) -> Vec<i64> {
     let starts: Vec<usize> = offsets.iter().map(|&b| char_start(bytes, b)).collect();
     let mut order: Vec<usize> = (0..starts.len()).collect();
     order.sort_by_key(|&i| starts[i]);
-    let mut units = units_of(bytes);
+    let mut units = crate::common::units_of(bytes);
     let mut out = vec![0i64; starts.len()];
     for i in order {
         out[i] = units.at(starts[i]) as i64;
@@ -566,7 +585,7 @@ pub(crate) fn layer_named(grain: TrexGrain, layer: &trex::supertoken::UnitLayer)
 /// An offset before the input's start or past its end, as a
 /// System.ArgumentException.
 fn bytes_at(shown: Shown<'_>, at: &[i64]) -> PsResult<Vec<usize>> {
-    let length = shown.unit.count(shown.bytes);
+    let length = shown.unit.count_lossy(shown.bytes);
     let mut given = Vec::with_capacity(at.len());
     for &offset in at {
         match usize::try_from(offset) {
@@ -584,14 +603,10 @@ fn bytes_at(shown: Shown<'_>, at: &[i64]) -> PsResult<Vec<usize>> {
     let mut out = vec![0usize; given.len()];
     for i in order {
         while units < given[i] && byte < text.len() {
-            let width = match text[byte] {
-                b if b < 0x80 => 1,
-                b if b >= 0xF0 => 4,
-                b if b >= 0xE0 => 3,
-                _ => 2,
-            };
-            units += if width == 4 { 2 } else { 1 };
-            byte = (byte + width).min(text.len());
+            // Only a character of four bytes takes two units.
+            let end = char_end(text, byte);
+            units += if end - byte == 4 { 2 } else { 1 };
+            byte = end;
         }
         out[i] = byte;
     }
@@ -626,8 +641,9 @@ pub struct TrexMagnitudeFrame {
     pub offset: i64,
     /// The token's text.
     pub text: String,
-    /// The token's order of magnitude: log10 of a number's absolute value,
-    /// log2 of any other token's length in bytes.
+    /// The token's order of magnitude: log10 of the absolute value of a number
+    /// or of a value with a unit, log2 of any other token's length in bytes. A
+    /// duration counts in milliseconds, a size in bytes.
     pub magnitude: f32,
     /// The change in magnitude from the token before.
     pub gradient: f32,
@@ -790,8 +806,10 @@ fn number_report(n: &trex::numbers::NumberProfile, width: Option<u32>) -> PsResu
 /// Reads the magnitude axis: each token's order of magnitude, its change
 /// from the token before, and the energy of the window behind it.
 ///
-/// A number's magnitude is log10 of its value and any other token's log2 of
-/// its length. Jumps are the tokens where it changes by at least
+/// The magnitude of a number is log10 of its value, and so is that of a
+/// duration in milliseconds, a size in bytes, a percentage, an amount of money
+/// and a quantity; any other token's is log2 of its length. Jumps are the
+/// tokens where it changes by at least
 /// -JumpThreshold orders from the token before, three by default; outliers
 /// are the tokens at least -OutlierSigma standard deviations from the
 /// input's mean, two and a half by default. The whole input reads the same
@@ -1039,7 +1057,7 @@ impl Cmdlet for MeasureTrexMagnitude {
             return Err(arg_err("TrexNoAtoms", "the atoms were not read"));
         };
         // A lens reads a file's own bytes, beside the text the axis reads.
-        let read: ReadFile = if self.expr.is_some() { with_its_bytes } else { as_text };
+        let read = if self.expr.is_some() { ReadFile::WITH_ITS_BYTES } else { ReadFile::AS_TEXT };
         let text = crate::remembered::Handed::of(&self.input_object, &self.piped_line);
         each_given_read(ps, text, &self.input, &self.path, &self.literal_path, read, |input| {
             let lensed = match self.lensed(&input, shapes) {
@@ -2172,14 +2190,16 @@ pub struct MeasureTrexObservation {
 /// Each byte's span as the character holding it, so a byte's frame is
 /// reported at its character's offset; a mapped file's bytes, which answer as
 /// bytes, each a span of its own.
-fn character_spans(text: &Text) -> Vec<(usize, usize)> {
-    let Some(text) = text.text() else {
-        return (0..text.bytes().len()).map(|b| (b, b + 1)).collect();
-    };
-    let mut spans = Vec::with_capacity(text.len());
-    for (s, c) in text.char_indices() {
-        let e = s + c.len_utf8();
-        spans.extend(std::iter::repeat_n((s, e), e - s));
+pub(crate) fn character_spans(shown: Shown<'_>) -> Vec<(usize, usize)> {
+    let length = shown.bytes.len();
+    if shown.unit == OffsetUnit::Bytes {
+        return (0..length).map(|b| (b, b + 1)).collect();
+    }
+    let mut spans = Vec::with_capacity(length);
+    while spans.len() < length {
+        let start = spans.len();
+        let end = char_end(shown.bytes, start);
+        spans.extend(std::iter::repeat_n((start, end), end - start));
     }
     spans
 }
@@ -2226,7 +2246,7 @@ impl MeasureTrexObservation {
                     Some(kept) => trex::observation::analyze_in(&kept.whole(), &cfg),
                     None => trex::observation::analyze_in(bytes, &cfg),
                 };
-                (f, character_spans(&input.text))
+                (f, character_spans(shown))
             }
             TrexGrain::Token => {
                 let sig = lexed(bytes, shapes, true);
@@ -2482,7 +2502,7 @@ impl MeasureTrexGravity {
         // Each unit's span; a byte's is the character holding it, so a byte's
         // frame is reported at its character's offset.
         let spans: Vec<(usize, usize)> = match grain {
-            TrexGrain::Byte => character_spans(&input.text),
+            TrexGrain::Byte => character_spans(shown),
             TrexGrain::Token | TrexGrain::Super => (0..r.len()).map(|u| r.span_of(u)).collect(),
         };
         let frame = |u: usize, offset: i64, text: String| {

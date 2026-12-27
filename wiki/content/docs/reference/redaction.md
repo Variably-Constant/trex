@@ -64,10 +64,10 @@ Each masked character becomes one `*`. The number `1234 5678 1234 5678` is not m
 number: its last digit is wrong.
 
 > [!WARNING]
-> A redaction masks only what the pattern matches. `\E` does not match an email address with letters such as `ü`, as in
-> `jürgen@müller.de`, so the address stays readable. The guide
-> [Mask private data](../../how-to/work-with-logs/mask-private-data/#an-email-address-with-other-letters-is-still-in-the-result)
-> declares a token for such addresses.
+> A redaction masks only what the pattern matches. The name of a person, or a card number with a wrong digit, stays
+> readable. The guide
+> [Mask private data](../../how-to/work-with-logs/mask-private-data/#a-customer-number-is-still-in-the-result)
+> declares a token for a number that TREX has no kind for.
 
 ## Keep a part
 
@@ -80,9 +80,53 @@ number: its last digit is wrong.
 | `mail:domain` | The text after the `@`. |
 | `0:first2` | The first two characters of the whole match. |
 
-> [!WARNING]
-> Use only a part that fits the kind of the value. With another part, such as `mail:host` for an email address, the whole value
-> stays readable, and TREX prints no error. Test the command on a few lines first.
+Each part belongs to a kind of value. Another part, such as `mail:host` for an email address, is an error. A name can also
+save values of several kinds, as in `(\U | \E):address`. A value without the part is masked completely then, and TREX prints
+a message.
+
+## Text inside quotes
+
+In a JSON log, most values are inside quotes. A search such as `trex scan '\E'` uses a text in quotes as one token, and finds
+no address in it. A redaction also searches the text inside double or single quotes:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex redact '\E' --text '{"user":"ann@example.com","ms":12}'
+{"user":"***************","ms":12}
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::quoted::with_matches_in_strings;
+use trex::{Mask, ShapeSet, redactions};
+
+let text = br#"{"user":"ann@example.com","ms":12}"#;
+let pattern = trex::parse(r"\E").expect("valid pattern");
+let outside = trex::captures(&pattern, text, &trex::scan(&pattern, text));
+let matches = with_matches_in_strings(&pattern, text, &ShapeSet::new(), outside);
+let mut mask = Mask::parse("*").expect("a mask");
+let changes = redactions(text, &matches, &[], &mut mask);
+assert_eq!(changes.len(), 1);
+assert_eq!(&text[changes[0].start..changes[0].end], b"ann@example.com");
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> trex.Pattern(r"\E").redact('{"user":"ann@example.com","ms":12}')
+'{"user":"***************","ms":12}'
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> '{"user":"ann@example.com","ms":12}' | Protect-TrexText '\E'
+{"user":"***************","ms":12}
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+A condition that compares a value with the rest of the text, such as `@novel`, cannot be used inside quotes. TREX then
+masks only the matches outside of the quotes, and prints a message.
 
 ## Masks
 
@@ -141,8 +185,12 @@ from EMAIL_1 to EMAIL_2 and EMAIL_1
 {{< /tabs >}}
 
 > [!WARNING]
-> `shape` replaces only the letters from A to Z and the digits from 0 to 9. A letter such as `ü` or `Я` stays readable, so
-> use another mask for names.
+> `shape` replaces the letters and digits of every script. The result still shows the length of a value, its spaces and its
+> punctuation, so use another mask for names.
+
+> [!WARNING]
+> `\N` finds only numbers with the digits 0 to 9. To mask the digits of every script, such as `٣٤٥`, use
+> `\N | \{bytes:\p{N}+}`.
 
 `pseudonym` counts each kind of value for itself, in the order in which the values appear. A
 [declared](../pattern-files/) kind gives its own name: the values of `customer` become `CUSTOMER_1` and `CUSTOMER_2`.

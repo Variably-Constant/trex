@@ -377,18 +377,19 @@ because TREX adds up the values and not the text.
 
 ### The count is too small
 
-When TREX counts by a key, a match can continue on the next lines. Two requests have a status of 400 or higher, but the
-first count below has only one. `.*` matched everything from the first line to the last error.
+The option `--count-by` compares the pattern with one line at a time. The command `trex count-by`, Rust, Python and
+PowerShell compare it with the whole text, so a match can continue on the next lines. Two requests have a status of 400
+or higher, but the first count below has only one. `.*` matched everything from the first line to the last error.
 
 Use `[^\T]*?` in its place, as in the second count. It is any text without a time, so the match stays on one line:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex '\T:time .* \N{>=400}' --count-by '${time:hour}' access.log
+$ trex count-by '\T:time .* \N{>=400}' '${time:hour}' access.log
 09   1
 
-$ trex '\T:time [^\T]*? \N{>=400}' --count-by '${time:hour}' access.log
+$ trex count-by '\T:time [^\T]*? \N{>=400}' '${time:hour}' access.log
 09   1
 10   1
 ```
@@ -439,7 +440,7 @@ Key Count
 
 The key needs braces: `'${ip}'`. Without them, `$ip` is normal text.
 
-### `the pattern binds no such capture`
+### `the pattern saves nothing as ip`
 
 The key uses a name that is not in the pattern. Save the value under that name: `\I:ip` in place of `\I`.
 

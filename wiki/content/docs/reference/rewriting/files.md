@@ -84,7 +84,10 @@ PS> Edit-TrexText '"old_call"' new_call -Path ./src -Diff
 {{< /tab >}}
 {{< /tabs >}}
 
-The output is a diff: `-` marks an old line, and `+` a new one.
+The output is a diff: `-` marks an old line, and `+` a new one. `git apply -p0` can write it to the files.
+
+If the new text of a file is the same as the old one, there is no diff for it. The command prints
+`trex: the new text of src/main.rs is the same, so there is no diff`, and the PowerShell cmdlet writes a warning.
 
 ## Write the changes
 
@@ -136,6 +139,8 @@ The function new_call() is described in the guide.
 - For a single file, the command prints the whole new text without `--dry-run` and `--in-place`. For several files, it needs
   one of the two.
 - `rewrite_file` in Python returns the number of changes.
+- If no file has a match, the command prints `no match in 2 files, so nothing is changed`. The PowerShell cmdlet writes it as
+  a warning.
 
 ## Options
 
@@ -148,6 +153,7 @@ The function new_call() is described in the guide.
 | `--head 100`, `--tail 100`, `--lines 5..9` | `head`, `tail`, `lines` | `-Head`, `-Tail`, `-Lines` | Changes only this [part of each file](../../parts-of-a-file/). |
 | `--hidden`, `--no-ignore` | `hidden`, `no_ignore` | `-Hidden`, `-NoIgnore` | Also changes hidden or ignored files. |
 | `--binary` | `binary` | `-Binary` | Also changes files with zero bytes. |
+| `--require-match` | | | The exit status is not 0 when nothing matches. |
 
 In PowerShell, `-WhatIf` prints which files would be written, and `-Confirm` waits for your decision for each file.
 

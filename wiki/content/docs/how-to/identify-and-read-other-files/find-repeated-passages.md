@@ -173,7 +173,7 @@ trex redundancy (super grain, line layer): 440 bytes, 9 supertokens
     copies: 17, phrases: 221, literal bytes: 204
     distance: 7.1 bits a copy on average
     longest earlier copy: 88 bytes at byte 284, from byte 5
-  each supertoken over its tile (copied bytes of its bytes), every 1 of 9:
+  each supertoken over its tile (copied bytes of its bytes), all 9:
     @     0  Backups             0 of 7
     @     9  The nightly ba      5 of 85
     @    93  Report a faile     15 of 63
@@ -247,8 +247,8 @@ Offset Copied Bytes
 {{< /tab >}}
 {{< /tabs >}}
 
-On the command line, `every 1 of 9` means that the list has all nine lines. [A long list is a
-selection](../../../reference/cli/axis-commands/#the-units-of---grain-super).
+The list has all nine lines. For a longer file, the command line prints
+[a selection](../../../reference/cli/axis-commands/#the-units-of---grain-super) of them.
 
 Each row has the position of a line, the number of its copied bytes, and the number of all its bytes. The line breaks before
 a line are counted with it:

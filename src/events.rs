@@ -2192,7 +2192,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("trex-events-places-{}", std::process::id()));
         std::fs::create_dir_all(&folder).expect("a folder of its own");
         let spilled = places_with(cutting.flat_tokens(), &bytes, &Placement::Spill(folder.clone())).expect("places spilled");
-        assert!(std::fs::read_dir(&folder).expect("the folder reads").next().is_some(), "the places are spilled");
+        assert!(spilled.records.is_spilled(), "the places are spilled");
         assert_eq!(spilled.len(), places.len());
         assert!((0..places.len()).all(|i| spilled.get(i) == places.get(i)));
         drop(spilled);
@@ -2297,12 +2297,13 @@ mod tests {
         assert_eq!(spans(&bytes, "@super:measure{bpm=120,notes=3} \\{time_signature}").len(), 1);
         assert_eq!(spans(&bytes, "@super:beat{measure=1,number=2} \\{note_on}").len(), 1);
         assert_eq!(spans(&bytes, "@super:chord{span=4} \\{note_on}").len(), 2, "the anchor holds at both notes of the chord");
-        // Over text, an event atom is refused naming the reading.
+        // Over text, an event's fields and a unit of the events are refused,
+        // naming the file they are for.
         let text = crate::lens::read(b"Gloria", &crate::lens::parse("standard").expect("a lens")).expect("reads");
-        let refused = crate::engine::scan_reading(&crate::parse("\\{note_on}{note=C4}").expect("parses"), &text).expect_err("no layout");
-        assert!(refused.contains("event stream"), "{refused}");
-        let refused = crate::engine::scan_reading(&crate::parse("\\{note}").expect("parses"), &text).expect_err("no layout");
-        assert!(refused.contains("event stream"), "{refused}");
+        for pattern in ["\\{note_on}{note=C4}", "\\{note}"] {
+            let refused = crate::engine::scan_reading(&crate::parse(pattern).expect("parses"), &text).expect_err("no layout");
+            assert_eq!(refused, "the pattern is for a MIDI file, and the input was read as text; to read such a file, use the lens events");
+        }
         // A field a class does not have is refused at parse.
         assert!(crate::parse("\\{note_on}{bpm>1}").is_err());
         assert!(crate::parse("\\{tempo}{pitch=60}").is_err());

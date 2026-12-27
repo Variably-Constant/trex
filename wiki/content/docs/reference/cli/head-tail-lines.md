@@ -37,7 +37,7 @@ $ trex lines 2..3 queue.log
 | `--record-start PATTERN`, `--record-span PATTERN` | Counts records that you describe with a pattern. |
 | `-H`, `--no-filename` | Prints the file name before the lines, or does not. |
 | `--hidden`, `--no-ignore`, `--binary` | Also reads hidden, ignored or binary files. |
-| `--no-open` | Reads an archive or a program as one file. |
+| `--no-open` | Reads an archive, a compressed file or a program as the bytes that it is. |
 | `--color=WHEN`, `--colors SPEC` | When to use [colors](../../matching/color-and-statistics/), and which. With `-n`, numbers and times in the lines have colors too. |
 
 To search such a part, use `--first`, `--last` and `--lines` of [the default command](../the-default-command/), or

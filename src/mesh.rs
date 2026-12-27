@@ -1691,7 +1691,7 @@ mod cut_tests {
         assert_eq!(spans(r"\{value}{>6}"), vec![(182, 184)], "the second facet's attribute, 7");
         let json = crate::lens::read(br#"{"a": 1}"#, &crate::lens::parse("json").expect("a lens")).expect("reads");
         let refused = crate::engine::scan_reading(&crate::parse(r"\{face}").expect("parses"), &json).expect_err("refused");
-        assert!(refused.contains("reads a mesh"), "{refused}");
+        assert_eq!(refused, "the pattern is for a 3D model, and the input was read as JSON; to read such a file, use the lens mesh");
     }
 }
 

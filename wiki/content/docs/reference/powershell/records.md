@@ -195,5 +195,5 @@ Makes a pattern that matches a text exactly. `-InputObject` is the text:
 
 ```powershell
 PS> ConvertTo-TrexLiteral 'f(x) [1]'
-"f" "(" "x" ")" "[" "1" "]"
+"f(x) [1]"
 ```

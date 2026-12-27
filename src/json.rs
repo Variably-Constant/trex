@@ -2162,6 +2162,12 @@ impl Places {
         let node = *self.nodes.get(index)?;
         (node != NO_NODE).then(|| self.steps.path_ref(node as usize))
     }
+
+    /// Whether the places are in spill files.
+    #[cfg(test)]
+    pub(crate) fn is_spilled(&self) -> bool {
+        self.nodes.is_spilled() && self.lines.as_ref().is_none_or(Store::is_spilled)
+    }
 }
 
 /// The places of a reading's tokens as they are written, one per token in
@@ -3017,9 +3023,9 @@ mod tests {
     /// two words; a head followed by its own first word read as two atoms. A
     /// name, a header field, a key and an end tag answer an exact literal as
     /// they answer its case orbit. A literal equal to a whole value of several
-    /// words still finds its head, and a match that starts inside a value
-    /// reads the words inside it. Through JSON a head's and a name's bytes
-    /// include their quotes, so no text atom takes either.
+    /// words finds its head, and a match that starts inside a value reads the
+    /// words inside it. Through JSON a head's and a name's bytes include their
+    /// quotes, so no text atom takes either, and such a literal finds the words.
     #[test]
     fn a_value_is_read_whole_or_by_its_words_never_both() {
         type Rows<'r> = &'r [(&'r str, &'r [(usize, usize)])];
@@ -3068,7 +3074,7 @@ mod tests {
             ("`TRACE`", &[(11, 16)]),
             ("\"TRACE\"", &[(11, 16)]),
             ("\"level\"", &[]),
-            ("\"worker-22\"", &[]),
+            ("\"worker-22\"", &[(28, 37)]),
             (r"\d", &[(35, 37), (64, 65)]),
             (".", &[(1, 8), (10, 17), (19, 25), (27, 38), (40, 46), (49, 56), (59, 62), (64, 65)]),
             (r"\{string}:x =x", &[]),
@@ -3084,7 +3090,7 @@ mod tests {
             ("`TRACE`", &[(11, 16)]),
             ("\"TRACE\"", &[(11, 16)]),
             ("\"level\"", &[]),
-            ("\"worker-22\"", &[]),
+            ("\"worker-22\"", &[(28, 37)]),
             (r"\d", &[(35, 37), (64, 65)]),
             (".", &[(1, 8), (10, 17), (19, 25), (27, 38), (41, 48), (50, 57), (59, 62), (64, 65)]),
             (r"\{string}:x =x", &[]),

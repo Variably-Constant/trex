@@ -248,7 +248,7 @@ The pattern lists the tokens in order. Spaces in the log and in the pattern make
 | Part | What it does here |
 |---|---|
 | `"refused"` | Matches the word `refused`. The paid orders do not match. |
-| `"order" "="` | Matches `order=`, which is two tokens. |
+| `"order" "="` | Matches `order=`, also with a space before the `=`. `"order="` matches only the text without a space. |
 | `\N:order` | Matches a number and saves it as `order`. |
 | `[^\T]*?` | Skips tokens that are not a time, as few as possible. |
 | `"amount" "="` | Matches `amount=`. |
@@ -573,13 +573,14 @@ order reason
 
 ### Nothing matches
 
-Text in double quotes must be one token. `"order="` never matches, because `order=` is two tokens. Write
-`"order" "="`. Look at the tokens of a line with `trex tokens` when a pattern finds nothing.
+Print the tokens of a line with `trex tokens`, as above. Often a value has another kind than the one in the pattern:
+`$99.00` is an amount of money, so `\N` does not match it. Then compare the spaces. `"order="` does not find `order = 1042`,
+and `"order" "="` does.
 
-### `expected a register name`
+### `expected a name after '='`
 
-This error means that the pattern has `=` without quotes. Write `"="`. Without quotes, `=name` has a
-meaning of its own: it matches a saved value again.
+This error means that the pattern has `=` without quotes. Write `"="`, as the message shows. Without
+quotes, `=name` has a meaning of its own: it matches a saved value again.
 
 ### The names are empty in the output
 

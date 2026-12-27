@@ -10,7 +10,7 @@ The crate `trex-re` is the engine of the `trex` command as a library. In the cod
 
 ```toml
 [dependencies]
-trex-re = "0.4.1"
+trex-re = "0.5.0"
 ```
 
 The crate needs Rust 1.98 or later. It has these features:

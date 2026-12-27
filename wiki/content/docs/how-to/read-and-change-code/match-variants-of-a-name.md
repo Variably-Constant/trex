@@ -291,7 +291,7 @@ http://shop.example.com/faq -> http://shop.example.com/FAQ
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex -n '\U:from "-" ">" =url from' redirects.txt
+$ trex -n '\U:from "->" =url from' redirects.txt
 2:http://shop.example.com/cart -> http://shop.example.com/cart
 3:http://Shop.example.com:80/help -> http://shop.example.com/help
 ```
@@ -303,14 +303,14 @@ http://shop.example.com/cart -> http://shop.example.com/cart
 http://Shop.example.com:80/help -> http://shop.example.com/help
 http://shop.example.com/faq -> http://shop.example.com/FAQ
 ";
-let same = trex::parse(r#"\U:from "-" ">" =url from"#).expect("valid pattern");
+let same = trex::parse(r#"\U:from "->" =url from"#).expect("valid pattern");
 let numbers: Vec<usize> = (1..).zip(redirects.lines()).filter(|(_, line)| trex::is_match(&same, line.as_bytes())).map(|(n, _)| n).collect();
 assert_eq!(numbers, [2, 3]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> same = trex.Pattern(r'\U:from "-" ">" =url from')
+>>> same = trex.Pattern(r'\U:from "->" =url from')
 >>> for line in same.grep(path="redirects.txt"):
 ...     print(line.number, line.text)
 2 http://shop.example.com/cart -> http://shop.example.com/cart
@@ -319,7 +319,7 @@ assert_eq!(numbers, [2, 3]);
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch '\U:from "-" ">" =url from' -Path ./redirects.txt | Format-Table LineNumber, Text
+PS> Select-TrexMatch '\U:from "->" =url from' -Path ./redirects.txt | Format-Table LineNumber, Text
 
 LineNumber Text
 ---------- ----
@@ -333,44 +333,41 @@ In line 3, port 80 is the default port of `http`. In line 4, `faq` and `FAQ` are
 
 ## Common mistakes
 
-### `"->"` finds nothing
+### A text in quotes has other spaces
 
-A text in double quotes is compared with one token, and `->` is two tokens. Write `"-" ">"`. This command
-lists the tokens of a text:
+`"select *"` is exactly this text, with one space. The query below has two. Put each word in its own quotes, and TREX
+ignores the spaces between them:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex tokens --text 'cart -> basket'
-[0..4] word "cart"
-[5..6] punct "-"
-[6..7] punct ">"
-[8..14] word "basket"
+$ trex scan '"select *"' --text 'select  * from Orders'
+no match
+$ trex scan '"select" "*"' --text 'select  * from Orders'
+[0..9] "select  *"
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let text = "cart -> basket";
-let tokens: Vec<&str> = trex::lexer::lex(text.as_bytes()).iter().filter(|t| t.is_significant()).map(|t| &text[t.span()]).collect();
-assert_eq!(tokens, ["cart", "-", ">", "basket"]);
+let query = b"select  * from Orders";
+let one_text = trex::parse(r#""select *""#).expect("valid pattern");
+let two_words = trex::parse(r#""select" "*""#).expect("valid pattern");
+assert!(!trex::is_match(&one_text, query));
+assert!(trex::is_match(&two_words, query));
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [(token.kind, token.text) for token in trex.tokens("cart -> basket")]
-[('word', 'cart'), ('punct', '-'), ('punct', '>'), ('word', 'basket')]
+>>> query = "select  * from Orders"
+>>> [trex.Pattern(pattern).is_match(query) for pattern in ['"select *"', '"select" "*"']]
+[False, True]
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Get-TrexToken 'cart -> basket' | Format-Table Kind, Text
-
-Kind  Text
-----  ----
-word  cart
-punct -
-punct >
-word  basket
+PS> foreach ($pattern in '"select *"', '"select" "*"') { Test-TrexMatch $pattern 'select  * from Orders' }
+False
+True
 ```
 {{< /tab >}}
 {{< /tabs >}}

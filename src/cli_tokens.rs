@@ -93,11 +93,10 @@ pub(crate) fn run_tokens(args: &[String]) -> ExitCode {
             }
             "--text" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    crate::out::say!("trex: --text needs a value");
-                    return ExitCode::FAILURE;
+                text = match crate::text_arg("tokens", args.get(i), text.is_some()) {
+                    Ok(given) => Some(given),
+                    Err(failed) => return failed,
                 };
-                text = Some(v.clone().into_bytes());
             }
             "--shape" | "--shape-after" | "--kind" | "--let" | "--declare" => {
                 i += 1;
@@ -172,21 +171,21 @@ pub(crate) fn run_tokens(args: &[String]) -> ExitCode {
     // container the path names, or the one member a path like app.exe/.text
     // names. Each input is read when it is listed, and a container's members
     // are dropped before the next container is opened.
+    // A compressed file and a database are read through a lens, from their own
+    // bytes.
     let mut errored = false;
+    let options = trex::files::WalkOptions { contents: trex::files::Contents::Stored, ..trex::files::WalkOptions::default() };
     let (mut inputs, inline): (trex::files::Walk, Option<trex::spill::Bytes>) = match (text, file) {
-        (Some(bytes), None) => (trex::files::Walk::new(&["-".to_string()], &trex::files::WalkOptions::default()), Some(bytes.into())),
+        (Some(bytes), None) => (trex::files::Walk::new(&["-".to_string()], &options), Some(bytes.into())),
         (None, Some(path)) => {
-            let mut walk = trex::files::Walk::new(std::slice::from_ref(&path), &trex::files::WalkOptions::default());
+            let mut walk = trex::files::Walk::new(std::slice::from_ref(&path), &options);
             for e in walk.errors_found() {
                 crate::out::say!("trex: {e}");
                 errored = true;
             }
             (walk, None)
         }
-        (Some(_), Some(_)) => {
-            crate::out::say!("trex tokens: give FILE or --text STRING, not both");
-            return ExitCode::FAILURE;
-        }
+        (Some(_), Some(_)) => return crate::text_and_path("tokens"),
         (None, None) => {
             crate::out::say!("{TOKENS_USAGE}");
             return ExitCode::FAILURE;
@@ -758,7 +757,7 @@ pub(crate) fn run_escape(args: &[String]) -> ExitCode {
     let args = match args {
         [flag] if flag == "-h" || flag == "--help" => {
             println!("usage: trex escape TEXT");
-            println!("  the pattern that matches TEXT exactly, each of its tokens a quoted literal");
+            println!("  the pattern that matches just TEXT, with its spaces as they are: TEXT in double quotes");
             println!("  a TEXT that begins with a dash goes after --");
             return ExitCode::SUCCESS;
         }

@@ -601,6 +601,28 @@ fn a_pattern_file_s_carriage_returns_end_its_lines() {
     assert_eq!(dir.grep(&["-U", "-F", "-f", "one.txt", "cr.txt"], None), (0, "x abc\r y\n".to_string()));
 }
 
+/// A pattern file with a byte order mark, as Windows PowerShell 5.1 writes one
+/// with `>`, finds what its copy in plain UTF-8 finds. One with no mark is read
+/// as the bytes that it has.
+#[test]
+fn a_pattern_file_with_a_byte_order_mark_is_read_in_its_encoding() {
+    let dir = Dir::new("marked-patterns");
+    dir.write("text.txt", "x abc y\nzzz\nprix: 5 €\nnone\n".as_bytes());
+    let marked = "\u{feff}abc\r\n5 €\r\n";
+    dir.write("le.txt", &marked.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
+    dir.write("be.txt", &marked.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>());
+    dir.write("utf8.txt", marked.as_bytes());
+    for patterns in ["le.txt", "be.txt", "utf8.txt"] {
+        for grammar in ["-F", "-G", "-E"] {
+            let found = dir.grep(&[grammar, "-f", patterns, "text.txt"], None);
+            assert_eq!(found, (0, "x abc y\nprix: 5 €\n".to_string()), "{grammar} {patterns}");
+        }
+    }
+    dir.write("latin1.txt", b"caf\xE9\n");
+    dir.write("latin1_text.txt", b"un caf\xE9 noir\nun th\xE9\n");
+    assert_eq!(dir.grep(&["-a", "-c", "-f", "latin1.txt", "latin1_text.txt"], None), (0, "1\n".to_string()));
+}
+
 #[test]
 fn a_later_flag_turns_case_folding_off() {
     let dir = Dir::new("fold");
@@ -1093,15 +1115,16 @@ fn the_resident_keeps_a_tie_s_reading_and_a_repeat_takes_it() {
     let started = residents.command(&["grep", "-c", "needle", "big.txt"]).output().expect("run trex");
     assert!(started.status.success(), "the run that leaves a resident: {}", String::from_utf8_lossy(&started.stderr));
     residents.wait_for_one();
-    let explain = |alone: bool| {
-        let mut command = residents.command(&["--explain", "a b", "tie.txt"]);
+    let explain_under = |switches: &[&str], alone: bool| {
+        let mut command = residents.command(&[switches, &["--explain", "a b", "tie.txt"]].concat());
         if alone {
             command.env("TREX_RESIDENT", "off");
         }
         let done = command.output().expect("run trex");
         (done.status.code().expect("trex exits with a status"), String::from_utf8_lossy(&done.stdout).into_owned(), String::from_utf8_lossy(&done.stderr).into_owned())
     };
-    let held = "as the resident kept from a tie read over tie.txt before";
+    let explain = |alone: bool| explain_under(&[], alone);
+    let held = "tie.txt, and a TREX pattern is the default, as a search before this one found; ";
     let first = explain(false);
     let second = explain(false);
     assert!(!first.2.contains(held), "the first run reads the tie: {}", first.2);
@@ -1110,6 +1133,11 @@ fn the_resident_keeps_a_tie_s_reading_and_a_repeat_takes_it() {
     let alone = explain(true);
     assert!(!alone.2.contains(held), "with TREX_RESIDENT=off no resident is asked: {}", alone.2);
     assert_eq!((alone.0, &alone.1), (first.0, &first.1));
+    // Under -w only the trex pattern finds a line, so the reading kept without
+    // it does not serve.
+    let whole_words = explain_under(&["-w"], false);
+    assert!(whole_words.2.contains("this kind finds a match in tie.txt where the other finds none; "), "{}", whole_words.2);
+    assert_eq!(whole_words.1.replace('\r', ""), "x a  b y\n");
 }
 
 /// Lines of filler with a rare word on every 3001st, in upper case on every fifth
@@ -2434,11 +2462,17 @@ mod one_search {
         assert_eq!(explained.status.code(), plain.status.code());
         assert_eq!(String::from_utf8_lossy(&plain.stderr), "", "with no --explain a bare word is named nowhere");
         let said = String::from_utf8_lossy(&explained.stderr);
-        assert!(said.contains("read \"alpha\" as a token pattern: a bare word is the token equal to it"), "{said}");
-        let named = trex_in(&dir.0, &["--explain", "-t", "\\N", "words.txt"]);
-        assert_eq!(String::from_utf8_lossy(&named.stdout).replace("\r\n", "\n"), "gamma 42\n");
-        let said = String::from_utf8_lossy(&named.stderr);
-        assert!(said.contains("-t names the grammar"), "{said}");
+        assert!(said.contains("trex: read 'alpha' as a TREX pattern: one word matches that whole word, \"alpha\"; for a regular expression, give -P"), "{said}");
+        for (switch, pattern, line, kind) in [
+            ("-t", "\\N", "gamma 42\n", "a TREX pattern"),
+            ("-P", "\\d+", "gamma 42\n", "a regular expression"),
+            ("-F", "ha be", "alpha beta\n", "plain text"),
+        ] {
+            let named = trex_in(&dir.0, &["--explain", switch, pattern, "words.txt"]);
+            assert_eq!(String::from_utf8_lossy(&named.stdout).replace("\r\n", "\n"), line);
+            let said = String::from_utf8_lossy(&named.stderr);
+            assert!(said.contains(&format!("{switch} is given, so each pattern is read as {kind}")), "{said}");
+        }
         let listed = trex_in(&dir.0, &["--explain", "--first", "1", "words.txt"]);
         assert_eq!(String::from_utf8_lossy(&listed.stdout).replace("\r\n", "\n"), "alpha beta\n");
         let said = String::from_utf8_lossy(&listed.stderr);
@@ -2449,7 +2483,7 @@ mod one_search {
     fn spans_is_trex_scan_s_report_for_each_pattern_as_read() {
         let dir = Dir::new("spans");
         dir.write("words.txt", "alpha 42\nbeta 7 gamma\nalpha again\nTAG-12 done\n");
-        let tag = "tag = `[A-Z]{3}-[0-9]{2}`";
+        let code = "code = `[A-Z]{3}-[0-9]{2}`";
         for (scan, spans) in [
             (&["scan", "\\N", "words.txt"][..], &["--spans", "\\N", "words.txt"][..]),
             (&["scan", "\"alpha\"", "words.txt"], &["--spans", "alpha", "words.txt"]),
@@ -2459,11 +2493,13 @@ mod one_search {
             (&["scan", "-l", "\\N", "words.txt"], &["--spans", "-l", "\\N", "words.txt"]),
             (&["scan", "--json", "\\N", "words.txt"], &["--spans", "--json", "\\N", "words.txt"]),
             (&["scan", "(?orbit:case \"ALPHA\")", "words.txt"], &["--spans", "-i", "ALPHA", "words.txt"]),
-            (&["scan", "--shape", tag, "\\{tag}", "words.txt"], &["--spans", "--shape", tag, "\\{tag}", "words.txt"]),
+            (&["scan", "--shape", code, "\\{code}", "words.txt"], &["--spans", "--shape", code, "\\{code}", "words.txt"]),
             (&["scan", "-m", "1", "\\N", "words.txt"], &["--spans", "--first", "1", "\\N", "words.txt"]),
         ] {
             same(&dir.0, scan, spans);
         }
+        let found = trex_in(&dir.0, &["--spans", "--shape", code, "\\{code}", "words.txt"]);
+        assert!(String::from_utf8_lossy(&found.stdout).contains("TAG-12"), "{}", String::from_utf8_lossy(&found.stderr));
         for switch in ["-n", "-b", "-E"] {
             let out = trex_in(&dir.0, &["--spans", switch, "\\N", "words.txt"]);
             assert_eq!(out.status.code(), Some(2), "{switch}");
@@ -2499,14 +2535,14 @@ mod one_search {
         let dir = Dir::new("switch-fit");
         dir.write("words.txt", "alpha 42\n");
         for (words, named) in [
-            (&["--spans", "-P", "--shape", "tag = `[A-Z]{3}`", "x", "words.txt"][..], "--shape"),
-            (&["--spans", "-t", "--decode", "\\N", "words.txt"], "--decode"),
-            (&["--top", "${0}", "-P", "--kind", "k = \\N", "x", "words.txt"], "--kind"),
+            (&["--spans", "-P", "--shape", "code = `[A-Z]{3}`", "x", "words.txt"][..], "--shape is for a TREX pattern"),
+            (&["--spans", "-t", "--decode", "\\N", "words.txt"], "--decode is for a regular expression"),
+            (&["--top", "${0}", "-P", "--kind", "k = \\N", "x", "words.txt"], "--kind is for a TREX pattern"),
         ] {
             let out = trex_in(&dir.0, words);
             assert_eq!(out.status.code(), Some(2), "{words:?}");
             let why = String::from_utf8_lossy(&out.stderr);
-            assert!(why.contains(named) && why.contains("every pattern reads as"), "{words:?}: {why}");
+            assert!(why.contains(named) && why.contains("every pattern here is read as"), "{words:?}: {why}");
             assert!(out.stdout.is_empty(), "{words:?}");
         }
     }
@@ -2524,34 +2560,38 @@ mod one_search {
         let counted = trex_in(&dir.0, &[&["-c"][..], &both[..]].concat());
         assert_eq!(String::from_utf8_lossy(&counted.stdout).trim_end(), "2");
         let spans = trex_in(&dir.0, &[&["--spans"][..], &both[..]].concat());
-        assert_eq!(spans.status.code(), Some(2), "--spans reads one grammar per run");
-        assert!(String::from_utf8_lossy(&spans.stderr).contains("two grammars"));
+        assert_eq!(spans.status.code(), Some(2), "--spans takes one kind of pattern in a run");
+        let why = String::from_utf8_lossy(&spans.stderr);
+        assert!(why.contains("'\\N' is a TREX pattern and '[a-z]+x' is a regular expression"), "{why}");
     }
 
-    /// A pattern that reads a layout, a unit atom of structured data among them,
-    /// is refused naming the reading by every command that reads its inputs as
-    /// text, through no cut, where it would find nothing: the one search, a
-    /// token grep, scan and its record patterns, a table of matches, redact and
-    /// rewrite. A pattern of words still reads the same file.
+    /// A pattern for another kind of file, here for the members and strings of
+    /// structured data, is refused by every command that reads its inputs as
+    /// text, where it would find nothing: the one search, a token grep, scan and
+    /// its record patterns, a table of matches, redact and rewrite. The error
+    /// names that kind of file and the command that lists such a file. A pattern
+    /// of words still reads the same file.
     #[test]
-    fn a_pattern_reading_a_layout_is_refused_by_every_command_that_reads_text() {
+    fn a_pattern_for_another_kind_of_file_is_refused_by_every_command_that_reads_text() {
         let dir = Dir::new("layout-refused");
         dir.write("m.json", "{\"user\": {\"age\": 30}}\n");
-        let member = r"\{member}{name=age}";
-        for args in [
-            &["-c", member, "m.json"][..],
-            &["grep", "-c", "-t", "-e", member, "m.json"],
-            &["scan", member, "m.json"],
-            &["scan", "--record-start", member, "\"age\"", "m.json"],
-            &["count-by", member, "${0}", "m.json"],
-            &["redact", member, "m.json"],
-            &["rewrite", member, "x", "m.json"],
-        ] {
-            let out = trex_in(&dir.0, args);
-            assert_ne!(out.status.code(), Some(0), "{args:?} is refused");
-            let why = String::from_utf8_lossy(&out.stderr);
-            assert!(why.contains("a JSON text"), "{args:?} names the reading: {why}");
-            assert!(out.stdout.is_empty(), "{args:?}");
+        let said = "the pattern is for structured data, such as JSON, and the input is read as text; trex tokens lists the contents of such a file";
+        for pattern in [r"\{member}{name=age}", r"\{string}", r"@super:member \N"] {
+            for args in [
+                &["-c", pattern, "m.json"][..],
+                &["grep", "-c", "-t", "-e", pattern, "m.json"],
+                &["scan", pattern, "m.json"],
+                &["scan", "--record-start", pattern, "\"age\"", "m.json"],
+                &["count-by", pattern, "${0}", "m.json"],
+                &["redact", pattern, "m.json"],
+                &["rewrite", pattern, "x", "m.json"],
+            ] {
+                let out = trex_in(&dir.0, args);
+                assert_ne!(out.status.code(), Some(0), "{args:?} is refused");
+                let why = String::from_utf8_lossy(&out.stderr);
+                assert!(why.contains(said), "{args:?} names the kind of file: {why}");
+                assert!(out.stdout.is_empty(), "{args:?}");
+            }
         }
         let words = trex_in(&dir.0, &["scan", "\"age\"", "m.json"]);
         assert_eq!(words.status.code(), Some(0), "{}", String::from_utf8_lossy(&words.stderr));
@@ -2567,7 +2607,7 @@ mod one_search {
         let out = trex_in(&dir.0, &["-c", r"\{ticket}", "t.txt"]);
         assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
         let why = String::from_utf8_lossy(&out.stderr);
-        assert!(why.contains("is written as a token pattern") && why.contains("unknown named atom"), "{why}");
+        assert!(why.contains(r"unknown name \{ticket}; TREX has no kind or unit of this name") && why.trim_end().ends_with("\nThis is read as a TREX pattern; for a regular expression, give -P or write it /PATTERN/"), "{why}");
         assert!(out.stdout.is_empty());
         let raw = trex_in(&dir.0, &["-c", "-P", r"\{ticket}", "t.txt"]);
         assert_eq!(String::from_utf8_lossy(&raw.stdout), "1\n", "{}", String::from_utf8_lossy(&raw.stderr));

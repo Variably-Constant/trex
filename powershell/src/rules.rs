@@ -16,7 +16,7 @@ use crate::axes::text_of;
 use crate::common::{
     OffsetUnit, arg_err, exact_bytes, inside_character, split_character, walk_under, whole_characters,
 };
-use crate::matching::{TrexMatchCount, next_file, read_whole, resolved, walk_of};
+use crate::matching::{TrexMatchCount, next_file, read_whole, resolved, walk_of, warn_unread};
 use crate::pattern::raw_read_of;
 use crate::transform::{Pending, review, write_reviewed};
 use crate::window::{Part, Read};
@@ -172,8 +172,8 @@ pub struct TrexFinding {
     /// The span a fix replaces, the match, a Trex.Region; `$null` where the
     /// rule has no fix.
     pub fix_region: PsObject,
-    /// Each register the rule's pattern bound, as a hashtable of its name to
-    /// its text. On PowerShell 7 it is an ordered hashtable, and its names
+    /// A hashtable from each saved name of the rule's pattern to its text. On
+    /// PowerShell 7 it is an ordered hashtable, and its names
     /// read back sorted by name; Windows PowerShell 5.1 has no ordered
     /// hashtable, and there the names read back in the hashtable's own
     /// order, which is not by name.
@@ -452,12 +452,9 @@ fn write_found(
 struct FollowedRules<'a> {
     path: std::path::PathBuf,
     shown: String,
-    /// Where following the file picks up: its length when the part was read.
+    /// Where following the file picks up: the end of the part read.
     offset: usize,
     decoder: trex::encoding::Incremental,
-    /// The opening bytes of a UTF-8 character a piece ended inside, held
-    /// until the rest arrives.
-    carry: Vec<u8>,
     stream: trex::rule_scan::RuleStream<'a>,
     /// How a raw search reads the file, `None` for token patterns.
     raw: Option<ReadAs>,
@@ -479,7 +476,7 @@ impl<'a> FollowedRules<'a> {
     fn placed(&self, found: Vec<trex::rule_scan::Found>) -> PsResult<Batches> {
         let mut out = Vec::with_capacity(found.len());
         for one in found {
-            let ahead = self.units_through - self.offsets.count(&one.input);
+            let ahead = self.units_through - self.offsets.count_lossy(&one.input);
             let base = one.byte_base.ok_or_else(crate::window::unplaced)?;
             let input_len = base + one.input.len();
             let read = Read {
@@ -496,9 +493,10 @@ impl<'a> FollowedRules<'a> {
         Ok(out)
     }
 
-    /// Scan `text`, the file's next text: the findings it settles.
+    /// Scan `text`, the file's next whole characters, or the next of its bytes
+    /// for a raw search of them: the findings it settles.
     fn push_text(&mut self, text: &[u8]) -> PsResult<Batches> {
-        self.units_through += self.offsets.count(text);
+        self.units_through += self.offsets.count_lossy(text);
         let found = self.stream.push(text);
         self.placed(found)
     }
@@ -506,20 +504,20 @@ impl<'a> FollowedRules<'a> {
     /// Scan `bytes`, what the file gained, read as [`crate::follow::gained`]
     /// reads it.
     fn push_bytes(&mut self, bytes: &[u8]) -> PsResult<Batches> {
-        let text = crate::follow::gained(bytes, self.raw, &mut self.decoder, &mut self.carry);
+        let text = crate::follow::gained(bytes, self.raw, &mut self.decoder);
         self.push_text(&text)
     }
 
-    /// The file was truncated, replaced or removed: the findings its stream
-    /// held until then, and the stream begun again over `scan` at the start
+    /// The file was truncated, replaced or removed: the findings in what was
+    /// left of its text, and the stream begun again over `scan` at the start
     /// of the file now under its name.
     fn restart(&mut self, scan: &'a trex::rule_scan::RuleScan) -> PsResult<Batches> {
+        let cut_short = std::mem::replace(&mut self.decoder, trex::encoding::Incremental::from_start()).finish();
+        let mut batches = self.push_text(&cut_short)?;
         let fresh = scan.stream(Some(self.shown.as_str()), 0, Some(0), Some((self.offsets, 0)));
         let ended = std::mem::replace(&mut self.stream, fresh).finish();
-        let batches = self.placed(ended)?;
+        batches.extend(self.placed(ended)?);
         self.units_through = 0;
-        self.carry.clear();
-        self.decoder = trex::encoding::Incremental::from_start();
         Ok(batches)
     }
 }
@@ -540,7 +538,7 @@ impl<'a> FollowedRules<'a> {
 /// writes them, one array after the last input; -Sarif one SARIF 2.1.0
 /// document for every finding, -GitHub one GitHub workflow annotation each,
 /// and -Format a report template rendered at each, which reads `${rule}`,
-/// `${severity}`, `${message}` and `${fix}` beside the registers. -Count
+/// `${severity}`, `${message}` and `${fix}` beside the saved names. -Count
 /// writes how many findings each file has, as the `trex` command's
 /// `--count` does, -FilesWithMatches and -FilesWithoutMatch the path of each
 /// file with a finding or with none, and -RequireMatch an error when no
@@ -556,13 +554,13 @@ impl<'a> FollowedRules<'a> {
 /// object per string, until the pipeline is stopped or -MaxCount has written
 /// all it will from each file.
 ///
-/// -Bytes reads every rule's pattern as a raw search, as Select-TrexMatch's
-/// does, from -RuleFile alone or a library made with New-TrexLibrary -Bytes,
-/// and -InputBytes reads a byte[] as a file containing those bytes is read;
-/// each finding's Bytes has the bytes it spans, and -Fix keeps every byte no fix
-/// replaced. -LongestEnd fills each finding's LongestEnd with where its match's
-/// longest reading ends, which -Format reads as `${longest_end}` and
-/// `${0:longest}`.
+/// -Bytes reads every rule's pattern as a regular expression, as
+/// Select-TrexMatch's does, from -RuleFile alone or a library made with
+/// New-TrexLibrary -Bytes, and -InputBytes reads a byte[] as a file containing
+/// those bytes is read; each finding's Bytes has the bytes it spans, and -Fix
+/// keeps every byte no fix replaced. -LongestEnd fills each finding's
+/// LongestEnd with where its match's longest reading ends, which -Format reads
+/// as `${longest_end}` and `${0:longest}`.
 ///
 /// -AsJob takes every input first and then scans them all in one job that
 /// Get-Job, Wait-Job, Receive-Job and Stop-Job work on, and the command
@@ -605,12 +603,12 @@ pub struct InvokeTrexRule {
     /// number.
     #[param(mandatory, set = "InputBytes", allow_empty_collection)]
     pub input_bytes: Option<Vec<u8>>,
-    /// Reads every rule's pattern as a raw search: a byte-pattern matched
-    /// anywhere in the input, which reads a file as its own bytes, a byte
+    /// Reads every rule's pattern as a regular expression, which matches
+    /// anywhere in the input and reads a file as its own bytes, a byte
     /// order mark among them, binary or not, at byte offsets.
     #[param]
     pub bytes: bool,
-    /// With -Bytes, reads a file decoded, as a token pattern's scan reads
+    /// With -Bytes, reads a file decoded, as the scan of a TREX pattern reads
     /// one, in place of its own bytes.
     #[param]
     pub decode: bool,
@@ -650,7 +648,7 @@ pub struct InvokeTrexRule {
     /// Writes every finding as the `trex` command's `scan --rules --json`
     /// writes them: one array after the last input, each object naming the
     /// rule, its severity and message, the finding's position, its text,
-    /// registers and fix, the rule's metadata, and the path of a file.
+    /// saved names and fix, the rule's metadata, and the path of a file.
     #[param]
     pub json: bool,
     /// Writes every finding as one SARIF 2.1.0 document.
@@ -683,8 +681,9 @@ pub struct InvokeTrexRule {
     /// Reads files an ignore rule excludes.
     #[param(set = ["Path", "LiteralPath"])]
     pub no_ignore: bool,
-    /// Reads an archive or an executable as one input rather than each of
-    /// its members as an input of its own, named a.zip/dir/file or
+    /// Reads an archive, a compressed file or an executable as the bytes that
+    /// it is. Otherwise a compressed file is the text inside it, and each
+    /// member of the others is an input of its own, named a.zip/dir/file or
     /// app.exe/.text.
     #[param(set = ["Path", "LiteralPath"])]
     pub no_open: bool,
@@ -818,7 +817,7 @@ impl InvokeTrexRule {
         if edits.is_empty() {
             return Ok(());
         }
-        out.write(trex::files::unified_diff(&shown, bytes, &edits, self.context_lines()))
+        crate::transform::write_diff(out, &shown, trex::files::unified_diff(&shown, bytes, &edits, self.context_lines()))
     }
 
     /// Writes the fixes into one file, or under -Diff the diff they would
@@ -834,8 +833,9 @@ impl InvokeTrexRule {
         if edits.is_empty() {
             return Ok(());
         }
-        let trex::files::Source::File(path) = src else {
-            return ps.write_error(&crate::transform::not_written(&shown));
+        let path = match src.written_to() {
+            Ok(path) => path,
+            Err(why) => return ps.write_error(&crate::transform::not_written(why)),
         };
         let (read, offsets) = (self.part.read_as(), self.part.file_offsets());
         if self.interactive {
@@ -882,8 +882,7 @@ impl InvokeTrexRule {
                 path,
                 shown,
                 offset: read.input_len,
-                decoder: trex::encoding::Incremental::after(read.encoding),
-                carry: Vec::new(),
+                decoder: trex::encoding::Incremental::resuming(read.encoding, read.input_len),
                 raw,
                 offsets: read.offsets,
                 units_through: read.units_ahead()?,
@@ -951,6 +950,7 @@ impl InvokeTrexRule {
                 ..trex::files::WalkOptions::default()
             },
             self.part.raw,
+            self.binary,
         );
         opts.check().map_err(|e| arg_err("TrexWalk", e))?;
         Ok(opts)
@@ -991,7 +991,10 @@ impl InvokeTrexRule {
             if self.fix || self.diff {
                 let (raw, text) = match read_whole(&source, self.binary, self.part.raw) {
                     Ok(Some(read)) => read,
-                    Ok(None) => continue,
+                    Ok(None) => {
+                        warn_unread(out, &source, given, crate::common::binary_notice)?;
+                        continue;
+                    }
                     Err(e) => {
                         out.write_error(&crate::common::going_on(e))?;
                         continue;
@@ -1000,9 +1003,18 @@ impl InvokeTrexRule {
                 fix(self, out, &source, raw, text)?;
                 continue;
             }
-            let read = match self.part.read(&source, self.binary, placed) {
+            let binary = self.binary || source.is_named_part();
+            let read = if self.follow {
+                self.part.read_to_follow(&source, binary, placed)
+            } else {
+                self.part.read(&source, binary, placed)
+            };
+            let read = match read {
                 Ok(Some(read)) => read,
-                Ok(None) => continue,
+                Ok(None) => {
+                    warn_unread(out, &source, given, crate::common::binary_notice)?;
+                    continue;
+                }
                 Err(e) => {
                     out.write_error(&crate::common::going_on(e))?;
                     continue;
@@ -1201,11 +1213,8 @@ impl Cmdlet for InvokeTrexRule {
                     ),
                 ));
             }
-            if !scan.stream(None, 0, None, None).commits_early() {
-                return Err(arg_err(
-                    "TrexFollow",
-                    "no match of these rules is final before its input ends, since one reads a content guard, a field anchor, a token assertion or a whole-input axis, and a followed file does not end; run it without -Follow",
-                ));
+            if let Some(why) = trex::streaming::waits_for_the_end(scan.rules().iter().map(|rule| &rule.pattern)) {
+                return Err(arg_err("TrexFollow", format!("{why}, and a followed file has no end; run it without -Follow")));
             }
         }
         if self.keep_count && !self.follow {

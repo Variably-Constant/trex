@@ -33,9 +33,11 @@ Describe 'Get-TrexFile' {
         New-Item -ItemType Directory -Path $mixed | Out-Null
         Write-TrexTestFile -Path (Join-Path $mixed 'a.txt') -Text "hello`n"
         [System.IO.File]::WriteAllBytes((Join-Path $mixed 'b.bin'), [byte[]](0x61, 0x62, 0x00, 0x63))
-        Get-TrexFile $mixed | Get-Leaf | Should -Be 'a.txt'
+        Get-TrexFile $mixed -WarningVariable quiet | Get-Leaf | Should -Be 'a.txt'
+        $quiet | Should -BeNullOrEmpty
         Get-TrexFile $mixed -Binary | Get-Leaf | Should -Be @('a.txt', 'b.bin')
-        Get-TrexFile (Join-Path $mixed 'b.bin') | Should -BeNullOrEmpty
+        Get-TrexFile (Join-Path $mixed 'b.bin') -WarningVariable said -WarningAction SilentlyContinue | Should -BeNullOrEmpty
+        "$said" | Should -BeLike '*b.bin holds a NUL byte and is binary; -Binary lists it'
         Get-TrexFile (Join-Path $mixed 'b.bin') -Binary | Get-Leaf | Should -Be 'b.bin'
     }
 
@@ -81,6 +83,65 @@ Describe 'Get-TrexFile' {
         $found | Should -Be @("$root/bundle.zip/b.txt", "$root/bundle.zip/docs/a.txt", "$root/plain.log")
         { Edit-TrexText '\N{>=20}' 'X' -Path (Join-Path $packed 'bundle.zip') -InPlace -ErrorAction Stop } |
             Should -Throw '*a member of an archive is read, not written*'
+    }
+}
+
+Describe 'A compressed file, a program and a database given to a cmdlet' {
+    BeforeAll {
+        $script:documented = Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'tests/documented'
+        $script:text = "day 1 start`nday 1 ERROR disk 7`nday 1 end`n"
+        $script:logs = Join-Path $TestDrive 'logs'
+        New-Item -ItemType Directory -Path $logs | Out-Null
+        $script:plain = Join-Path $logs 'a.log'
+        $script:packed = Join-Path $logs 'b.log.gz'
+        Write-TrexTestFile -Path $plain -Text $text
+        $made = [System.IO.File]::Create($packed)
+        $gzip = [System.IO.Compression.GZipStream]::new($made, [System.IO.Compression.CompressionMode]::Compress)
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes($text)
+        $gzip.Write($bytes, 0, $bytes.Length)
+        $gzip.Dispose()
+        $made.Dispose()
+    }
+
+    It 'reads a compressed file as the text in it' {
+        (Get-TrexFile $logs).Path | Should -Be @($plain, $packed)
+        (Get-TrexFile $logs -NoOpen).Path | Should -Be $plain
+        $found = Select-TrexMatch 'ERROR' -Path $logs
+        $found.Path | Should -Be @($plain, $packed)
+        $found.LineNumber | Should -Be @(2, 2)
+        foreach ($file in $plain, $packed) {
+            (Select-TrexMatch 'ERROR' -Path $file).Start | Should -Be $text.IndexOf('ERROR')
+            Test-TrexMatch 'ERROR' -Path $file | Should -BeTrue
+            (Group-TrexMatch '\W' -Key '${0}' -Path $file -SortBy Key).Key | Should -Be @('ERROR', 'day', 'disk', 'end', 'start')
+            (Get-TrexLine -Path $file -Tail 1).Text | Should -Be 'day 1 end'
+            Protect-TrexText '\N' -Path $file | Should -Be ($text -replace '\d', '*')
+            (New-TrexInput -Path $file).Bytes | Should -Be $text.Length
+            (Measure-TrexContext -Path $file).Tokens | Should -Be (Measure-TrexContext $text).Tokens
+        }
+        { Edit-TrexText 'ERROR' 'X' -Path $packed -InPlace -ErrorAction Stop } | Should -Throw '*b.log.gz: a compressed file is read, not written*'
+        (Get-TrexDetection -Path $packed).Types[0].Name | Should -Be 'gzip'
+        (New-TrexInput -Path $packed -Map).Bytes | Should -Be (Get-Item $packed).Length
+    }
+
+    It 'searches the parts of a program and of a database that are named' {
+        $found = Select-TrexMatch 'connection' -Path (Join-Path $documented 'libreport.so')
+        $found.Path.Replace('\', '/') | Should -BeLike '*/libreport.so/.rodata'
+        $row = Select-TrexMatch 'refunded' -Path (Join-Path $documented 'shop.db')
+        $row.Path.Replace('\', '/') | Should -BeLike '*/shop.db/orders'
+        $row.LineNumber | Should -Be 2
+        $domains = Group-TrexMatch '\{email}:e' -Key '${e:domain}' -Path (Join-Path $documented 'shop.db') -SortBy Key
+        $domains.Key | Should -Be @('example.com', 'example.org')
+        @($domains | ForEach-Object { $_.Count }) | Should -Be @(2, 1)
+        (Get-TrexLine -Path (Join-Path $documented 'shop.db/customers') -Head 1).Text | Should -Be "1`tAnna Berg`tanna@example.com"
+    }
+
+    It 'passes over a program in a folder, and edits no part of one' {
+        $folder = Join-Path $TestDrive 'programs'
+        New-Item -ItemType Directory -Path $folder | Out-Null
+        Copy-Item -LiteralPath (Join-Path $documented 'libreport.so') -Destination $folder
+        Select-TrexMatch 'connection' -Path $folder | Should -BeNullOrEmpty
+        Select-TrexMatch 'connection' -Path $folder -Binary | Should -Not -BeNullOrEmpty
+        Protect-TrexText 'connection' -Path (Join-Path $folder 'libreport.so') | Should -BeNullOrEmpty
     }
 }
 

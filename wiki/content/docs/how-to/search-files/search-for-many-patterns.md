@@ -427,11 +427,11 @@ also slow, which the names make easy to see.
 
 ### The name is already in use
 
-TREX has patterns of its own with names such as `email`, `card` and `phone`. A file that uses one of
-these names is refused with this error:
+TREX has kinds of its own with names such as `email`, `card` and `phone`. A file that uses one of
+these names gives this error:
 
 ```text
-trex: private.trex: line 2: that name belongs to a built-in atom; pick another
+trex: private.trex: line 2: TREX has a kind with the name email; choose another name
 ```
 
 Choose a longer name, such as `customer_mail`.

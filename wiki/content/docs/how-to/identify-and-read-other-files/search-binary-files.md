@@ -70,7 +70,7 @@ The default command does not print binary data on the screen. It only reports th
 {{< tab name="CLI" >}}
 ```console
 $ trex '\V' firmware.bin
-trex grep: firmware.bin: binary file matches
+trex: firmware.bin: binary file matches
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -367,14 +367,14 @@ assert_eq!(found, [b"hostname=router-14"]);
 {{< tab name="PowerShell" >}}
 ```powershell
 PS> $image[4096..4223] | Set-Content ./device.conf.gz -AsByteStream
-PS> (Get-TrexToken -Path ./device.conf.gz).Text | Select-Object -First 5 | Join-String
+PS> Select-TrexMatch 'hostname=\S+' -Path ./device.conf.gz -Raw
 hostname=router-14
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
 On the command line, `tail -c +4097 firmware.bin | head -c 128 > device.conf.gz` writes these bytes to a file. Then
-`trex tokens device.conf.gz` prints its contents.
+`trex hostname device.conf.gz` searches the text inside.
 
 ## Next steps
 

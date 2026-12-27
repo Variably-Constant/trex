@@ -16,7 +16,7 @@ use trex::records::{Quantifier, Query, RecordHit};
 use trex::report::{Explaining, Members};
 use trex::stats::ScanStats;
 
-use crate::cli_window::{Part, Piece, Restrict, Windowing, edits_within, read_part};
+use crate::cli_window::{Part, Piece, Restrict, Windowing, edits_within, read_part, read_part_to_search};
 
 /// The lines of context a dry run's diff shows around each change where
 /// `-C` names no other number.
@@ -75,6 +75,18 @@ enum Outcome {
     Answered { any: bool },
     /// Read and asked a record-level query: the records that qualify.
     Queried { input: Vec<u8>, byte_base: Option<usize>, line_base: Option<usize>, hits: Vec<RecordHit> },
+}
+
+impl Outcome {
+    /// Whether the input has a match, or a record that qualifies.
+    fn has_match(&self) -> bool {
+        match self {
+            Outcome::Scanned { matches, .. } => !matches.is_empty(),
+            Outcome::Answered { any } => *any,
+            Outcome::Queried { hits, .. } => !hits.is_empty(),
+            Outcome::Skipped | Outcome::Pending | Outcome::Binary | Outcome::Failed(_) => false,
+        }
+    }
 }
 
 /// The backend a command's scan of one input runs on: the device where `--gpu`
@@ -320,16 +332,24 @@ pub(crate) struct Indexes {
 
 impl Indexes {
     /// The indexes found under the directories among `paths`, or none where
-    /// the scan was told to read none.
+    /// the scan was told to read none. An index this program cannot read is
+    /// named on the error output, and its tree is scanned without one.
     fn found(paths: &[String], read_them: bool) -> Indexes {
         let mut trees = Vec::new();
         if read_them {
             for path in paths {
                 let dir = std::path::Path::new(path);
-                if dir.is_dir()
-                    && let Some(index) = trex::index::Index::load(dir)
-                {
-                    trees.push(index);
+                if !dir.is_dir() {
+                    continue;
+                }
+                match trex::index::Index::load(dir) {
+                    Some(index) => trees.push(index),
+                    None if dir.join(trex::index::INDEX_FILE).is_file() => {
+                        crate::out::say!(
+                            "trex: this version cannot read the index of {path}, so it scans every file; run trex index {path} to write a new one"
+                        );
+                    }
+                    None => {}
                 }
             }
         }
@@ -370,18 +390,9 @@ impl Scanning {
         }
     }
 
-    /// The register names a report's template may write: the pattern's, or
-    /// every member's in member order, each once, so `${1}` counts through
-    /// the set's registers as it counts through one pattern's.
-    fn capture_names(&self) -> Vec<String> {
-        match self {
-            Scanning::One(p) => p.capture_names(),
-            Scanning::Set(set) => set.capture_names(),
-        }
-    }
-
-    /// The kind each register binds, in the order [`Self::capture_names`]
-    /// reports them.
+    /// The registers a report's template may write and the kind each binds: the
+    /// pattern's, or every member's in member order, each once, so `${1}`
+    /// counts through the set's registers as it counts through one pattern's.
     ///
     /// Across a set, a name two members bind on different kinds has no one
     /// kind and reports `None`: the same register would otherwise carry a
@@ -412,7 +423,7 @@ impl Scanning {
 
     /// The patterns an index is asked about: the one pattern, or every
     /// member of the set, since a file is skipped only where none can match.
-    fn patterns(&self) -> Vec<&trex::ast::Pattern> {
+    pub(crate) fn patterns(&self) -> Vec<&trex::ast::Pattern> {
         match self {
             Scanning::One(p) => vec![p],
             Scanning::Set(set) => set.patterns().iter().collect(),
@@ -585,12 +596,12 @@ pub(crate) fn declare_file(decls: &mut trex::Declarations, path: &str) -> Result
 /// `value` is the argument after the flag.
 pub(crate) fn declare_flag(decls: &mut trex::Declarations, flag: &str, value: Option<&String>) -> Result<(), String> {
     let Some(value) = value else {
-        let wants = match flag {
-            "--declare" => "a line a pattern file can have",
-            "--shape" | "--shape-after" => "a `name = `pattern`` declaration",
-            _ => "a `name = pattern` declaration",
+        let example = match flag {
+            "--declare" => "let pair = \\W \\N",
+            "--shape" | "--shape-after" => "ticket = `OPS-\\d{1,6}`",
+            _ => "pair = \\W \\N",
         };
-        return Err(format!("{flag} needs {wants}"));
+        return Err(format!("{flag} needs a declaration, as in '{example}'"));
     };
     let line = match flag {
         "--declare" => value.clone(),
@@ -623,11 +634,11 @@ impl RawFlags {
     /// and `--bytes` beside a declaration.
     fn refusal(&self, command: &str) -> Option<String> {
         if self.decode && !self.bytes {
-            return Some(format!("trex {command}: --decode reads a raw search's input as a scan reads it, and takes --bytes"));
+            return Some(format!("trex {command}: --decode goes with --bytes; it reads each input as text, as a scan does"));
         }
         let flag = self.declared.as_ref().filter(|_| self.bytes)?;
         Some(format!(
-            "trex {command}: --bytes takes no {flag}; a raw search reads bytes, not tokens, so a declaration names nothing it reads"
+            "trex {command}: --bytes takes no {flag}; a regular expression reads bytes, not tokens, so it cannot use a declaration"
         ))
     }
 
@@ -813,9 +824,26 @@ fn aggregate_flag(flag: &str) -> Option<Result<trex::typed::Agg, String>> {
 /// nothing cuts it otherwise: a row missing from a table reads exactly like a
 /// key that never occurred.
 pub fn run_aggregate(which: Aggregate, args: &[String]) -> ExitCode {
+    run_table(which, args, Compared::Inputs)
+}
+
+/// What a table's pattern is compared with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Compared {
+    /// The whole of each input, the files inside archives among them, as trex
+    /// scan compares it.
+    Inputs,
+    /// Each line alone, as the one search compares it, over the inputs that the
+    /// one search reads. `here` says that the run named no path and walks the
+    /// working folder, whose files are named without a leading `./`.
+    Lines { here: bool },
+}
+
+/// [`run_aggregate`] with the pattern compared as `compared` says.
+pub(crate) fn run_table(which: Aggregate, args: &[String], compared: Compared) -> ExitCode {
     let name = which.name();
     let usage = format!(
-        "usage: trex {name} PATTERN KEY [FILE|DIR|-]... [--text STRING] [--lib FILE|DIR] [--shape|--shape-after|--kind|--let DECL] [--declare LINE] [--json] [-n N] [--hidden] [--no-ignore] [--no-open] [--binary] [--bytes [--decode]] [--head N|--tail N|--lines A..B] [--record UNIT]\n       trex {name} --patterns FILE KEY [FILE|DIR|-]...\n  KEY is a report template over the pattern's captures and the match's place, e.g. '${{ip:octet1-2}}', '${{path}}' or '${{pattern}}'\n  --sum C --avg C --min C --max C a column over capture C, each repeatable; --pN C the Nth percentile\n  --bytes reads each pattern as a raw search over the input's own bytes; --decode reads the input decoded, as a scan does\n  a PATTERN, KEY or FILE that begins with a dash goes after --"
+        "usage: trex {name} PATTERN KEY [FILE|DIR|-]... [--text STRING] [--lib FILE|DIR] [--shape|--shape-after|--kind|--let DECL] [--declare LINE] [--json] [-n N] [--hidden] [--no-ignore] [--no-open] [--binary] [--bytes [--decode]] [--head N|--tail N|--lines A..B] [--record UNIT]\n       trex {name} --patterns FILE KEY [FILE|DIR|-]...\n  KEY is a template with the pattern's saved names, the file, the line or the pattern of a match, e.g. '${{ip:octet1-2}}', '${{path}}' or '${{pattern}}'\n  --sum C --avg C --min C --max C a column of the saved name C, each repeatable; --pN C the Nth percentile\n  --percentile METHOD    nearest (the default), linear, lower or hybrid\n  --avg-form FORM        repetend writes 10/3 as 3.(3) (the default), rational as 10/3\n  --values SPELLING      exact, natural or tagged; --duration-unit UNIT is ns, ms or s\n  --bytes reads each pattern as a regular expression over the input's own bytes; with --decode, over its text, as a scan does\n  each input is compared whole, so a match can cover several lines; trex PATTERN --{name} KEY compares each line alone\n  a PATTERN, KEY or FILE that begins with a dash goes after --"
     );
     if args.is_empty() {
         crate::out::say!("{usage}");
@@ -877,7 +905,7 @@ pub fn run_aggregate(which: Aggregate, args: &[String]) -> ExitCode {
             let flag = args[i].clone();
             i += 1;
             let Some(v) = args.get(i) else {
-                crate::out::say!("trex: {flag} needs a capture, as in '${{size}}'");
+                crate::out::say!("trex: {flag} needs a saved name, as in '${{size}}'");
                 return ExitCode::FAILURE;
             };
             aggs.push((agg, v.clone()));
@@ -925,11 +953,10 @@ pub fn run_aggregate(which: Aggregate, args: &[String]) -> ExitCode {
             }
             "--text" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    crate::out::say!("trex: --text needs a value");
-                    return ExitCode::FAILURE;
+                text = match crate::text_arg(name, args.get(i), text.is_some()) {
+                    Ok(given) => Some(given),
+                    Err(failed) => return failed,
                 };
-                text = Some(v.clone().into_bytes());
             }
             "-n" => {
                 i += 1;
@@ -1021,8 +1048,13 @@ pub fn run_aggregate(which: Aggregate, args: &[String]) -> ExitCode {
         crate::out::say!("{why}");
         return ExitCode::FAILURE;
     }
-    binary |= raw.bytes;
-    walk.archives_only = raw.bytes;
+    let each_line = matches!(compared, Compared::Lines { .. });
+    // A byte search of the one search reads its input decoded, as text, and only
+    // `--bytes` alone reads the bytes of a binary file.
+    let own_bytes = if each_line { raw.undecoded() } else { raw.bytes };
+    binary |= own_bytes;
+    walk.archives_only = own_bytes;
+    walk.contents = trex::files::Contents::for_search(binary);
     let mut shapes = raw.shapes(&decls);
     // What the table scans: the set `--patterns` names, or the first
     // positional as the pattern; then the key, and the inputs.
@@ -1047,17 +1079,21 @@ pub fn run_aggregate(which: Aggregate, args: &[String]) -> ExitCode {
             match trex::parser::parse_with_shapes(&pattern_src, &shapes) {
                 Ok(p) => Scanning::One(p),
                 Err(e) => {
-                    crate::out::say!("trex: pattern error at byte {}: {}", e.pos, e.msg);
+                    crate::out::say!("trex: {}", crate::out::pattern_error(&pattern_src, &e));
                     return ExitCode::FAILURE;
                 }
             }
         }
     };
-    // Each input is read as text, through no cut, so a pattern reading a
-    // layout is refused as a reading with none refuses it.
-    if let Some(why) = scanning.patterns().into_iter().find_map(trex::engine::refusal_over_text) {
+    // Each input is read as text, so a pattern for another kind of file is
+    // refused.
+    if let Some(why) = scanning.patterns().into_iter().find_map(crate::out::refusal_over_text) {
         crate::out::say!("trex: {why}");
         return ExitCode::FAILURE;
+    }
+    let of_other_lines = scanning.patterns().into_iter().find_map(trex::ast::Pattern::reads_other_lines);
+    if each_line && let Some(what) = of_other_lines {
+        crate::out::say!("trex: {}", crate::cli_grep::on_other_lines(what, &format!("use trex {name}")));
     }
     if positionals.is_empty() {
         crate::out::say!("trex {name}: a KEY template is needed, e.g. '${{0}}' or '${{pattern}}'");
@@ -1065,7 +1101,16 @@ pub fn run_aggregate(which: Aggregate, args: &[String]) -> ExitCode {
     }
     let key_src = positionals.remove(0);
     let paths = positionals;
-    let template = match trex::Template::parse_report(&key_src, &scanning.capture_names()) {
+    if text.is_some() && !paths.is_empty() {
+        return crate::text_and_path(name);
+    }
+    // A key without a reference puts every match under one key. Where it is the
+    // name of a file, the run gives no key, and that file would not be read.
+    if !key_src.contains("${") && std::path::Path::new(&key_src).exists() {
+        crate::out::say!("trex {name}: '{key_src}' is read as the key, and it is the name of a file; give a key such as '${{0}}' before the files");
+        return ExitCode::FAILURE;
+    }
+    let template = match trex::Template::parse_report_of_kinds(&key_src, &scanning.capture_kinds()) {
         Ok(t) => t,
         Err(e) => {
             crate::out::say!("trex: key error at byte {}: {}", e.pos, e.msg);
@@ -1116,16 +1161,37 @@ pub fn run_aggregate(which: Aggregate, args: &[String]) -> ExitCode {
         // A table reads no records.
         entries: EntriesWanted::No,
     };
+    let by_line = match (&scanning, each_line) {
+        (Scanning::One(pattern), true) => Some(crate::cli_by_line::ByLine {
+            pattern,
+            shapes: &shapes,
+            tokens: !raw.bytes,
+            lists: how.lists,
+            longest: template.reads_longest(),
+        }),
+        (Scanning::Set(_), true) => unreachable!("the one search refuses --patterns under a table flag"),
+        (Scanning::One(_) | Scanning::Set(_), false) => None,
+    };
     let mut grouped = trex::aggregate::Table::new(columns);
     let mut failed = false;
-    let mut tally = |path: &str, part: &Part| {
+    // `nul_ends` says that a NUL byte ends a line too, as in a part of a program.
+    let mut tally = |path: &str, part: &Part, nul_ends: bool| {
         let input = part.text.as_slice();
-        let (matches, of_member, _no_entries) = scan_found(&scanning, input, &shapes, how);
         // The line feeds are read only for a key that writes a line or a column,
         // and the longest ends are found only for one that writes them.
         let feeds = template.reads_place().then(|| trex::lattice::Pyramid::<trex::lattice::Feeds>::of(input));
         let lines = feeds.as_ref().map(|feeds| trex::lattice::Lines::new(input, feeds));
-        let longest = template.reads_longest().then(|| longest_found(&scanning, input, &shapes, &matches, &of_member));
+        let (matches, of_member, longest) = match by_line {
+            Some(by_line) => {
+                let (matches, longest) = by_line.matches_of(input, nul_ends);
+                (matches, Vec::new(), by_line.longest.then_some(longest))
+            }
+            None => {
+                let (matches, of_member, _no_entries) = scan_found(&scanning, input, &shapes, how);
+                let longest = template.reads_longest().then(|| longest_found(&scanning, input, &shapes, &matches, &of_member));
+                (matches, of_member, longest)
+            }
+        };
         grouped.tally_in(input, &matches, |k, m| {
             let (line, col) = lines.as_ref().map_or((0, 0), |lines| {
                 let (line, col) = lines.line_col(m.start);
@@ -1151,17 +1217,22 @@ pub fn run_aggregate(which: Aggregate, args: &[String]) -> ExitCode {
     };
     // Every input is read as a scan reads it: decoded, cut to the window where
     // one is named, and a binary one passed over unless `--binary` asks for
-    // it, with a lone input named outright refused aloud.
+    // it, with a lone input named outright refused aloud. The one search names
+    // a binary file that has a match, so it reads the text of one.
     let asked = trex::window::Asked {
         numbers: template.reads_place(),
         offsets: template.reads_offsets(),
-        binary,
-        units: false,
+        binary: binary || each_line,
         undecoded: raw.undecoded(),
+        ..trex::window::Asked::default()
+    };
+    let named = |src: &Source| match compared {
+        Compared::Lines { here } => crate::cli_grep::shown_source(src, if here { &[] } else { &paths }),
+        Compared::Inputs => src.name(),
     };
     match (&text, paths.is_empty()) {
         (Some(bytes), _) => match Part::of_text(bytes.clone(), windowing.select, &unit) {
-            Ok(part) => tally("", &part),
+            Ok(part) => tally("", &part, false),
             Err(e) => {
                 crate::out::say!("trex: {e}");
                 failed = true;
@@ -1172,32 +1243,37 @@ pub fn run_aggregate(which: Aggregate, args: &[String]) -> ExitCode {
                 crate::out::say!("trex: - holds a NUL byte and is binary; --binary scans it");
                 failed = true;
             }
-            Ok(part) => tally("-", &part),
+            Ok(part) => tally("-", &part, false),
             Err(e) => {
                 crate::out::say!("trex: -: {e}");
                 failed = true;
             }
         },
         (None, false) => {
-            let mut inputs = trex::files::Walk::new(&paths, &walk);
-            for e in inputs.errors_found() {
-                crate::out::say!("trex: {e}");
-                failed = true;
-            }
-            let lone = !paths.iter().any(|p| std::path::Path::new(p).is_dir()) && !inputs.several();
-            while let Some(src) = next_input(&mut inputs, &mut failed) {
-                let src = &src;
-                match read_part(src, windowing.select, &unit, asked) {
-                    Ok(part) if part.binary && !binary => {
-                        if lone {
-                            crate::out::say!("trex: {} holds a NUL byte and is binary; --binary scans it", src.name());
+            let mut walks = if each_line { crate::cli_grep::walks_of(&paths, &walk) } else { vec![trex::files::Walk::new(&paths, &walk)] };
+            let one_walk = walks.len() == 1 && !paths.iter().any(|p| std::path::Path::new(p).is_dir());
+            for inputs in &mut walks {
+                for e in inputs.errors_found() {
+                    crate::out::say!("trex: {e}");
+                    failed = true;
+                }
+                let lone = one_walk && !inputs.several();
+                while let Some(src) = next_input(inputs, &mut failed) {
+                    let name = named(&src);
+                    match read_part_to_search(&src, windowing.select, &unit, asked) {
+                        Ok(part) if part.binary && !binary => {
+                            if lone {
+                                crate::out::say!("trex: {name} holds a NUL byte and is binary; --binary scans it");
+                                failed = true;
+                            } else if by_line.is_some_and(|by_line| by_line.matches_in_binary(&part.text)) {
+                                crate::out::say!("trex: {name}: binary file matches, so the table leaves it out; --binary counts it");
+                            }
+                        }
+                        Ok(part) => tally(&name, &part, src.is_named_part()),
+                        Err(e) => {
+                            crate::out::say!("trex: {name}: {e}");
                             failed = true;
                         }
-                    }
-                    Ok(part) => tally(&src.name(), &part),
-                    Err(e) => {
-                        crate::out::say!("trex: {}: {e}", src.name());
-                        failed = true;
                     }
                 }
             }
@@ -1214,23 +1290,32 @@ pub fn run_aggregate(which: Aggregate, args: &[String]) -> ExitCode {
     // as a sum of nothing rather than as nothing to sum.
     let clock = trex::Clock::current();
     let columns = grouped.columns();
-    let cells: Vec<Vec<String>> = all[..shown]
-        .iter()
-        .map(|row| {
-            columns
-                .iter()
-                .zip(&row.values)
-                .map(|(col, held)| {
-                    held.and_then(|v| v.report(col.agg, col.kind, style, form, pct, clock))
-                        .unwrap_or_else(|| "-".to_string())
-                })
-                .collect()
-        })
-        .collect();
+    let mut cells: Vec<Vec<String>> = vec![Vec::with_capacity(columns.len()); shown];
+    for (c, col) in columns.iter().enumerate() {
+        let write = if json { trex::typed::Collected::report } else { trex::typed::Collected::report_text };
+        let mut without: Vec<(&[u8], &trex::typed::Collected)> = Vec::new();
+        for (row, cells) in all[..shown].iter().zip(&mut cells) {
+            let value = row.values[c].and_then(|held| write(held, col.agg, col.kind, style, form, pct, clock));
+            if value.is_none() {
+                without.extend(row.values[c].map(|held| (row.key, held)));
+            }
+            cells.push(value.unwrap_or_else(|| "-".to_string()));
+        }
+        if let Some(why) = trex::aggregate::no_value(col.agg, &without, shown) {
+            crate::out::say!("trex: {} {} {why}", col.agg.flag(), col.register);
+        }
+    }
     let headings: Vec<String> =
         columns.iter().map(|col| format!("{} {}", col.agg.flag(), col.register)).collect();
     let table: Vec<(Vec<u8>, u64)> = all[..shown].iter().map(|row| (row.key.to_vec(), row.count)).collect();
+    if grouped.matched() > 0 {
+        crate::out::found();
+    }
     print_aggregate(which, &table, all.len(), grouped.matched(), json, &headings, &cells);
+    let found_none = each_line && !raw.bytes && !failed && grouped.matched() == 0;
+    if found_none && of_other_lines.is_none() && scanning.patterns().iter().any(|pattern| pattern.can_cover_lines()) {
+        crate::out::say!("trex: {}", crate::cli_grep::on_no_line(&format!("use trex {name}")));
+    }
     if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
@@ -1240,28 +1325,25 @@ fn column_error(e: &trex::aggregate::ColumnError) -> String {
     use trex::aggregate::ColumnError;
     match e {
         ColumnError::NotOneRegister { agg, spec } => {
-            format!("{} takes one capture, as in '${{size}}', not {spec:?}", agg.flag())
+            format!("{} takes one saved name, as in '${{size}}', not '{spec}'", agg.flag())
         }
         ColumnError::NotBound { agg, register } => {
-            format!("{} names ${{{register}}}, which the pattern does not bind", agg.flag())
+            format!("{} {register} is not possible: the pattern saves nothing as {register}", agg.flag())
         }
         ColumnError::NoSingleKind { agg, register } => format!(
-            "{} needs a capture binding one typed kind, and ${{{register}}} binds a run, a repetition \
-             or an alternation, whose kind differs between matches",
-            agg.flag()
+            "{} {register} is not possible: {}",
+            agg.flag(),
+            trex::aggregate::SEVERAL_KINDS
         ),
-        ColumnError::NotAdmitted { agg, register, kind } => {
-            let why = if agg.needs_arithmetic() {
-                "adding one is not defined. Numeric kinds are number, bytesize, duration, money and percent"
-            } else {
-                "it carries no value to order. Ordered kinds are the numeric ones plus timestamp, version \
-                 and address"
-            };
-            format!("{} over ${{{register}}}, which binds a {}, and {why}.", agg.flag(), kind.name())
-        }
+        ColumnError::NotAdmitted { agg, register, kind } => format!(
+            "{} {register} is not possible: its kind is {}, and {}",
+            agg.flag(),
+            kind.name(),
+            trex::aggregate::kinds_admitted(*agg)
+        ),
         ColumnError::LinearOnOrdered { register, kind } => format!(
-            "--percentile linear cannot interpolate a {}, which ${{{register}}} binds. Use nearest, lower, \
-             or hybrid, which interpolates only where a kind allows it.",
+            "--percentile linear over {register} is not possible: its kind is {}, and nothing between two of them can \
+             be computed; use nearest, lower or hybrid",
             kind.name()
         ),
     }
@@ -1502,10 +1584,10 @@ pub(crate) enum RecordSpec {
     Span(String),
 }
 
-/// `pattern`, where it needs no layout, since these commands read every input
-/// as text through no cut; else the refusal a reading with no layout gives it.
+/// `pattern`, where it can match in text, which is how these commands read
+/// every input; else why it cannot.
 fn read_over_text(pattern: trex::ast::Pattern) -> Result<trex::ast::Pattern, String> {
-    match trex::engine::refusal_over_text(&pattern) {
+    match crate::out::refusal_over_text(&pattern) {
         Some(why) => Err(why),
         None => Ok(pattern),
     }
@@ -1520,7 +1602,7 @@ pub(crate) fn record_unit_of(
     use trex::records::RecordUnit;
     let parse = |flag: &str, src: &str| {
         trex::parser::parse_with_shapes(src, shapes)
-            .map_err(|e| format!("{flag}: pattern error in {src:?} at byte {}: {}", e.pos, e.msg))
+            .map_err(|e| format!("{flag}: {}", crate::out::pattern_error(src, &e)))
             .and_then(|p| read_over_text(p).map_err(|why| format!("{flag}: {why}")))
     };
     match record {
@@ -1570,10 +1652,10 @@ fn record_json(path: Option<&str>, input: &[u8], index: &LineIndex, hit: &Record
     out
 }
 
-/// Print the qualifying records of one input as the lines they cover, each
-/// as `path:line:text` where the report names its inputs and bare where it
-/// does not, the matches of the present patterns painted, no line printed
-/// twice, and `--` between records that do not touch.
+/// Print the text of each qualifying record of one input, every line of it as
+/// `path:line:text` where the report names its inputs and bare where it does
+/// not. The matches of the present patterns are painted, no text is printed
+/// twice, and `--` goes between records whose lines do not touch.
 fn print_records(
     prefix: Option<&str>,
     input: &[u8],
@@ -1588,26 +1670,35 @@ fn print_records(
     // the records rather than from a lex, and only a report that paints the
     // kinds needs one.
     let tokens = if painter.paints_kinds() { trex::lexer::lex(input) } else { Vec::new() };
-    let mut last_printed: Option<usize> = None;
+    // The line printed last, and the offset its printed text ends at.
+    let mut printed: Option<(usize, usize)> = None;
     for hit in hits {
         let (first, last) = record_lines(index, hit);
-        if let Some(done) = last_printed
-            && first > done + 1
-        {
+        if printed.is_some_and(|(done, _end)| first > done + 1) {
             crate::out::line("--");
         }
         for line in first..=last {
-            if last_printed.is_some_and(|done| line <= done) {
+            let (line_start, line_end) = index.line_span(line);
+            let (mut s, e) = (line_start.max(hit.start), line_end.min(hit.end));
+            if let Some((done, end)) = printed {
+                if line < done || (line == done && e <= end) {
+                    continue;
+                }
+                if line == done {
+                    s = s.max(end);
+                }
+            }
+            // A record that starts at the end of a line has no text in it.
+            if s >= e && line_start < line_end {
                 continue;
             }
-            let (s, e) = index.line_span(line);
             let here: Vec<trex::Match> = painted
                 .iter()
                 .filter(|m| m.start < e && (m.end > s || m.start >= s))
                 .cloned()
                 .collect();
-            print_line(prefix, input, index, line, true, &here, painter, &tokens);
-            last_printed = Some(line);
+            crate::out::bytes_line(&trex::report::painted_part_bytes(prefix, input, index, line, (s, e), true, &here, painter, &tokens));
+            printed = Some((line, e));
         }
     }
 }
@@ -2010,25 +2101,6 @@ fn report_records_unprefixed(
     }
 }
 
-/// Print one line as the `-v` and `--passthru` reports write it, as
-/// [`trex::report::painted_line`] spells it.
-// The eight are one line and everything needed to paint it: where it came
-// from, the input and its line index, which line, whether the report selected
-// it or is carrying it along, the matches in it, the painter, and the tokens.
-#[allow(clippy::too_many_arguments)]
-fn print_line(
-    prefix: Option<&str>,
-    input: &[u8],
-    index: &LineIndex,
-    line: usize,
-    selected: bool,
-    matches: &[trex::Match],
-    painter: &trex::paint::Painter,
-    tokens: &[trex::token::Token],
-) {
-    crate::out::bytes_line(&trex::report::painted_line_bytes(prefix, input, index, line, selected, matches, painter, tokens));
-}
-
 /// The lines report: under `-v` the lines no match touches, each selected,
 /// with the context lines the report asks for around them; under
 /// `--passthru` every line, the touched ones selected with their matches
@@ -2132,7 +2204,7 @@ fn scan_fields(how: FieldsScan<'_>) -> ExitCode {
                 failed = true;
             }
             while let Some(src) = next_input(&mut inputs, &mut failed) {
-                match read_part(&src, how.windowing.select, how.unit, asked) {
+                match read_part_to_search(&src, how.windowing.select, how.unit, asked) {
                     Ok(part) => take(Some(src.name()), part, &mut failed),
                     Err(e) => {
                         crate::out::say!("trex: {}: {e}", src.name());
@@ -2215,8 +2287,8 @@ fn print_scan_help() {
     println!("                   --tail N the last N, --lines A..B records A through B");
     println!("  --follow         scan what each file gains as it grows, after its --tail");
     println!("  --keep-count     keep a followed file's -m count when it is truncated or replaced");
-    println!("  --bytes          read every pattern as a raw search over the input's own bytes, binary files included;");
-    println!("                   --decode reads the input decoded, as a scan does");
+    println!("  --bytes          read every pattern as a regular expression over the input's own bytes, binary files included;");
+    println!("                   with --decode, over its text, as a scan does");
     println!("  --longest-end    report where each match's longest reading ends: longest_end=N on a report's lines,");
     println!("                   longest_end in --json; ${{longest_end}} and ${{0:longest}} ask for it in a --format");
     println!("  a PATTERN or FILE that begins with a dash goes after --");
@@ -2475,11 +2547,10 @@ pub fn run_scan(args: &[String]) -> ExitCode {
             }
             "--text" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    crate::out::say!("trex: --text needs a value");
-                    return ExitCode::FAILURE;
+                text = match crate::text_arg("scan", args.get(i), text.is_some()) {
+                    Ok(given) => Some(given),
+                    Err(failed) => return failed,
                 };
-                text = Some(v.clone().into_bytes());
             }
             "-v" | "--invert-match" => grep.invert = true,
             "-x" | "--line-regexp" => grep.whole_line = true,
@@ -2656,15 +2727,16 @@ pub fn run_scan(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     if raw.bytes && fields_table {
-        crate::out::say!("trex scan: --bytes takes no --fields; --fields reads the fields of a \\{{name}} in a token pattern, and a raw search names none");
+        crate::out::say!("trex scan: --bytes takes no --fields, which prints the parts of a \\{{name}} in a TREX pattern");
         return ExitCode::FAILURE;
     }
     if raw.bytes && grep.index {
-        crate::out::say!("trex scan: --bytes takes no --index; an index summarizes each file's decoded text, and a raw search reads the file's bytes");
+        crate::out::say!("trex scan: --bytes takes no --index; an index is made from the text of each file, and --bytes reads the file's own bytes");
         return ExitCode::FAILURE;
     }
     binary |= raw.bytes;
     walk.archives_only = raw.bytes;
+    walk.contents = trex::files::Contents::for_search(binary);
     let mut shapes = raw.shapes(&decls);
 
     if grep.type_list {
@@ -2709,14 +2781,14 @@ pub fn run_scan(args: &[String]) -> ExitCode {
             if !binary {
                 let holds_nul = match src {
                     Source::File(path) => trex::files::is_binary_file(path),
-                    Source::Member { bytes, .. } => Ok(trex::files::is_binary(bytes)),
+                    Source::Member { bytes, .. } => Ok(src.is_binary(bytes)),
                     Source::Stdin => Ok(false),
                 };
                 match holds_nul {
                     Ok(false) => {}
                     Ok(true) => {
                         if lone {
-                            crate::out::say!("trex: {} holds a NUL byte and is binary; --binary scans it", src.name());
+                            crate::out::say!("trex: {} holds a NUL byte and is binary; --binary lists it", src.name());
                             failed = true;
                         }
                         continue;
@@ -2908,7 +2980,7 @@ pub fn run_scan(args: &[String]) -> ExitCode {
     // alternation where there are several, or else the first positional.
     let mut patterns = grep.patterns.clone();
     for file in &grep.pattern_files {
-        match std::fs::read_to_string(file) {
+        match trex::encoding::read_text(file) {
             Ok(lines) => {
                 patterns.extend(lines.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string));
             }
@@ -2948,34 +3020,36 @@ pub fn run_scan(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         } else if patterns.len() == 1 {
             patterns.remove(0)
-        } else if raw.bytes {
+        } else {
             // Each is read alone first, so one whose brackets only close in
-            // the join is refused. A plain group captures in a raw search, so
-            // the join's groups do not.
+            // the join is refused, and the place of a mistake is a place in it.
             for src in &patterns {
                 if let Err(e) = trex::parser::parse_with_shapes(src, &shapes) {
-                    crate::out::say!("trex: pattern error in {src:?} at byte {}: {}", e.pos, e.msg);
+                    crate::out::say!("trex: {}", crate::out::pattern_error(src, &e));
                     return ExitCode::FAILURE;
                 }
             }
-            patterns.iter().map(|p| format!("(?:{p})")).collect::<Vec<_>>().join("|")
-        } else {
-            patterns.iter().map(|p| format!("({p})")).collect::<Vec<_>>().join(" | ")
+            // A plain group captures in a raw search, so the join's do not.
+            let (open, between) = if raw.bytes { ("(?:", "|") } else { ("(", " | ") };
+            patterns.iter().map(|p| format!("{open}{p})")).collect::<Vec<_>>().join(between)
         };
         pattern_text.clone_from(&pattern_src);
         match trex::parser::parse_with_shapes(&pattern_src, &shapes) {
             Ok(p) => Scanning::One(p),
             Err(e) => {
-                crate::out::say!("trex: pattern error at byte {}: {}", e.pos, e.msg);
+                crate::out::say!("trex: {}", crate::out::pattern_error(&pattern_src, &e));
                 return ExitCode::FAILURE;
             }
         }
     };
-    // Each input is read as text, through no cut, so a pattern reading a
-    // layout is refused as a reading with none refuses it.
-    if let Some(why) = scanning.patterns().into_iter().find_map(trex::engine::refusal_over_text) {
+    // Each input is read as text, so a pattern for another kind of file is
+    // refused.
+    if let Some(why) = scanning.patterns().into_iter().find_map(crate::out::refusal_over_text) {
         crate::out::say!("trex: {why}");
         return ExitCode::FAILURE;
+    }
+    if let Some(note) = scanning.patterns().into_iter().find_map(crate::out::note_on_empty) {
+        crate::out::say!("trex: {note}");
     }
     let paths = positionals;
 
@@ -3054,7 +3128,7 @@ pub fn run_scan(args: &[String]) -> ExitCode {
     let query = if grep.queries() {
         let parse = |src: &str| match trex::parser::parse_with_shapes(src, &shapes) {
             Ok(p) => read_over_text(p),
-            Err(e) => Err(format!("pattern error in {src:?} at byte {}: {}", e.pos, e.msg)),
+            Err(e) => Err(crate::out::pattern_error(src, &e)),
         };
         let (positives, set) = match &scanning {
             Scanning::Set(set) => (Vec::new(), Some((**set).clone())),
@@ -3100,47 +3174,13 @@ pub fn run_scan(args: &[String]) -> ExitCode {
         None => None,
         Some((named, says_before, says_after)) => {
             let unit = if named == "record" {
-                match &grep.record {
-                    Some(RecordSpec::Named(name)) => match trex::records::RecordUnit::parse(name) {
-                        Ok(unit) => unit,
-                        Err(e) => {
-                            crate::out::say!("trex: --record: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    },
-                    Some(RecordSpec::Start(src)) => {
-                        match trex::parser::parse_with_shapes(src, &shapes).map(read_over_text) {
-                            Ok(Ok(p)) => trex::records::RecordUnit::Start(p),
-                            Ok(Err(why)) => {
-                                crate::out::say!("trex: --record-start: {why}");
-                                return ExitCode::FAILURE;
-                            }
-                            Err(e) => {
-                                crate::out::say!("trex: --record-start: pattern error at byte {}: {}", e.pos, e.msg);
-                                return ExitCode::FAILURE;
-                            }
-                        }
-                    }
-                    Some(RecordSpec::Span(src)) => {
-                        match trex::parser::parse_with_shapes(src, &shapes).map(read_over_text) {
-                            Ok(Ok(p)) => trex::records::RecordUnit::Span(p),
-                            Ok(Err(why)) => {
-                                crate::out::say!("trex: --record-span: {why}");
-                                return ExitCode::FAILURE;
-                            }
-                            Err(e) => {
-                                crate::out::say!("trex: --record-span: pattern error at byte {}: {}", e.pos, e.msg);
-                                return ExitCode::FAILURE;
-                            }
-                        }
-                    }
-                    None => {
-                        crate::out::say!(
-                            "trex: the context flags read `record` from --record, --record-start or --record-span, and none was given"
-                        );
-                        return ExitCode::FAILURE;
-                    }
+                if grep.record.is_none() {
+                    crate::out::say!(
+                        "trex: the context flags read `record` from --record, --record-start or --record-span, and none was given"
+                    );
+                    return ExitCode::FAILURE;
                 }
+                record_unit.clone()
             } else {
                 match trex::records::RecordUnit::parse(&named) {
                     Ok(unit) => unit,
@@ -3154,7 +3194,7 @@ pub fn run_scan(args: &[String]) -> ExitCode {
         }
     };
     let report_template = match &format {
-        Some(src) => match trex::Template::parse_report(src, &scanning.capture_names()) {
+        Some(src) => match trex::Template::parse_report_of_kinds(src, &scanning.capture_kinds()) {
             Ok(t) => Some(t),
             Err(e) => {
                 crate::out::say!("trex: --format error at byte {}: {}", e.pos, e.msg);
@@ -3364,8 +3404,7 @@ pub fn run_scan(args: &[String]) -> ExitCode {
     // cuts a file.
     if let Some(text) = text {
         if !paths.is_empty() {
-            crate::out::say!("trex scan: --text and a path cannot both be given");
-            return ExitCode::FAILURE;
+            return crate::text_and_path("scan");
         }
         if files_with_matches || grep.files_without_match {
             crate::out::say!("trex scan: -l and -L name files and take no --text");
@@ -3394,6 +3433,9 @@ pub fn run_scan(args: &[String]) -> ExitCode {
             }
             let mut stats = ScanStats { searching: began.elapsed(), ..ScanStats::default() };
             stats.count_records(&index, input.len(), &record_spans(&hits));
+            if !hits.is_empty() {
+                crate::out::found();
+            }
             report_records_unprefixed(&input, &index, &hits, &report, q.names());
             if let Some(form) = grep.stats {
                 print_stats(stats, form, started.elapsed());
@@ -3427,6 +3469,9 @@ pub fn run_scan(args: &[String]) -> ExitCode {
         let explaining =
             explaining_wanted.then(|| explaining_over(&scanning, &input, &shapes, members, &route));
         let (entries, mut failed) = entry_records(&input, read, None);
+        if !matches.is_empty() {
+            crate::out::found();
+        }
         let reported = report_unprefixed(
             "",
             &input,
@@ -3613,7 +3658,7 @@ pub fn run_scan(args: &[String]) -> ExitCode {
     // Every report that writes a match writes its span or its offsets, so it
     // places a tail whose place is not known without counting.
     let asked_read =
-        trex::window::Asked { numbers, offsets: places, binary, units: false, undecoded: raw.undecoded() };
+        trex::window::Asked { numbers, offsets: places, binary, undecoded: raw.undecoded(), ..trex::window::Asked::default() };
     let asked = scanning.patterns();
     // A resident answering this scan holds the files scans read before, each with
     // its lattice. A plain scan of one pattern reads a held file through its
@@ -3628,7 +3673,7 @@ pub fn run_scan(args: &[String]) -> ExitCode {
             *slot = Outcome::Skipped;
             return;
         }
-        let part = match read_part(src, grep.windowing.select, &record_unit, asked_read) {
+        let part = match read_part_to_search(src, grep.windowing.select, &record_unit, asked_read) {
             Ok(p) => p,
             Err(e) => {
                 *slot = Outcome::Failed(format!("cannot read {}: {e}", src.name()));
@@ -3799,6 +3844,9 @@ pub fn run_scan(args: &[String]) -> ExitCode {
                     index.observe(file, input);
                 }
             }
+        }
+        if outcomes.iter().any(Outcome::has_match) {
+            crate::out::found();
         }
         if !prefixed {
             // One input that is not a directory: each match is reported as
@@ -4104,6 +4152,8 @@ enum Change {
     Pending,
     Binary,
     Failed(String),
+    /// The input has a match, and the new text could not be written, with the reason.
+    NotWritten(String),
     Unchanged,
     /// The unified diff a dry run prints.
     Diff(String),
@@ -4178,7 +4228,7 @@ fn formatted<M: trex::Spanned>(
 /// work: a run of digits is a card only under the Luhn check, a token a JWT
 /// only under its header, so what is masked is what the kinds recognize.
 pub fn run_redact(args: &[String]) -> ExitCode {
-    const USAGE: &str = "usage: trex redact PATTERN [FILE|DIR|-]... [--text STRING] [--keep 'name:acc, ...'] [--mask C] [--lib FILE|DIR] [--shape|--shape-after|--kind|--let DECL] [--declare LINE] [--in-place] [--dry-run] [--interactive [--explain] [--show-skipped]] [-U] [-C N] [--hidden] [--no-ignore] [--no-open] [--binary] [--bytes [--decode]] [--head N|--tail N|--lines A..B] [--record UNIT] [--follow]\n  --keep names the fields left readable, written as a template writes them: card:last4, ip:octet1-2, email:domain\n  --bytes reads PATTERN as a raw search over the input's own bytes; --decode reads the input decoded, as a scan does\n  a PATTERN or FILE that begins with a dash goes after --";
+    const USAGE: &str = "usage: trex redact PATTERN [FILE|DIR|-]... [--text STRING] [--keep 'name:acc, ...'] [--mask C] [--lib FILE|DIR] [--shape|--shape-after|--kind|--let DECL] [--declare LINE] [--in-place] [--dry-run] [--interactive [--explain] [--show-skipped]] [-U|--update-all] [-C N] [--require-match] [--hidden] [--no-ignore] [--no-open] [--binary] [--bytes [--decode]] [--head N|--tail N|--lines A..B] [--record UNIT] [--follow]\n  a redaction also searches the text inside quotes, as in {\"email\":\"ann@example.com\"}, so one pattern can mask more than trex scan finds\n  --keep names the fields left readable, written as a template writes them: card:last4, ip:octet1-2, email:domain\n  --bytes reads PATTERN as a regular expression over the input's own bytes; with --decode, over its text, as a scan does\n  a PATTERN or FILE that begins with a dash goes after --";
     if args.is_empty() {
         eprintln!("{USAGE}");
         return ExitCode::FAILURE;
@@ -4196,6 +4246,7 @@ pub fn run_redact(args: &[String]) -> ExitCode {
     let mut mask_src = "*".to_string();
     let mut in_place = false;
     let mut dry_run = false;
+    let mut require_match = false;
     let mut interactive = false;
     let mut explain = false;
     let mut show_skipped = false;
@@ -4277,6 +4328,7 @@ pub fn run_redact(args: &[String]) -> ExitCode {
                 };
                 mask_src = v.clone();
             }
+            "--require-match" => require_match = true,
             "--in-place" => in_place = true,
             "--dry-run" => dry_run = true,
             "--explain" => explain = true,
@@ -4306,11 +4358,10 @@ pub fn run_redact(args: &[String]) -> ExitCode {
             }
             "--text" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("trex: --text needs a value");
-                    return ExitCode::FAILURE;
+                text = match crate::text_arg("redact", args.get(i), text.is_some()) {
+                    Ok(given) => Some(given),
+                    Err(failed) => return failed,
                 };
-                text = Some(v.clone().into_bytes());
             }
             flag => return crate::unknown_flag("redact", flag),
         }
@@ -4322,6 +4373,7 @@ pub fn run_redact(args: &[String]) -> ExitCode {
     }
     binary |= raw.bytes;
     walk.archives_only = raw.bytes;
+    walk.contents = trex::files::Contents::for_search(binary);
     let shapes = raw.shapes(&decls);
 
     if interactive && (in_place || dry_run) {
@@ -4341,14 +4393,14 @@ pub fn run_redact(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
         Err(e) => {
-            eprintln!("trex: pattern error at byte {}: {}", e.pos, e.msg);
+            eprintln!("trex: {}", crate::out::pattern_error(pattern_src, &e));
             return ExitCode::FAILURE;
         }
     };
-    let names = pattern.capture_names();
+    let kinds = pattern.capture_kinds();
     let mut keeps: Vec<trex::Keep> = Vec::new();
     for src in &keep_srcs {
-        match trex::Keep::parse_list(src, &names) {
+        match trex::Keep::parse_list_of_kinds(src, &kinds) {
             Ok(list) => keeps.extend(list),
             Err(e) => {
                 eprintln!("trex: --keep error at byte {}: {}", e.pos, e.msg);
@@ -4376,13 +4428,14 @@ pub fn run_redact(args: &[String]) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    if windowing.follow && require_match {
+        eprintln!("trex redact: a followed file never ends, so --follow takes no --require-match");
+        return ExitCode::FAILURE;
+    }
 
     let a_directory = paths.iter().any(|p| std::path::Path::new(p).is_dir());
     let mut inputs = match text {
-        Some(_) if !paths.is_empty() => {
-            eprintln!("trex redact: --text and a path cannot both be given");
-            return ExitCode::FAILURE;
-        }
+        Some(_) if !paths.is_empty() => return crate::text_and_path("redact"),
         // The text given inline is the only input, so the walk is given no
         // path.
         Some(_) => Walk::new(&[], &walk),
@@ -4394,7 +4447,9 @@ pub fn run_redact(args: &[String]) -> ExitCode {
     }
 
     // A redaction rewrites every match, so it stops short of none, and reads
-    // no records.
+    // no records. It searches the text inside quotes as well, since a value in
+    // JSON is there.
+    let unsearched_said = std::sync::atomic::AtomicBool::new(false);
     let found = |input: &[u8]| {
         let (matches, _no_entries) = scan_one(
             &pattern,
@@ -4408,7 +4463,30 @@ pub fn run_redact(args: &[String]) -> ExitCode {
             None,
             EntriesWanted::No,
         );
-        matches
+        if let Some(condition) = trex::quoted::not_searched(&pattern, input)
+            && !unsearched_said.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            crate::out::say!(
+                "trex redact: {condition} compares with the rest of the input, so the text inside quotes is not searched; without this condition it is"
+            );
+        }
+        trex::quoted::with_matches_in_strings(&pattern, input, &shapes, matches)
+    };
+    // A `--keep` field whose value is not written as one that has the part is
+    // named once, since all of such a value is masked.
+    let told: Vec<std::sync::atomic::AtomicBool> =
+        keeps.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+    let redacted = |text: &[u8], matches: &[trex::Match], mask: &mut trex::Mask| {
+        use std::sync::atomic::Ordering::Relaxed;
+        for (keep, told) in keeps.iter().zip(&told) {
+            if !told.load(Relaxed) && keep.misfits(matches, text) > 0 && !told.swap(true, Relaxed) {
+                crate::out::say!(
+                    "trex redact: --keep {}: a value does not have this part, so all of the value is masked",
+                    keep.written()
+                );
+            }
+        }
+        trex::redactions_with_shapes(text, matches, &keeps, mask, &pattern, &shapes)
     };
     // One input and no request to edit it in place: the redacted bytes go
     // to the standard output. Where a window is named, the window alone is
@@ -4428,6 +4506,7 @@ pub fn run_redact(args: &[String]) -> ExitCode {
         let asked = trex::window::Asked {
             offsets: followed.is_some(),
             binary,
+            growing: followed.is_some(),
             undecoded: raw.undecoded(),
             ..trex::window::Asked::default()
         };
@@ -4439,28 +4518,20 @@ pub fn run_redact(args: &[String]) -> ExitCode {
             }
         };
         if let Some(path) = followed {
-            let lists = pattern.has_list_registers();
-            let mut edits = |held: &[u8], spans: &[trex::Span]| {
-                let matches = if lists {
-                    trex::captures_with_shapes_and_lists(&pattern, held, &shapes, spans)
-                } else {
-                    trex::captures_with_shapes(&pattern, held, &shapes, spans)
-                };
-                trex::redactions_with_shapes(held, &matches, &keeps, &mut mask, &pattern, &shapes)
-            };
+            let mut edits = |held: &[u8], matches: &[trex::Match]| redacted(held, matches, &mut mask);
+            let edits = crate::cli_follow::Edits::Redaction(&mut edits);
             let count = crate::cli_follow::EditCount::default();
-            return crate::cli_follow::follow_edit("redact", path, &part, &pattern, &shapes, count, &mut edits);
+            return crate::cli_follow::follow_edit("redact", path, &part, &pattern, &shapes, count, edits);
         }
         let input = part.text;
-        let edits = trex::redactions_with_shapes(&input, &found(&input), &keeps, &mut mask, &pattern, &shapes);
+        let edits = redacted(&input, &found(&input), &mut mask);
         let mut stdout = std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
         if let Err(e) = write_edited(&mut stdout, &input, &edits) {
             eprintln!("trex: cannot write the standard output: {e}");
             return ExitCode::FAILURE;
         }
-        // An error the walk or a container reported ends the run with status
-        // 1 once the one input is written, as a scan ends.
-        return if walk_errors.is_empty() && !container_failed { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        let failed = !walk_errors.is_empty() || container_failed;
+        return end_of_one("redact", &one, edits.is_empty().then_some(&input[..]), failed, require_match);
     }
     if text.is_some() {
         eprintln!("trex: --in-place, --dry-run and --interactive need a FILE (not --text)");
@@ -4478,22 +4549,24 @@ pub fn run_redact(args: &[String]) -> ExitCode {
         command: "redact",
         verb: "redacts",
         dry_run,
+        require_match,
         context,
         restrict: Restrict::of(&windowing, &unit),
     };
     if interactive {
         // Each change is a match's span, so its explanation is the match's,
-        // built for the input it belongs to once per change asked about.
+        // built for the text it was found in once per change asked about.
         let explain_one = |input: &[u8], start: usize, end: usize| {
-            let explainer = trex::explain::Explainer::new(&pattern, input, &shapes);
-            let m = trex::Match::plain(start, end);
+            let text = trex::quoted::text_around(input, start, end);
+            let m = trex::Match::plain(start - text.start, end - text.start);
+            let explainer = trex::explain::Explainer::new(&pattern, &input[text], &shapes);
             print_explanation(&explainer.explain(&m, "the redaction's own scan"));
         };
         let explaining: Option<&ExplainSpan<'_>> = explain.then_some(&explain_one as &ExplainSpan<'_>);
         // The changes are made input by input in walk order before the first
         // question, so a pseudonym names each value as an unreviewed run would.
         return review_sources(inputs, how, explaining, show_skipped, |_, piece| {
-            Ok(trex::redactions_with_shapes(piece.text, &found(piece.text), &keeps, &mut mask, &pattern, &shapes))
+            Ok(redacted(piece.text, &found(piece.text), &mut mask))
         });
     }
     // A pseudonym carries a book from one input to the next, so its inputs
@@ -4504,12 +4577,12 @@ pub fn run_redact(args: &[String]) -> ExitCode {
     // takes its own copy and the cores share nothing.
     if matches!(mask, trex::Mask::Pseudonym(_)) {
         return edit_sources_in_order(inputs, how, |_, piece| {
-            Ok(trex::redactions_with_shapes(piece.text, &found(piece.text), &keeps, &mut mask, &pattern, &shapes))
+            Ok(redacted(piece.text, &found(piece.text), &mut mask))
         });
     }
     edit_sources(inputs, how, |_, piece| {
         let mut copy = mask.clone();
-        Ok(trex::redactions_with_shapes(piece.text, &found(piece.text), &keeps, &mut copy, &pattern, &shapes))
+        Ok(redacted(piece.text, &found(piece.text), &mut copy))
     })
 }
 
@@ -4519,10 +4592,11 @@ pub fn run_redact(args: &[String]) -> ExitCode {
 /// cut. Several inputs are one stream, so a directory of logs of one kind
 /// yields one set of templates.
 ///
-/// A record is a line until `--record` names another unit, its patterns read
-/// under the declarations `--lib` and the inline flags give, and with
+/// A record is a line until `--record` names another unit. The inputs and the
+/// patterns of a record read under the declarations that `--lib` and the
+/// inline flags give, so a declared token is one position with its name. With
 /// `--against` each template is marked shared or novel by whether the other
-/// input holds a template that would accept its records.
+/// input has a template that would accept its records.
 pub fn run_templates(args: &[String]) -> ExitCode {
     let mut text: Option<Vec<u8>> = None;
     let mut paths: Vec<String> = Vec::new();
@@ -4631,11 +4705,10 @@ pub fn run_templates(args: &[String]) -> ExitCode {
             }
             "--text" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("trex: --text needs a value");
-                    return ExitCode::FAILURE;
+                text = match crate::text_arg("templates", args.get(i), text.is_some()) {
+                    Ok(given) => Some(given),
+                    Err(failed) => return failed,
                 };
-                text = Some(v.clone().into_bytes());
             }
             "--hidden" => walk.hidden = true,
             "--no-ignore" => walk.no_ignore = true,
@@ -4646,6 +4719,9 @@ pub fn run_templates(args: &[String]) -> ExitCode {
                     "usage: trex templates [FILE|DIR|-]... [--text STRING] [--record UNIT|--record-start PATTERN|--record-span PATTERN] [--lib FILE|DIR] [--shape|--shape-after|--kind|--let 'NAME = PATTERN'] [--declare LINE] [--against FILE|DIR] [--novel] [--pattern] [--rare] [--cut N|P%] [--json] [--hidden] [--no-ignore] [--no-open] [--binary] [--head N|--tail N|--lines A..B]"
                 );
                 println!(
+                    "  --lib and the declarations divide the inputs into tokens as in a scan, so a template has the names of declared tokens; the pattern of a record reads under them too"
+                );
+                println!(
                     "  --head N, --tail N and --lines A..B mine that part of each input, in records of the --record unit; --against reads its inputs whole"
                 );
                 println!("  a FILE that begins with a dash goes after --");
@@ -4654,6 +4730,9 @@ pub fn run_templates(args: &[String]) -> ExitCode {
             flag => return crate::unknown_flag("templates", flag),
         }
         i += 1;
+    }
+    if text.is_some() && !paths.is_empty() {
+        return crate::text_and_path("templates");
     }
     if novel_only && against.is_empty() {
         eprintln!("trex: --novel needs --against; novel is against another input");
@@ -4673,6 +4752,7 @@ pub fn run_templates(args: &[String]) -> ExitCode {
     };
 
     let mut failed = false;
+    walk.contents = trex::files::Contents::for_search(binary);
     let restrict = Restrict::of(&windowing, &unit);
     let input = match (text, paths.is_empty()) {
         (Some(t), _) => match Part::of_text(t, windowing.select, &unit) {
@@ -4699,7 +4779,7 @@ pub fn run_templates(args: &[String]) -> ExitCode {
         None => None,
         Some(bytes) => match unit.records(&bytes) {
             Ok(records) => {
-                let mining = trex::templates::Mining::mine_records(&trex::lexer::lex(&bytes), &bytes, &records);
+                let mining = trex::templates::Mining::mine_parts(&bytes, &records, decls.set());
                 Some((bytes, mining))
             }
             Err(e) => {
@@ -4715,7 +4795,7 @@ pub fn run_templates(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mining = trex::templates::Mining::mine_records(&trex::lexer::lex(&input), &input, &records);
+    let mining = trex::templates::Mining::mine_parts(&input, &records, decls.set());
     // Shared where the other input holds a template that would accept these
     // records; every template is shared when there is no other input, and the
     // mark is printed only where one was given.
@@ -4821,6 +4901,17 @@ fn read_one_stream(
     input
 }
 
+/// The bytes of the one input at `path`, the text inside a compressed file among them,
+/// or of the standard input for `-`.
+///
+/// # Errors
+///
+/// What is wrong, with the path in it.
+fn lines_of_one(path: &str) -> Result<Vec<u8>, String> {
+    let source = if path == "-" { Source::Stdin } else { trex::files::input_at(std::path::Path::new(path), trex::files::Contents::Text)? };
+    read_source(&source).map_err(|e| format!("cannot read {path}: {e}"))
+}
+
 /// `trex infer`: the most specific pattern every example matches, the
 /// examples given as arguments, as the lines of a file, or as the lines of
 /// the standard input, verified against each before it is printed. With a
@@ -4904,18 +4995,17 @@ pub fn run_infer(args: &[String]) -> ExitCode {
                     eprintln!("trex: --marks needs a file of marked lines, one per line");
                     return ExitCode::FAILURE;
                 };
-                let src = if path == "-" { Source::Stdin } else { Source::File(std::path::PathBuf::from(path)) };
-                let raw = match read_source(&src) {
+                let raw = match lines_of_one(path) {
                     Ok(raw) => raw,
-                    Err(e) => {
-                        eprintln!("trex: cannot read {}: {e}", src.name());
+                    Err(why) => {
+                        eprintln!("trex: {why}");
                         return ExitCode::FAILURE;
                     }
                 };
                 match trex::infer::marks::parse_lines(&String::from_utf8_lossy(&trex::encoding::decode(raw))) {
                     Ok(lines) => marked.extend(lines),
                     Err((n, e)) => {
-                        eprintln!("trex infer: {}: line {}: column {}: {}", src.name(), n + 1, e.col, e.msg);
+                        eprintln!("trex infer: {path}: line {}: column {}: {}", n + 1, e.col, e.msg);
                         return ExitCode::FAILURE;
                     }
                 }
@@ -4934,15 +5024,10 @@ pub fn run_infer(args: &[String]) -> ExitCode {
                     eprintln!("trex: -f needs a file of examples, one per line");
                     return ExitCode::FAILURE;
                 };
-                let src = if path == "-" {
-                    Source::Stdin
-                } else {
-                    Source::File(std::path::PathBuf::from(path))
-                };
-                match read_source(&src) {
+                match lines_of_one(path) {
                     Ok(raw) => examples.extend(example_lines(&trex::encoding::decode(raw))),
-                    Err(e) => {
-                        eprintln!("trex: cannot read {}: {e}", src.name());
+                    Err(why) => {
+                        eprintln!("trex: {why}");
                         return ExitCode::FAILURE;
                     }
                 }
@@ -4962,14 +5047,14 @@ pub fn run_infer(args: &[String]) -> ExitCode {
                 println!("  unless --unanchored, and a report shows what it reads from each line");
                 println!("  --field names a field by one value it takes, found anywhere in the lines;");
                 println!("  repeat it for more values or fields");
-                println!("  a template may run over several lines, and a field written {{name*:text}} begins");
-                println!("  a record the lines after it join, as a ConvertFrom-String template writes it");
-                println!("  a word field whose values share a constant part is spelled as its byte shape,");
-                println!("  `KB[0-9]{{7}}` for KB5031354, unless --no-mint; --mint-shapes declares it as a");
-                println!("  named shape instead, which the pattern reads only beside its declaration");
-                println!("  --lib, --shape, --shape-after, --kind, --let and --declare lex the lines under");
-                println!("  their declarations, as scan does, so a declared shape or kind is one token the");
-                println!("  pattern names");
+                println!("  a field marked several times in one line is a list of all its values");
+                println!("  a template can have several lines; a field written {{name*:text}} starts a record,");
+                println!("  and the lines after it belong to the record, as in a ConvertFrom-String template");
+                println!("  two fields {{name*:text}} in one line show that a line can have several records");
+                println!("  words that share a constant part are written as a shape, `KB[0-9]{{7}}` for");
+                println!("  KB5031354, unless --no-mint; --mint-shapes declares this shape under a name");
+                println!("  --lib, --shape, --shape-after, --kind, --let and --declare give names to tokens,");
+                println!("  as for scan, and the pattern then uses these names");
                 println!("  --marked reads marks in the lines themselves; --pattern prints the pattern");
                 println!("  alone, --json the report as JSON, --lib-file the pattern as a --lib file");
                 println!("  an EXAMPLE that begins with a dash goes after --");
@@ -5415,7 +5500,7 @@ fn example_lines(text: &[u8]) -> Vec<Vec<u8>> {
 }
 
 pub fn run_rewrite(args: &[String]) -> ExitCode {
-    const USAGE: &str = "usage: trex rewrite PATTERN TEMPLATE [FILE|DIR|-]... [--text STRING] [--lib FILE|DIR] [--shape|--shape-after|--kind|--let DECL] [--declare LINE] [--in-place] [--dry-run] [--interactive [--explain] [--show-skipped]] [-U] [-C N] [-m N] [--gpu|--cpu] [--hidden] [--no-ignore] [--no-open] [--binary] [--bytes [--decode]] [--head N|--tail N|--lines A..B] [--record UNIT] [--follow [--keep-count]]\n  --bytes reads PATTERN as a raw search over the input's own bytes; --decode reads the input decoded, as a scan does\n  a PATTERN, TEMPLATE or FILE that begins with a dash goes after --";
+    const USAGE: &str = "usage: trex rewrite PATTERN TEMPLATE [FILE|DIR|-]... [--text STRING] [--lib FILE|DIR] [--shape|--shape-after|--kind|--let DECL] [--declare LINE] [--in-place] [--dry-run] [--interactive [--explain] [--show-skipped]] [-U|--update-all] [-C N] [-m N] [--require-match] [--gpu|--cpu] [--hidden] [--no-ignore] [--no-open] [--binary] [--bytes [--decode]] [--head N|--tail N|--lines A..B] [--record UNIT] [--follow [--keep-count]]\n  --bytes reads PATTERN as a regular expression over the input's own bytes; with --decode, over its text, as a scan does\n  a PATTERN, TEMPLATE or FILE that begins with a dash goes after --";
     if crate::opens_with_help(args) {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
@@ -5449,6 +5534,7 @@ pub fn run_rewrite(args: &[String]) -> ExitCode {
     let mut record: Option<RecordSpec> = None;
     let mut in_place = false;
     let mut dry_run = false;
+    let mut require_match = false;
     let mut interactive = false;
     // `-m N`: the first N matches of each input rewritten, the rest left as
     // they are.
@@ -5518,6 +5604,7 @@ pub fn run_rewrite(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            "--require-match" => require_match = true,
             "--in-place" => in_place = true,
             "--dry-run" => dry_run = true,
             "--explain" => explain = true,
@@ -5560,11 +5647,10 @@ pub fn run_rewrite(args: &[String]) -> ExitCode {
             "--keep-count" => keep_count = true,
             "--text" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("trex: --text needs a value");
-                    return ExitCode::FAILURE;
+                text = match crate::text_arg("rewrite", args.get(i), text.is_some()) {
+                    Ok(given) => Some(given),
+                    Err(failed) => return failed,
                 };
-                text = Some(v.clone().into_bytes());
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -5580,6 +5666,7 @@ pub fn run_rewrite(args: &[String]) -> ExitCode {
     }
     binary |= raw.bytes;
     walk.archives_only = raw.bytes;
+    walk.contents = trex::files::Contents::for_search(binary);
     let shapes = raw.shapes(&decls);
 
     if interactive && (in_place || dry_run) {
@@ -5602,11 +5689,11 @@ pub fn run_rewrite(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
         Err(e) => {
-            eprintln!("trex: pattern error at byte {}: {}", e.pos, e.msg);
+            eprintln!("trex: {}", crate::out::pattern_error(pattern_src, &e));
             return ExitCode::FAILURE;
         }
     };
-    let template = match trex::Template::parse(template_src, &pattern.capture_names()) {
+    let template = match trex::Template::parse_of_kinds(template_src, &pattern.capture_kinds()) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("trex: template error at byte {}: {}", e.pos, e.msg);
@@ -5626,6 +5713,10 @@ pub fn run_rewrite(args: &[String]) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    if windowing.follow && require_match {
+        eprintln!("trex rewrite: a followed file never ends, so --follow takes no --require-match");
+        return ExitCode::FAILURE;
+    }
     if windowing.follow && template.reads_longest() {
         eprintln!(
             "trex rewrite: a followed file never ends, so no match's longest end is ever known; --follow takes no ${{0:longest}} in a template"
@@ -5635,10 +5726,7 @@ pub fn run_rewrite(args: &[String]) -> ExitCode {
 
     let a_directory = paths.iter().any(|p| std::path::Path::new(p).is_dir());
     let mut inputs = match text {
-        Some(_) if !paths.is_empty() => {
-            eprintln!("trex rewrite: --text and a path cannot both be given");
-            return ExitCode::FAILURE;
-        }
+        Some(_) if !paths.is_empty() => return crate::text_and_path("rewrite"),
         // The text given inline is the only input, so the walk is given no
         // path.
         Some(_) => Walk::new(&[], &walk),
@@ -5667,6 +5755,7 @@ pub fn run_rewrite(args: &[String]) -> ExitCode {
         let asked = trex::window::Asked {
             offsets: followed.is_some(),
             binary,
+            growing: followed.is_some(),
             undecoded: raw.undecoded(),
             ..trex::window::Asked::default()
         };
@@ -5680,17 +5769,20 @@ pub fn run_rewrite(args: &[String]) -> ExitCode {
         if let Some(path) = followed {
             let mut edits =
                 |held: &[u8], spans: &[trex::Span]| trex::rewrite::edits_at(&pattern, &template, held, &shapes, spans);
-            return crate::cli_follow::follow_edit("rewrite", path, &part, &pattern, &shapes, count, &mut edits);
+            let edits = crate::cli_follow::Edits::Rewrite(&mut edits);
+            return crate::cli_follow::follow_edit("rewrite", path, &part, &pattern, &shapes, count, edits);
         }
         let input = part.text;
         let mut stdout = std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
         // A count, or an input past the 4 GiB a span can address, which a
         // stream reads, takes the edits themselves, written between the
         // input's own bytes as they are made.
+        let unmatched;
         let written = if max_count.is_some() || input.len() > u32::MAX as usize {
             let engine = trex::Engine { backend: command_backend(backend), ..trex::Engine::PLAIN };
             let (edits, ran) = trex::rewrite::edits_by(&pattern, &template, &input, &shapes, &engine, max_count);
             tell_ran(&std::sync::atomic::AtomicBool::new(false), ran);
+            unmatched = edits.is_empty();
             write_edited(&mut stdout, &input, &edits)
         } else {
             // Declared shapes and kinds decide token boundaries, so a rewrite
@@ -5707,15 +5799,18 @@ pub fn run_rewrite(args: &[String]) -> ExitCode {
                 (_, trex::BackendUsed::Gpu) => eprintln!("gpu: device-matched rewrite"),
                 _ => {}
             }
-            write_in_pieces(&mut stdout, &out).and_then(|()| std::io::Write::flush(&mut stdout))
+            let written = write_in_pieces(&mut stdout, &out).and_then(|()| std::io::Write::flush(&mut stdout));
+            // A match whose new text is the same as its old one also leaves the
+            // input as it is, so an unchanged input is searched for a match.
+            unmatched = out[..] == input[..] && trex::engine::scan_with_shapes(&pattern, &input, &shapes).is_empty();
+            written
         };
         if let Err(e) = written {
             eprintln!("trex: cannot write the standard output: {e}");
             return ExitCode::FAILURE;
         }
-        // An error the walk or a container reported ends the run with status
-        // 1 once the one input is written, as a scan ends.
-        return if walk_errors.is_empty() && !container_failed { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        let failed = !walk_errors.is_empty() || container_failed;
+        return end_of_one("rewrite", &one, unmatched.then_some(&input[..]), failed, require_match);
     }
     if text.is_some() {
         eprintln!("trex: --in-place, --dry-run and --interactive need a FILE (not --text)");
@@ -5744,6 +5839,7 @@ pub fn run_rewrite(args: &[String]) -> ExitCode {
         command: "rewrite",
         verb: "rewrites",
         dry_run,
+        require_match,
         context,
         restrict: Restrict::of(&windowing, &unit),
     };
@@ -5831,6 +5927,9 @@ fn followed_file<'s>(
     match (text, one) {
         (None, Sole::One(Source::File(path))) => Ok(Some(path.as_path())),
         (Some(_), _) => Err(format!("trex {command}: --follow follows a file by name and takes no --text")),
+        (None, Sole::One(Source::Member { path, .. })) if path.is_empty() => {
+            Err(format!("trex {command}: --follow reads a file as it grows, and a compressed file is read whole; run it without --follow"))
+        }
         (None, Sole::One(Source::Member { .. })) => Err(format!(
             "trex {command}: --follow follows a file by name, and a member of an archive is not one; name the file"
         )),
@@ -5949,7 +6048,7 @@ pub(crate) fn review_sources(
         if !refused {
             println!("no match");
         }
-        return if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+        return if failed || how.require_match { ExitCode::FAILURE } else { ExitCode::SUCCESS };
     }
     /// Why the answers stopped before the review did.
     enum Stopped {
@@ -5969,7 +6068,7 @@ pub(crate) fn review_sources(
         .collect();
     let reviewed = trex::review::review(&queued, |c| -> Result<trex::review::Answer, Stopped> {
         use trex::review::Answer;
-        print!("{}", trex::files::unified_diff(c.name, c.text, std::slice::from_ref(c.edit), context));
+        print!("{}", c.shown(context));
         if let Some(explain) = explain_span {
             explain(c.text, c.edit.start, c.edit.end);
         }
@@ -6049,15 +6148,10 @@ pub(crate) fn review_sources(
         if kept.is_empty() {
             continue;
         }
-        let path = match src {
-            Source::File(path) => path,
-            Source::Member { .. } => {
-                eprintln!("trex: {}: a member of an archive is read, not written", src.name());
-                failed = true;
-                continue;
-            }
-            Source::Stdin => {
-                eprintln!("trex: {} is not a file", src.name());
+        let path = match src.written_to() {
+            Ok(path) => path,
+            Err(why) => {
+                eprintln!("trex: {why}");
                 failed = true;
                 continue;
             }
@@ -6189,6 +6283,8 @@ pub(crate) struct Editing<'a> {
     pub(crate) verb: &'a str,
     /// `--dry-run`: the unified diff, and nothing written.
     pub(crate) dry_run: bool,
+    /// `--require-match`: the run fails where no input has a match.
+    pub(crate) require_match: bool,
     /// The lines of context the diff shows around each change.
     pub(crate) context: usize,
     /// The part of each file an edit is confined to, where a window was
@@ -6207,8 +6303,8 @@ pub(crate) fn edit_sources(
     how: Editing<'_>,
     edits_of: impl Fn(&Source, Piece<'_>) -> Result<Vec<trex::files::Edit>, String> + Sync,
 ) -> ExitCode {
-    let announce = how.a_directory || inputs.several();
-    let mut failed = how.failed;
+    let several = how.a_directory || inputs.several();
+    let mut edited = Edited { failed: how.failed, ..Edited::default() };
     while let Some(batch) = inputs.next_batch() {
         let mut sources: Vec<Source> = Vec::with_capacity(batch.len());
         for found in batch {
@@ -6216,7 +6312,7 @@ pub(crate) fn edit_sources(
                 Ok(source) => sources.push(source),
                 Err(e) => {
                     eprintln!("trex: {e}");
-                    failed = true;
+                    edited.failed = true;
                 }
             }
         }
@@ -6225,9 +6321,9 @@ pub(crate) fn edit_sources(
             let src = &sources[k];
             *slot = change_of(src, how, |piece| edits_of(src, piece));
         });
-        failed |= report_changes(&sources, &changes, announce, how.verb);
+        edited.report(&sources, &changes, several, how.verb);
     }
-    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    edited.status(how)
 }
 
 /// Like [`edit_sources`], but edits one input after another on this thread.
@@ -6241,13 +6337,111 @@ pub(crate) fn edit_sources_in_order(
     how: Editing<'_>,
     mut edits_of: impl FnMut(&Source, Piece<'_>) -> Result<Vec<trex::files::Edit>, String>,
 ) -> ExitCode {
-    let announce = how.a_directory || inputs.several();
-    let mut failed = how.failed;
-    while let Some(src) = next_input(&mut inputs, &mut failed) {
+    let several = how.a_directory || inputs.several();
+    let mut edited = Edited { failed: how.failed, ..Edited::default() };
+    while let Some(src) = next_input(&mut inputs, &mut edited.failed) {
         let change = change_of(&src, how, |piece| edits_of(&src, piece));
-        failed |= report_changes(std::slice::from_ref(&src), std::slice::from_ref(&change), announce, how.verb);
+        edited.report(std::slice::from_ref(&src), std::slice::from_ref(&change), several, how.verb);
     }
-    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    edited.status(how)
+}
+
+/// What an edit of the inputs of one run came to.
+#[derive(Default)]
+struct Edited {
+    /// Whether an input could not be read or written.
+    failed: bool,
+    /// Whether an input has a match, and its new text could not be written.
+    not_written: bool,
+    /// How many inputs were searched.
+    searched: usize,
+    /// How many of those have a change.
+    changed: usize,
+    /// The name of the last input searched.
+    name: String,
+}
+
+impl Edited {
+    /// Reports each source's change, in path order: the diff of a dry run on
+    /// the standard output, and on the standard error the count of the
+    /// replacements written and each error. `several` is whether the run edits
+    /// a tree or a list of files.
+    fn report(&mut self, sources: &[Source], changes: &[Change], several: bool, verb: &str) {
+        for (src, change) in sources.iter().zip(changes) {
+            match change {
+                // One named file holding a NUL byte is refused aloud, as a scan
+                // or an edit to the standard output refuses it; a tree or a list
+                // of files passes over one without a word.
+                Change::Binary if !several => {
+                    eprintln!("trex: {} holds a NUL byte and is binary; --binary {verb} it", src.name());
+                    self.failed = true;
+                    continue;
+                }
+                Change::Pending | Change::Binary => continue,
+                Change::Failed(e) => {
+                    eprintln!("trex: {e}");
+                    self.failed = true;
+                    continue;
+                }
+                Change::NotWritten(e) => {
+                    eprintln!("trex: {e}");
+                    self.failed = true;
+                    self.not_written = true;
+                    continue;
+                }
+                Change::Unchanged => {}
+                Change::Diff(diff) => {
+                    if diff.is_empty() {
+                        crate::out::say!("trex: the new text of {} is the same, so there is no diff", src.name());
+                    }
+                    print!("{diff}");
+                    self.changed += 1;
+                }
+                Change::Written(n) => {
+                    let plural = if *n == 1 { "" } else { "s" };
+                    eprintln!("{}: {n} replacement{plural}", src.name());
+                    self.changed += 1;
+                }
+            }
+            self.searched += 1;
+            self.name = src.name();
+        }
+    }
+
+    /// The exit status of the run. A run without a match says so first, except
+    /// where an error is why nothing was searched.
+    fn status(self, how: Editing<'_>) -> ExitCode {
+        if self.changed == 0 && !self.not_written && (self.searched > 0 || !self.failed) {
+            crate::out::say!("{}", nothing_changed(how.command, self.searched, &self.name));
+        }
+        let unmatched = how.require_match && self.changed == 0;
+        if self.failed || unmatched { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    }
+}
+
+/// What `command` says after a run that changed none of the `searched` inputs,
+/// the last of which is `name`.
+fn nothing_changed(command: &str, searched: usize, name: &str) -> String {
+    let none = if command == "scan" { "no fix" } else { "no match" };
+    let inputs = if searched == 1 { name.to_string() } else { format!("{searched} files") };
+    format!("trex {command}: {none} in {inputs}, so nothing is changed")
+}
+
+/// The exit status of a run of `command` that wrote its one input, `one`, to
+/// the standard output. `unmatched` is the text of an input in which nothing
+/// matched, written as it is, and a run with one reports that first. The status
+/// is 1 where an error was reported before, as `failed` says, and where nothing
+/// matched under `--require-match`.
+fn end_of_one(command: &str, one: &Sole, unmatched: Option<&[u8]>, failed: bool, require_match: bool) -> ExitCode {
+    if let Some(text) = unmatched {
+        let name = match one {
+            Sole::One(source) if *source != Source::Stdin => source.name(),
+            Sole::One(_) | Sole::Not(_) => "the input".to_string(),
+        };
+        crate::out::close_line_of(text);
+        crate::out::say!("{}", nothing_changed(command, 1, &name));
+    }
+    if failed || (require_match && unmatched.is_some()) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
 /// What editing one source came to: unreadable, binary and so skipped,
@@ -6279,49 +6473,14 @@ fn change_of(
         return Change::Diff(trex::files::unified_diff(&src.name(), &input, &edits, context));
     }
     let out = trex::files::written(&raw, &edits, read);
-    let path = match src {
-        Source::File(path) => path,
-        Source::Member { .. } => {
-            return Change::Failed(format!("{}: a member of an archive is read, not written", src.name()));
-        }
-        Source::Stdin => return Change::Failed(format!("{} is not a file", src.name())),
+    let path = match src.written_to() {
+        Ok(path) => path,
+        Err(why) => return Change::NotWritten(why),
     };
     match std::fs::write(path, &out) {
         Ok(()) => Change::Written(edits.len()),
-        Err(e) => Change::Failed(format!("cannot write {}: {e}", src.name())),
+        Err(e) => Change::NotWritten(format!("cannot write {}: {e}", src.name())),
     }
-}
-
-/// Reports each source's change in path order, and returns whether a file
-/// could not be read or written. One named file is rewritten quietly. When
-/// `announce` is true, for a tree or a list of files, each changed file is
-/// reported.
-fn report_changes(sources: &[Source], changes: &[Change], announce: bool, verb: &str) -> bool {
-    let mut failed = false;
-    for (src, change) in sources.iter().zip(changes) {
-        match change {
-            // One named file holding a NUL byte is refused aloud, as a scan
-            // or an edit to the standard output refuses it; a tree or a list
-            // of files passes over one without a word.
-            Change::Binary if !announce => {
-                eprintln!("trex: {} holds a NUL byte and is binary; --binary {verb} it", src.name());
-                failed = true;
-            }
-            Change::Pending | Change::Binary | Change::Unchanged => {}
-            Change::Failed(e) => {
-                eprintln!("trex: {e}");
-                failed = true;
-            }
-            Change::Diff(d) => print!("{d}"),
-            Change::Written(n) => {
-                if announce {
-                    let plural = if *n == 1 { "" } else { "s" };
-                    eprintln!("{}: {n} replacement{plural}", src.name());
-                }
-            }
-        }
-    }
-    failed
 }
 
 #[cfg(test)]

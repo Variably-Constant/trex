@@ -62,9 +62,9 @@ fn a_bad_reference_is_an_error_naming_it() {
         "-"
     });
     assert_eq!(out, b"-");
-    assert!(errors[0].contains("binds no such capture"), "{}", errors[0]);
+    assert_eq!(errors[0], "${nope} is the text saved as nope, and the pattern saves nothing as nope");
     assert!(errors[1].contains("unknown accessor ':bogus'"), "{}", errors[1]);
-    assert!(errors[2].contains("binds 1 capture"), "{}", errors[2]);
+    assert_eq!(errors[2], "${2} is the saved text number 2, and the pattern saves only 1");
 }
 
 #[test]

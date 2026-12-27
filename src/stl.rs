@@ -265,6 +265,12 @@ pub fn extent(b: &[u8]) -> usize {
     read_ascii(b).0.read
 }
 
+/// Where the whole ASCII solids that open `b` end, the last one's `endsolid`
+/// line with it, whatever comes after them; 0 where no solid is whole.
+pub(crate) fn solids_end(b: &[u8]) -> usize {
+    if opens_as_ascii(b) { read_ascii(b).0.solids.last().map_or(0, |solid| solid.end) } else { 0 }
+}
+
 /// `b` read as ASCII, as far as its grammar holds, and the fault that ended
 /// the read where one did.
 fn read_ascii(b: &[u8]) -> (Stl, Option<String>) {

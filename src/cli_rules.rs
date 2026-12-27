@@ -11,7 +11,7 @@ use trex::files::{LineIndex, Source, Walk, WalkOptions};
 use trex::rule_scan::{Finding, Found, Place, RuleScan, declare_rule_files};
 
 use crate::cli_files::{Editing, FILE_NS, across_cores, edit_sources, review_sources};
-use crate::cli_window::{Part, Restrict, Windowing, read_part};
+use crate::cli_window::{Part, Restrict, Windowing, read_part_to_search};
 
 /// What `scan --rules` was asked.
 pub(crate) struct RulesRun<'a> {
@@ -140,8 +140,7 @@ pub(crate) fn run(mut run: RulesRun<'_>) -> ExitCode {
     // cuts a file.
     if let Some(text) = &run.text {
         if !run.paths.is_empty() {
-            crate::out::say!("trex scan: --text and a path cannot both be given");
-            return ExitCode::FAILURE;
+            return crate::text_and_path("scan");
         }
         if run.fix {
             crate::out::say!("trex scan: --fix writes files and takes no --text");
@@ -214,6 +213,7 @@ pub(crate) fn run(mut run: RulesRun<'_>) -> ExitCode {
             command: "scan",
             verb: "fixes",
             dry_run: run.dry_run,
+            require_match: run.require_match,
             context: run.context,
             restrict: Restrict::of(&run.windowing, &run.unit),
         };
@@ -237,7 +237,8 @@ pub(crate) fn run(mut run: RulesRun<'_>) -> ExitCode {
     let numbers = places || scan.messages_read_place();
     let offsets = places || run.windowing.follow || scan.messages_read_offsets();
     let undecoded = run.read == trex::files::ReadAs::Bytes;
-    let asked = trex::window::Asked { numbers, offsets, binary: run.binary, units: false, undecoded };
+    let asked =
+        trex::window::Asked { numbers, offsets, binary: run.binary, units: false, undecoded, growing: run.windowing.follow };
     if run.windowing.follow {
         if inputs.has_stdin() {
             crate::out::say!(
@@ -268,7 +269,7 @@ pub(crate) fn run(mut run: RulesRun<'_>) -> ExitCode {
         let mut outcomes: Vec<Outcome> = sources.iter().map(|_| Outcome::Pending).collect();
         across_cores(&mut outcomes, FILE_NS, |k, slot| {
             let src = &sources[k];
-            let part = match read_part(src, run.windowing.select, &run.unit, asked) {
+            let part = match read_part_to_search(src, run.windowing.select, &run.unit, asked) {
                 Ok(part) => part,
                 Err(e) => {
                     *slot = Outcome::Failed(format!("cannot read {}: {e}", src.name()));

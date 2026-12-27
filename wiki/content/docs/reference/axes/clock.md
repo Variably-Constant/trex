@@ -258,7 +258,7 @@ trex clock (super grain, paragraph layer): 221 bytes, 2 supertokens, dated times
   from each timestamp to the next: forward 5, same time 0, back 0
   steps forward: average 150200.000 ms, variation 1.515, longest 591000.000 ms, ending at line 5
   earliest to latest timestamp: 751.000 s, 0.008 timestamps a second
-  each supertoken over its tile (dated timestamps; steps forward, at the same time and back), every 1 of 2:
+  each supertoken over its tile (dated timestamps; steps forward, at the same time and back), all 2:
     @     0  2026-03-02 09: n=3    fwd=2    same=0    back=0
     @   111  2026-03-02 09: n=3    fwd=2    same=0    back=0
 ```
@@ -303,8 +303,7 @@ Stamps Forward MeanGapMs
 {{< /tabs >}}
 
 In this report, `n` is the number of times in the paragraph, and `fwd`, `same` and `back` count its steps.
-[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units, and explains
-`every 1 of 2`.
+[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units.
 
 ## Which times count
 

@@ -426,8 +426,39 @@ session = 300000ms
 
 ### Nothing changes
 
-`trex rewrite get_price fetch_price shop/ --in-place` prints nothing and changes nothing. `trex rewrite` needs
-double quotes around a word: `'"get_price"'`. The default command does not need them.
+For TREX, a name is one token. `price_list` is only a part of the name `get_price_list`, so this command changes
+nothing and prints a message:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex rewrite price_list tariffs shop/ --dry-run
+trex rewrite: no match in 3 files, so nothing is changed
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let part = trex::parse("price_list").expect("valid pattern");
+assert!(trex::scan(&part, br#"return prices.get_price_list("EUR")"#).is_empty());
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> trex.Pattern("price_list", tokens=True).rewrite_file("tariffs", "shop/")
+0
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Edit-TrexText price_list tariffs -Path ./shop -Diff
+```
+
+The command writes a warning: `no match in 3 files, so nothing is changed`.
+{{< /tab >}}
+{{< /tabs >}}
+
+Write the whole name. A regular expression also finds a part of a name, and `trex rewrite` needs the option `--bytes`
+for one.
 
 ### A name inside quotes does not change
 

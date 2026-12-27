@@ -4,16 +4,18 @@
 [![docs.rs](https://img.shields.io/docsrs/trex-re?style=flat-square)](https://docs.rs/trex-re)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](https://github.com/Variably-Constant/trex/blob/main/LICENSE-MIT)
 
-TREX (Token Regular EXpression) is a regex-shaped pattern language over typed tokens. The lexer reads the input once into typed tokens and a pattern matches over them: a whole number, word, quoted string, IP address, URL, email address, timestamp, version and 17 more kinds are one atom each, and the whitespace between tokens is never written. A capture binds a named register that a later token must equal, a balanced bracket group matches whole, and matching does not backtrack. Seventeen property axes measure the input at each position, and a pattern can use most of them as a condition.
+TREX (Token Regular EXpression) is a regex-shaped pattern language over typed tokens. It cuts the input into tokens. A pattern matches over them: a whole number, word, quoted string, IP address, URL, email address, timestamp, version and 17 more kinds are one atom each. You never write the whitespace between tokens.
+
+A pattern can save a text under a name and require it again later. It can match a balanced bracket group whole, and matching does not backtrack. Seventeen property axes measure the input at each position, and a pattern can use most of them as a condition.
 
 This crate is the Rust library and the `trex` command. The package is `trex-re`, and the library it names in code is `trex`:
 
 ```toml
 [dependencies]
-trex-re = "0.4.1"
+trex-re = "0.5.0"
 ```
 
-A register binds a token that a later `=name` must equal, so `<\W:t>.*</=t>` matches an element closed by its own tag. A value predicate compares a token's value, so `\N{>=100}` finds the numbers of 100 or more. A rewrite template reads a capture's typed fields, such as an email address's domain:
+`:name` saves a text, and a later `=name` must equal it, so `<\W:t>.*</=t>` matches an element with its own closing tag. A condition in braces compares a token's value, so `\N{>=100}` finds the numbers of 100 or more. A template can write a part of a saved text, such as the domain of an email address:
 
 ```rust
 let tag = trex::parse(r"<\W:t>.*</=t>").expect("valid pattern");
@@ -55,6 +57,8 @@ $ trex '\R{>1s}' shop.log
 
 `\R{>1s}` is a duration of more than one second. TREX compares the values, so `1450ms` and `2.1s` both match.
 
+A search reads a compressed log such as `app.log.gz` as the text in it, and it opens archives.
+
 Other commands print the matches themselves, change them or hide them. They read files, directories, `-` for standard input, or `--text`:
 
 ```console
@@ -67,22 +71,25 @@ mail [x.com] now
 
 Binaries for Windows x64, Linux x64 and macOS arm64 are on the [latest GitHub release](https://github.com/Variably-Constant/trex/releases/latest).
 
-On Windows, a build with `RUSTFLAGS` set to `-C target-feature=+crt-static` (`RUSTFLAGS="-C target-feature=+crt-static" cargo install trex-re` in a POSIX shell) includes the C runtime in the binary, so it starts faster and needs no Visual C++ runtime. A `RUSTFLAGS` given there replaces any rustflags of your own.
+To build it yourself on Windows, set `RUSTFLAGS` to `-C target-feature=+crt-static` for `cargo install trex-re`. The program then includes the C runtime, starts faster, and needs no Visual C++ runtime.
 
 ## Feature flags
 
 | Feature | Default | Adds |
 |---|---|---|
-| `gpu` | On | The CUDA scan backend, through `cudarc`. A build made without an `nvcc` of CUDA 12.0 or later runs on the CPU. |
-| `tandem` | On | CPU and GPU batch dispatch through the scheduler's hybrid join. It implies `gpu`. |
-| `calibration` | On | Flynnel's per-host calibration table. A process's first dispatch reads the table or stores one, and prints on the standard error what it found unless `trex::notice` has a sink. Without it, each process measures its own profile, keeps nothing and prints nothing. |
-| `compress` | Off | `trex compress`, the coder options of `trex seam`, and the 21.6 MB byte-ngram prior they read. It builds only from a checkout, since the published crate leaves the prior out. |
+| `gpu` | On | The CUDA scan backend, through `cudarc`. A build without an `nvcc` of CUDA 12.0 or later runs on the CPU. |
+| `tandem` | On | Batches that the CPU and the GPU work on together. It includes `gpu`. |
+| `calibration` | On | A table of this computer's measured speeds, which every process reads. |
+| `compress` | Off | `trex compress`, the coder options of `trex seam`, and the 21.6 MB model they read. |
 
-`--no-default-features` builds with no CUDA dependency at all.
+- With `calibration`, the first process measures the computer, stores the table, and prints a message on the standard error. A program that uses the library can receive this message through `trex::notice`.
+- Without `calibration`, each process measures for itself and stores nothing.
+- `compress` builds only from a checkout, because the published crate does not include the model.
+- `--no-default-features` builds without CUDA.
 
 ## Requirements
 
-Rust 1.98 or later, edition 2024. The `gpu` feature compiles the CUDA kernel with an `nvcc` of CUDA 12.0 or later where one is installed and loads it through the NVIDIA driver at run time; a build without one, or a machine without a device, runs on the CPU.
+Rust 1.98 or later, edition 2024. The `gpu` feature compiles the CUDA kernel where an `nvcc` of CUDA 12.0 or later is installed. A build without it, or a computer without an NVIDIA card, runs on the CPU.
 
 ## Documentation
 

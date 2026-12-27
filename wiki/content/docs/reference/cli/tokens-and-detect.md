@@ -112,5 +112,5 @@ trex escape TEXT
 
 ```console
 $ trex escape 'a+b (c)'
-"a" "+" "b" "(" "c" ")"
+"a+b (c)"
 ```

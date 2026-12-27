@@ -491,8 +491,9 @@ impl StreamScanner {
         !self.defers_commit
     }
 
-    /// The absolute offset of the first retained byte: everything before it
-    /// is committed, and no later byte can reach it.
+    /// The absolute offset of the first retained byte, where a character of
+    /// the input begins: everything before it is committed, and no later byte
+    /// can reach it.
     #[must_use]
     pub fn base(&self) -> usize {
         self.base
@@ -643,7 +644,9 @@ impl StreamScanner {
         // leaves means no position still to be read is the buffer's first byte,
         // which an assertion would take for the input's start.
         let cut = if !tokens {
-            Some(keep)
+            // The bytes kept begin with a whole character, so the characters
+            // before them and those in them add up to the input's.
+            Some(crate::encoding::char_start(&self.buf, keep))
         } else if whole {
             let lexes = Self::lexes(&self.lex_ws.toks, &self.own_lexes);
             let settled: Vec<&[Token]> = lexes.iter().zip(&counts).map(|(toks, &n)| &toks[..n]).collect();
@@ -1565,6 +1568,11 @@ fn captures_streamed_in(
 /// them, to edits of those bytes, or the error that stops the stream.
 pub type EditsAt<'a, E> = dyn FnMut(&[u8], usize, &[Span]) -> Result<Vec<crate::files::Edit>, E> + 'a;
 
+/// The edits a streamed redaction makes at a batch of matches: from the bytes
+/// held and the matches in them, with the names they saved, to edits of those
+/// bytes, or the error that stops the stream.
+pub type MatchEdits<'a, E> = dyn FnMut(&[u8], &[crate::engine::Match]) -> Result<Vec<crate::files::Edit>, E> + 'a;
+
 /// An input edited as it arrives: the bytes before each committed match as
 /// they are, the match's edit in its place, and every byte the scanner has
 /// settled given back once nothing later can reach it. What a followed
@@ -1575,6 +1583,9 @@ pub struct EditStream {
     made: usize,
     /// How many matches have been edited, which a limit given to a push caps.
     edited: usize,
+    /// How far the quoted strings have been read, as an offset of the input, for
+    /// a redaction, which reads them.
+    strings_read: usize,
 }
 
 impl EditStream {
@@ -1583,7 +1594,7 @@ impl EditStream {
     #[must_use]
     pub fn new(scanner: StreamScanner, origin: usize, edited: usize) -> Self {
         // An edit places nothing on a line, so the stream counts none.
-        EditStream { stream: HeldStream::new(scanner, origin, None), made: origin, edited }
+        EditStream { stream: HeldStream::new(scanner, origin, None), made: origin, edited, strings_read: origin }
     }
 
     /// Whether a match can be edited before the input ends.
@@ -1621,7 +1632,7 @@ impl EditStream {
     ///
     /// Whatever `edits` returns.
     pub fn finish<E>(self, limit: Option<usize>, edits: &mut EditsAt<'_, E>) -> Result<(Vec<u8>, usize), E> {
-        let EditStream { stream, mut made, mut edited } = self;
+        let EditStream { stream, mut made, mut edited, .. } = self;
         let ended = stream.finish();
         let mut rest: Vec<Span> = ended.matches.into_iter().map(|(_, s)| s).collect();
         capped(&mut rest, limit, &mut edited);
@@ -1629,6 +1640,68 @@ impl EditStream {
         let out = made_through(&ended.held, ended.base, &mut made, &rest, upto, edits)?;
         Ok((out, edited))
     }
+
+    /// Push the input's next bytes for a redaction: the output they settle, with
+    /// the matches of the stream's one pattern and those inside the quoted
+    /// strings, as [`crate::quoted::with_matches_in_strings`] gives them, edited
+    /// by `edits`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `edits` returns.
+    pub fn push_with_strings<E>(&mut self, bytes: &[u8], edits: &mut MatchEdits<'_, E>) -> Result<Vec<u8>, E> {
+        let committed: Vec<Span> = self.stream.push(bytes).into_iter().map(|(_, s)| s).collect();
+        let (base, held) = (self.stream.base(), self.stream.held());
+        let from = self.strings_read.saturating_sub(base);
+        // A string is read as a whole, so what comes before its end waits.
+        let upto = crate::quoted::token_edge(held, from, self.stream.settled());
+        let scanner = &self.stream.scanner;
+        let found = matches_held(scanner.source.member(0), &scanner.declared, held, &committed, from..upto, self.made - base);
+        let made = if found.is_empty() { Vec::new() } else { edits(held, &found)? };
+        self.edited += found.len();
+        self.strings_read = base + upto;
+        Ok(written(held, base, &mut self.made, made, base + upto))
+    }
+
+    /// End the input of a redaction: the rest of the output, edited as
+    /// [`Self::push_with_strings`] edits it.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `edits` returns.
+    pub fn finish_with_strings<E>(self, edits: &mut MatchEdits<'_, E>) -> Result<Vec<u8>, E> {
+        let EditStream { stream, mut made, strings_read, .. } = self;
+        let (pattern, shapes) = (stream.scanner.source.member(0).clone(), stream.scanner.declared.clone());
+        let ended = stream.finish();
+        let (base, held) = (ended.base, ended.held.as_slice());
+        let committed: Vec<Span> = ended.matches.into_iter().map(|(_, s)| s).collect();
+        let found = matches_held(&pattern, &shapes, held, &committed, strings_read.saturating_sub(base)..held.len(), made - base);
+        let edits = if found.is_empty() { Vec::new() } else { edits(held, &found)? };
+        Ok(written(held, base, &mut made, edits, base + held.len()))
+    }
+}
+
+/// The matches of `pattern` at `committed`, spans over `held`, together with
+/// those inside the quoted strings of `held[stretch]`, where they start at byte
+/// `made` or after it.
+fn matches_held(
+    pattern: &Pattern,
+    shapes: &crate::custom::ShapeSet,
+    held: &[u8],
+    committed: &[Span],
+    stretch: std::ops::Range<usize>,
+    made: usize,
+) -> Vec<crate::engine::Match> {
+    let outside = if committed.is_empty() {
+        Vec::new()
+    } else if pattern.has_list_registers() {
+        crate::engine::captures_with_shapes_and_lists(pattern, held, shapes, committed)
+    } else {
+        crate::engine::captures_with_shapes(pattern, held, shapes, committed)
+    };
+    let mut inside = crate::quoted::matches_in_strings(pattern, held, shapes, stretch);
+    inside.retain(|m| m.start >= made);
+    crate::quoted::joined(outside, inside)
 }
 
 /// Keep of `committed` no more than `limit` less the `edited` already made
@@ -1652,19 +1725,25 @@ fn made_through<E>(
     upto: usize,
     edits: &mut EditsAt<'_, E>,
 ) -> Result<Vec<u8>, E> {
+    let edits = if committed.is_empty() { Vec::new() } else { edits(held, base, committed)? };
+    Ok(written(held, base, made, edits, upto))
+}
+
+/// The output from offset `made` of the input up to offset `upto`, where `held`
+/// is the input's bytes from offset `base` on: each of `edits` in its place, with
+/// the bytes between them as they are. `made` moves as [`made_through`] says.
+fn written(held: &[u8], base: usize, made: &mut usize, edits: Vec<crate::files::Edit>, upto: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    if !committed.is_empty() {
-        for e in edits(held, base, committed)? {
-            out.extend_from_slice(&held[*made - base..e.start]);
-            out.extend_from_slice(&e.replacement);
-            *made = base + e.end;
-        }
+    for e in edits {
+        out.extend_from_slice(&held[*made - base..e.start]);
+        out.extend_from_slice(&e.replacement);
+        *made = base + e.end;
     }
     if upto > *made {
         out.extend_from_slice(&held[*made - base..upto - base]);
         *made = upto;
     }
-    Ok(out)
+    out
 }
 
 /// `committed`, spans in a scanner's offsets, as spans over the bytes held
@@ -1689,6 +1768,25 @@ fn local(committed: Vec<(usize, Span)>, held_base: usize) -> Vec<(usize, Span)> 
 /// command line says how much it retained when the stream closes.
 fn settles(pattern: &Pattern, span_limit: Option<usize>) -> bool {
     span_limit.is_some() || crate::nfa::earliest_unsettled(pattern, b"", &[]).is_some()
+}
+
+/// Why a stream gives no match of `patterns` before its input ends, as in
+/// "@novel needs the whole input": a message names the part of the first pattern
+/// that waits. `None` where every pattern can have a final match earlier, as a
+/// search of a followed file needs.
+///
+/// ```
+/// use trex::streaming::waits_for_the_end;
+///
+/// let novel = trex::parse(r"@novel \I").expect("a pattern");
+/// assert_eq!(waits_for_the_end([&novel]).as_deref(), Some("@novel needs the whole input"));
+/// assert_eq!(waits_for_the_end([&trex::parse(r"\I").expect("a pattern")]), None);
+/// ```
+#[must_use]
+pub fn waits_for_the_end<'p>(patterns: impl IntoIterator<Item = &'p Pattern>) -> Option<String> {
+    let waits = |pattern: &&Pattern| !StreamScanner::new((*pattern).clone()).commits_early();
+    let pattern = patterns.into_iter().find(waits)?;
+    Some(format!("{} needs the whole input", pattern.waiting_part()))
 }
 
 /// The matches of `pattern` over `input` and its tokens `toks` from byte `from`
@@ -1776,7 +1874,7 @@ fn largest_uncrossed_boundary(below: impl Fn(usize) -> Option<usize>, matches: &
 /// [`boundary_below`] reads it from `bounds` and `end_held`, or at the end of a
 /// token every lex in `settled` ends one at, each lex's tokens being the
 /// buffer's first ones under its shapes, none of which a later byte can
-/// change, where a byte follows it that opens no token reading back
+/// change, where the token after it reads no byte before it
 /// ([`crate::lexer::reads_back`]). With `line_start`, a token's end is a cut
 /// only where the byte before it is not whitespace, which a walk back to a
 /// line's start stops at.
@@ -1797,7 +1895,7 @@ fn cut_below(
             let end = first[before].end();
             if end > 0
                 && end < buf.len()
-                && !crate::lexer::reads_back(buf[end])
+                && !crate::lexer::reads_back(buf, end)
                 && !(line_start && buf[end - 1].is_ascii_whitespace())
                 && others.iter().all(|toks| toks.binary_search_by_key(&end, |t| t.end()).is_ok())
             {
@@ -2012,6 +2110,31 @@ mod tests {
         let mut out = stream.push(input, Some(2), &mut hashes).expect("edits");
         out.extend(stream.finish(Some(2), &mut hashes).expect("edits").0);
         assert_eq!(String::from_utf8_lossy(&out), "a # b 22\nc 333\nf 4444 g 5\n");
+    }
+
+    /// The stream of a redaction edits the matches inside quoted strings too,
+    /// however the input is cut, for a pattern that settles line by line and for
+    /// one with spaces of its own.
+    #[test]
+    fn an_edit_stream_reads_the_quoted_strings_for_a_redaction() {
+        let input = "a 1 \"b 2 '3'\" c\nd \"4 e\" 5\nx = \"y = 6\" 7";
+        let mut edits = |_held: &[u8], found: &[crate::engine::Match]| -> Result<Vec<crate::files::Edit>, ()> {
+            Ok(found.iter().map(|m| crate::files::Edit { start: m.start, end: m.end, replacement: b"#".to_vec() }).collect())
+        };
+        for (pattern, want) in [
+            ("\\N", "a # \"b # '#'\" c\nd \"# e\" #\nx = \"y = #\" #"),
+            ("\" = \" \\N", "a 1 \"b 2 '3'\" c\nd \"4 e\" 5\nx = \"y#\" 7"),
+        ] {
+            for chunk in 1..=input.len() {
+                let mut stream = EditStream::new(StreamScanner::new(parse(pattern).expect("pattern parses")), 0, 0);
+                let mut out = Vec::new();
+                for piece in input.as_bytes().chunks(chunk) {
+                    out.extend(stream.push_with_strings(piece, &mut edits).expect("edits"));
+                }
+                out.extend(stream.finish_with_strings(&mut edits).expect("edits"));
+                assert_eq!(String::from_utf8_lossy(&out), want, "{pattern} in pieces of {chunk}");
+            }
+        }
     }
 
     /// Feed `input` in fixed-size chunks and assert the streaming match
@@ -2460,6 +2583,25 @@ mod tests {
         assert_eq!(s.finish(), scan(&p, open.as_bytes()));
     }
 
+    /// The bytes a stream keeps begin with a whole character, also where a
+    /// byte search goes on from inside one, so the characters before them and
+    /// those in them add up to the input's.
+    #[test]
+    fn the_bytes_a_stream_keeps_begin_with_a_whole_character() {
+        let input = "a\u{1F600}\u{e9}\u{e9}\n\u{20ac}b \u{1F600}\u{1F600} b\n".repeat(3);
+        for src in ["b", "(?<=b)\\n", "[ab]", "\\w", "\\x9F"] {
+            let p = crate::parse_bytes(src).expect(src);
+            for chunk in [1usize, 2, 3, 5, 8, 13] {
+                let mut s = StreamScanner::new(p.clone());
+                for piece in input.as_bytes().chunks(chunk) {
+                    s.push(piece);
+                    assert!(input.is_char_boundary(s.base()), "{src} in chunks of {chunk}: byte {}", s.base());
+                }
+                assert!(s.base() > 0, "{src} in chunks of {chunk} lets go of what it has read");
+            }
+        }
+    }
+
     /// Matches by where each starts and ends.
     type Pairs = Vec<(usize, usize)>;
 
@@ -2546,8 +2688,12 @@ mod tests {
 
     /// Token patterns with a `(?bytes:...)` leaf: matches that begin and end
     /// inside tokens, a leaf beside token atoms on either side, two leaves in a
-    /// row, and a leaf alone.
-    const LEAF_PATTERNS: [&str; 11] = [
+    /// row, a leaf alone, and leaves in the sides of a `||` and of a `|>`.
+    const LEAF_PATTERNS: [&str; 15] = [
+        "(?bytes:[a-z]+) || (?bytes:[a-z]+_[a-z]+)",
+        "\\W (?bytes:_) || \\W (?bytes:_) \\W",
+        "(?bytes:walk) |> (?bytes:walked)",
+        "((?bytes:[a-z]+_) |> \\W) (?bytes:[a-z])",
         "(?bytes:[A-Z]) \\W",
         "\\W (?bytes:_) \\W",
         "\\W (?bytes:ed\\b)",

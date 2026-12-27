@@ -84,16 +84,15 @@ fn named(name: &str, spec: &str, of: usize, agg: Agg) -> PsResult<String> {
 fn column_err(e: &ColumnError) -> PsError {
     let message = match e {
         ColumnError::NotOneRegister { spec, .. } => {
-            format!("an aggregate reads one register, as `size` or `${{size}}`, not {spec:?}")
+            format!("an aggregate takes one saved name, as `size` or `${{size}}`, not '{spec}'")
         }
-        ColumnError::NotBound { register, .. } => format!("the pattern binds no register named {register}"),
-        ColumnError::NoSingleKind { register, .. } => format!(
-            "{register} binds a run, a repetition or an alternation, or two patterns of the set bind it on different kinds, so its kind varies between matches"
-        ),
+        ColumnError::NotBound { register, .. } => format!("the pattern saves nothing as {register}"),
+        ColumnError::NoSingleKind { agg, register } => format!("{} of {register} is not possible: {}", property(*agg), trex::aggregate::SEVERAL_KINDS),
         ColumnError::NotAdmitted { agg, register, kind } => format!(
-            "{} of {register}, which binds a {}, is not defined for that kind",
+            "{} of {register} is not possible: its kind is {}, and {}",
             property(*agg),
-            kind.name()
+            kind.name(),
+            trex::aggregate::kinds_admitted(*agg)
         ),
         ColumnError::LinearOnOrdered { kind, .. } => {
             format!("a linear percentile cannot interpolate a {}; use Nearest, Lower or Hybrid", kind.name())
@@ -106,46 +105,50 @@ fn column_err(e: &ColumnError) -> PsError {
 /// that holds it: the value itself where the aggregate picks one, a minimum,
 /// a maximum or a percentile that is one of the observed values, and the figure
 /// TREX computes where it does not, a sum, an average or an interpolated
-/// percentile, all of which are numbers.
+/// percentile, all of which are numbers. `None` where the values have no such
+/// aggregate, as a mass and a frequency have no sum.
 fn aggregate(
     held: &trex::typed::Collected,
     col: &Column,
     method: trex::typed::Percentile,
     clock: trex::Clock,
-) -> PsResult<PsObject> {
+) -> PsResult<Option<PsObject>> {
     if let Some(v) = held.picked(col.agg, col.kind, method) {
-        return typed_value(col.kind, v);
+        return typed_value(col.kind, v).map(Some);
     }
     let style = trex::typed::ValueStyle::new();
     let form = trex::typed::QuotientForm::Repetend;
     let Some(rendered) = held.report(col.agg, col.kind, style, form, method, clock) else {
-        return Ok(PsObject::default());
+        return Ok(None);
     };
     // A figure that a double cannot represent exactly is rendered as a JSON string.
     let figure = match rendered.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
         Some(inner) => inner,
         None => rendered.as_str(),
     };
-    if col.kind == trex::token::TokenKind::Duration {
+    let value = if col.kind == trex::token::TokenKind::Duration {
         duration(figure)
     } else if figure.ends_with(')') {
         repeating(figure)
     } else {
         number(figure)
-    }
+    };
+    value.map(Some)
 }
 
-/// Groups the matches of a TREX pattern by a rendered key, with the count of
-/// each and aggregates over a register's typed values.
+/// Groups the matches of a TREX pattern by a key, with the count of each and
+/// sums, averages and other aggregates of the saved values.
 ///
 /// -Key is a report template: `${ip:octet1-2}`, `${u:host}`, `${e:domain}`,
 /// `${path}` for the file a match is in. Matches from every string piped in
 /// and every file named are grouped together, and the groups are written
 /// once, after the last input. -Sum, -Average, -Minimum and -Maximum each
-/// read the registers they name, whose kind orders or adds, and -Percentile
-/// reads each register -PercentileOf names. An aggregate over one register
-/// is written under its own name, `Sum` or `P95`, and over several under its
-/// name and each register's, `Sum_t` and `Sum_size`. -Unique writes the keys
+/// take saved names whose values have an order or a sum, and -Percentile
+/// uses the saved names that -PercentileOf gives. An aggregate of one saved
+/// name is the property `Sum` or `P95`. For several saved names, each one has
+/// a property of its own, `Sum_t` and `Sum_size`. An aggregate that the
+/// values of a group do not have, such as the sum of a mass and a frequency,
+/// is $null, and a warning gives the reason. -Unique writes the keys
 /// alone. A file named outright that holds a NUL byte is left unread and
 /// named in a warning, unless -Binary asks for it; a walk passes over one.
 ///
@@ -157,11 +160,12 @@ fn aggregate(
 /// a key reading each match at its input's own line; -First and -Last are
 /// -Head and -Tail. -MaxCount writes only the first groups.
 ///
-/// -Bytes reads each pattern as a raw search, as Select-TrexMatch's does, and
-/// -InputBytes reads a byte[] as a file containing those bytes is read. Each
-/// Trex.Group's Bytes has its key's bytes, and groups stay separate by those
-/// bytes, so two groups can show the same Key, each showing a byte that is not
-/// text as U+FFFD; -Unique can write the same string twice for the same reason.
+/// -Bytes reads each pattern as a regular expression, as Select-TrexMatch's
+/// does, and -InputBytes reads a byte[] as a file containing those bytes is
+/// read. Each Trex.Group's Bytes has its key's bytes, and groups stay separate
+/// by those bytes, so two groups can show the same Key, each showing a byte that
+/// is not text as U+FFFD; -Unique can write the same string twice for the same
+/// reason.
 /// A key writing `${longest_end}` or `${0:longest}` finds each match's longest
 /// end by itself.
 ///
@@ -213,12 +217,12 @@ pub struct GroupTrexMatch {
     /// number.
     #[param(mandatory, set = "InputBytes", allow_empty_collection)]
     pub input_bytes: Option<Vec<u8>>,
-    /// Reads every pattern given as text as a raw search: a byte-pattern
-    /// matched anywhere in the input, which reads a file as its own bytes, a
+    /// Reads every pattern given as text as a regular expression, which
+    /// matches anywhere in the input and reads a file as its own bytes, a
     /// byte order mark among them, binary or not, at byte offsets.
     #[param]
     pub bytes: bool,
-    /// With -Bytes, reads a file decoded, as a token pattern's scan reads
+    /// With -Bytes, reads a file decoded, as the scan of a TREX pattern reads
     /// one, in place of its own bytes.
     #[param]
     pub decode: bool,
@@ -228,8 +232,9 @@ pub struct GroupTrexMatch {
     /// Reads files an ignore rule excludes.
     #[param(set = ["Path", "LiteralPath"])]
     pub no_ignore: bool,
-    /// Reads an archive or an executable as one input rather than each of
-    /// its members as an input of its own, named a.zip/dir/file or
+    /// Reads an archive, a compressed file or an executable as the bytes that
+    /// it is. Otherwise a compressed file is the text inside it, and each
+    /// member of the others is an input of its own, named a.zip/dir/file or
     /// app.exe/.text.
     #[param(set = ["Path", "LiteralPath"])]
     pub no_open: bool,
@@ -262,28 +267,28 @@ pub struct GroupTrexMatch {
     /// Writes the distinct keys alone.
     #[param]
     pub unique: bool,
-    /// The registers whose values each group sums: one is written as `Sum`,
-    /// several as `Sum_<register>` each.
+    /// The saved names whose values each group sums: one name gives the
+    /// property `Sum`, and several give `Sum_<name>` each.
     #[param]
     pub sum: Vec<String>,
-    /// The registers whose values each group averages: one is written as
-    /// `Average`, several as `Average_<register>` each.
+    /// The saved names whose values each group averages: one name gives the
+    /// property `Average`, and several give `Average_<name>` each.
     #[param]
     pub average: Vec<String>,
-    /// The registers whose least value each group reports: one is written as
-    /// `Minimum`, several as `Minimum_<register>` each.
+    /// The saved names whose least value each group reports: one name gives
+    /// the property `Minimum`, and several give `Minimum_<name>` each.
     #[param]
     pub minimum: Vec<String>,
-    /// The registers whose greatest value each group reports: one is written
-    /// as `Maximum`, several as `Maximum_<register>` each.
+    /// The saved names whose greatest value each group reports: one name gives
+    /// the property `Maximum`, and several give `Maximum_<name>` each.
     #[param]
     pub maximum: Vec<String>,
-    /// Percentiles to report, such as 50 and 95, of each register
-    /// -PercentileOf names.
+    /// Percentiles to report, such as 50 and 95, of the saved names that
+    /// -PercentileOf gives.
     #[param]
     pub percentile: Vec<u32>,
-    /// The registers the percentiles read: one writes `P50`, `P95` and so
-    /// on, several write `P50_<register>` for each.
+    /// The saved names whose percentiles are reported: one name gives `P50`,
+    /// `P95` and so on, and several give `P50_<name>` for each.
     #[param]
     pub percentile_of: Vec<String>,
     /// How a percentile between two observed values is decided: Nearest
@@ -326,7 +331,7 @@ impl GroupTrexMatch {
         }
         if !self.percentile.is_empty() {
             if self.percentile_of.is_empty() {
-                return Err(arg_err("TrexAggregate", "-Percentile needs -PercentileOf to name the register it reads"));
+                return Err(arg_err("TrexAggregate", "-Percentile needs -PercentileOf with a saved name"));
             }
             for spec in &self.percentile_of {
                 for &p in &self.percentile {
@@ -343,7 +348,7 @@ impl GroupTrexMatch {
             if properties[..i].contains(name) {
                 return Err(arg_err(
                     "TrexAggregate",
-                    format!("{name} is asked for twice; name each register and each percentile once"),
+                    format!("{name} is asked for twice; give each saved name and each percentile once"),
                 ));
             }
         }
@@ -400,7 +405,7 @@ impl Cmdlet for GroupTrexMatch {
     fn begin(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let asked = raw_read_of(self.bytes, self.decode, &self.library)?;
         let (sc, raw) = Scanning::of(ps, &self.pattern, &self.pattern_file, &self.library, asked)?;
-        let template = trex::Template::parse_report(&self.key, &sc.capture_names())
+        let template = trex::Template::parse_report_of_kinds(&self.key, &sc.capture_kinds())
             .map_err(|e| arg_err("TrexTemplateError", format!("-Key error at byte {}: {}", e.pos, e.msg)))?;
         // A key groups matches, and an axis reading is not one: nothing here
         // explains a match, so every `${@axis}` would render empty and put
@@ -441,6 +446,7 @@ impl Cmdlet for GroupTrexMatch {
                 ..trex::files::WalkOptions::default()
             },
             self.part.raw,
+            self.binary,
         );
         let placed = self.reads_place();
         let named: Vec<std::path::PathBuf> =
@@ -451,13 +457,13 @@ impl Cmdlet for GroupTrexMatch {
                 continue;
             }
             let shown = source.name();
-            match self.part.read(&source, self.binary, placed) {
+            match self.part.read(&source, self.binary || source.is_named_part(), placed) {
                 Ok(Some(read)) => self.tally(&shown, &read)?,
                 // A file named outright that holds a NUL byte is named in a
                 // warning, as Select-TrexMatch names one; a walk passes over
                 // one, every member of an archive among them.
                 Ok(None) => {
-                    if matches!(&source, trex::files::Source::File(path) if named.contains(path)) {
+                    if source.whole_file().is_some_and(|path| named.iter().any(|name| name == path)) {
                         ps.warning(&crate::common::binary_notice(&shown))?;
                     }
                 }
@@ -485,21 +491,41 @@ impl Cmdlet for GroupTrexMatch {
         }
         let method = self.method().trex();
         let clock = trex::Clock::current();
-        for row in rows {
+        let columns = self.table.columns();
+        let mut groups = Vec::with_capacity(rows.len());
+        // For each column, the rows that collected values it has no value for.
+        let mut without: Vec<Vec<(&[u8], &trex::typed::Collected)>> = vec![Vec::new(); columns.len()];
+        for row in &rows {
             let group = pwrs::object::new_psobject("Trex.Group");
             pwrs::object::add_note(&group, "Key", String::from_utf8_lossy(row.key).into_owned().into_ps()?)?;
             if self.part.raw.is_some() {
                 pwrs::object::add_note(&group, "Bytes", PsObject::from_slice(row.key)?)?;
             }
             pwrs::object::add_note(&group, "Count", (row.count as i64).into_ps()?)?;
-            for ((col, held), name) in self.table.columns().iter().zip(&row.values).zip(&self.properties) {
+            for (((col, held), name), without) in
+                columns.iter().zip(&row.values).zip(&self.properties).zip(&mut without)
+            {
                 let value = match held {
-                    Some(values) => aggregate(values, col, method, clock)?,
+                    Some(held) => match aggregate(held, col, method, clock)? {
+                        Some(value) => value,
+                        None => {
+                            without.push((row.key, held));
+                            PsObject::default()
+                        }
+                    },
                     None => PsObject::default(),
                 };
                 pwrs::object::add_note(&group, name, value)?;
             }
-            ps.write_object(&group)?;
+            groups.push(group);
+        }
+        for (col, without) in columns.iter().zip(&without) {
+            if let Some(why) = trex::aggregate::no_value(col.agg, without, rows.len()) {
+                ps.warning(&format!("{} of {} {why}", property(col.agg), col.register))?;
+            }
+        }
+        for group in &groups {
+            ps.write_object(group)?;
         }
         Ok(())
     }

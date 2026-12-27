@@ -13,7 +13,8 @@ filter and calculate with:
 Install-Module Trex
 ```
 
-The module works in PowerShell 7 on Windows x64, Linux x64 and macOS arm64, and in Windows PowerShell 5.1.
+The module works in PowerShell 7 on Windows x64, Linux x64 and macOS arm64, and in Windows PowerShell 5.1. On Linux, it needs
+glibc 2.34 or later, as in Debian 12, Ubuntu 22.04 and RHEL 9.
 
 ## A first search
 

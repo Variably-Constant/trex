@@ -26,6 +26,7 @@ assert!(grammar.parse_input(b"1 + ").is_none());
 | `grammar.parse_input(text)` | The tree of the complete text, or `None`. |
 | `grammar.recognizes(text)` | `true` if the grammar accepts the text. |
 | `grammar.segment(text, &words)` | Every way to divide a text without spaces into words. |
+| `tree.fold(token, rule)` | One value for the whole tree. `token` makes a value from a token, and `rule` from the name of a rule and the values inside it. |
 
 ## Subword encoder
 

@@ -83,7 +83,7 @@ impl Part {
     /// How a file's bytes are read as text, which a file's edits are written
     /// back through.
     pub(crate) fn read_as(&self) -> ReadAs {
-        self.raw.unwrap_or(ReadAs::Lossy)
+        self.raw.unwrap_or(ReadAs::Decoded)
     }
 
     /// What a file's offsets count: bytes under a raw search, and UTF-16 code
@@ -128,6 +128,16 @@ impl Part {
     /// [`read_source`] reads it.
     pub(crate) fn read(&self, src: &trex::files::Source, binary: bool, placed: bool) -> Result<Option<Read>, PsError> {
         read_source(src, self.select, &self.unit, binary, placed, self.raw)
+    }
+
+    /// This part of `src`, which -Follow reads on after it: a file as
+    /// [`read_growing`] reads it, and a member of an archive, which is not
+    /// followed, as [`Self::read`] does.
+    pub(crate) fn read_to_follow(&self, src: &trex::files::Source, binary: bool, placed: bool) -> Result<Option<Read>, PsError> {
+        match src {
+            trex::files::Source::File(path) => read_growing(path, self.select, &self.unit, binary, placed, self.raw),
+            trex::files::Source::Member { .. } | trex::files::Source::Stdin => self.read(src, binary, placed),
+        }
     }
 }
 
@@ -186,8 +196,9 @@ impl Lent {
 /// One input as a cmdlet reads it: what it read, and that part's offset in
 /// the input.
 pub(crate) struct Read {
-    /// The part read: UTF-8 text, or under a raw search the bytes it reads,
-    /// UTF-8 or not.
+    /// The part read: a string's or a kept text's UTF-8; a file's or an
+    /// array's text as it was decoded, or its bytes under a raw search, UTF-8
+    /// or not.
     pub(crate) bytes: Lent,
     /// Where `bytes` begins in the input's UTF-8 text or its bytes, where that
     /// was counted: a report placing nothing reads a UTF-16 or UTF-32 file's
@@ -202,8 +213,8 @@ pub(crate) struct Read {
     /// What the input's offsets count: UTF-16 code units, as .NET indexes a
     /// string, or bytes where a raw search read a file or an array.
     pub(crate) offsets: OffsetUnit,
-    /// How long the input was, in its own bytes, when it was read: where a
-    /// follow of it picks up.
+    /// How much of the input was read, in its own bytes, from which a follow of
+    /// it goes on.
     pub(crate) input_len: usize,
     /// The encoding the input's opening declared.
     pub(crate) encoding: trex::encoding::Encoding,
@@ -276,14 +287,15 @@ impl Read {
 
     /// `bytes`, an input held whole, decoded from whatever UTF encoding its
     /// byte order mark declares, or under a raw search as `raw` reads it, at
-    /// its byte offsets.
+    /// its byte offsets. A byte that is no part of a UTF-8 character stays as
+    /// it is, so a pattern finds what the `trex` command finds.
     pub(crate) fn of_held(bytes: Vec<u8>, raw: Option<ReadAs>) -> Read {
         let input_len = bytes.len();
         let declared = trex::encoding::Encoding::declared(&bytes).0;
         let (bytes, encoding, offsets) = match raw {
             Some(ReadAs::Bytes) => (bytes, trex::encoding::Encoding::Utf8, OffsetUnit::Bytes),
             Some(ReadAs::Decoded | ReadAs::Lossy) => (trex::encoding::decode(bytes), declared, OffsetUnit::Bytes),
-            None => (lossy(trex::encoding::decode(bytes)), declared, OffsetUnit::Utf16),
+            None => (trex::encoding::decode(bytes), declared, OffsetUnit::Utf16),
         };
         Read {
             bytes: Lent::Own(bytes),
@@ -369,24 +381,15 @@ pub(crate) fn unplaced() -> PsError {
     .with_exception("System.InvalidOperationException")
 }
 
-/// `text`, each ill-formed part one U+FFFD, as a string reads UTF-8.
-fn lossy(text: Vec<u8>) -> Vec<u8> {
-    match String::from_utf8(text) {
-        Ok(text) => text.into_bytes(),
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned().into_bytes(),
-    }
-}
-
-/// A window as the module holds it: a raw search's as it was read, at its
-/// byte offsets, and any other's text read lossily where it is not UTF-8, as
-/// a file read whole is.
+/// A window as the module holds it: a raw search's at its byte offsets, and
+/// any other's at its UTF-16 offsets, the bytes of each as they were read.
 fn from_window(w: trex::window::Window, raw: Option<ReadAs>) -> Read {
-    let (bytes, unit_base, offsets) = match raw {
-        Some(_) => (w.bytes, w.byte_base, OffsetUnit::Bytes),
-        None => (lossy(w.bytes), w.unit_base, OffsetUnit::Utf16),
+    let (unit_base, offsets) = match raw {
+        Some(_) => (w.byte_base, OffsetUnit::Bytes),
+        None => (w.unit_base, OffsetUnit::Utf16),
     };
     Read {
-        bytes: Lent::Own(bytes),
+        bytes: Lent::Own(w.bytes),
         byte_base: w.byte_base,
         line_base: w.line_base,
         unit_base,
@@ -406,6 +409,7 @@ fn asked_of(binary: bool, placed: bool, raw: Option<ReadAs>) -> trex::window::As
         binary: binary || raw.is_some(),
         units: placed && raw.is_none(),
         undecoded: raw == Some(ReadAs::Bytes),
+        growing: false,
     }
 }
 
@@ -425,17 +429,46 @@ pub(crate) fn read_file(
     placed: bool,
     raw: Option<ReadAs>,
 ) -> Result<Option<Read>, PsError> {
-    let shown = path.display().to_string();
     let Some(select) = select else {
-        let bytes = std::fs::read(path).map_err(|e| crate::common::read_io_err(&shown, &e))?;
+        let bytes = std::fs::read(path).map_err(|e| crate::common::read_io_err(&path.display().to_string(), &e))?;
         return Ok(whole_of(bytes, binary, raw));
     };
-    let asked = asked_of(binary, placed, raw);
-    let window = trex::window::read_file(path, select, unit, asked).map_err(|e| read_err(&shown, e))?;
+    part_of(path, select, unit, asked_of(binary, placed, raw), raw)
+}
+
+/// The part `select` names in records of `unit` of the file at `path`, read
+/// as `asked` asks; none for a binary file that is not asked for.
+fn part_of(
+    path: &Path,
+    select: trex::window::Select,
+    unit: &trex::records::RecordUnit,
+    asked: trex::window::Asked,
+    raw: Option<ReadAs>,
+) -> Result<Option<Read>, PsError> {
+    let window = trex::window::read_file(path, select, unit, asked)
+        .map_err(|e| crate::common::read_io_err(&path.display().to_string(), &e))?;
     if window.binary && !asked.binary {
         return Ok(None);
     }
     Ok(Some(from_window(window, raw)))
+}
+
+/// [`read_file`] for a file that -Follow reads on after this part: where the
+/// end of the file cuts a character, the part ends before that character, and
+/// a follow from [`Read::input_len`] reads it whole.
+pub(crate) fn read_growing(
+    path: &Path,
+    select: Option<trex::window::Select>,
+    unit: &trex::records::RecordUnit,
+    binary: bool,
+    placed: bool,
+    raw: Option<ReadAs>,
+) -> Result<Option<Read>, PsError> {
+    let asked = trex::window::Asked { growing: true, ..asked_of(binary, placed, raw) };
+    match select {
+        Some(select) => part_of(path, select, unit, asked, raw),
+        None => part_of(path, trex::window::Select::WHOLE, &trex::records::RecordUnit::Line, asked, raw),
+    }
 }
 
 /// [`read_file`] for any input a walk gives: a file as that reads it, and a

@@ -1084,11 +1084,11 @@ mod tests {
         // body on a code role takes no units.
         let sound = crate::lens::read(&code, &crate::lens::parse("samples{bits=8,channels=1}").expect("parses")).expect("reads");
         let p = crate::parse(r"\{instruction}{len>1}").expect("parses");
-        assert!(crate::engine::scan_reading(&p, &sound).expect_err("no code").contains("a sample stream, not code"));
+        assert!(crate::engine::scan_reading(&p, &sound).expect_err("no code").contains("is for machine code, and the input was read as sound"));
         let p = crate::parse(r"@row \{pixel}").expect("parses");
-        assert!(crate::engine::scan_reading(&p, &reading).expect_err("no image").contains("this reading is code, not an image"));
+        assert!(crate::engine::scan_reading(&p, &reading).expect_err("no image").contains("is for a picture, and the input was read as machine code"));
         let p = crate::parse(r"@frame \{sample}").expect("parses");
-        assert!(crate::engine::scan_reading(&p, &reading).expect_err("no stream").contains("this reading is code, not a sample stream"));
+        assert!(crate::engine::scan_reading(&p, &reading).expect_err("no stream").contains("is for sound, and the input was read as machine code"));
         let refused = crate::parse(r"@super:function{len>1s}").expect_err("no units");
         assert!(refused.msg.contains("takes no units"), "{refused:?}");
         assert!(crate::parse(r"@super:function{period>1}").expect_err("no such field").msg.contains("no field `period`"));

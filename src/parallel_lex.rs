@@ -200,14 +200,24 @@ pub const QUOTE_SCAN_PARALLEL_BYTES: usize = 1_000_000;
 /// Read once: the value cannot change within a process, and reading it per
 /// call would take the environment lock on the lexer's entry.
 fn parallel_lex_threshold() -> usize {
-    static THRESHOLD: crate::set_once::SetOnce<usize> = crate::set_once::SetOnce::new();
-    *THRESHOLD.get_or_build(|| match std::env::var("TREX_PARALLEL_LEX_THRESHOLD") {
-        Err(std::env::VarError::NotPresent) => PARALLEL_LEX_THRESHOLD,
-        Err(e) => panic!("TREX_PARALLEL_LEX_THRESHOLD is set but unreadable: {e}"),
-        Ok(v) => v.parse::<usize>().unwrap_or_else(|e| {
-            panic!("TREX_PARALLEL_LEX_THRESHOLD is set to {v:?}, which is not a byte count: {e}")
-        }),
-    })
+    named_threshold().unwrap_or(PARALLEL_LEX_THRESHOLD)
+}
+
+/// The threshold `TREX_PARALLEL_LEX_THRESHOLD` names, `None` where it names
+/// none, read once.
+fn named_threshold() -> Option<usize> {
+    static NAMED: crate::set_once::SetOnce<Option<usize>> = crate::set_once::SetOnce::new();
+    *NAMED.get_or_build(|| threshold_from_env().unwrap_or_else(|why| panic!("{why}")))
+}
+
+/// The threshold in the environment, `None` where the variable is not set or
+/// is blank.
+///
+/// # Errors
+///
+/// A value that is no number of bytes.
+pub(crate) fn threshold_from_env() -> Result<Option<usize>, String> {
+    crate::environment::number_of("TREX_PARALLEL_LEX_THRESHOLD", "a number of bytes")
 }
 
 /// The byte count below which [`lex_parallel`] lexes serially, as this
@@ -221,12 +231,11 @@ pub fn active_parallel_threshold() -> usize {
     parallel_lex_threshold()
 }
 
-/// Whether `TREX_PARALLEL_LEX_THRESHOLD` names the threshold, read once. A named
-/// threshold applies whether the pool has started or not, so a timing run that
-/// moves it reaches either route at any size.
+/// Whether `TREX_PARALLEL_LEX_THRESHOLD` names the threshold. A named threshold
+/// applies whether the pool has started or not, so a timing run that moves it
+/// reaches either route at any size.
 fn threshold_named() -> bool {
-    static NAMED: crate::set_once::SetOnce<bool> = crate::set_once::SetOnce::new();
-    *NAMED.get_or_build(|| std::env::var_os("TREX_PARALLEL_LEX_THRESHOLD").is_some())
+    named_threshold().is_some()
 }
 
 /// Whether a lex of `len` bytes is read whole, with no cut into chunks: below
@@ -1578,10 +1587,10 @@ impl<'a> QuoteOpens<'a> {
     }
 
     /// Whether a URL can contain the byte at `p`: `://` is before it with no byte
-    /// between that ends a URL, whitespace, a double quote or an angle bracket.
+    /// between that ends a URL ([`crate::lexer::ends_a_url`]).
     fn a_url_may_hold(&self, p: usize) -> bool {
         let before = &self.input[self.known..p];
-        let from = match before.iter().rposition(|&b| b.is_ascii_whitespace() || matches!(b, b'"' | b'<' | b'>')) {
+        let from = match before.iter().rposition(|&b| crate::lexer::ends_a_url(b)) {
             Some(k) => k + 1,
             None => 0,
         };
@@ -1675,15 +1684,15 @@ pub(crate) fn strings_of_lines(
 
 /// The strings of `input` as inclusive `[open, close]` byte ranges,
 /// ascending, read as the lexer reads them. A double quote outside a string
-/// opens one under `crate::lexer::double_quoted_end`'s rule, closed on its
+/// opens one under the rule of `crate::lexer::Strings::double`, closed on its
 /// line with a backslash escaping the byte or the CRLF after it, or is nothing.
-/// A single quote outside a string opens one under
-/// `crate::lexer::single_quoted_end`'s rule, closed on its line, or is a char
+/// A single quote outside a string opens one under the rule of
+/// `crate::lexer::Strings::single`, closed on its line, or is a char
 /// literal passed over whole with the quote it may contain, or is nothing. Only
 /// the quote bytes are visited, each read off a SIMD classification of the
 /// input a block at a time, and a double-quoted string's close is read the
 /// same way, off its double quotes and newlines
-/// (`crate::lexer::double_quoted_end_at`), rather than walked to.
+/// (`crate::lexer::Strings::double_at`), rather than walked to.
 ///
 /// Public so a bench can time it against [`quoted_spans_across`].
 #[must_use]
@@ -1738,6 +1747,7 @@ fn quote_scan_where(
     // over the whole input, since a string opening before `to` is read to its
     // close, wherever that is.
     let mut closes = crate::byte_simd::CloseOrNewlinePositions::new(input);
+    let mut strings = crate::lexer::Strings::default();
     let mut from = from;
     while let Some(p) = quotes.next_at_or_after(from) {
         from = p + 1;
@@ -1746,13 +1756,13 @@ fn quote_scan_where(
                 if opens(p)? {
                     from = end;
                 }
-            } else if let Some(end) = crate::lexer::single_quoted_end(input, p)
+            } else if let Some(end) = strings.single(input, p)
                 && opens(p)?
             {
                 spans.push((p, end - 1));
                 from = end;
             }
-        } else if let Some(end) = crate::lexer::double_quoted_end_at(input, p, &mut closes)
+        } else if let Some(end) = strings.double_at(input, p, &mut closes)
             && opens(p)?
         {
             spans.push((p, end - 1));
@@ -1945,6 +1955,8 @@ pub(crate) struct QuoteScan<'a> {
     /// Where each double-quoted string closes or ends its line, read a block
     /// at a time from the string's opening quote and no further than its close.
     closes: crate::byte_simd::CloseOrNewlinePositions<'a>,
+    /// The strings read from those, a quote inside the last walk without another.
+    strings: crate::lexer::Strings,
     /// The scan reached a quote it could not settle, which is the reader's
     /// answer to everything.
     unsettled: bool,
@@ -1961,6 +1973,7 @@ impl<'a> QuoteScan<'a> {
             searched_to: 0,
             settled_to: 0,
             closes: crate::byte_simd::CloseOrNewlinePositions::new(input),
+            strings: crate::lexer::Strings::default(),
             unsettled: false,
             done: false,
         }
@@ -2045,9 +2058,9 @@ impl<'a> QuoteScan<'a> {
             let read = if input[p] == b'\'' {
                 crate::lexer::char_literal_end(input, p)
                     .map(|end| (end, false))
-                    .or_else(|| crate::lexer::single_quoted_end(input, p).map(|end| (end, true)))
+                    .or_else(|| self.strings.single(input, p).map(|end| (end, true)))
             } else {
-                crate::lexer::double_quoted_end_at(input, p, &mut self.closes).map(|end| (end, true))
+                self.strings.double_at(input, p, &mut self.closes).map(|end| (end, true))
             };
             if let Some((end, string)) = read {
                 match opens(p) {

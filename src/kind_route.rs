@@ -1663,7 +1663,7 @@ mod tests {
         let lit = |src: &str| opening_literal(&crate::parse(src).expect("pattern parses")).map(str::to_string);
         assert_eq!(lit("\"level\""), Some("level".to_string()));
         assert_eq!(lit("\"worker\" \"-\""), Some("worker".to_string()), "the first of a sequence");
-        assert_eq!(lit("\"worker-22\""), Some("worker-22".to_string()), "bytes that lex to several tokens");
+        assert_eq!(lit("\"worker-22\""), None, "a text of several tokens opens on the first of them, or on one token with all of it");
         assert_eq!(lit("\"x\":a \\W"), Some("x".to_string()), "a binding is transparent");
         assert_eq!(lit("\"x\"{2} \\W"), Some("x".to_string()), "a repeat that must take one");
         assert_eq!(lit("\"x\"? \"y\""), None, "an opener that may take nothing");

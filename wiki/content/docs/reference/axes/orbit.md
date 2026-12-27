@@ -457,7 +457,7 @@ trex orbit --fields (group identity, super grain, paragraph layer): 3 records, 3
     distinct by their fields in order: 3
     distinct by their fields in any order: 2
     the same as another except for the order of their fields: 1
-  each supertoken over its tile (records whose line starts in it: with two fields or more, distinct as written, by fields in order and in any order), every 1 of 2:
+  each supertoken over its tile (records whose line starts in it: with two fields or more, distinct as written, by fields in order and in any order), all 2:
     @     0  host=a.example records=2   two+=2   written=2   in order=2   any order=1
     @    49  host=b.example records=1   two+=1   written=1   in order=1   any order=1
 ```
@@ -502,8 +502,7 @@ Offset Records DistinctWritten DistinctAnyOrder
 {{< /tabs >}}
 
 The first paragraph has two records that are the same, and the second one has one record.
-[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units, and explains
-`every 1 of 2`.
+[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units.
 
 ## Split a text by the kind of character
 

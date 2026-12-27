@@ -341,14 +341,84 @@ Key         Count     Sum Maximum
 
 | Values | Sum and average | Smallest, largest and percentiles |
 |---|---|---|
-| Numbers, sizes, durations, money, percentages | Yes. | Yes. |
+| Numbers, sizes, durations, quantities, money, percentages | Yes. | Yes. |
 | Times with a date, versions, IP addresses | No. | Yes. |
 | Words, paths, links and other text | No. | No. |
 
 For the other combinations TREX prints an error before it reads a file. The saved name must be on one token of one kind.
-`\R:time` is correct. `(\N | \R):time` is an error, because the kind can be different in each match.
+`\R:time` is correct. `(\N | \R):time` is an error, because the kind can be different in each match. `\{qty}:size` is an
+error too, because it finds quantities, sizes, durations and percentages. Use one of them, such as `\{quantity}:size`.
 
-A group without a value has `-` in the column, or `null` with `--json`.
+### A column without a value
+
+Some values have no sum and no order, such as a mass and a frequency. The column is then empty, and a message gives the
+reason and the solution:
+
+```console
+$ cat parts.txt
+web 5 kg
+web 3 GHz
+db 2 kg
+```
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex '\W:k \{quantity}:v' --count-by '${k}' --sum '${v}' parts.txt
+trex: --sum v has no value for 1 of 2 keys: 'web' has quantities of different families, as mass and frequency; add {family:mass} to the pattern to use one family
+     count  --sum v
+db       1   2000 g
+web      2        -
+$ trex '\W:k \{quantity}{family:mass}:v' --count-by '${k}' --sum '${v}' parts.txt
+     count  --sum v
+db       1   2000 g
+web      1   5000 g
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::aggregate::{Order, Table, columns, no_value};
+use trex::typed::{Agg, Percentile};
+
+let text = b"web 5 kg\nweb 3 GHz\ndb 2 kg\n";
+let pattern = trex::parse(r"\W:k \{quantity}:v").expect("valid pattern");
+let options = [(Agg::Sum, "v".to_string())];
+let mut table = Table::new(columns(&options, &pattern.capture_kinds(), Percentile::Nearest).expect("quantities have a sum"));
+for m in trex::captures(&pattern, text, &trex::scan(&pattern, text)) {
+    table.add(m.group("k", text).expect("a name").to_vec(), &m, text);
+}
+let rows = table.rows(Order::Key);
+let web = rows[1].values[0].expect("two quantities");
+let reason = no_value(Agg::Sum, &[(rows[1].key, web)], rows.len()).expect("a reason");
+assert!(reason.starts_with("has no value for 1 of 2 keys: 'web' has quantities of different families"));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> import warnings
+>>> with warnings.catch_warnings(record=True) as warned:
+...     warnings.simplefilter("always")
+...     groups = trex.Pattern(r"\W:k \{quantity}:v").group_by("${k}", path="parts.txt", sum="v")
+>>> [(group.key, group.sum["v"]) for group in groups]
+[('db', 2000), ('web', None)]
+>>> str(warned[0].message).split(";")[0]
+"sum= over v has no value for 1 of 2 keys: 'web' has quantities of different families, as mass and frequency"
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> $groups = Group-TrexMatch '\W:k \{quantity}:v' -Key '${k}' -Path ./parts.txt -Sum v -SortBy Key -WarningVariable reason
+PS> $groups | ForEach-Object { "$($_.Key): $($_.Sum)" }
+db: 2000
+web:
+
+PS> "$reason".Split(';')[0]
+Sum of v has no value for 1 of 2 keys: 'web' has quantities of different families, as mass and frequency
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+With `--json`, such a column is `null`.
 
 ### How the values are printed
 
@@ -356,10 +426,14 @@ A group without a value has `-` in the column, or `null` with `--json`.
 |---|---|---|---|
 | Size | Bytes. | Bytes. | Bytes. |
 | Duration | Nanoseconds, or the unit of `--duration-unit`. | Nanoseconds, or the unit of `duration_unit=`. | A `TimeSpan`. |
-| Money, percentage | A number in quotation marks. `--values natural` removes them. | A `Decimal` or an `int`. | A `decimal`. |
-| Time | Seconds since 1970. | A `datetime`. | A `DateTimeOffset`. |
-| Version | Its parts, such as `{"parts": [1, 9, 0]}`. | A tuple with the parts. | The version, such as `1.9.0`. |
-| IP address | The address as one large number. | The address as one large number. | The address, such as `10.0.0.5`. |
+| Quantity | In the base unit, such as `2000 g`. | The number in the base unit. | The number in the base unit. |
+| Money, percentage | A number. | A `Decimal` or an `int`. | A `decimal`. |
+| Time | The time in UTC, such as `2026-10-08T09:00:01Z`. | A `datetime`. | A `DateTimeOffset`. |
+| Version | The version, such as `1.9.0`. | A tuple with the parts. | The version, such as `1.9.0`. |
+| IP address | The address, such as `10.0.0.5`. | The address as one large number. | The address, such as `10.0.0.5`. |
+
+`--json` prints values that a program can calculate with: seconds since 1970 for a time, the parts of a version, and an IP
+address as one large number. A number that is not exact in JSON is in quotation marks, and `--values natural` removes them.
 
 In PowerShell, a column over one name is a property such as `Sum`. Columns over several names have the name at the end, such as
 `Sum_size` and `Sum_time`.

@@ -3600,18 +3600,27 @@ mod tests {
         std::fs::create_dir_all(&folder).expect("a folder of its own");
         let place = Placement::Spill(folder.clone());
         let tokens = every_token();
+        let path = |scratch: &Scratch<Token>| match &scratch.held {
+            Pending::Memory(_) => panic!("the records are spilled"),
+            Pending::Spilled { file, .. } => file.path.clone(),
+        };
         let files = || std::fs::read_dir(&folder).expect("the folder reads").count();
+        // A file in use has a name in the folder on Windows alone.
+        let in_use = usize::from(cfg!(windows));
         let mut scratch: Scratch<Token> = Scratch::default();
         // Jobs of three, two and three records share the file made for the
         // first.
+        let mut paths = Vec::new();
         for len in [3, 2, 3] {
             scratch.start(len, &place).expect("a job starts");
             for &t in &tokens[..len] {
                 scratch.push(t);
             }
             assert_eq!(scratch.as_slice(), &tokens[..len]);
+            paths.push(path(&scratch));
         }
-        assert_eq!(files(), 1, "one file serves every job that fits it");
+        assert!(paths.iter().all(|p| *p == paths[0]), "one file serves every job that fits it: {paths:?}");
+        assert_eq!(files(), in_use);
         // A job of five needs more room, so the store is made again.
         scratch.start(5, &place).expect("a bigger job starts");
         for &t in &tokens[..5] {
@@ -3620,7 +3629,8 @@ mod tests {
         scratch.update(0, |t| t.set_mate(Some(4)));
         assert_eq!(scratch.get(0).and_then(Token::mate), Some(4));
         assert_eq!(&scratch.as_slice()[1..], &tokens[1..5]);
-        assert_eq!(files(), 1, "the smaller file goes when the store is made again");
+        assert_ne!(path(&scratch), paths[0], "the store is made again in a file of its own");
+        assert_eq!(files(), in_use, "the smaller file goes when the store is made again");
         drop(scratch);
         assert_eq!(files(), 0, "the file goes with the store");
         std::fs::remove_dir(&folder).expect("the folder is empty");

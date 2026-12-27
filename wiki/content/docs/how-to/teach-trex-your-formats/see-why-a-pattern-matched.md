@@ -319,20 +319,23 @@ baseline  4000 phase: mean 1.07, spread 0.09, over 3
 
 ### The condition is inside the name
 
-The condition has its own braces: `\{qty}{>1min}` and not `\{qty>1min}`. The default command finds nothing for the
-second form, because it is a correct regular expression. As a TREX pattern, it is an error:
+The condition has its own braces: `\{qty}{>1min}` and not `\{qty>1min}`. The second form is an error. The message
+shows the correct form, and the mark `^` is below the place of the mistake:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '\{qty>1min}' times.log
-trex: pattern error at byte 2: unknown named atom \{qty>1min}; it is neither a built-in, a declared shape, kind or sub-pattern, a library entry, nor a supertoken role
+$ trex '\{qty>1min}' times.log
+trex: pattern error at byte 2: unknown name \{qty>1min}; a condition has its own braces, as in \{qty}{>1min}
+  \{qty>1min}
+    ^
+This is read as a TREX pattern; for a regular expression, give -P or write it /PATTERN/
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 let error = trex::parse(r"\{qty>1min}").unwrap_err();
-assert!(error.msg.starts_with(r"unknown named atom \{qty>1min}"));
+assert!(error.msg.ends_with(r"a condition has its own braces, as in \{qty}{>1min}"));
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -341,13 +344,13 @@ assert!(error.msg.starts_with(r"unknown named atom \{qty>1min}"));
 ...     trex.Pattern(r"\{qty>1min}", tokens=True)
 ... except ValueError as error:
 ...     print(str(error).split(";")[0])
-pattern error at byte 2: unknown named atom \{qty>1min}
+pattern error at byte 2: unknown name \{qty>1min}
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
 PS> try { New-TrexPattern '\{qty>1min}' -Tokens } catch { $_.Exception.Message.Split(';')[0] }
-pattern error at byte 2 of "\\{qty>1min}": unknown named atom \{qty>1min}
+pattern error at byte 2 of '\{qty>1min}': unknown name \{qty>1min}
 ```
 {{< /tab >}}
 {{< /tabs >}}

@@ -196,8 +196,11 @@ struct SpanEdges {
 struct OpenReadings {
     /// The whitespace token the attempt is anchored on, where it is on one.
     anchor: Option<usize>,
-    /// The best rank among those readings.
-    best: Option<Vec<u8>>,
+    /// The best path among those readings.
+    best: Option<Rank>,
+    /// The path before the outermost `||` or `|>` that is being read, where
+    /// one is; see [`in_group`].
+    group: Option<Rank>,
 }
 
 thread_local! {
@@ -220,10 +223,11 @@ impl SpanEdges {
         })
     }
 
-    /// Records a reading that a later byte could change, at `rank`, grown from
-    /// `s` and still on the token `on` where it took none. A reading that went
-    /// past the whitespace its attempt is anchored on, with no span taking that
-    /// whitespace, is not a reading of the attempt, so it counts for nothing.
+    /// Records a reading that a later byte could change, with the path `rank`,
+    /// grown from `s` and still on the token `on` where it took none. A reading
+    /// that went past the whitespace its attempt is anchored on, with no span
+    /// taking that whitespace, is not a reading of the attempt, so it counts for
+    /// nothing.
     fn mark_open(&self, rank: &Rank, s: &State, on: Option<usize>) {
         if !self.open {
             return;
@@ -233,8 +237,9 @@ impl SpanEdges {
             if open.anchor.is_some_and(|token| on != Some(token)) && !s.env.contains_key(&OPENED) {
                 return;
             }
-            if open.best.as_deref().is_none_or(|best| rank.as_slice() < best) {
-                open.best = Some(rank.as_slice().to_vec());
+            let rank = open.group.as_ref().unwrap_or(rank);
+            if open.best.as_ref().is_none_or(|best| cmp_rank(rank, best).is_lt()) {
+                open.best = Some(rank.clone());
             }
         });
     }
@@ -242,12 +247,12 @@ impl SpanEdges {
     /// Begins an attempt, anchored on the whitespace token `anchor` where it is.
     fn start_attempt(&self, anchor: Option<usize>) {
         if self.open {
-            OPEN_READINGS.with_borrow_mut(|open| *open = Some(OpenReadings { anchor, best: None }));
+            OPEN_READINGS.with_borrow_mut(|open| *open = Some(OpenReadings { anchor, best: None, group: None }));
         }
     }
 
-    /// The best rank marked over the attempt just made.
-    fn take_open(&self) -> Option<Vec<u8>> {
+    /// The best path marked over the attempt just made.
+    fn take_open(&self) -> Option<Rank> {
         if !self.open {
             return None;
         }
@@ -268,6 +273,32 @@ fn ran_off(spans: Option<&SpanEdges>, toks: &[Token], end: usize, s: &State, on:
     {
         spans.mark_open(&s.rank, s, on);
     }
+}
+
+/// Runs `read`, which reads the sides of a `||` or a `|>` from a state with the
+/// path `rank`.
+///
+/// Which side such a group prefers depends on what every side finds. Over the
+/// part of a stream that has arrived, a later byte that changes one side can
+/// change that preference, so an open reading inside the group is recorded with
+/// the path before the outermost such group, and the attempt is not final.
+fn in_group<T>(fields: &Fields<'_>, rank: &Rank, read: impl FnOnce() -> T) -> T {
+    let outermost = fields.spans.is_some_and(|spans| spans.open)
+        && OPEN_READINGS.with_borrow_mut(|open| {
+            let group = &mut open.as_mut().expect("an attempt over a stream is read on the thread that started it").group;
+            let outermost = group.is_none();
+            if outermost {
+                *group = Some(rank.clone());
+            }
+            outermost
+        });
+    let found = read();
+    if outermost {
+        OPEN_READINGS.with_borrow_mut(|open| {
+            open.as_mut().expect("an attempt over a stream is read on the thread that started it").group = None;
+        });
+    }
+    found
 }
 
 /// The context fields a pattern reads, built once per scan like the axis
@@ -496,88 +527,231 @@ fn bind_parts(bound: &crate::byte_search::BoundBytes, input: &[u8], toks: &[Toke
     }
 }
 
-/// The branch taken at each enclosing [`crate::ast::AltMode::First`],
-/// outermost first.
+/// The choices a derivation made, one entry after another: its preference
+/// path.
 ///
-/// Compared lexicographically: the smallest path is the preferred derivation,
-/// which is what makes leftmost-first expressible in an engine that explores a
-/// set, where there is otherwise no preference order. `None` is the empty path
-/// and beats every non-empty one, so a pattern with no such alternation costs
-/// nothing. Shared through `Rc` for the same reason [`Env`] is: a state is
-/// carried far more often than a branch is taken.
+/// The first entry in which two paths differ decides between them, and the
+/// lower entry is preferred: an earlier branch, one more round of a greedy
+/// loop, an earlier stop of a lazy one. A path compares below every path that
+/// goes on after it, so the empty one is the lowest.
 ///
-/// Kept in the state where it is short enough, and on the heap past that.
-///
-/// Measured over the crate's own source and over prose, every extension a scan
-/// makes produces a path of exactly one byte and none exceeds four, so the heap
-/// form was taking a block with a sixteen byte refcount header to carry a
-/// single byte three to four million times a scan. The inline form carries
-/// seven bytes and a length, which is what fits beside it in one word.
-///
-/// The heap arm is what keeps this a choice about speed rather than a bound on
-/// the language: a pattern whose first-match alternations nest deeply enough
-/// still gets a path as long as it needs, and neither corpus measured has one.
-///
-/// It costs width. `Option<Rc<[u8]>>` is sixteen bytes because the null
-/// pointer niche carries the `None`; two variants sharing no niche need a
-/// discriminant, so this is twenty-four and a `State` is that much wider. The
-/// sweep carries millions of states in vectors a fan-out grows, so the extra
-/// width is offset by the allocations it avoids.
-#[derive(Clone, Debug)]
-enum Rank {
-    /// A path that fits beside its length in a word.
-    Inline { len: u8, bytes: [u8; 7] },
-    /// A path past the inline room.
-    Heap(Rc<[u8]>),
+/// The states share the paths. A step adds its entry and copies none of the
+/// entries before it, so a round of a loop costs the same after ten rounds and
+/// after 100,000. The last entries are in the state itself, up to six of them,
+/// and every seven entries before those are one [`Chunk`] on the heap, so a
+/// short path needs no allocation.
+#[derive(Clone, Default)]
+struct Rank {
+    /// The last chunk of the path, which leads to the ones before it.
+    chunks: Option<Rc<Chunk>>,
+    /// The entries after the chunks, at most six, from the highest byte down.
+    /// The lowest byte is how many there are, which puts a path below the ones
+    /// that go on after it.
+    rest: u64,
 }
 
-/// How many bytes of a path fit inline before it goes to the heap.
-const RANK_INLINE: usize = 7;
+/// Seven entries of a preference path and the way back to the ones before
+/// them; see [`Rank`].
+struct Chunk {
+    /// The entries, laid out as [`Rank::rest`] is.
+    word: u64,
+    /// How many chunks the path has, this one included.
+    depth: usize,
+    /// The chunk before this one, or `None` for the first.
+    before: Option<Rc<Chunk>>,
+    /// A chunk further back. How far depends on `depth` alone, and following
+    /// these reaches any depth in a number of steps that grows with the
+    /// logarithm of the path's length.
+    jump: Option<Rc<Chunk>>,
+}
 
-impl Default for Rank {
-    fn default() -> Self {
-        Rank::Inline { len: 0, bytes: [0; RANK_INLINE] }
+/// How many entries a [`Chunk`] has.
+const CHUNK_ENTRIES: usize = 7;
+
+impl Chunk {
+    /// The chunk of `word` on the path that ends in `before`.
+    fn after(before: Option<Rc<Chunk>>, word: u64) -> Chunk {
+        let depth = before.as_ref().map_or(0, |near| near.depth) + 1;
+        let jump = before.as_ref().map(|near| {
+            // Two jumps of one length in a row make a jump of twice the length.
+            let twice = near.jump.as_ref().and_then(|far| far.jump.as_ref().filter(|last| near.depth - far.depth == far.depth - last.depth));
+            Rc::clone(twice.unwrap_or(near))
+        });
+        Chunk { word, depth, before, jump }
+    }
+
+    /// The chunk at `depth` on the path to this one, which is at that depth or
+    /// a higher one.
+    fn at_depth(self: &Rc<Chunk>, depth: usize) -> &Rc<Chunk> {
+        let mut chunk = self;
+        while chunk.depth > depth {
+            let far = chunk.jump.as_ref().filter(|far| far.depth >= depth);
+            chunk = far.or(chunk.before.as_ref()).expect("a chunk after the first has one before it");
+        }
+        chunk
+    }
+
+    /// How many chunks the path to `a` shares with the path to `b`, two chunks
+    /// at the same depth.
+    fn shared(a: &Rc<Chunk>, b: &Rc<Chunk>) -> usize {
+        let (mut a, mut b) = (a, b);
+        while !Rc::ptr_eq(a, b) {
+            let far = a.jump.as_ref().zip(b.jump.as_ref()).filter(|(a, b)| !Rc::ptr_eq(a, b));
+            let Some(back) = far.or(a.before.as_ref().zip(b.before.as_ref())) else { return 0 };
+            (a, b) = back;
+        }
+        a.depth
+    }
+}
+
+impl Drop for Chunk {
+    /// Frees the chunks before this one in a loop. One call inside another for
+    /// each of them would use up the stack on a long path.
+    fn drop(&mut self) {
+        // `before` leads to the chunk a jump names, so the jump goes first and
+        // frees nothing.
+        self.jump = None;
+        let mut before = self.before.take();
+        while let Some(mut chunk) = before.and_then(Rc::into_inner) {
+            chunk.jump = None;
+            before = chunk.before.take();
+        }
+    }
+}
+
+impl std::fmt::Debug for Rank {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.entries()).finish()
     }
 }
 
 impl Rank {
-    /// The path as bytes, whichever form holds it.
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Rank::Inline { len, bytes } => &bytes[..*len as usize],
-            Rank::Heap(path) => path,
+    /// How many chunks the path has.
+    fn depth(&self) -> usize {
+        self.chunks.as_ref().map_or(0, |last| last.depth)
+    }
+
+    /// How many entries the path has.
+    fn len(&self) -> usize {
+        self.depth() * CHUNK_ENTRIES + (self.rest & 0xFF) as usize
+    }
+
+    /// The entries of the path, the first one first.
+    fn entries(&self) -> Vec<u8> {
+        let mut words = vec![self.rest];
+        let mut chunk = self.chunks.as_ref();
+        while let Some(at) = chunk {
+            words.push(at.word);
+            chunk = at.before.as_ref();
+        }
+        words.iter().rev().flat_map(|word| word.to_be_bytes().into_iter().take((word & 0xFF) as usize)).collect()
+    }
+
+    /// Adds `entry` at the end of the path.
+    fn push(&mut self, entry: u8) {
+        let len = self.rest & 0xFF;
+        let word = (self.rest | u64::from(entry) << (56 - 8 * len)) + 1;
+        if len + 1 < CHUNK_ENTRIES as u64 {
+            self.rest = word;
+        } else {
+            self.chunks = Some(Rc::new(Chunk::after(self.chunks.take(), word)));
+            self.rest = 0;
         }
     }
 
-    /// This path with `branch` appended.
-    fn extended(&self, branch: u8) -> Rank {
-        let path = self.as_slice();
-        let n = path.len();
-        if n < RANK_INLINE {
-            let mut bytes = [0u8; RANK_INLINE];
-            bytes[..n].copy_from_slice(path);
-            bytes[n] = branch;
-            return Rank::Inline { len: (n + 1) as u8, bytes };
+    /// Adds the entries of `code` at the end of the path.
+    fn extend(&mut self, code: &PlaceCode) {
+        for &entry in code.entries() {
+            self.push(entry);
         }
-        // One allocation, and the iterator's shape is what makes it one: a
-        // slice collects in a single sized allocation only where the length can
-        // be trusted, which a map over a range reports and a chain does not.
-        Rank::Heap((0..n + 1).map(|i| if i < n { path[i] } else { branch }).collect())
     }
 
-    /// This path with `more` appended.
-    fn extended_by(&self, more: &[u8]) -> Rank {
-        Rank::of(&[self.as_slice(), more].concat())
+    /// This path with the entries of `code` after it.
+    fn extended_by(&self, code: &PlaceCode) -> Rank {
+        let mut path = self.clone();
+        path.extend(code);
+        path
     }
 
-    /// The path these bytes spell, inline where they fit.
-    fn of(path: &[u8]) -> Rank {
-        if path.len() <= RANK_INLINE {
-            let mut bytes = [0u8; RANK_INLINE];
-            bytes[..path.len()].copy_from_slice(path);
-            return Rank::Inline { len: path.len() as u8, bytes };
+    /// The entries after the first `depth` chunks, up to seven of them, laid
+    /// out as `rest` is.
+    fn word_after(&self, depth: usize) -> u64 {
+        let longer = self.chunks.as_ref().filter(|last| last.depth > depth);
+        longer.map_or(self.rest, |last| last.at_depth(depth + 1).word)
+    }
+
+    /// The order of two paths whose last chunks are different ones.
+    ///
+    /// The chunks they share are skipped. The ones after those are compared in
+    /// groups of one, two, four and so on, each group from its end back, so the
+    /// cost depends on how far the first difference is from the shared part,
+    /// and hardly on how long the paths are.
+    #[cold]
+    #[inline(never)]
+    fn cmp_chunks(&self, other: &Rank) -> std::cmp::Ordering {
+        let common = self.depth().min(other.depth());
+        if let Some((a, b)) = self.chunks.as_ref().zip(other.chunks.as_ref()) {
+            let (a, b) = (a.at_depth(common), b.at_depth(common));
+            let (mut same, mut group) = (Chunk::shared(a, b), 1);
+            while same < common {
+                let until = common.min(same + group);
+                let (mut x, mut y) = (a.at_depth(until), b.at_depth(until));
+                let mut order = x.word.cmp(&y.word);
+                while x.depth > same + 1 {
+                    (x, y) = x.before.as_ref().zip(y.before.as_ref()).expect("a chunk after the first has one before it");
+                    // The difference nearer the start of the paths decides.
+                    order = x.word.cmp(&y.word).then(order);
+                }
+                if order.is_ne() {
+                    return order;
+                }
+                (same, group) = (until, group * 2);
+            }
         }
-        Rank::Heap(Rc::from(path))
+        self.word_after(common).cmp(&other.word_after(common))
+    }
+}
+
+/// A number as entries of a preference path: a lower number compares below a
+/// higher one, and the entries of one number never begin those of another, so
+/// what follows them is compared only between paths with the same number.
+///
+/// A number below 240 is one entry. A higher one is an entry for how many bytes
+/// it has, and then those bytes, the highest first.
+struct PlaceCode {
+    entries: [u8; 9],
+    len: usize,
+}
+
+impl PlaceCode {
+    /// The code of `place`, where the lowest place is the preferred one.
+    fn of(place: usize) -> PlaceCode {
+        let mut entries = [0; 9];
+        if place < 240 {
+            entries[0] = place as u8;
+            return PlaceCode { entries, len: 1 };
+        }
+        let bytes = (place as u64).to_be_bytes();
+        let zeros = bytes.iter().take_while(|&&byte| byte == 0).count();
+        let len = bytes.len() - zeros;
+        entries[0] = 239 + len as u8;
+        entries[1..=len].copy_from_slice(&bytes[zeros..]);
+        PlaceCode { entries, len: len + 1 }
+    }
+
+    /// The code of a loop that ran `rounds` times: a greedy loop prefers more
+    /// rounds, and a lazy one fewer.
+    fn of_rounds(g: Greed, rounds: usize) -> PlaceCode {
+        let mut code = PlaceCode::of(rounds);
+        if g == Greed::Greedy {
+            code.entries = code.entries.map(|entry| !entry);
+        }
+        code
+    }
+
+    /// The entries that spell the number.
+    fn entries(&self) -> &[u8] {
+        &self.entries[..self.len]
     }
 }
 
@@ -589,6 +763,17 @@ struct HistNode {
     id: u16,
     span: (usize, usize),
     prev: Hist,
+}
+
+impl Drop for HistNode {
+    /// Frees the bindings before this one in a loop. One call inside another
+    /// for each of them would use up the stack on a long list.
+    fn drop(&mut self) {
+        let mut prev = self.prev.take();
+        while let Some(mut node) = prev.and_then(Rc::into_inner) {
+            prev = node.prev.take();
+        }
+    }
 }
 
 /// The bindings a state's registers under a repetition have made, newest
@@ -695,36 +880,22 @@ impl State {
         out
     }
 
-    /// The preference path as a slice.
-    fn rank_slice(&self) -> &[u8] {
-        self.rank.as_slice()
+    /// The token reached and the byte reached inside it, which puts the state
+    /// that is further on above the other.
+    fn reach(&self) -> (u32, u32) {
+        (self.at, self.inside & !PENDING)
     }
 
-    /// This state's path extended by taking branch `branch`.
-    ///
-    /// This runs for every state on every branch of a first-match alternation
-    /// and for every state on every iteration of a quantifier's fixpoint, which
-    /// is the hottest place in this engine that allocates at all: sampling the
-    /// callers of a scan's allocations put this function in two of the three
-    /// largest rows, once for the `Rc` and once for the buffer beneath it.
-    ///
-    /// One allocation, and the shape of the iterator is what makes it one.
-    /// `Rc<[u8]>` collects in a single sized allocation only where the iterator
-    /// reports an exact length it can be trusted on; a chain of the path and
-    /// one more byte does not, and would collect into a vector first and copy
-    /// again. A map over a range does, so the extension is written as an index
-    /// walk that yields the path and then the branch.
-    fn with_branch(&self, branch: u8) -> Self {
-        // The length the extension produces, which is what has to fit in the
-        // inline room before this reaches the heap at all.
-        note_extended(self.rank_slice().len() + 1);
-        State {
-            at: self.at,
-            inside: self.inside,
-            env: self.env.clone(),
-            rank: self.rank.extended(branch),
-            hist: self.hist.clone(),
-        }
+    /// Adds the entries of `code` at the end of the state's path.
+    fn add_place(&mut self, code: &PlaceCode) {
+        self.rank.extend(code);
+        note_extended(self.rank.len());
+    }
+
+    /// This state with the entries of `code` at the end of its path.
+    fn with_place(mut self, code: &PlaceCode) -> Self {
+        self.add_place(code);
+        self
     }
 }
 
@@ -734,36 +905,29 @@ impl State {
 /// oriented so that the preferred option sorts lower: an earlier alternation
 /// branch, another iteration of a greedy quantifier, an earlier stop for a
 /// lazy one. Two derivations therefore match entry by entry until the first
-/// point where they chose differently, and that entry decides, which is a
-/// plain lexicographic compare.
-fn cmp_rank(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+/// point where they chose differently, and that entry decides.
+fn cmp_rank(a: &Rank, b: &Rank) -> std::cmp::Ordering {
     note_compared();
-    a.cmp(b)
+    match (&a.chunks, &b.chunks) {
+        (None, None) => a.rest.cmp(&b.rest),
+        (Some(x), Some(y)) if Rc::ptr_eq(x, y) => a.rest.cmp(&b.rest),
+        (Some(_), _) | (None, Some(_)) => a.cmp_chunks(b),
+    }
 }
 
-/// Where the preferred derivation is in `states`, by the rank order, or
-/// `None` for an empty set.
+/// The order in which two states are preferred: by path, and of two with the
+/// same path the one that reached further. Only the parts a token atom cuts
+/// for a `(?bytes:...)` leaf have the same path.
+fn preferred(a: &State, b: &State) -> std::cmp::Ordering {
+    cmp_rank(&a.rank, &b.rank).then_with(|| b.reach().cmp(&a.reach()))
+}
+
+/// Where the preferred state is in `states`, or `None` for an empty set.
 ///
 /// The index rather than the state, so a caller with the vector can keep
-/// the one it names and drop the rest in place. Ties go to the earliest, which
-/// is the order `min_by` takes over the states themselves.
+/// the one it names and drop the rest in place.
 fn best_index(states: &[State]) -> Option<usize> {
-    states
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| cmp_rank(a.rank_slice(), b.rank_slice()))
-        .map(|(at, _)| at)
-}
-
-/// The single entry a choiceless quantifier writes for having run `iters`
-/// times, oriented so the preferred count sorts lower.
-fn count_key(g: Greed, iters: usize) -> u8 {
-    let k = u8::try_from(iters.min(u8::MAX as usize)).expect("clamped to a u8");
-    match g {
-        // More iterations is preferred, so a higher count must sort lower.
-        Greed::Greedy => u8::MAX - k,
-        Greed::Lazy => k,
-    }
+    (0..states.len()).min_by(|&a, &b| preferred(&states[a], &states[b]))
 }
 
 /// How many register spans a match carries without allocating.
@@ -4133,9 +4297,10 @@ fn scan_set_reachability_reading(pattern: &Pattern, input: &[u8], read: LexReade
 ///
 /// # Errors
 ///
-/// The pattern reads a sample stream's layout (`@frame`, a run length, a
-/// sample's channel or time) and the reading has none, or reads seconds and
-/// the reading's layout has no sample rate.
+/// The pattern reads the fields, places or supertokens of a file that the
+/// reading is not, as `@frame` does over a JSON text, or it has a time in
+/// seconds and the reading's layout has no sample rate. A kind alone, such as
+/// `\{sample}`, is no error there: it has no match.
 pub fn scan_reading(pattern: &Pattern, reading: &crate::lens::Reading) -> Result<Vec<Span>, String> {
     // A reading of atoms keeps no token; its scan reads views of the atoms.
     if let Some(atoms) = reading.atoms() {
@@ -4199,113 +4364,238 @@ pub fn captures_reading(pattern: &Pattern, reading: &crate::lens::Reading, spans
     Ok(captures_routed_over(pattern, input, toks, spans, EmptyLoop::Thompson, pattern.has_list_registers(), Over::of(reading, &values)))
 }
 
-/// The refusal `pattern` meets over a reading with no layout, the tokens of
-/// text that no cut read: what it reads that such a reading lacks, and the cuts
-/// that read it. `None` where it needs no layout, as a pattern of words and
-/// kinds, or of the standard cut's own units, does.
-#[must_use]
-pub fn refusal_over_text(pattern: &Pattern) -> Option<String> {
-    if pattern.reads_mesh() {
-        return Some(
-            "the pattern reads a mesh (a body on vertex, face or element, a unit of one) and this reading is not a mesh; read an STL, a PLY or a GLB file through the mesh cut".to_string(),
-        );
-    }
-    let layout = pattern.reads_samples()
-        || pattern.reads_seconds()
-        || pattern.reads_pixels()
-        || pattern.reads_instructions()
-        || pattern.reads_rows()
-        || pattern.reads_events()
-        || pattern.reads_json()
-        || pattern.reads_atoms()
-        || pattern.reads_layout();
-    layout.then(|| {
-        "the pattern reads a stream's layout (@frame, @row, @edge, a body on a supertoken role, a unit atom, a sample's channel or time, a pixel's place, an instruction's fields, a cell's fields, an event's fields, a JSON value's fields, an atom's place) and this reading is not a sample stream, an image, code, a database member, an event stream, a JSON text, a table, an XML document, a YAML stream, a DICOM data set or a bit cut's atoms; read it through the samples, the pixels, the instructions, the rows, the events, the json, the csv, the xml, the yaml, the dicom or the bits cut"
-            .to_string()
-    })
+/// A file that only a lens lays out, and that a pattern can be for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaidOut {
+    /// PCM samples, in the samples cut.
+    Sound,
+    /// Pixels, in the pixels cut.
+    Picture,
+    /// Atoms of a fixed number of bits, in the bits cut.
+    BitFields,
+    /// Instructions, in the instructions cut.
+    Code,
+    /// The rows of a table, in the rows cut.
+    Database,
+    /// MIDI events, in the events cut.
+    Music,
+    /// The names and values of a JSON text, a table, an XML document, a YAML
+    /// stream or a DICOM file, each in its own cut.
+    Data,
+    /// Vertices and faces, in the mesh cut.
+    Model,
+    /// The numbers of a DICOM file, in the dicom cut.
+    Medical,
 }
 
-/// Whether `reading` carries what `pattern` reads of a sample stream, an
-/// image or a code section.
+impl LaidOut {
+    /// The file as a message names it.
+    fn named(self) -> &'static str {
+        match self {
+            LaidOut::Sound => "sound",
+            LaidOut::Picture => "a picture",
+            LaidOut::BitFields => "bit fields",
+            LaidOut::Code => "machine code",
+            LaidOut::Database => "a database",
+            LaidOut::Music => "a MIDI file",
+            LaidOut::Data => "structured data, such as JSON",
+            LaidOut::Model => "a 3D model",
+            LaidOut::Medical => "a DICOM file",
+        }
+    }
+
+    /// The lens that reads the file, or the lenses that do.
+    fn lens(self) -> &'static str {
+        match self {
+            LaidOut::Sound => "samples",
+            LaidOut::Picture => "pixels",
+            LaidOut::BitFields => "bits",
+            LaidOut::Code => "instructions",
+            LaidOut::Database => "rows",
+            LaidOut::Music => "events",
+            LaidOut::Data => "json, jsonl, csv, tsv, xml, yaml or dicom",
+            LaidOut::Model => "mesh",
+            LaidOut::Medical => "dicom",
+        }
+    }
+
+    /// Whether a reading with `layout` is a reading of this file. The rows of
+    /// a bit cut are read as the rows of a picture are.
+    fn is_read_as(self, layout: Option<&crate::lens::Layout>) -> bool {
+        use crate::lens::Layout;
+        let Some(layout) = layout else { return false };
+        match self {
+            LaidOut::Sound => matches!(layout, Layout::Samples(_)),
+            LaidOut::Picture => matches!(layout, Layout::Pixels(_) | Layout::Bits(_)),
+            LaidOut::BitFields => matches!(layout, Layout::Bits(_)),
+            LaidOut::Code => matches!(layout, Layout::Instructions(_)),
+            LaidOut::Database => matches!(layout, Layout::Rows(_)),
+            LaidOut::Music => matches!(layout, Layout::Events(_)),
+            LaidOut::Data => {
+                matches!(layout, Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_))
+            }
+            LaidOut::Model => matches!(layout, Layout::Mesh(_)),
+            LaidOut::Medical => matches!(layout, Layout::Dicom(_)),
+        }
+    }
+
+    /// The files that have a token of `kind`; none for a kind of text.
+    fn with_kind(kind: TokenKind) -> &'static [LaidOut] {
+        match kind {
+            TokenKind::Sample(_) => &[LaidOut::Sound],
+            TokenKind::Pixel(_) => &[LaidOut::Picture],
+            TokenKind::Atom(_) => &[LaidOut::BitFields],
+            TokenKind::Instruction(_) => &[LaidOut::Code],
+            TokenKind::Cell(_) | TokenKind::Rowid => &[LaidOut::Database],
+            TokenKind::Event(_) => &[LaidOut::Music],
+            TokenKind::Json(_) => &[LaidOut::Data],
+            TokenKind::Value(_) => &[LaidOut::Model, LaidOut::Medical],
+            _of_text => &[],
+        }
+    }
+
+    /// The files that have a supertoken of `role`; none for a role of text.
+    fn with_role(role: crate::supertoken::Role) -> &'static [LaidOut] {
+        use crate::supertoken::Role;
+        match role {
+            Role::Row => &[LaidOut::Picture, LaidOut::Database],
+            Role::Reference => &[LaidOut::Data],
+            role if role.is_audio() => &[LaidOut::Sound],
+            role if role.is_image() => &[LaidOut::Picture],
+            role if role.is_code() => &[LaidOut::Code],
+            role if role.is_rows() => &[LaidOut::Database],
+            role if role.is_music() => &[LaidOut::Music],
+            role if role.is_json() => &[LaidOut::Data],
+            role if role.is_mesh() => &[LaidOut::Model],
+            _of_text => &[],
+        }
+    }
+
+    /// `files` as a message names them: "a picture or a database". Structured
+    /// data is the last one, since its name has a comma.
+    fn list(files: &[LaidOut]) -> String {
+        let (data, others): (Vec<LaidOut>, Vec<LaidOut>) = files.iter().partition(|&&file| file == LaidOut::Data);
+        others.into_iter().chain(data).map(LaidOut::named).collect::<Vec<_>>().join(" or ")
+    }
+}
+
+/// The file whose fields, places or supertokens `pattern` reads, where a
+/// reading with `layout` is not one of that file. More than one for a row, which
+/// a picture and a database both have.
+fn files_missing(pattern: &Pattern, layout: Option<&crate::lens::Layout>) -> Option<Vec<LaidOut>> {
+    let read = [
+        (LaidOut::Sound, pattern.reads_samples() || pattern.reads_seconds()),
+        (LaidOut::Picture, pattern.reads_pixels()),
+        (LaidOut::Code, pattern.reads_instructions()),
+        (LaidOut::Database, pattern.reads_rows()),
+        (LaidOut::Music, pattern.reads_events()),
+        (LaidOut::Data, pattern.reads_json()),
+        (LaidOut::BitFields, pattern.reads_atoms()),
+        (LaidOut::Model, pattern.reads_mesh()),
+    ];
+    match read.into_iter().find(|&(file, reads)| reads && !file.is_read_as(layout)) {
+        Some((file, _)) => Some(vec![file]),
+        None if layout.is_none() && pattern.reads_layout() => files_needed(pattern),
+        None => None,
+    }
+}
+
+/// The files that have the tokens and supertokens every match of `pattern`
+/// needs, any one of which is enough; `None` where text can have a match. An
+/// alternation needs them only where each of its branches does.
+fn files_needed(pattern: &Pattern) -> Option<Vec<LaidOut>> {
+    use crate::ast::AnchorKind;
+    match pattern {
+        Pattern::Atom(atom) => files_of_atom(atom),
+        Pattern::Anchor(AnchorKind::SuperRole(role) | AnchorKind::SuperRun(role, _)) => some_of(LaidOut::with_role(*role)),
+        Pattern::Bind(_, _, inner)
+        | Pattern::Balanced(_, inner)
+        | Pattern::Field(_, inner)
+        | Pattern::Plus(inner, _)
+        | Pattern::Atomic(inner) => files_needed(inner),
+        Pattern::Repeat(inner, least, ..) if *least > 0 => files_needed(inner),
+        Pattern::Assert(inner, false, look) if !look.satisfied_by_absence() => files_needed(inner),
+        Pattern::Concat(parts) => parts.iter().find_map(files_needed),
+        Pattern::Alt(branches, _) => files_of_each(branches.iter().map(files_needed)),
+        // Each edit can leave out one of the atoms.
+        Pattern::Within(atoms, edits) => atoms.iter().filter_map(|a| files_of_atom(&a.atom)).nth(usize::from(*edits)),
+        _in_text => None,
+    }
+}
+
+/// [`files_needed`] for one atom.
+fn files_of_atom(atom: &Atom) -> Option<Vec<LaidOut>> {
+    match atom {
+        Atom::Kind(kind) | Atom::KindMag(kind, _) | Atom::KindPred(kind, _) => some_of(LaidOut::with_kind(*kind)),
+        Atom::Unit(role, _) => some_of(LaidOut::with_role(*role)),
+        // A token of the class is one of `any`, and one of `all` where that
+        // has members.
+        Atom::Class(class) if !class.negated => {
+            files_of_each(class.any.iter().map(files_of_atom)).or_else(|| files_of_each(class.all.iter().map(files_of_atom)))
+        }
+        _in_text => None,
+    }
+}
+
+/// `files`, where there are some.
+fn some_of(files: &[LaidOut]) -> Option<Vec<LaidOut>> {
+    (!files.is_empty()).then(|| files.to_vec())
+}
+
+/// The files of all `needs`, each once, where every one of them has some.
+fn files_of_each(needs: impl Iterator<Item = Option<Vec<LaidOut>>>) -> Option<Vec<LaidOut>> {
+    let mut files: Vec<LaidOut> = Vec::new();
+    for need in needs {
+        for file in need? {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
+    some_of(&files)
+}
+
+/// Why `pattern` has no match in text: it is for a file that only a lens lays
+/// out, such as a picture or a database, which the sentence names. `None` for a
+/// pattern that can match in text. A search over text alone gives this error
+/// before it reads its input.
+#[must_use]
+pub fn refusal_over_text(pattern: &Pattern) -> Option<String> {
+    let files = files_missing(pattern, None).or_else(|| files_needed(pattern))?;
+    Some(format!("the pattern is for {}, and the input is read as text", LaidOut::list(&files)))
+}
+
+/// Whether `reading` has the fields, places and supertokens that `pattern`
+/// reads, else an error that names the file the pattern is for, what the input
+/// was read as, and the lens that reads such a file.
 fn layout_for(pattern: &Pattern, reading: &crate::lens::Reading) -> Result<(), String> {
     use crate::lens::Layout;
-    let samples = pattern.reads_samples() || pattern.reads_seconds();
-    let pixels = pattern.reads_pixels();
-    let code = pattern.reads_instructions();
-    let rows = pattern.reads_rows();
-    let events = pattern.reads_events();
-    let json = pattern.reads_json();
-    let atoms = pattern.reads_atoms();
-    let mesh = pattern.reads_mesh();
-    let is = |layout: &Layout| match layout {
-        Layout::Samples(_) => "a sample stream",
-        Layout::Pixels(_) => "an image",
-        Layout::Bits(_) => "a bit cut's atoms",
-        Layout::Instructions(_) => "code",
-        Layout::Rows(_) => "a database member",
-        Layout::Events(_) => "a MIDI event stream",
-        Layout::Json(_) => "a JSON text",
-        Layout::Table(_) => "a table of separated values",
-        Layout::Xml(_) => "an XML document",
-        Layout::Yaml(_) => "a YAML stream",
-        Layout::Mesh(_) => "a mesh",
-        Layout::Dicom(_) => "a DICOM data set",
-    };
-    match reading.layout {
-        None => match refusal_over_text(pattern) {
-            Some(why) => Err(why),
-            None => Ok(()),
-        },
-        Some(layout @ (Layout::Pixels(_) | Layout::Bits(_) | Layout::Instructions(_) | Layout::Rows(_) | Layout::Events(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_))) if samples => Err(format!(
-            "the pattern reads a sample stream (@frame, a sample's channel or time, a body on silence, clip, steady, moving or wave) and this reading is {}, not a sample stream; read a sample stream through the samples cut",
-            is(&layout)
-        )),
-        Some(layout @ (Layout::Samples(_) | Layout::Instructions(_) | Layout::Rows(_) | Layout::Events(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_))) if pixels => Err(format!(
-            "the pattern reads an image (@row, @edge, a pixel's place, a body on blank, flat, textured, row or patch) and this reading is {}, not an image; read an image through the pixels cut",
-            is(&layout)
-        )),
-        Some(layout @ (Layout::Samples(_) | Layout::Pixels(_) | Layout::Bits(_) | Layout::Rows(_) | Layout::Events(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_))) if code => Err(format!(
-            "the pattern reads code (an instruction's fields, a body on entry, body, exit, pad, data, function or prologue) and this reading is {}, not code; read code through the instructions cut",
-            is(&layout)
-        )),
-        Some(layout @ (Layout::Samples(_) | Layout::Pixels(_) | Layout::Bits(_) | Layout::Instructions(_) | Layout::Events(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_))) if rows => Err(format!(
-            "the pattern reads a database member (a cell's or a rowid's fields, a body on cell, page, subtree, key, deleted or orphan, or on a row's rowid, cells, page or rank) and this reading is {}, not a database member; read a table through the rows cut",
-            is(&layout)
-        )),
-        Some(layout @ (Layout::Samples(_) | Layout::Pixels(_) | Layout::Bits(_) | Layout::Instructions(_) | Layout::Rows(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_))) if events => Err(format!(
-            "the pattern reads a MIDI event stream (an event's fields, a body on measure, beat, chord or note) and this reading is {}, not an event stream; read a MIDI file through the events cut",
-            is(&layout)
-        )),
-        Some(layout @ (Layout::Samples(_) | Layout::Pixels(_) | Layout::Bits(_) | Layout::Instructions(_) | Layout::Rows(_) | Layout::Events(_))) if json => Err(format!(
-            "the pattern reads structured data (a name's, a string's or a boolean's fields, a body on object, array, member or record) and this reading is {}, not a JSON text, a table, an XML document, a YAML stream or a DICOM data set; read a JSON text through the json cut, a JSON Lines file through the jsonl cut, a table through the csv cut, an XML document through the xml cut, a YAML stream through the yaml cut or a DICOM file through the dicom cut",
-            is(&layout)
-        )),
-        Some(layout @ (Layout::Samples(_) | Layout::Pixels(_) | Layout::Instructions(_) | Layout::Rows(_) | Layout::Events(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Mesh(_) | Layout::Dicom(_))) if atoms => Err(format!(
-            "the pattern reads a bit cut's atoms (an atom's place in its row, or its row) and this reading is {}, not a bit cut's atoms; read bit-packed bytes through the bits cut",
-            is(&layout)
-        )),
-        Some(layout @ (Layout::Samples(_) | Layout::Pixels(_) | Layout::Bits(_) | Layout::Instructions(_) | Layout::Rows(_) | Layout::Events(_) | Layout::Json(_) | Layout::Table(_) | Layout::Xml(_) | Layout::Yaml(_) | Layout::Dicom(_))) if mesh => Err(format!(
-            "the pattern reads a mesh (a body on vertex, face or element, a unit of one) and this reading is {}, not a mesh; read an STL, a PLY or a GLB file through the mesh cut",
-            is(&layout)
-        )),
-        Some(Layout::Mesh(_)) if samples || pixels || code || rows || events || json => {
-            let reads = if samples {
-                "a sample stream"
-            } else if pixels {
-                "an image"
-            } else if code {
-                "code"
-            } else if rows {
-                "a database member"
-            } else if events {
-                "a MIDI event stream"
-            } else {
-                "structured data"
-            };
-            Err(format!("the pattern reads {reads} and this reading is a mesh; read {reads} through its own cut"))
-        }
-        Some(Layout::Samples(layout)) if layout.rate.is_none() && pattern.reads_seconds() => Err(
-            "the pattern reads seconds and this reading has no sample rate; write frames (f), or give the rate with samples{rate=N}"
+    let layout = reading.layout.as_ref();
+    if let Some(files) = files_missing(pattern, layout) {
+        let read_as = match layout {
+            None => "text",
+            Some(Layout::Samples(_)) => "sound",
+            Some(Layout::Pixels(_)) => "a picture",
+            Some(Layout::Bits(_)) => "bit fields",
+            Some(Layout::Instructions(_)) => "machine code",
+            Some(Layout::Rows(_)) => "a table of a database",
+            Some(Layout::Events(_)) => "a MIDI file",
+            Some(Layout::Json(_)) => "JSON",
+            Some(Layout::Table(_)) => "a CSV or TSV table",
+            Some(Layout::Xml(_)) => "XML",
+            Some(Layout::Yaml(_)) => "YAML",
+            Some(Layout::Mesh(_)) => "a 3D model",
+            Some(Layout::Dicom(_)) => "a DICOM file",
+        };
+        let lenses = files.iter().map(|file| file.lens()).collect::<Vec<_>>().join(" or ");
+        return Err(format!(
+            "the pattern is for {}, and the input was read as {read_as}; to read such a file, use the lens {lenses}",
+            LaidOut::list(&files)
+        ));
+    }
+    match layout {
+        Some(Layout::Samples(samples)) if samples.rate.is_none() && pattern.reads_seconds() => Err(
+            "the pattern has a time in seconds, and the input has no sample rate; write the length in frames, as 100f, or give the rate with the lens, as samples{rate=44100}"
                 .to_string(),
         ),
         _ => Ok(()),
@@ -4417,12 +4707,9 @@ pub(crate) fn settled_matches(pattern: &Pattern, input: &[u8], toks: &[Token], f
             spans.start_attempt(on_space.then_some(s0));
             let states = vec![State::start(s0)];
             let results = advance(pattern, input, toks, n, states, &analyses.absent, &analyses.regs, &Fields { opening, ..*fields });
-            let best = results
-                .iter()
-                .filter(|r| opens_where_asked(r, s0, on_space))
-                .min_by(|a, b| cmp_rank(a.rank_slice(), b.rank_slice()).then(b.pos().cmp(&a.pos())));
+            let best = results.iter().filter(|r| opens_where_asked(r, s0, on_space)).min_by(|a, b| preferred(a, b));
             if let Some(open) = spans.take_open()
-                && best.is_none_or(|b| cmp_rank(b.rank_slice(), &open) != std::cmp::Ordering::Less)
+                && best.is_none_or(|b| cmp_rank(&b.rank, &open).is_ge())
             {
                 return (matches, toks[s0].start());
             }
@@ -4478,9 +4765,9 @@ fn settled_by_bytes(
             let best = results
                 .iter()
                 .filter(|s| opens_where_asked(s, i, on_space) && s.inside & PENDING == 0)
-                .min_by(|a, b| cmp_rank(a.rank_slice(), b.rank_slice()).then((b.pos(), b.inside).cmp(&(a.pos(), a.inside))));
+                .min_by(|a, b| preferred(a, b));
             if let Some(open) = spans.take_open()
-                && best.is_none_or(|b| cmp_rank(b.rank_slice(), &open) != std::cmp::Ordering::Less)
+                && best.is_none_or(|b| cmp_rank(&b.rank, &open).is_ge())
             {
                 return (matches, at);
             }
@@ -5095,7 +5382,7 @@ fn best_from<R>(
     results
         .iter()
         .filter(|s| s.inside & PENDING == 0)
-        .min_by(|a, b| cmp_rank(a.rank_slice(), b.rank_slice()).then((b.pos(), b.inside).cmp(&(a.pos(), a.inside))))
+        .min_by(|a, b| preferred(a, b))
         .filter(|best| (best.pos(), best.inside) > (i, k))
         .map(read)
 }
@@ -5223,7 +5510,7 @@ fn best_at<R>(
     let answer = results
         .iter()
         .filter(|s| opens_where_asked(s, i, on_space) && s.inside & PENDING == 0)
-        .min_by(|a, b| cmp_rank(a.rank_slice(), b.rank_slice()).then((b.pos(), b.inside).cmp(&(a.pos(), a.inside))))
+        .min_by(|a, b| preferred(a, b))
         .filter(|best| best.pos() > i || best.inside > 0)
         .map(read);
     // Handed back emptied, so the next attempt on this thread pushes into a
@@ -5264,39 +5551,21 @@ thread_local! {
     /// property of each borrow and not of how they were grouped.
     static LENT: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 
-    /// What the quantifier fixpoint spends on vectors, summed the same way.
+    /// How often the quantifier fixpoint goes round, and the slots of the
+    /// vector each round hands to the body, summed the same way.
     ///
-    /// [`unroll`] builds a frontier from empty at every iteration, and a second
-    /// one where the body makes choices of its own. Sampling the callers of a
-    /// scan's allocations puts this growth at 40% of what is left, so what
-    /// decides whether carrying those buffers is worth anything is how many
-    /// times the loop goes round: twice and a swap saves one vector, hundreds
-    /// of times and it saves hundreds.
-    static UNROLLED: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+    /// Two vectors take turns as that one; see [`unroll`]. The slots show how
+    /// far they grow.
+    static UNROLLED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 
-    /// How often a preference path is extended against how often one is read.
+    /// How often a preference path is extended, how often two are compared, and
+    /// how long the extended ones are: the sum of their lengths, and how many
+    /// have more than 4, 16 and 64 entries. A path of up to six entries is in
+    /// the state itself, and a longer one takes an allocation for every seven.
     ///
-    /// Extending is an allocation - `with_branch` is the second largest site a
-    /// scan allocates from - and a cons-list would make it a fixed node shared
-    /// with the path it grew from, costing nothing to extend and keeping
-    /// `State` a thin pointer wide. What it would cost is the reading:
-    /// `cmp_rank` compares two slices today and would walk two lists instead.
-    ///
-    /// So the trade is one count against the other, and it is not obvious which
-    /// way round it falls - a path is extended once per branch and read once per
-    /// dedup, and nothing says which a scan does more of.
-    ///
-    /// The lengths ride along because they decide a different question. Keeping
-    /// a short path inside the state rather than on the heap would remove this
-    /// site's allocations outright, which a cons-list would not, and what makes
-    /// that possible or not is how long a path actually gets.
-    ///
-    /// The tail is counted in buckets rather than carried as a maximum, because
-    /// the trace sums what it is handed: a maximum reported through it becomes
-    /// the sum of each leaf's maximum, which is a number about how the work was
-    /// divided and not about any path. Counting the extensions that exceed a
-    /// length is a sum and survives that, and three bounds give the shape of
-    /// the tail without one of them having to be chosen in advance.
+    /// The trace adds up what each leaf reports, so the long paths are counted
+    /// and their maximum is not: the sum of every leaf's maximum describes how
+    /// the work was divided, and no path.
     static RANKED: std::cell::Cell<(u64, u64, u64, u64, u64, u64)> =
         const { std::cell::Cell::new((0, 0, 0, 0, 0, 0)) };
 }
@@ -5365,32 +5634,30 @@ fn note_fixpoint_map(entries: usize) {
     });
 }
 
-/// Record one iteration of a quantifier fixpoint, which built a frontier of
-/// `grown` slots and handed `marked` slots to the body.
-fn note_unrolled(grown: usize, marked: usize) {
+/// Record one iteration of a quantifier fixpoint, which handed a vector of
+/// `slots` slots to the body.
+fn note_unrolled(slots: usize) {
     UNROLLED.with(|u| {
-        let (iterations, sum_grown, sum_marked) = u.get();
-        u.set((iterations + 1, sum_grown + grown as u64, sum_marked + marked as u64));
+        let (iterations, sum) = u.get();
+        u.set((iterations + 1, sum + slots as u64));
     });
 }
 
-/// Hand the lending figures to the trace and zero them for the next leaf.
+/// Hand this leaf's figures to the trace, each group that counted anything,
+/// and zero them all for the next leaf.
 fn report_lent() {
     let (attempts, given, back) = LENT.with(|l| l.replace((0, 0, 0)));
-    if attempts == 0 {
-        return;
+    if attempts > 0 {
+        crate::trace::counted("the state vector: times it was borrowed", attempts);
+        crate::trace::counted("the state vector: slots lent out", given);
+        crate::trace::counted("the state vector: slots handed back", back);
     }
-    crate::trace::counted("the state vector: times it was borrowed", attempts);
-    crate::trace::counted("the state vector: slots lent out", given);
-    crate::trace::counted("the state vector: slots handed back", back);
 
-    let (iterations, grown, marked) = UNROLLED.with(|u| u.replace((0, 0, 0)));
-    if iterations == 0 {
-        return;
+    let (iterations, slots) = UNROLLED.with(|u| u.replace((0, 0)));
+    if iterations > 0 {
+        crate::trace::counted("the quantifier fixpoint: iterations", iterations);
+        crate::trace::counted("the quantifier fixpoint: slots handed to the body", slots);
     }
-    crate::trace::counted("the quantifier fixpoint: iterations", iterations);
-    crate::trace::counted("the quantifier fixpoint: slots its frontier grew to", grown);
-    crate::trace::counted("the quantifier fixpoint: slots handed to the body", marked);
 
     let (calls, entries, over4, over16, over64, over256, over1024) =
         FIXPOINT_MAP.with(|m| m.replace((0, 0, 0, 0, 0, 0, 0)));
@@ -5527,11 +5794,7 @@ fn advance(
             let mut kept = Vec::with_capacity(states.len());
             for s in states {
                 let out = advance(p, input, toks, end, vec![s], absent, regs, fields);
-                if let Some(best) =
-                    out.into_iter().min_by(|a, b| cmp_rank(a.rank_slice(), b.rank_slice()))
-                {
-                    kept.push(best);
-                }
+                kept.extend(out.into_iter().min_by(preferred));
             }
             dedup(kept)
         }
@@ -5608,7 +5871,7 @@ fn span_ends(
     let next = skip_ws(toks, s.pos(), end);
     let edges = fields.spans.map_or(&[][..], |spans| spans.ends.as_slice());
     let any_byte = span.any_byte();
-    let mut order = 0u32;
+    let mut place = 0;
     // A state a leaf left inside a token starts the next leaf at that byte,
     // where no whitespace token can come first.
     let firsts = if s.inside != 0 { [Some(s.pos()), None] } else { [Some(s.pos()), (next != s.pos()).then_some(next)] };
@@ -5632,8 +5895,7 @@ fn span_ends(
         };
         let ends = span.ends_from(input, from, limit, &mut edge);
         if let (Some(spans), Some(above)) = (fields.spans, ends.open) {
-            let at = order + u32::try_from(above).expect("a span's ends are counted in a u32");
-            spans.mark_open(&s.rank.extended_by(&at.to_be_bytes()), s, Some(first));
+            spans.mark_open(&s.rank.extended_by(&PlaceCode::of(place + above)), s, Some(first));
         }
         for reading in ends.reached {
             // A reading ends at the first byte of the first token starting at
@@ -5652,8 +5914,8 @@ fn span_ends(
                     None => (past, 0),
                 }
             };
-            let rank = s.rank.extended_by(&order.to_be_bytes());
-            order += 1;
+            let rank = s.rank.extended_by(&PlaceCode::of(place));
+            place += 1;
             let mut state = State { at: token_index(pos), inside, env: s.env.clone(), rank, hist: s.hist.clone() };
             for (name, taken) in span.bound_in(&reading) {
                 write_register(&mut state, name, taken, regs, fields);
@@ -5804,18 +6066,9 @@ fn within_edits_of(
                 Rc::make_mut(&mut env).insert(id, span);
             }
         }
-        // Fewer edits first, then the longer run: both oriented so the
-        // preferred option sorts lower, as every other rank entry is.
-        let mut rank = s.rank_slice().to_vec();
-        rank.push(u8::try_from(cost).unwrap_or(u8::MAX));
-        rank.push(u8::try_from(n - j).unwrap_or(u8::MAX));
-        let mut state = State {
-            at: token_index(run[j - 1] + 1),
-            inside: 0,
-            env,
-            rank: Rank::of(&rank),
-            hist: s.hist.clone(),
-        };
+        // Fewer edits first, then the longer run.
+        let rank = s.rank.extended_by(&PlaceCode::of(cost)).extended_by(&PlaceCode::of(n - j));
+        let mut state = State { at: token_index(run[j - 1] + 1), inside: 0, env, rank, hist: s.hist.clone() };
         for (e, at) in atoms.iter().zip(taken.iter()) {
             if let (Atom::BoundBytes(bound), Some(at)) = (&e.atom, at) {
                 bind_parts(bound, input, toks, *at, regs, fields, &mut state);
@@ -6190,6 +6443,19 @@ fn match_atom(
         let next = toks.partition_point(|t| t.start() < outer.unit.end).max(p + 1).min(end);
         return Some(State { at: token_index(next), inside: 0, env: s.env.clone(), rank: s.rank.clone(), hist: s.hist.clone() });
     }
+    // A text of several tokens takes all of them.
+    if let Atom::Text(text, group) = a {
+        return match text_at(text, *group, input, toks, (p, 0), end) {
+            TextAt::Whole(next) => {
+                Some(State { at: token_index(next), inside: 0, env: s.env.clone(), rank: s.rank.clone(), hist: s.hist.clone() })
+            }
+            TextAt::Start => {
+                ran_off(fields.spans, toks, end, s, None);
+                None
+            }
+            TextAt::Cut(..) | TextAt::Other => None,
+        };
+    }
     let ok = atom_test(a, input, toks, p, s, regs, fields);
     if ok {
         // Over a reading whose heads hold the words inside them, an atom that
@@ -6235,6 +6501,21 @@ fn match_atom_parts(
         return;
     }
     let at = |pos: usize, inside: u32| State { at: token_index(pos), inside, env: s.env.clone(), rank: s.rank.clone(), hist: s.hist.clone() };
+    // The tokens of a text can be cut before the first and inside the last.
+    if let Atom::Text(text, group) = a {
+        let first = if s.inside == 0 { atom_token(a, toks, end, s) } else { s.pos() };
+        if first >= end {
+            ran_off(fields.spans, toks, end, s, None);
+            return;
+        }
+        match text_at(text, *group, input, toks, (first, s.inside), end) {
+            TextAt::Whole(next) => out.push(at(next, 0)),
+            TextAt::Cut(token, bytes) if holds_byte(cuts, input[(toks[token].start + bytes) as usize]) => out.push(at(token, bytes | PENDING)),
+            TextAt::Start => ran_off(fields.spans, toks, end, s, None),
+            TextAt::Cut(..) | TextAt::Other => {}
+        }
+        return;
+    }
     if s.inside == 0 {
         if let Some(whole) = match_atom(a, input, toks, end, s, regs, fields) {
             out.push(whole);
@@ -6383,9 +6664,9 @@ fn atom_test_on(
                 pred.matches_at(t.kind, txt, || fields.clock, at)
             }
         }
-        // A unit atom advances over its unit in `match_atom`; as a member
-        // of a class it names no token.
-        Atom::Unit(..) => false,
+        // A unit atom and a text of several tokens take their tokens in
+        // `match_atom`; neither is a member of a class.
+        Atom::Unit(..) | Atom::Text(..) => false,
         Atom::Since(op, signed, name) => {
             t.kind == crate::token::TokenKind::Timestamp
                 && reg_id(regs, name).and_then(|id| s.env.get(&id)).is_some_and(|&(a, b)| {
@@ -6652,28 +6933,28 @@ impl Join {
 
 /// How each timestamp token compares with the timestamp before it:
 /// `Some(true)` at or after it, `Some(false)` before it, and `None` for a
-/// token that is not a timestamp, one whose text does not read as an instant,
-/// one the clock cannot place, and the first timestamp of an input, which
-/// has nothing to compare with.
+/// token that is not a timestamp, one whose text does not read as one, and the
+/// first timestamp of an input, which has nothing to compare with. A time
+/// without a date is compared only where no timestamp of the input has a date,
+/// since beside dated lines it is a part of a message.
 pub(crate) fn timestamp_order(
     toks: &[Token],
     input: &[u8],
     clock: crate::typed::Clock,
 ) -> Vec<Option<bool>> {
+    let mut stamps: Vec<(usize, crate::typed::Civil)> = toks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.kind == crate::token::TokenKind::Timestamp)
+        .filter_map(|(i, t)| Some((i, crate::typed::parse_civil(&String::from_utf8_lossy(&input[t.span()]))?)))
+        .collect();
+    if stamps.iter().any(|(_, civil)| civil.has_date) {
+        stamps.retain(|(_, civil)| civil.epoch(clock).is_some());
+    }
     let mut out = vec![None; toks.len()];
-    let mut prev: Option<(i64, u32)> = None;
-    for (i, t) in toks.iter().enumerate() {
-        if t.kind != crate::token::TokenKind::Timestamp {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&input[t.span()]);
-        let Some(here) = crate::typed::parse_civil(&text).and_then(|c| c.epoch(clock)) else {
-            continue;
-        };
-        if let Some(before) = prev {
-            out[i] = Some(here >= before);
-        }
-        prev = Some(here);
+    for pair in stamps.windows(2) {
+        let ((_, before), (at, here)) = (&pair[0], &pair[1]);
+        out[*at] = here.nanos_since(before, clock).map(|step| step >= 0);
     }
     out
 }
@@ -6795,6 +7076,80 @@ pub(crate) fn within_edits(bound: &[u8], txt: &[u8], k: u8, group: crate::orbit:
     }
 }
 
+/// What the tokens from one place on are to a text of several tokens.
+enum TextAt {
+    /// The text, up to the token with this index.
+    Whole(usize),
+    /// The text, which ends inside the token with this index, after this many
+    /// of its bytes.
+    Cut(usize, u32),
+    /// The start of the text: the tokens end before the text does.
+    Start,
+    /// Another text.
+    Other,
+}
+
+/// What the tokens before `end` are to `text`, the text of an [`Atom::Text`]
+/// that is compared under `group`. The comparison starts at the byte `from.1` of
+/// the token `from.0`. Under a group that can make several characters of one,
+/// the text is found only where a token ends.
+fn text_at(text: &str, group: crate::orbit::OrbitGroup, input: &[u8], toks: &[Token], from: (usize, u32), end: usize) -> TextAt {
+    use crate::orbit::{CaseFold, OrbitGroup, canonical};
+    use std::cmp::Ordering;
+    let first = from.0;
+    let start = toks[first].start() + from.1 as usize;
+    let here = &input[start..toks.get(end).map_or(input.len(), Token::start).max(start)];
+    let bytes = text.as_bytes();
+    let stop = match group {
+        // These groups compare byte by byte.
+        OrbitGroup::Identity | OrbitGroup::Case(CaseFold::Ascii) | OrbitGroup::Shape | OrbitGroup::Path => {
+            let shared = bytes.len().min(here.len());
+            if !register_eq_matches(&bytes[..shared], &here[..shared], group) {
+                return TextAt::Other;
+            }
+            if shared < bytes.len() {
+                return TextAt::Start;
+            }
+            start + shared
+        }
+        OrbitGroup::Case(CaseFold::Simple) => match crate::casefold::simple_prefix(here, bytes) {
+            Some(taken) => start + taken,
+            None if here.len() < 4 * bytes.len() && crate::casefold::simple_prefix(bytes, here).is_some() => return TextAt::Start,
+            None => return TextAt::Other,
+        },
+        _of_several_characters_for_one => {
+            let wanted = canonical(bytes, group);
+            let (mut next, mut read, mut folded) = (first, start, 0);
+            while folded < wanted.len() {
+                if next >= end {
+                    return TextAt::Start;
+                }
+                let stop = toks[next].end();
+                let part = canonical(&input[read..stop], group);
+                // The lowercase of a sigma depends on the letters after it, so
+                // only the whole text is compared there.
+                if group != OrbitGroup::Case(CaseFold::Lower) && !wanted[folded..].starts_with(part.as_str()) {
+                    return TextAt::Other;
+                }
+                folded += part.len();
+                (read, next) = (stop, past_contained(toks, next, end));
+            }
+            let equal = folded == wanted.len() && canonical(&input[start..read], group) == wanted;
+            return if equal { TextAt::Whole(next) } else { TextAt::Other };
+        }
+    };
+    let next = first + toks[first..end].partition_point(|t| t.start() < stop);
+    let last = &toks[next - 1];
+    match (match_end(toks, first, next) as usize).cmp(&stop) {
+        Ordering::Equal => TextAt::Whole(next),
+        Ordering::Less => TextAt::Start,
+        Ordering::Greater if last.end() > stop => {
+            TextAt::Cut(next - 1, u32::try_from(stop - last.start()).expect("a token is under 4 GiB"))
+        }
+        Ordering::Greater => TextAt::Other,
+    }
+}
+
 pub(crate) fn byte_class_matches(bc: ByteClass, txt: &[u8]) -> bool {
     if txt.is_empty() {
         return false;
@@ -6812,13 +7167,11 @@ pub(crate) fn byte_class_matches(bc: ByteClass, txt: &[u8]) -> bool {
 
 /// Alternation, per [`crate::ast::AltMode`].
 ///
-/// `Committed` takes the first branch that yields any state and never consults
-/// what follows, so a branch the continuation later contradicts kills the
-/// pattern. `Longest` unions every branch, leaving the choice to the final
-/// longest-match selection. `First` also unions, but tags each branch's states
-/// with their index, so the selection prefers the earliest branch that
-/// survives the continuation - the fallback regex gives and commitment does
-/// not.
+/// `First` writes the number of the side into each path, so the earliest side
+/// that what follows accepts is preferred. `Longest` writes the place of each
+/// end among all the ends the sides have from one state, the furthest first, so
+/// a shorter end is taken only where what follows accepts none of the longer
+/// ones. `Committed` takes the first side that has an end, whatever follows.
 #[allow(clippy::too_many_arguments)]
 fn alt(
     parts: &[Pattern],
@@ -6826,53 +7179,127 @@ fn alt(
     input: &[u8],
     toks: &[Token],
     end: usize,
-    mut states: Vec<State>,
+    states: Vec<State>,
     absent: &HashSet<Vec<u8>>,
     regs: &[String],
     fields: &Fields<'_>,
 ) -> Vec<State> {
     use crate::ast::AltMode;
-    // The last branch to be tried takes the set rather than a copy of it: no
-    // branch after it needs one, and a copy kept beside it holds a second
-    // reference to every register map its results carry, which makes the next
-    // write to one copy a map it could have written in place.
-    let last = parts.len().saturating_sub(1);
+    use std::cmp::Reverse;
+    use std::iter::repeat_n;
+    let whole = fields.cuts().is_none();
+    // Sides that each take the next token lead from one state to one other, so
+    // the first side that matches answers for all of them, and there is no
+    // choice to write.
+    if whole && parts.iter().all(Pattern::takes_next_token) {
+        return dedup(states.into_iter().filter_map(|s| take_next(parts, input, toks, end, &s, regs, fields)).collect());
+    }
+    // `repeat_n` gives the last side the states themselves. A copy of them
+    // beside it would be a second reference to every register map, and the next
+    // write to one would copy the map.
+    let mut out = Vec::new();
     match mode {
-        AltMode::Committed => {
-            for (i, p) in parts.iter().enumerate() {
-                let taken =
-                    if i == last { std::mem::take(&mut states) } else { states.clone() };
-                let out = advance(p, input, toks, end, taken, absent, regs, fields);
-                if !out.is_empty() {
-                    return dedup(out);
-                }
-            }
-            Vec::new()
-        }
-        AltMode::Longest => {
-            let mut out = Vec::new();
-            for (i, p) in parts.iter().enumerate() {
-                let taken =
-                    if i == last { std::mem::take(&mut states) } else { states.clone() };
-                out.extend(advance(p, input, toks, end, taken, absent, regs, fields));
-            }
-            dedup(out)
-        }
         AltMode::First => {
-            let mut out = Vec::new();
-            for (i, p) in parts.iter().enumerate() {
-                // Saturating at 255 only collapses the preference between
-                // branch 255 and beyond, which no readable pattern reaches.
-                let branch = u8::try_from(i).unwrap_or(u8::MAX);
-                let tagged: Vec<State> = states.iter().map(|s| s.with_branch(branch)).collect();
+            for ((i, p), states) in parts.iter().enumerate().zip(repeat_n(states, parts.len())) {
+                let code = PlaceCode::of(i);
+                let tagged = states.into_iter().map(|s| s.with_place(&code)).collect();
                 out.extend(advance(p, input, toks, end, tagged, absent, regs, fields));
             }
-            // Branches were walked in order, so the first arrival at a given
-            // (pos, env) came from the earliest branch and carries the best
-            // rank; `dedup` keeps the first, which is that one.
-            dedup(out)
+        }
+        AltMode::Longest => {
+            let mut ends = ENDS.with(|kept| std::mem::take(&mut *kept.borrow_mut()));
+            for s in states {
+                let rank = s.rank.clone();
+                in_group(fields, &rank, || {
+                    for (p, from) in parts.iter().zip(repeat_n(s, parts.len())) {
+                        let mut side = match first_atom(p).filter(|_| whole) {
+                            // Most sides fail at their first atom, so it is
+                            // tried before the side gets a list of states.
+                            Some((first, rest)) => {
+                                let Some(next) = match_atom(first, input, toks, end, &from, regs, fields) else { continue };
+                                if rest.is_empty() {
+                                    ends.push((Reverse(next.reach()), next));
+                                    continue;
+                                }
+                                drop(from);
+                                rest.iter().fold(vec![next], |set, p| advance(p, input, toks, end, set, absent, regs, fields))
+                            }
+                            None => advance(p, input, toks, end, vec![from], absent, regs, fields),
+                        };
+                        side.sort_by(preferred);
+                        // An end of a side counts as reaching no further than
+                        // the ends the side prefers to it, so sorting all the
+                        // ends keeps each side's own order.
+                        let mut reach = (u32::MAX, u32::MAX);
+                        ends.extend(side.into_iter().map(|next| {
+                            reach = reach.min(next.reach());
+                            (Reverse(reach), next)
+                        }));
+                    }
+                });
+                // A single end is not preferred to anything. The parts of a
+                // token have one path, so there each end gets its place.
+                if whole && ends.len() == 1 {
+                    out.extend(ends.drain(..).map(|(_reach, next)| next));
+                    continue;
+                }
+                ends.sort_by_key(|&(reach, _)| reach);
+                out.extend(ends.drain(..).enumerate().map(|(place, (_reach, next))| {
+                    State { rank: rank.extended_by(&PlaceCode::of(place)), ..next }
+                }));
+            }
+            ENDS.with(|kept| *kept.borrow_mut() = ends);
+        }
+        AltMode::Committed => {
+            let mut ends = Vec::new();
+            for s in states {
+                let rank = s.rank.clone();
+                in_group(fields, &rank, || {
+                    for (p, from) in parts.iter().zip(repeat_n(s, parts.len())) {
+                        ends.push(from);
+                        ends = advance(p, input, toks, end, std::mem::take(&mut ends), absent, regs, fields);
+                        if !ends.is_empty() {
+                            break;
+                        }
+                    }
+                });
+                out.append(&mut ends);
+            }
         }
     }
+    dedup(out)
+}
+
+/// The state after the next token, where one of `sides` matches the token.
+/// Each side is an atom that [`Pattern::takes_next_token`], so every side that
+/// matches leads to the same state.
+fn take_next(sides: &[Pattern], input: &[u8], toks: &[Token], end: usize, s: &State, regs: &[String], fields: &Fields<'_>) -> Option<State> {
+    sides.iter().find_map(|p| match p {
+        Pattern::Atom(a) => match_atom(a, input, toks, end, s, regs, fields),
+        _ => None,
+    })
+}
+
+/// The atom `p` starts with and the parts after it: `\N` and `\W` of `\N \W`.
+fn first_atom(p: &Pattern) -> Option<(&Atom, &[Pattern])> {
+    match p {
+        Pattern::Atom(a) => Some((a, &[])),
+        Pattern::Concat(parts) => match parts.split_first() {
+            Some((Pattern::Atom(a), rest)) => Some((a, rest)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An end of a `||` after the place it counts as reaching, which sorts the
+/// furthest first; see [`alt`].
+type End = (std::cmp::Reverse<(u32, u32)>, State);
+
+thread_local! {
+    /// The list a `||` collects its ends in, empty between two calls. A `||`
+    /// inside a side of another finds none here and fills a list of its own.
+    static ENDS: std::cell::RefCell<Vec<End>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6890,30 +7317,6 @@ fn star(
     unroll(p, g, None, input, toks, end, states, absent, regs, fields)
 }
 
-/// Closure under repetition, recording which way the quantifier leaned.
-///
-/// Adds states reachable by one more application of `p` until an iteration
-/// reaches nothing it has not already reached as well or better, or until
-/// `bound` iterations. Each state is kept once, at its preferred derivation,
-/// in a `HashMap` keyed on the state's identity, so the fixpoint is linear in
-/// the number of distinct states rather than quadratic.
-///
-/// Two judgments, made separately. What a state records is decided on the
-/// entry, so a derivation arriving at a state it cannot improve still offers
-/// the entry it would write. Whether that state iterates again is decided on
-/// the arrival, and only a strictly preferred arrival goes round.
-///
-/// The second is what terminates the fixpoint: a preference path is only ever
-/// extended, and an extension compares larger than the path it grew from, so a
-/// body that matched empty hands its state back ranked below the one it
-/// arrived with and is refused.
-///
-/// Every state that stops here records the choice, in one of two forms. A body
-/// that makes no choice of its own is fully described by its iteration count,
-/// so one entry carries it. A body that does make choices needs its per
-/// iteration entries to line up against another derivation's, so each
-/// iteration writes a continue marker and stopping writes a stop marker; the
-/// two markers are ordered by `g`, which is the whole of what lazy means here.
 /// How many states a fixpoint's seen-set keeps in a slice before it becomes a
 /// map.
 ///
@@ -7005,6 +7408,30 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Closure under repetition, recording which way the quantifier leaned.
+///
+/// Adds states reachable by one more application of `p` until an iteration
+/// reaches nothing it has not already reached as well or better, or until
+/// `bound` iterations. Each state is kept once, at its preferred derivation,
+/// in a `HashMap` keyed on the state's identity, so the fixpoint is linear in
+/// the number of distinct states rather than quadratic.
+///
+/// Two judgments, made separately. What a state records is decided on the
+/// entry, so a derivation arriving at a state it cannot improve still offers
+/// the entry it would write. Whether that state iterates again is decided on
+/// the arrival, and only a strictly preferred arrival goes round.
+///
+/// The second is what terminates the fixpoint: a preference path is only ever
+/// extended, and an extension compares larger than the path it grew from, so a
+/// body that matched empty hands its state back ranked below the one it
+/// arrived with and is refused.
+///
+/// Every state that stops here records the choice, in one of two forms. A body
+/// that makes no choice of its own is fully described by its iteration count,
+/// so one entry carries it. A body that does make choices needs its per
+/// iteration entries to line up against another derivation's, so each
+/// iteration writes a continue marker and stopping writes a stop marker; the
+/// two markers are ordered by `g`, which is the whole of what lazy means here.
 #[allow(clippy::too_many_arguments)]
 fn unroll(
     p: &Pattern,
@@ -7018,10 +7445,29 @@ fn unroll(
     regs: &[String],
     fields: &Fields<'_>,
 ) -> Vec<State> {
-    let choiceful = p.has_choice();
+    let whole = fields.cuts().is_none();
+    let sides = match p {
+        Pattern::Alt(sides, _) => sides.as_slice(),
+        body => std::slice::from_ref(body),
+    };
+    // A body that takes the next token leads from one state to one other that
+    // is further on. From a single start no two rounds end in the same state,
+    // so no state is looked up or compared.
+    if whole && states.len() == 1 && sides.iter().all(Pattern::takes_next_token) {
+        let mut result: Vec<State> = Vec::new();
+        let mut reached = states.into_iter().next();
+        while let Some(state) = reached {
+            let rounds = result.len();
+            let again = bound.is_none_or(|most| rounds < most);
+            reached = if again { take_next(sides, input, toks, end, &state, regs, fields) } else { None };
+            result.push(state.with_place(&PlaceCode::of_rounds(g, rounds)));
+        }
+        return result;
+    }
+    let choiceful = p.has_choice_over(whole);
     let (cont, stop) = match g {
-        Greed::Greedy => (0u8, 1u8),
-        Greed::Lazy => (1u8, 0u8),
+        Greed::Greedy => (PlaceCode::of(0), PlaceCode::of(1)),
+        Greed::Lazy => (PlaceCode::of(1), PlaceCode::of(0)),
     };
     // The rank each state was last reached at, and where its entry is in
     // `result`, so a preferred arrival replaces the entry rather than adding a
@@ -7046,17 +7492,14 @@ fn unroll(
     //
     // The recycling is the swap below: draining the frontier leaves a vector
     // that is empty and still holds its capacity, and that is what next round
-    // pushes into. A body that makes choices of its own still collects a marked
-    // copy, which is a second vector this does not remove.
+    // pushes into.
     let mut fresh: Vec<State> = Vec::new();
     loop {
         fresh.clear();
+        let rounds = (!choiceful).then(|| PlaceCode::of_rounds(g, iters));
+        let stops_here = rounds.as_ref().unwrap_or(&stop);
         for s in frontier.drain(..) {
-            let entry = if choiceful {
-                s.with_branch(stop)
-            } else {
-                s.with_branch(count_key(g, iters))
-            };
+            let entry = s.clone().with_place(stops_here);
             let Some((i, arrived)) = best.get(&s) else {
                 best.insert(s.clone(), result.len(), s.rank.clone());
                 result.push(entry);
@@ -7066,14 +7509,13 @@ fn unroll(
             // What a derivation records is judged on the entry itself, so a
             // pass that ends where it began still offers the loop the single
             // empty iteration leftmost-first allows it before stopping.
-            if cmp_rank(entry.rank_slice(), result[i].rank_slice()) == std::cmp::Ordering::Less {
+            if cmp_rank(&entry.rank, &result[i].rank).is_lt() {
                 result[i] = entry;
             }
             // Whether to go round again is judged on the arrival instead, and
             // an extended path never beats the one it grew from. That is what
             // separates the one empty iteration from a second.
-            let arrived = arrived.as_slice();
-            if cmp_rank(s.rank_slice(), arrived) == std::cmp::Ordering::Less {
+            if cmp_rank(&s.rank, &arrived).is_lt() {
                 best.insert(s.clone(), i, s.rank.clone());
                 fresh.push(s);
             }
@@ -7088,19 +7530,14 @@ fn unroll(
             SEEN.with(|s| *s.borrow_mut() = few);
             return result;
         }
-        let grown = fresh.capacity();
-        let marked: Vec<State> = if choiceful {
-            fresh.iter().map(|s| s.with_branch(cont)).collect()
-        } else {
-            std::mem::take(&mut fresh)
-        };
-        note_unrolled(grown, marked.capacity());
+        if choiceful {
+            fresh.iter_mut().for_each(|s| s.add_place(&cont));
+        }
+        note_unrolled(fresh.capacity());
         // The drained frontier is empty and still holds its capacity, so it
-        // becomes next round's buffer before `advance` replaces it. Where the
-        // body made no choices `fresh` was just handed away, and this is what
-        // it gets back in place of a fresh allocation.
+        // becomes next round's buffer in place of the one handed to the body.
         std::mem::swap(&mut fresh, &mut frontier);
-        frontier = advance(p, input, toks, end, marked, absent, regs, fields);
+        frontier = advance(p, input, toks, end, frontier, absent, regs, fields);
         iters += 1;
     }
 }
@@ -7166,18 +7603,21 @@ fn bind(
     // register-binding scan. The token taken is the one before where the
     // state lands, except over a reading whose heads hold the words inside
     // them: an atom that takes a head lands past the words inside the head,
-    // and the token it took is the head, whose span is the value whole. In a
-    // pattern with a `(?bytes:...)` leaf an atom can take a part of a token,
-    // which the general path below binds.
+    // and the token it took is the head, whose span is the value whole. A unit
+    // and a text of several tokens are bound from their first token to the end
+    // of their last. In a pattern with a `(?bytes:...)` leaf an atom can take a
+    // part of a token, which the general path below binds.
     if let Pattern::Atom(atom) = p
         && fields.cuts().is_none()
     {
+        let several = matches!(atom, Atom::Unit(..) | Atom::Text(..));
         let out: Vec<State> = states
             .into_iter()
             .filter_map(|s| {
                 let mut r = match_atom(atom, input, toks, end, &s, regs, fields)?;
-                let tok = if fields.nests && !matches!(atom, Atom::Unit(..)) { atom_token(atom, toks, end, &s) } else { r.pos() - 1 };
-                let span = (toks[tok].start(), toks[tok].end());
+                let first = if fields.nests || several { atom_token(atom, toks, end, &s) } else { r.pos() - 1 };
+                let last_end = if several { match_end(toks, first, r.pos()) as usize } else { toks[first].end() };
+                let span = (toks[first].start(), last_end);
                 Rc::make_mut(&mut r.env).insert(id, span);
                 record(&mut r, span);
                 Some(r)
@@ -7427,6 +7867,29 @@ fn probe_matches(
     hit
 }
 
+/// The first token where a run of `steps` steps can start that ends before the
+/// token `p`. A step is a token with the spaces before it, or a whole unit.
+fn first_before(units: &crate::supertoken::SuperContext, toks: &[Token], p: usize, steps: usize) -> usize {
+    let limit = match (toks.get(p), toks.last()) {
+        (Some(next), _) => next.start(),
+        (None, Some(last)) => last.end(),
+        (None, None) => return 0,
+    };
+    let mut first = p;
+    for _ in 0..steps {
+        if first == 0 {
+            break;
+        }
+        first = first.saturating_sub(2);
+        // A unit that goes on past the position is not in the run.
+        let opens = units.holding(first).filter(|h| h.unit.end <= limit).map(|h| h.unit.start).min();
+        if let Some(start) = opens {
+            first = first.min(toks.partition_point(|t| t.start() < start));
+        }
+    }
+    first
+}
+
 /// A zero-width sub-pattern assertion: keep a state when `inner` matches at
 /// the position, without advancing it.
 ///
@@ -7454,13 +7917,24 @@ fn assert_zero_width(
     fields: &Fields<'_>,
 ) -> Vec<State> {
     use crate::ast::Look;
-    let window = crate::nfa::bounded_max_len(inner).unwrap_or(0);
+    let steps = crate::nfa::bounded_steps(inner).unwrap_or(0);
+    // The units that a run before a position can have.
+    let units = fields.supers.filter(|_| inner.any_atom(&|a| matches!(a, Atom::Unit(..))));
+    // A sub-pattern that can start with spaces is tried from the spaces before
+    // a token, which tries it from the token too.
+    let on_space = inner.opens_with_byte_span();
+    let with_space = |j: usize, first: usize| {
+        if on_space && j > first && toks[j - 1].kind == TokenKind::Whitespace { j - 1 } else { j }
+    };
     states
         .into_iter()
         .filter(|s| {
             let p = skip_ws(toks, s.pos(), end);
             let hit = match look {
-                Look::Ahead => probe_matches(inner, p, &s.env, input, toks, end, absent, regs, fields),
+                Look::Ahead => {
+                    let from = if on_space && s.inside == 0 { s.pos() } else { p };
+                    probe_matches(inner, from, &s.env, input, toks, end, absent, regs, fields)
+                }
                 Look::Time(ref time) => crate::timeline::time_matches(time, inner, input, toks, p),
                 Look::Within { window, at_least, at_most } => {
                     // The next `window` significant tokens, this one first.
@@ -7477,8 +7951,9 @@ fn assert_zero_width(
                     while j < end && tried < window && found < enough {
                         if toks[j].kind != TokenKind::Whitespace {
                             tried += 1;
+                            let from = with_space(j, s.pos());
                             if probe_matches(
-                                inner, j, &s.env, input, toks, end, absent, regs, fields,
+                                inner, from, &s.env, input, toks, end, absent, regs, fields,
                             ) {
                                 found += 1;
                             }
@@ -7500,7 +7975,7 @@ fn assert_zero_width(
                     {
                         interior = p + 1..m;
                     }
-                    let close = interior.end;
+                    let (open, close) = (interior.start, interior.end);
                     let mut found = 0usize;
                     // One past the top is already a failure, so counting stops
                     // there; with no top, the first hit that meets the bottom
@@ -7516,8 +7991,9 @@ fn assert_zero_width(
                         // The region's close is the sub-pattern's end, so a
                         // counted match cannot run past the bracket bounding
                         // the region it is counted in.
+                        let from = with_space(j, open);
                         if probe_matches(
-                            inner, j, &s.env, input, toks, close, absent, regs, fields,
+                            inner, from, &s.env, input, toks, close, absent, regs, fields,
                         ) {
                             found += 1;
                         }
@@ -7526,12 +8002,16 @@ fn assert_zero_width(
                 }
                 Look::Behind => {
                     // Every token index that could start a match ending at p.
-                    // `window` counts significant tokens, and whitespace only
+                    // `steps` counts significant tokens, and whitespace only
                     // widens the span, so scanning back twice that many token
-                    // slots covers it.
-                    let lo = p.saturating_sub(window.saturating_mul(2));
+                    // slots covers it. A whole unit is one step of any number of
+                    // tokens.
+                    let lo = match units {
+                        None => p.saturating_sub(steps.saturating_mul(2)),
+                        Some(units) => first_before(units, toks, p, steps),
+                    };
                     (lo..p).any(|j| {
-                        if toks[j].kind == TokenKind::Whitespace {
+                        if toks[j].kind == TokenKind::Whitespace && !on_space {
                             return false;
                         }
                         // Carried like the other probes, but read rather than
@@ -7597,12 +8077,30 @@ fn guard(
 /// arrived first instead would be right only while branches are walked in
 /// order, and is wrong as soon as a greedy repetition reaches a position by
 /// two paths of different length.
-fn dedup(states: Vec<State>) -> Vec<State> {
+fn dedup(mut states: Vec<State>) -> Vec<State> {
     // A set of zero or one state has no duplicate to remove, so skip the
     // allocation. Bind and the atom-bind path produce one-state sets
     // constantly, so this removes a per-call allocation from the hot path of
     // every register-binding scan.
     if states.len() <= 1 {
+        return states;
+    }
+    // A short set is compared state by state in its own vector, for the reasons
+    // [`Seen`] gives. The states before `kept` differ, and those from `kept` to
+    // `next` are dropped.
+    if states.len() <= SEEN_LINEAR {
+        let mut kept = 1;
+        for next in 1..states.len() {
+            match states[..kept].iter().position(|s| *s == states[next]) {
+                Some(same) if cmp_rank(&states[next].rank, &states[same].rank).is_lt() => states.swap(same, next),
+                Some(_less_preferred) => {}
+                None => {
+                    states.swap(kept, next);
+                    kept += 1;
+                }
+            }
+        }
+        states.truncate(kept);
         return states;
     }
     // The crate's own hash rather than SipHash, for the reason the single-pass
@@ -7625,7 +8123,7 @@ fn dedup(states: Vec<State>) -> Vec<State> {
     for s in states {
         match at.get(&s) {
             Some(&i) => {
-                if cmp_rank(s.rank_slice(), out[i].rank_slice()) == std::cmp::Ordering::Less {
+                if cmp_rank(&s.rank, &out[i].rank).is_lt() {
                     out[i] = s;
                 }
             }
@@ -7711,6 +8209,51 @@ mod tests {
             }
         }
         false
+    }
+
+    /// A pattern whose every match needs a token or a supertoken that only
+    /// another kind of file has is refused over text, and the message names
+    /// the file. A pattern that can match in text is not.
+    #[test]
+    fn a_pattern_for_another_kind_of_file_is_refused_over_text_by_name() {
+        for (pattern, file) in [
+            (r"\{string}", "structured data, such as JSON"),
+            (r"\{name} \N", "structured data, such as JSON"),
+            (r#"@super:member "memory""#, "structured data, such as JSON"),
+            (r"\{member}{name=memory}", "structured data, such as JSON"),
+            (r"\{null}", "a database or structured data, such as JSON"),
+            (r"\{rowid}", "a database"),
+            (r"@super:row{rowid=1} \N", "a database"),
+            (r"\{row}", "a picture or a database"),
+            (r"\{pixel}", "a picture"),
+            ("@edge>32", "a picture"),
+            (r"\{sample}{>5}:v", "sound"),
+            ("@super:silence", "sound"),
+            (r"(\{note_on})+", "a MIDI file"),
+            (r"(\{call}){2}", "machine code"),
+            (r"\{atom}", "bit fields"),
+            (r"\{vertex}", "a 3D model"),
+            (r"\{value}", "a 3D model or a DICOM file"),
+            (r"\{string} | \{note_on}", "a MIDI file or structured data, such as JSON"),
+            (r#"("a" \{string} \{boolean})~1"#, "structured data, such as JSON"),
+        ] {
+            let parsed = parse(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"));
+            let message = format!("the pattern is for {file}, and the input is read as text");
+            assert_eq!(refusal_over_text(&parsed), Some(message), "{pattern}");
+        }
+        for pattern in [
+            r"\W \N",
+            r"@super:numeric \N",
+            r"\{string} | \Q",
+            r"[\{string} \Q]",
+            r"\{string}? \N",
+            r"\{string}* \N",
+            r"\N !~(\{string})",
+            r#"("a" \{string} "b")~1"#,
+        ] {
+            let parsed = parse(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"));
+            assert_eq!(refusal_over_text(&parsed), None, "{pattern}");
+        }
     }
 
     /// With the lex kept, a word on nearly every line costs the word-literal
@@ -8850,32 +9393,110 @@ mod tests {
         assert!(parse("(?bytes:(a)").is_err());
     }
 
-    /// A state's width, pinned, because the sweep carries millions of them.
+    /// The width of a state on a 64-bit target.
     ///
-    /// A scan keeps states in vectors that a fan-out grows, so every byte here
-    /// is multiplied by the state set and copied again at each growth. It is not
-    /// a number to change without knowing: widening the rank from a thin
-    /// pointer to a slice's fat one cost eight bytes and was worth it for
-    /// halving an allocation, but that was weighed rather than discovered
-    /// afterward, and a later change should get to weigh it too.
-    ///
-    /// The parts are asserted beside the whole so a failure says which field
-    /// moved rather than only that something did.
-    /// The widths are a 64-bit target's, the hosts the sweep was tuned on.
+    /// A scan keeps millions of states in vectors that grow with the set, and
+    /// each growth copies them, so a wider state makes every scan slower. The
+    /// parts are checked beside the whole, so a failure names the field that
+    /// changed.
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn a_state_is_the_width_the_sweep_was_tuned_for() {
         use std::mem::size_of;
-        // Sixteen, not twenty-four: the heap arm's pointer cannot be null, and
-        // that niche carries the discriminant, so the inline arm's seven bytes
-        // and length fit in the room the fat pointer already took. Keeping the
-        // path inline therefore costs no width at all, which two readings of
-        // this layout in prose got wrong in both directions before the compiler
-        // was asked.
-        assert_eq!(size_of::<Rank>(), 16, "the preference path: seven bytes inline, or a slice");
+        assert_eq!(size_of::<Rank>(), 16, "the preference path: its last entries in one word, and a pointer to the ones before them");
         assert_eq!(size_of::<Env>(), 8, "the register map, a thin pointer behind an Rc");
         assert_eq!(size_of::<Hist>(), 8, "the binding list, a thin pointer behind an Rc");
         assert_eq!(size_of::<State>(), 40, "a token index and the offset into its token, four bytes each, and those three");
+    }
+
+    /// Paths that grow from one another compare as the lists of their entries
+    /// do, wherever two of them went apart.
+    #[test]
+    fn a_path_compares_as_the_list_of_its_entries() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as usize % n
+        };
+        let mut paths: Vec<(Rank, Vec<u8>)> = vec![(Rank::default(), Vec::new())];
+        for step in 0..2500 {
+            // The first 500 grow from one another, and each later one from any
+            // path before it.
+            let from = if step < 500 { step } else { below(paths.len()) };
+            let (mut path, mut list) = paths[from].clone();
+            for _entry in 0..=below(9) {
+                let entry = below(2) as u8;
+                path.push(entry);
+                list.push(entry);
+            }
+            assert_eq!((path.len(), path.entries()), (list.len(), list.clone()));
+            for _other in 0..20 {
+                let (other, entries) = &paths[below(paths.len())];
+                assert_eq!(cmp_rank(&path, other), list.cmp(entries), "{list:?} against {entries:?}");
+                assert_eq!(cmp_rank(other, &path), entries.cmp(&list), "{entries:?} against {list:?}");
+            }
+            paths.push((path, list));
+        }
+    }
+
+    /// Two paths built apart share no chunk, so their entries alone decide.
+    #[test]
+    fn paths_built_apart_compare_by_their_entries() {
+        let built = |list: &[u8]| {
+            let mut path = Rank::default();
+            list.iter().for_each(|&entry| path.push(entry));
+            path
+        };
+        let list: Vec<u8> = (0..300u32).map(|i| (i * 7 % 5) as u8).collect();
+        for len in [0, 1, 6, 7, 8, 13, 14, 15, 49, 50, 150, 299, 300] {
+            let whole = built(&list[..len]);
+            assert!(cmp_rank(&whole, &built(&list[..len])).is_eq(), "{len} entries");
+            for at in 0..len {
+                let mut above = list[..len].to_vec();
+                above[at] += 1;
+                assert!(cmp_rank(&whole, &built(&above)).is_lt(), "{len} entries with the first difference at {at}");
+                assert!(cmp_rank(&built(&above), &whole).is_gt(), "{len} entries with the first difference at {at}");
+                assert!(cmp_rank(&built(&list[..at]), &whole).is_lt(), "the first {at} of {len} entries");
+            }
+        }
+    }
+
+    /// A path of a million entries is freed without using up the stack, and
+    /// paths that differ after it compare by what comes after it.
+    #[test]
+    fn a_path_of_a_million_entries_is_compared_and_freed() {
+        let mut path = Rank::default();
+        for i in 0..1_000_000u32 {
+            path.push((i % 251) as u8);
+        }
+        let (mut low, mut high) = (path.clone(), path.clone());
+        low.push(1);
+        high.push(2);
+        assert_eq!(low.len(), 1_000_001);
+        assert!(cmp_rank(&low, &high).is_lt() && cmp_rank(&path, &low).is_lt());
+        drop(path);
+        assert!(cmp_rank(&high, &low).is_gt());
+    }
+
+    /// The code of a lower number compares below the code of a higher one, a
+    /// greedy loop's codes the other way round, and no code begins another.
+    #[test]
+    fn the_codes_of_numbers_are_in_the_order_of_the_numbers() {
+        let mut numbers: Vec<usize> = (0..=600).collect();
+        numbers.extend([65_535, 65_536, 16_777_215, 16_777_216, 1 << 31, usize::MAX - 1, usize::MAX]);
+        for pair in numbers.windows(2) {
+            let (few, many) = (pair[0], pair[1]);
+            for (low, high) in [
+                (PlaceCode::of(few), PlaceCode::of(many)),
+                (PlaceCode::of_rounds(Greed::Lazy, few), PlaceCode::of_rounds(Greed::Lazy, many)),
+                (PlaceCode::of_rounds(Greed::Greedy, many), PlaceCode::of_rounds(Greed::Greedy, few)),
+            ] {
+                let (low, high) = (low.entries(), high.entries());
+                assert!(low < high && !high.starts_with(low), "{few} and {many}: {low:?} and {high:?}");
+            }
+        }
     }
 
     #[test]
@@ -9712,7 +10333,7 @@ mod tests {
         // the continuation contradicts it.
         assert_eq!(run("(\"a\" | \"a\" \"b\") \"c\"", "a b c").len(), 1);
         assert_eq!(run("\\W | \\W \\W", "a b").len(), 2);
-        // `||` leftmost-longest: no preference, the longest overall wins.
+        // `||` longest: the side that reaches further is preferred.
         let longest = run("\\W || \\W \\W", "a b");
         assert_eq!(longest.len(), 1);
         assert_eq!(&"a b"[longest[0].start..longest[0].end], "a b");
@@ -9720,6 +10341,137 @@ mod tests {
         // contradicted continuation kills the match instead of falling back.
         assert!(run("(\"a\" |> \"a\" \"b\") \"c\"", "a b c").is_empty());
         assert_eq!(run("(\"a\" \"b\" |> \"a\") \"c\"", "a b c").len(), 1);
+    }
+
+    /// `||` prefers the side that reaches further, whatever choices the sides
+    /// make inside, and takes a shorter one where what follows needs it.
+    #[test]
+    fn the_longer_side_is_preferred() {
+        for (pattern, text, found) in [
+            // A choice, an optional part or a loop inside one side.
+            (r#""a" || "a" ("c" | "d")"#, "a c a d a", &["a c", "a d", "a"][..]),
+            (r#""a" || "a" "c"?"#, "a c a", &["a c", "a"]),
+            (r#""a" "c"? || "a""#, "a c a", &["a c", "a"]),
+            (r#""a" || "a" ("c" "d")?"#, "a c d a c", &["a c d", "a"]),
+            (r#"\N || \N ("minutes" | "seconds")"#, "5 minutes 7 8 seconds", &["5 minutes", "7", "8 seconds"]),
+            (r#""a" || "a" "b"*"#, "a b b a", &["a b b", "a"]),
+            // A lazy side offers its shortest end first.
+            (r#""a" "b"*? || "a" "b""#, "a b b", &["a b"]),
+            // What follows takes the shorter side where the longer one fails,
+            // and an atomic group keeps the longer one.
+            (r#"("a" "b" || "a") "b" "c""#, "a b c", &["a b c"]),
+            (r#"(?>"a" "b" || "a") "b" "c""#, "a b c", &[]),
+            (r#"(?>"a" || "a" "b") "c""#, "a b c", &["a b c"]),
+            (r#"("a" || "a" "b") ("b" "c" "d")?"#, "a b c d", &["a b"]),
+            // Each round of a loop prefers the longer side.
+            (r#"("a" || "a" "b")+"#, "a b a a b b", &["a b a a b"]),
+            (r"(\W || \W \W)+ \N", "x y z 5", &["x y z 5"]),
+            // After a part with several ends.
+            (r#"\W* ("b" || "b" "c")"#, "a b c", &["a b c"]),
+        ] {
+            assert_eq!(texts_found(pattern, text), found, "{pattern} over {text:?}");
+        }
+        let text = "a b c";
+        let found = run(r#"("a":x || "a":x "b":y) "c""#, text);
+        let bound: Vec<&str> = found[0].captures().iter().map(|s| &text[s.start..s.end]).collect();
+        assert_eq!(bound, ["a", "b"], "the registers of the side taken");
+    }
+
+    /// `|>` takes the first side that matches from each place where the parts
+    /// before it end, so one place does not decide for another.
+    #[test]
+    fn a_committed_choice_is_made_from_each_place() {
+        for (pattern, text, found) in [
+            (r#"\W* ("a" |> "b" "c")"#, "x a b c", &["x a b c"][..]),
+            (r#"("x" "a" | "x") ("a" |> "b" "c")"#, "x a b c", &["x a b c"]),
+            (r#"("a" "b"? |> "c") "b""#, "a b", &["a b"]),
+            (r#"("a" |> "b")+"#, "a b b a", &["a b b a"]),
+        ] {
+            assert_eq!(texts_found(pattern, text), found, "{pattern} over {text:?}");
+        }
+    }
+
+    /// An atom, and an alternation of atoms, finds what one finds that has an
+    /// optional part besides, one that is nowhere in the text.
+    #[test]
+    fn an_alternation_of_atoms_finds_what_longer_sides_find() {
+        let text = "a 1 b ; 2  c c 3 ;d 4 5";
+        let around = [
+            "SIDES",
+            "(SIDES)+",
+            "(SIDES)+?",
+            r"(?>(SIDES)+) \P",
+            r"(?>(SIDES)+?) \P",
+            r"\W* (SIDES) \P",
+            r"((SIDES) \P?)+",
+            r"((SIDES) || \W \N)+ \P",
+            r"((SIDES) | \W \N)+? \P",
+            r"(?>\P (SIDES)*)",
+            r"(?>\P (SIDES)?) \N",
+            r"(?>(SIDES){2,3})",
+            r"(?>(SIDES){1,3}?) \P",
+            r"(?>(SIDES){2,}) \P",
+            r"\W* ((SIDES) || (SIDES) \N) \P",
+        ];
+        for pattern in around {
+            for atom in [r"\W", r"\N", r"\S", r#""c""#] {
+                let (atoms, longer) = (pattern.replace("SIDES", atom), pattern.replace("SIDES", &format!(r#"{atom} "none"?"#)));
+                assert_eq!(texts_found(&atoms, text), texts_found(&longer, text), "{atoms} and {longer}");
+            }
+            for (a, b) in [(r"\W", r"\N"), (r"\S", r"\W"), (r"\W", r"\S"), (r"\W", r#""c""#)] {
+                for mode in ["|", "||", "|>"] {
+                    let atoms = pattern.replace("SIDES", &format!("{a} {mode} {b}"));
+                    let longer = pattern.replace("SIDES", &format!(r#"{a} "none"? {mode} {b} "none"?"#));
+                    assert_eq!(texts_found(&atoms, text), texts_found(&longer, text), "{atoms} and {longer}");
+                }
+            }
+        }
+    }
+
+    /// The earlier of two sides is preferred past the 255th one too.
+    #[test]
+    fn the_earlier_of_many_sides_is_preferred() {
+        let words: Vec<String> = (0..300).map(|i| format!("\"w{i}\"")).collect();
+        let words = words.join(" | ");
+        assert_eq!(texts_found(&format!(r#"(?>{words} | "x" | "x" "y")"#), "x y"), ["x"]);
+        assert_eq!(texts_found(&format!(r#"(?>{words} | "x" "y" | "x")"#), "x y"), ["x y"]);
+    }
+
+    /// A greedy loop takes every round and a lazy one stops at the first end,
+    /// at any number of rounds.
+    #[test]
+    fn a_loop_keeps_its_preference_at_any_number_of_rounds() {
+        for rounds in [2usize, 239, 240, 241, 255, 256, 300, 70_000] {
+            let words: Vec<String> = (0..rounds).map(|i| format!("w{i}")).collect();
+            let words = words.join(" ");
+            for pattern in [r"(?>\W+)", r"(?>(\W | \N)+)", r"(?>(\W || \N)+)", r"(?>(\W |> \N)+)", r"(?>(\W:w)+)"] {
+                assert_eq!(texts_found(pattern, &words), [words.as_str()], "{pattern} over {rounds} words");
+            }
+            let twice = format!("start {words} end w end");
+            let once = format!("start {words} end");
+            for (pattern, found) in [
+                (r#"(?>"start") \W*? "end""#, &once),
+                (r#"(?>"start") (\W | \N)*? "end""#, &once),
+                (r#"(?>"start") \W* "end""#, &twice),
+                (r#"(?>"start") (\W | \N)* "end""#, &twice),
+            ] {
+                assert_eq!(texts_found(pattern, &twice), [found.as_str()], "{pattern} over {rounds} words");
+            }
+        }
+    }
+
+    /// A lazy loop stops as soon as what follows matches, also where its body
+    /// is an edit group or a bytes atom.
+    #[test]
+    fn a_lazy_loop_over_an_edit_group_or_a_bytes_atom_stops_early() {
+        for (pattern, text, found) in [
+            (r#"(?>((\W \N)~1)+? ["c" "d"])"#, "a 1 b 2 c 3 d 4", &["a 1 b 2 c", "3 d"][..]),
+            (r#"(?>((\W \N)~1)+ ["c" "d"])"#, "a 1 b 2 c 3 d 4", &["a 1 b 2 c 3 d"]),
+            (r#"(?>(\{bytes:[a-z][0-9]})+? ["c3" "d4"])"#, "a1 b2 c3 d4", &["a1 b2 c3"]),
+            (r#"(?>(\{bytes:[a-z][0-9]})+ ["c3" "d4"])"#, "a1 b2 c3 d4", &["a1 b2 c3 d4"]),
+        ] {
+            assert_eq!(texts_found(pattern, text), found, "{pattern} over {text:?}");
+        }
     }
 
     #[test]
@@ -9856,11 +10608,10 @@ mod tests {
         assert_eq!(global.len(), 1);
         assert_eq!(&"(cat) cat"[global[0].start..global[0].end], "(cat) cat");
         // A scoped `::x` is dropped when the group closes, so the outside `=x`
-        // has no binding and cannot match.
-        assert!(
-            run("\\B(\\W::x) =x", "(cat) cat").is_empty(),
-            "a scoped bind must not leak out of its group"
-        );
+        // has no binding and cannot match. A whole pattern of this form is a
+        // parse error, so it is read as a part of one.
+        let scoped = crate::parser::parse_part("\\B(\\W::x) =x", &crate::custom::ShapeSet::new()).expect("a part");
+        assert!(scan(&scoped, b"(cat) cat").is_empty(), "a scoped bind must not leak out of its group");
         // Inside the group a scoped reference still resolves normally.
         assert_eq!(run("\\B(\\W::x =x)", "(the the)").len(), 1);
         assert!(run("\\B(\\W::x =x)", "(the cat)").is_empty());
@@ -10009,13 +10760,11 @@ mod tests {
     #[test]
     fn a_kin_reference_takes_a_token_the_field_places_with_the_bound_one() {
         use crate::ast::{Atom, Grain, Pattern};
-        assert_eq!(crate::parse("=kin a").expect("parses"), Pattern::Atom(Atom::RegisterKin("a".into(), Grain::Token)));
-        assert_eq!(
-            crate::parse("=kin:super a").expect("parses"),
-            Pattern::Atom(Atom::RegisterKin("a".into(), Grain::Super))
-        );
+        let part = |src: &str| crate::parser::parse_part(src, &crate::custom::ShapeSet::new()).expect(src);
+        assert_eq!(part("=kin a"), Pattern::Atom(Atom::RegisterKin("a".into(), Grain::Token)));
+        assert_eq!(part("=kin:super a"), Pattern::Atom(Atom::RegisterKin("a".into(), Grain::Super)));
         assert!(
-            matches!(crate::parse("=kin").expect("parses"), Pattern::Atom(Atom::RegisterEq(name, _)) if name == "kin"),
+            matches!(part("=kin"), Pattern::Atom(Atom::RegisterEq(name, _)) if name == "kin"),
             "with no register after it, kin is a register's name"
         );
         // Every word is one type at the token grain, so a word is kin to a word.
@@ -10181,6 +10930,14 @@ mod tests {
         let m = run("@flag", "run -x --verbose -5 end");
         let got: Vec<&str> = m.iter().map(|h| &"run -x --verbose -5 end"[h.start..h.end]).collect();
         assert_eq!(got, vec!["-x", "--verbose"]);
+        // A name of several words is one flag, a value after `=` is no part of
+        // it, and neither `a - b` nor `well-known` has one.
+        let src = "git --no-pager log --color=never -n5 a - b well-known [-q] --a-b-c -";
+        let got: Vec<&str> = run("@flag", src).iter().map(|h| &src[h.start..h.end]).collect();
+        assert_eq!(got, vec!["--no-pager", "--color", "-n5", "-q", "--a-b-c"]);
+        let src = "log --since=2026-01-01 -v";
+        let got: Vec<&str> = run("@flag \"=\" .", src).iter().map(|h| &src[h.start..h.end]).collect();
+        assert_eq!(got, vec!["--since=2026-01-01"]);
     }
 
     #[test]
@@ -10296,5 +11053,118 @@ mod tests {
             .expect("the single-pass engine takes this pattern");
         assert_eq!(byte_spans(&set), byte_spans(&single), "the two engines rank this the same");
         assert_eq!(set.len(), 4, "one match per token, not one per two");
+    }
+
+    /// The texts of the matches of `pattern` in `input`, which are the same for
+    /// a stream that brings the input in pieces of any size.
+    fn found_in_pieces(pattern: &str, input: &str) -> Vec<String> {
+        let p = parse(pattern).expect(pattern);
+        let spans = scan(&p, input.as_bytes());
+        for size in [1, 2, 3, 5, 9] {
+            let of_stream = crate::streaming::scan_chunked(&p, input.as_bytes().chunks(size));
+            assert_eq!(of_stream, spans, "{pattern} over {input:?} in pieces of {size}");
+        }
+        spans.iter().map(|s| input[s.range()].to_string()).collect()
+    }
+
+    /// A text in quotes that is several tokens matches whole tokens that are
+    /// that text. A run of spaces is a token too, so one space in the text is
+    /// one space in the input, inside the text and at its ends.
+    #[test]
+    fn a_quoted_text_of_several_tokens_is_matched_as_written() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (r#""->""#, "a -> b --> c", &["->", "->"]),
+            (r#""order=""#, "order=5 border=6 order =7", &["order="]),
+            (r#""disk full""#, "disk full, disk  full, mydisk full, disk fuller", &["disk full"]),
+            (r#""x = ""#, "x = 5; x =  6; x =7; max = 8", &["x = "]),
+            (r#"" -> ""#, "a -> b->c  -> d", &[" -> "]),
+            (r#"" ""#, "a b  c", &[" "]),
+            (r#""a" " " "b""#, "a b, a  b", &["a b"]),
+            (r#""x =" \N"#, "x = 5; x =  6", &["x = 5", "x =  6"]),
+            (r#""'abc'""#, "x = 'abc'; b'abc'; 'abcd'", &["'abc'", "'abc'"]),
+            (r#""\"a b\"""#, r#"say "a b" now"#, &[r#""a b""#]),
+            (r#"["->" ";"]"#, "a -> b; c - d", &["->", ";"]),
+            (r#"["-" "->"]"#, "a -> b - c", &["->", "-"]),
+            (r#"("disk full" | "disk") \W"#, "disk full now, disk empty", &["disk full now", "disk empty"]),
+            (r#""->"{2}"#, "a ->-> b -> c", &["->->"]),
+            (r#"\B("a b")"#, "(a b) (a  b)", &["(a b)"]),
+            (r#"\W "->" \W"#, "a->b, c - > d", &["a->b"]),
+            ("\"a\nb\"", "x a\nb y a b", &["a\nb"]),
+        ];
+        for (pattern, input, found) in cases {
+            assert_eq!(found_in_pieces(pattern, input), *found, "{pattern} over {input:?}");
+        }
+    }
+
+    /// The same under a group: the whole text is compared as the group compares
+    /// one token.
+    #[test]
+    fn a_quoted_text_of_several_tokens_compares_under_a_group() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("(?orbit:case \"Disk Full\")", "DISK FULL, dis\u{212a} full, disk  full", &["DISK FULL", "dis\u{212a} full"]),
+            ("(?orbit:case/ascii \"Disk Full\")", "DISK FULL, dis\u{212a} full", &["DISK FULL"]),
+            ("(?orbit:case/full \"Stra\u{df}e 5\")", "STRASSE 5, stra\u{df}e 55", &["STRASSE 5"]),
+            ("(?orbit:case/lower \"\u{3a3}\u{3a3} a\")", "\u{3c3}\u{3c2} A, \u{3c3}\u{3c3} a", &["\u{3c3}\u{3c2} A"]),
+            ("(?orbit:fold \"caf\u{e9} noir\")", "Cafe NOIR, cafe\u{301} noir, cafes noir", &["Cafe NOIR", "cafe\u{301} noir"]),
+            ("(?orbit:path \"b/c = d\")", "b\\c = d, b/c = d, b/c == d", &["b\\c = d", "b/c = d"]),
+            ("(?orbit:shape \"cat 5\")", "dog 7, cat 55, eat 5", &["dog 7"]),
+        ];
+        for (pattern, input, found) in cases {
+            assert_eq!(found_in_pieces(pattern, input), *found, "{pattern} over {input:?}");
+        }
+    }
+
+    /// A saved name has all that its part of the pattern matched: every token of
+    /// a quoted text, its spaces, and every token of a unit.
+    #[test]
+    fn a_saved_name_has_every_token_of_a_text_and_of_a_unit() {
+        for (pattern, input, saved) in [
+            (r#""disk full":s"#, "the disk full", "disk full"),
+            (r#"" = ":s \N"#, "a = 5", " = "),
+            (r#"["->" ";"]:s"#, "a -> b", "->"),
+            (r#"\{assign}:s ";""#, "x = 5 * 3; y", "x = 5 * 3"),
+        ] {
+            let found = run(pattern, input);
+            let name = found[0].capture_named("s").expect(pattern);
+            assert_eq!(&input[name.start()..name.end()], saved, "{pattern}");
+        }
+    }
+
+    /// A condition on the text before or after a position reads a quoted text
+    /// with its spaces, and a whole unit.
+    #[test]
+    fn a_condition_around_a_position_reads_a_quoted_text_and_a_unit() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (r#"~<("x = ") \N"#, "x = 5, y = 6, x =  7", &["5"]),
+            (r#"~<("x =") \N"#, "x = 5, y = 6, x =  7", &["5", "7"]),
+            (r#"~<(" -> ") \W"#, "a -> b->c", &["b"]),
+            (r#"\W ~(" =")"#, "x = 5 y=6", &["x"]),
+            ("~<((?orbit:fold \"caf\u{e9} no\")) \\N", "cafe NO 5, no 6", &["5"]),
+            (r#"~<(\{assign}) ";""#, "x = 5 * 3; y;", &[";"]),
+            (r#"~<(\{assign} ";") \W"#, "x = 5 * 3; y", &["y"]),
+            (r#"[\{assign} "y"]"#, "x = 5 * 3; y", &["x = 5 * 3", "y"]),
+            (r"\{assign}", "x = f(a,\n b) * 3; y = 2\nz = [1,\n 2]\nw = 9\n", &["y = 2", "z =", "w = 9"]),
+        ];
+        for (pattern, input, found) in cases {
+            assert_eq!(found_in_pieces(pattern, input), *found, "{pattern} over {input:?}");
+        }
+    }
+
+    /// Where one token is compared, a text of several and a unit are refused.
+    #[test]
+    fn a_text_of_several_tokens_is_refused_where_one_token_is_compared() {
+        for (pattern, why) in [
+            (r#""""#, "needs a character"),
+            (r#""a b"~1"#, "takes no ~ with a number"),
+            (r#""a "~1"#, "takes no ~ with a number"),
+            (r#"("a b" "c" "d")~1"#, "single-token atoms"),
+            (r#"(\{assign} "c" "d")~1"#, "single-token atoms"),
+            (r#"[^ "->"]"#, "can be more than one"),
+            (r#"["->" && \W]"#, "can be more than one"),
+            (r#"(?orbit:ip "a b")"#, "a text of several tokens is in it"),
+        ] {
+            let refused = parse(pattern).expect_err(pattern);
+            assert!(refused.msg.contains(why), "{pattern}: {}", refused.msg);
+        }
     }
 }

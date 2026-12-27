@@ -18,7 +18,7 @@ You can use TREX on the command line, in Rust, in Python and in PowerShell. Choo
 ```console
 $ cargo install trex-re
 $ trex --version
-trex 0.4.1
+trex 0.5.0
 ```
 
 The package has the name `trex-re`, and the command has the name `trex`. The
@@ -30,7 +30,7 @@ Add the crate to `Cargo.toml`:
 
 ```toml
 [dependencies]
-trex-re = "0.4.1"
+trex-re = "0.5.0"
 ```
 
 In your code, its name is `trex`.
@@ -91,7 +91,7 @@ let log = "2026-03-02 08:00:01 INFO GET /cart 200 120ms from 10.0.0.7
 2026-03-02 08:02:10 INFO GET /help 200 80ms from 10.0.0.12
 2026-03-02 08:03:02 ERROR POST /order 500 1800ms from 10.0.0.12
 ";
-let error = trex::parse(r#""ERROR""#).expect("a valid pattern");
+let error = trex::parse("ERROR").expect("a valid pattern");
 let lines: Vec<&str> = log.lines().filter(|line| trex::is_match(&error, line.as_bytes())).collect();
 assert_eq!(lines, [
     "2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12",
@@ -102,7 +102,7 @@ assert_eq!(lines, [
 {{< tab name="Python" >}}
 ```python
 >>> import trex
->>> for line in trex.Pattern('"ERROR"').grep(trex.read("shop.log")):
+>>> for line in trex.Pattern("ERROR").grep(trex.read("shop.log")):
 ...     print(line.text)
 2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
 2026-03-02 08:03:02 ERROR POST /order 500 1800ms from 10.0.0.12
@@ -110,14 +110,14 @@ assert_eq!(lines, [
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Get-Content -Path ./shop.log | Where-Object { Test-TrexMatch '"ERROR"' $_ }
+PS> Get-Content -Path ./shop.log | Where-Object { Test-TrexMatch ERROR $_ }
 2026-03-02 08:00:09 ERROR POST /order 500 1450ms from 10.0.0.12
 2026-03-02 08:03:02 ERROR POST /order 500 1800ms from 10.0.0.12
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-In Rust, Python and PowerShell, the word is in double quotes inside the pattern.
+A single word finds only the whole word. `ERROR` does not find `ERRORS`.
 
 ## Search with a regular expression
 

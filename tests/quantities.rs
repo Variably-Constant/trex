@@ -26,6 +26,56 @@ fn found(pattern: &str, input: &str) -> Vec<String> {
     direct
 }
 
+/// Every way the library spells the unit that the reference page writes as
+/// `unit`: the page writes one sign for micro and for the ohm, and a raised
+/// number that can also be a digit.
+fn spellings(unit: &str) -> Vec<String> {
+    let signs: [(char, &[&str]); 4] = [
+        ('\u{b5}', &["\u{b5}", "\u{3bc}", "u"]),
+        ('\u{3a9}', &["\u{3a9}", "\u{2126}"]),
+        ('\u{b2}', &["\u{b2}", "2"]),
+        ('\u{b3}', &["\u{b3}", "3"]),
+    ];
+    match signs.iter().find(|(sign, _)| unit.contains(*sign)) {
+        Some((sign, written)) => written.iter().map(|as_written| unit.replace(*sign, as_written)).collect(),
+        None => vec![unit.to_string()],
+    }
+}
+
+/// A relative condition compares values: a request that is slow or an answer
+/// that is large for its page is found in whatever unit it is written.
+#[test]
+fn a_relative_condition_compares_the_values_behind_the_units() {
+    assert_eq!(found(r#"\W:page "=" \R{>+1:page}"#, "cart=48ms cart=52ms home=1900ms cart=47ms cart=1.9s home=2s"), vec!["cart=1.9s"]);
+    // A duration and a quantity of time have the same size.
+    assert_eq!(found(r#"\W:page "=" [\R \{quantity}]{>+1:page}"#, "cart=48ms cart=52 ms cart=1.9s"), vec!["cart=1.9s"]);
+    assert_eq!(found(r#"\W:page "=" \Z{>+1:page}"#, "cart=10KB cart=12KB cart=9000B cart=2MB cart=11KB"), vec!["cart=2MB"]);
+    assert_eq!(found(r#"\W:page "=" \R{<-1:page}"#, "cart=48ms cart=52ms cart=900us"), vec!["cart=900us"]);
+    // Without a sign, the size is compared with a number: 3 is a second.
+    let times = "48ms 1000ms 1001ms 2h";
+    for (condition, want) in [("mag>3", &["1001ms", "2h"][..]), ("mag>=3", &["1000ms", "1001ms", "2h"]), ("mag<3", &["48ms"]), ("mag<=3", &["48ms", "1000ms"])] {
+        assert_eq!(found(&format!("\\R{{{condition}}}"), times), want, "{condition}");
+    }
+}
+
+#[test]
+fn the_reference_page_lists_every_unit() {
+    use trex::quantity::{Family, symbols};
+    let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("wiki/content/docs/reference/pattern-syntax/quantities.md");
+    let page = std::fs::read_to_string(&page).unwrap_or_else(|e| panic!("{}: {e}", page.display()));
+    for family in Family::ALL {
+        let row = format!("| `{}` |", family.name());
+        let Some(units) = page.lines().find_map(|line| line.strip_prefix(&row)) else {
+            panic!("the page has no row for {}", family.name());
+        };
+        let mut listed: Vec<String> = units.split('`').skip(1).step_by(2).flat_map(spellings).collect();
+        let mut known: Vec<String> = symbols(family).into_iter().map(str::to_string).collect();
+        listed.sort();
+        known.sort();
+        assert_eq!(listed, known, "{}", family.name());
+    }
+}
+
 #[test]
 fn a_predicate_compares_in_the_family_and_only_there() {
     let text = "5000 g, 6 kg, 4.9kg, 12 lb, 6 m, 0.1 kg, 100g";
@@ -83,6 +133,8 @@ fn the_unit_and_family_fields_read_the_symbol_as_written() {
     assert_eq!(found("\\{qty}{family:speed}", text), vec!["5 m/s"]);
     assert_eq!(found("\\{qty}{unit:\u{b0}C}", text), vec!["20\u{b0}C"]);
     assert_eq!(found("\\{qty}{family:temperature,>0\u{b0}C}", text), vec!["20\u{b0}C"]);
+    let unknown = parse("\\{qty}{family:weight}").expect_err("no family has this name");
+    assert!(unknown.msg.contains("\"weight\" is not a family of units; the families are mass, length, "), "{}", unknown.msg);
 }
 
 #[test]

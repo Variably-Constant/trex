@@ -144,8 +144,21 @@ The regions cover the whole input, in order. An input with only one region has a
 | Binary data | Any format whose signature and header are correct. |
 
 The bytes between two formats are a region of their own, with the type `text` or `data`. A region ends where its format
-ends. For example, a PNG image ends with its last chunk. If a format has no length in its header, the region ends with
-the input.
+ends. For example, a PNG image ends with its last chunk, a font with its last table, and MPEG audio with its last frame.
+If TREX cannot find the end of a format, the region ends with the input.
+
+The first bytes of some formats are also frequent in programs and tables. Inside other data, TREX needs more evidence for
+them:
+
+| Format | What must be there |
+|---|---|
+| MPEG audio, AC-3 | Three frames, one directly after the other. |
+| Ogg | One page with a correct checksum. |
+| MPEG transport stream | Eight packets with correct counters, or two packets and a table that names a program. |
+| Gzip, xz, zstd, lzip, `.Z` | The first 512 bytes can be decompressed. |
+| Fonts | A header table with the number that every font has. |
+
+At the start of a file, less evidence is enough.
 
 ## Fields that every format can have
 

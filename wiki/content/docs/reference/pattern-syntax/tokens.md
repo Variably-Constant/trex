@@ -76,6 +76,7 @@ both mean the same: `\I` is `\{ip}`.
 | `\S` | `\{whitespace}` | The spaces between two tokens. | |
 | `.` | | Any token. | |
 | `"text"` | | Exactly this token. | `"ERROR"` |
+| `ERROR` | | The same as `"ERROR"`. A word of letters, digits and underscores needs no quotes. | `user_id` |
 | `"text"~1` | | This token, or one with a single different character. | `"address"~1` matches `adress` |
 
 ## Numbers and values with a unit
@@ -133,9 +134,14 @@ both mean the same: `\I` is `\{ip}`.
 | Number | A comma separates numbers, so `1,000` is three tokens. |
 | Number | A minus sign is a token of its own, so `-3` is `-` and `3`. |
 | Number | A letter ends a number, so `1e3a` is `1` and `e3a`. |
+| Number | It has the digits 0 to 9. A digit of another script, such as `٣`, is a punctuation mark. |
 | Money | Only a dollar sign makes an amount. For another currency, write its sign: `"€" \N`. |
 | Quoted text | It must end on the same line. A backslash at the end of the line continues it on the next one. |
-| Email address | It has the letters from A to Z, digits and a few signs. An address with other letters, such as `jürgen@müller.de`, is several tokens. |
+| Path | It starts with `/`, `./`, `../`, `~/`, a drive such as `C:\`, or `\\server\share`. |
+| Path | `photos/beach.jpg` is several tokens. A [regular expression between two tokens](../regular-expressions/#between-two-tokens) matches it: `\{bytes:[\w.-]+(?:/[\w.-]+)+}`. |
+| Email address | It can have the letters of every script, as in `jürgen@müller.de` and `用户@例子.广告`. |
+| Email address | A text in another script directly before or after it is not a part of it. In `请联系ann@example.com谢谢`, the token is `ann@example.com`. |
+| Email address | In a script without spaces, digits after a word start an address: `发到12345@qq.com` has `12345@qq.com`. |
 | Card number | It has 13 to 19 digits, starts as the numbers of a card company do, and has a correct check digit. |
 | Base64 | It has 16 characters or more, a length that is a multiple of 4, and many different characters. |
 | Coordinates | Both numbers have four or more decimal places and are in the valid range. |
@@ -156,32 +162,41 @@ A dot or a bracket after a token is a token of its own:
 A pattern ignores the spaces between two tokens. Use `\S` where a space is necessary: `\W \S \W` matches `a b`. A pattern
 cannot start with `\S`.
 
-## A text as a pattern
+## A text of several tokens
 
-`trex escape` writes a pattern that matches exactly a given text:
+A text in double quotes can have several tokens. It matches exactly that text, with the same spaces:
+
+| Pattern | Matches | Does not match |
+|---|---|---|
+| `"disk full"` | `disk full` | `disk  full` with two spaces, and `mydisk full`. |
+| `"disk" "full"` | `disk full`, and `disk  full` with two spaces. | `mydisk full` |
+| `"->"` | `->` | `- >` |
+
+`trex escape` writes such a pattern for any text. It puts a backslash before each double quote and each backslash of the
+text:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
 $ trex escape 'x.y (a+b)*'
-"x" "." "y" "(" "a" "+" "b" ")" "*"
+"x.y (a+b)*"
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-assert_eq!(trex::escape("x.y (a+b)*"), r#""x" "." "y" "(" "a" "+" "b" ")" "*""#);
+assert_eq!(trex::escape("x.y (a+b)*"), r#""x.y (a+b)*""#);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
 >>> print(trex.escape("x.y (a+b)*"))
-"x" "." "y" "(" "a" "+" "b" ")" "*"
+"x.y (a+b)*"
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
 PS> ConvertTo-TrexLiteral 'x.y (a+b)*'
-"x" "." "y" "(" "a" "+" "b" ")" "*"
+"x.y (a+b)*"
 ```
 {{< /tab >}}
 {{< /tabs >}}

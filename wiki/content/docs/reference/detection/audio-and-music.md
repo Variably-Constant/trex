@@ -11,7 +11,6 @@ Sound has the category `audio`. Notes, such as a MIDI file, have the category `m
 ```console
 $ trex detect --no-open talk.wav
 [0..12844] audio/wav (confirmed) encoding=pcm sample_rate=8000 channels=1 bits_per_sample=8 samples=12800 duration=1.6 decoded_bytes=12800 puid=fmt/141 mime=audio/x-wav: signature at 0, form type at 8, PRONOM signature 606 at 0, anchored at the start; lens wav
-    [0..12800] image/pixels (measured) row_length=73 channels=1 width=73 bits_per_channel=8 rows=175 period_strength=0.977: a row period of 73 bytes, correlation 0.977, its diagonal neighbors at 0.91 of it, a pixel period of 1 bytes, correlation 0.941, every lane smooth to 0.94
     [0..12800] data/data (structure) texture=data entropy=4.91 period=18 period_strength=0.96; lens standard
 [0..12844] data/data (structure) texture=data entropy=4.93 period=18 period_strength=0.96; lens standard
 ```
@@ -46,8 +45,8 @@ wav
 {{< /tab >}}
 {{< /tabs >}}
 
-The recording has 8,000 samples in one second, one channel, and a length of 1.6 seconds. The indented lines are the decoded
-samples. Their type `pixels` is only `measured`: the samples repeat at a fixed distance, as the rows of a picture do.
+The recording has 8,000 samples in one second, one channel, and a length of 1.6 seconds. The indented line is the decoded
+samples, which TREX measures as data without a format.
 
 ## Audio types
 
@@ -60,7 +59,7 @@ samples. Their type `pixels` is only `measured`: the samples repeat at a fixed d
 | `mp2`, `mp1` | MPEG audio of layer II or layer I. | The same, for that layer. |
 | `ogg` | An Ogg file with Vorbis, Opus, FLAC or Speex sound. | `OggS`, and the header of the sound inside. |
 | `mp4` | An MPEG-4 file with sound only, such as M4A or M4B. | `ftyp` at byte 4 with an audio brand, or only audio tracks. |
-| `ac3` | An AC-3 stream. | `0B 77`, and a correct sample rate. |
+| `ac3` | An AC-3 or E-AC-3 stream. | `0B 77`, a correct frame header, and a second frame that fits it. |
 | `pcm` | Sound with no header. | The pattern of the bytes. See [Data without a format](../data-without-a-format/). |
 
 TREX decodes the samples of `wav`, `aiff` and `flac`, and prints their type on the indented lines.
@@ -91,7 +90,7 @@ TREX decodes the samples of `wav`, `aiff` and `flac`, and prints their type on t
 |---|---|---|
 | `byte_order`, `signed` | `aiff`, `pcm` | The order of the bytes in a sample, and whether samples can be negative. |
 | `version`, `layer` | `mp3`, `mp2`, `mp1` | The version of MPEG, and the layer. |
-| `bitrate` | `mp3`, `mp2`, `mp1` | Thousands of bits in one second. |
+| `bitrate` | `mp3`, `mp2`, `mp1`, `ac3` | Thousands of bits in one second. |
 | `mode` | `mp3`, `mp2`, `mp1` | `stereo`, `joint_stereo`, `dual_channel` or `mono`. |
 | `id3` | `mp3`, `mp2`, `mp1` | The version of the ID3 tag, if the file has one. |
 | `streams` | `ogg`, `mp4` | The number of streams in the file. |

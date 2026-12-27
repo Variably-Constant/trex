@@ -664,6 +664,7 @@ class Library:
         bytepat: str,
         *,
         after: bool = False,
+        prefix: bool = False,
         accepts: Sequence[str] = ...,
         rejects: Sequence[str] = ...,
         replace: bool = False,

@@ -408,52 +408,11 @@ the backup in the log of the database server.
 
 ## Common mistakes
 
-### Text with a space or a dot is not found
-
-In a folder, TREX uses such text as a TREX pattern, and each word then has to be written in double
-quotes. Add `-F` to search for the text as it is written:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex -F 'backup finished' logs/
-logs/db-01.log:09:14:30 backup finished in 41s
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let log = "09:14:05 slow query 2310ms on orders
-09:14:30 backup finished in 41s
-";
-let text = trex::parse_bytes("backup finished").expect("valid pattern");
-assert!(trex::is_match(&text, log.as_bytes()));
-let tokens = trex::parse(r#""backup" "finished""#).expect("valid pattern");
-assert!(trex::is_match(&tokens, log.as_bytes()));
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> for pattern in [trex.Pattern("backup finished", bytes=True), trex.Pattern('"backup" "finished"')]:
-...     print([pathlib.PurePath(line.path).name for line in pattern.grep(path="logs/")])
-['db-01.log']
-['db-01.log']
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch 'backup finished' -Path ./logs -Bytes | ForEach-Object { "$(Split-Path -Leaf $_.Path) $($_.Text)" }
-db-01.log backup finished
-
-PS> Select-TrexMatch '"backup" "finished"' -Path ./logs | ForEach-Object { "$(Split-Path -Leaf $_.Path) $($_.Text)" }
-db-01.log backup finished
-```
-{{< /tab >}}
-{{< /tabs >}}
-
 ### `binary file matches` appears in the output
 
-The match is in an image, a program or an archive. TREX prints this message in place of the line,
-because the line is not text. `-a` prints the line anyway.
+The match is in an image, a program or a database. TREX prints this message in place of the line,
+because the file is not text. Name a program or a database to search its parts, as in
+`trex timeout app.exe`. For another file, `-a` prints the line anyway.
 
 ### The search takes long
 

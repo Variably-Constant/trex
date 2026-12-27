@@ -80,6 +80,9 @@ pub struct AtomDecl<'a> {
     pub form: Form,
     /// The byte-pattern of a shape, or the pattern of the rest.
     pub definition: &'a str,
+    /// Whether a shape can be the start of a longer word, as the word `prefix` after
+    /// it says in a pattern file. Any other form takes `false`.
+    pub prefix: bool,
     /// Texts the atom must match whole, from the first token to the last.
     pub accepts: &'a [String],
     /// Texts the atom must match nowhere.
@@ -137,7 +140,7 @@ impl std::fmt::Display for DeclareError {
         match self {
             DeclareError::LineBreak { what } => write!(f, "{what} is one line; this one holds a line break"),
             DeclareError::Backtick => {
-                write!(f, "a shape's byte-pattern is written between backticks, so it cannot hold one")
+                write!(f, "the regular expression of a shape is written between backticks, so it cannot contain one")
             }
             DeclareError::Exists { name } => write!(f, "an atom named {name} is already declared here"),
             DeclareError::NoKeyword { word } => write!(
@@ -302,7 +305,12 @@ impl Declarations {
                 if atom.definition.contains('`') {
                     return Err(DeclareError::Backtick);
                 }
-                format!("{} {} = `{}`", atom.form.keyword(), atom.name, atom.definition)
+                let prefix = if atom.prefix { " prefix" } else { "" };
+                format!("{} {} = `{}`{prefix}", atom.form.keyword(), atom.name, atom.definition)
+            }
+            Form::Kind | Form::Let | Form::Rule if atom.prefix => {
+                let msg = format!("prefix is for a shape, and {} is declared as a {}", atom.name, atom.form.keyword());
+                return Err(DeclareError::Refused(ShapeError { decl: atom.name.to_string(), msg }));
             }
             Form::Kind | Form::Let | Form::Rule => {
                 format!("{} {} = {}", atom.form.keyword(), atom.name, atom.definition)
@@ -342,7 +350,7 @@ impl Declarations {
         next.push(Source::Line {
             name: atom.name.to_string(),
             form: Some(atom.form),
-            definition: atom.definition.to_string(),
+            definition: if atom.prefix { format!("`{}` prefix", atom.definition) } else { atom.definition.to_string() },
             text,
             base,
         });
@@ -622,7 +630,22 @@ mod tests {
     use super::*;
 
     fn atom<'a>(name: &'a str, form: Form, definition: &'a str) -> AtomDecl<'a> {
-        AtomDecl { name, form, definition, accepts: &[], rejects: &[] }
+        AtomDecl { name, form, definition, prefix: false, accepts: &[], rejects: &[] }
+    }
+
+    /// With `prefix` a shape can be the start of a longer word, and a listing shows the
+    /// word. It is for a shape alone.
+    #[test]
+    fn a_shape_with_prefix_is_the_start_of_a_longer_word() {
+        for (prefix, found, listed) in [(false, 0, "C\\d{5}"), (true, 1, "`C\\d{5}` prefix")] {
+            let mut d = Declarations::new();
+            d.add(&AtomDecl { prefix, ..atom("code", Form::Shape, "C\\d{5}") }, None, false).expect("a shape");
+            let code = crate::parser::parse_with_shapes(r"\{code}", d.set()).expect("the shape is declared");
+            assert_eq!(crate::scan_with_shapes(&code, b"C0004217", d.set()).len(), found);
+            assert_eq!(d.atoms().expect("no file")[0].definition, listed);
+        }
+        let refused = Declarations::new().add(&AtomDecl { prefix: true, ..atom("n", Form::Let, "\\N") }, None, false);
+        assert_eq!(refused.expect_err("no shape").to_string(), "prefix is for a shape, and n is declared as a let");
     }
 
     /// A set of raw searches stays one through every rebuild of it, and goes
@@ -701,6 +724,7 @@ mod tests {
             name: "ticket",
             form: Form::Shape,
             definition: "[A-Z]{2,4}-\\d{1,4}",
+            prefix: false,
             accepts: &accepts,
             rejects: &rejects,
         };
@@ -718,13 +742,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("trex-declarations-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("make a folder");
         let file = dir.join("defs.trex");
-        std::fs::write(&file, "let tag = \\W\nlet count = \\N\n").expect("write the file");
+        std::fs::write(&file, "let label = \\W\nlet count = \\N\n").expect("write the file");
         let mut d = Declarations::new();
         d.include(std::slice::from_ref(&file)).expect("the file declares");
-        d.add(&atom("pair", Form::Let, "\\{tag} \\{count}"), None, false).expect("reads the file's atoms");
+        d.add(&atom("pair", Form::Let, "\\{label} \\{count}"), None, false).expect("reads the file's atoms");
         assert_eq!(d.files(), std::slice::from_ref(&file));
         let names: Vec<String> = d.atoms().expect("the file reads").into_iter().map(|a| a.name).collect();
-        assert_eq!(names, ["tag", "count", "pair"]);
+        assert_eq!(names, ["label", "count", "pair"]);
 
         // Taking the file out alone would leave `pair` reading what it
         // declared, so nothing is taken out.
@@ -735,14 +759,14 @@ mod tests {
         // declares and a file never imported each stay with a reason.
         let kept = d
             .remove(
-                &["pair".to_string(), "tag".to_string(), "nope".to_string()],
+                &["pair".to_string(), "label".to_string(), "nope".to_string()],
                 &[file.clone(), dir.join("other.trex")],
             )
             .expect("pair and the file go together");
         assert_eq!(
             kept,
             [
-                Kept::InFile { name: "tag".to_string(), file: file.clone() },
+                Kept::InFile { name: "label".to_string(), file: file.clone() },
                 Kept::NoName { name: "nope".to_string() },
                 Kept::NoFile { file: dir.join("other.trex") },
             ]

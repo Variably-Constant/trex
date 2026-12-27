@@ -97,8 +97,8 @@ A pattern has a short name for each kind of token:
 
 ## Write tokens in a row
 
-Write the tokens one after another. Text in double quotes is one exact token. This pattern is the word `POST`, then a path, then a
-number:
+Write the tokens one after another. Text in double quotes matches exactly that text. This pattern is the word `POST`, then a path,
+then a number:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}

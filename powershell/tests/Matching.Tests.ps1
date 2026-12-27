@@ -88,6 +88,25 @@ Describe 'Select-TrexMatch over text' {
         $m.Captures.t | Should -BeExactly 'div'
     }
 
+    It 'matches a quoted text of several tokens as it is written' {
+        $text = 'x = 5, y  = 6 -> z'
+        (Select-TrexMatch '"->"' -InputObject $text).Text | Should -BeExactly '->'
+        # One space in the quotes is exactly one space of the text.
+        (Select-TrexMatch '" = "' -InputObject $text).Start | Should -Be 1
+        (Select-TrexMatch '\W "=" \N' -InputObject $text).Start | Should -Be @(0, 7)
+        $m = Select-TrexMatch '"x = ":left \N' -InputObject $text
+        $m.Text | Should -BeExactly 'x = 5'
+        $m.Captures.left | Should -BeExactly 'x = '
+        $text | Edit-TrexText '"x = "' 'x: ' | Should -BeExactly 'x: 5, y  = 6 -> z'
+        { Select-TrexMatch '"disk full"~1' -InputObject $text -ErrorAction Stop } | Should -Throw '*takes no ~ with a number*'
+        # A text that is no pattern of either kind is one in quotes, as
+        # ConvertTo-TrexLiteral writes it.
+        { Select-TrexMatch '{{ user }}' -InputObject $text -ErrorAction Stop } |
+            Should -Throw '*To find this text itself, put it in quotes: "{{ user }}"*'
+        ConvertTo-TrexLiteral 'say "hi" \o' | Should -BeExactly '"say \"hi\" \\o"'
+        (Select-TrexMatch (ConvertTo-TrexLiteral '{{ user }}') -InputObject 'hello {{ user }}').Start | Should -Be 6
+    }
+
     It 'reports offsets in UTF-16 code units, so Substring is the match' {
         # An e with its accent and a G clef, one code unit and two, written by
         # their code points so Windows PowerShell reads the same text as pwsh.
@@ -1184,19 +1203,41 @@ Describe 'New-TrexPattern readings' {
     It 'reads a pattern given no switch by inference and says why' {
         $edges = New-TrexPattern '[A-Z][a-z]+ed\b'
         $edges.Reading | Should -Be 'bytes'
-        $edges.Reason | Should -Match 'only to a byte search'
+        $edges.Reason | Should -Match 'of a regular expression'
         $edges.Reason | Should -Match '-Tokens'
         $edges.Find('xWalked').Text | Should -Be 'Walked'
         (New-TrexPattern '\W \N').Reading | Should -Be 'tokens'
-        (New-TrexPattern 'alpha').Reason | Should -Match 'bare word'
+        (New-TrexPattern 'alpha').Reason | Should -Match 'one word matches that whole word'
         (New-TrexPattern '/ab/i').IsMatch('xABy') | Should -BeTrue
     }
 
-    It 'names the grammar by -Bytes or -Tokens whatever the source says' {
+    It 'reads the pattern as the kind that -Bytes or -Tokens names, whatever its form' {
         (New-TrexPattern '[A-Z][a-z]+ed\b' -Tokens).Reading | Should -Be 'tokens'
         $raw = New-TrexPattern 'alpha' -Bytes
         $raw.Reading | Should -Be 'bytes'
-        $raw.Reason | Should -Match '^-Bytes names the grammar'
-        { New-TrexPattern 'alpha' -Bytes -Tokens } | Should -Throw '*two grammars*'
+        $raw.Reason | Should -Match '^-Bytes is given; for a TREX pattern, give -Tokens$'
+        { New-TrexPattern 'alpha' -Bytes -Tokens } | Should -Throw '*two kinds of pattern*'
+    }
+
+    It 'finds the whole word for a pattern of one word, in every cmdlet that takes a pattern' {
+        $line = 'ERROR order 4413 failed'
+        $word = New-TrexPattern 'ERROR'
+        $word.Source | Should -BeExactly 'ERROR'
+        $word.Find($line).Text | Should -BeExactly 'ERROR'
+        # The longer word is another token.
+        $word.IsMatch('ERRORS counted') | Should -BeFalse
+        $word.Replace($line, 'WARN') | Should -BeExactly 'WARN order 4413 failed'
+
+        @($line, 'ERRORS counted' | Select-TrexMatch 'ERROR').Text | Should -BeExactly 'ERROR'
+        Test-TrexMatch 'failed' $line | Should -BeTrue
+        $line | Edit-TrexText 'ERROR' 'WARN' | Should -BeExactly 'WARN order 4413 failed'
+        $line | Protect-TrexText 'ERROR' | Should -BeExactly '***** order 4413 failed'
+        ($line | Group-TrexMatch 'ERROR' -Key '${0}').Key | Should -BeExactly 'ERROR'
+        (Find-TrexRecord 'ERROR' "$line`nINFO order 4414 paid").Text | Should -BeExactly $line
+    }
+
+    It 'finds the whole word beside a library' {
+        $library = New-TrexLibrary -Declaration 'kind ticket = "OPS" "-" \N'
+        (Select-TrexMatch 'ERROR' 'ERROR OPS-12' -Library $library).Text | Should -BeExactly 'ERROR'
     }
 }

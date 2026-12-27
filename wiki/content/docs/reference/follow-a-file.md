@@ -166,3 +166,14 @@ A followed file has no end, so these options are an error together with `--follo
 | `--gpu`, `--chunk-size` | A followed file is searched on the CPU, one line after the other. |
 
 `trex top`, `trex head` and a range with a last line, such as `trex lines 1..5`, cannot follow a file either.
+
+## Patterns that need the whole file
+
+Some patterns compare a match with the rest of the file. With `--follow` they are an error, and the message names the part
+of the pattern:
+
+| Part of the pattern | Examples |
+|---|---|
+| A supertoken, or a pair of brackets | `\{assign}`, `\B(\N)` |
+| A condition on the text around the match | `~<("disk")`, `~(\N)`, `~"text"` |
+| A comparison with the other values of the file | `@novel`, `@shape:rare`, `\N{>+1}` |

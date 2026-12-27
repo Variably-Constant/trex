@@ -218,6 +218,80 @@ fn the_json_report_carries_the_columns() {
     assert!(out.contains("7000"), "{out}");
 }
 
+/// A pattern, its text, the flags of the columns, the cells of the row and a
+/// part of the JSON report.
+type Case = (&'static str, &'static str, &'static [&'static str], &'static [&'static str], &'static str);
+
+/// A table prints every kind of value in its usual written form, without the
+/// quotes and the braces of its JSON form, which `--json` still prints.
+#[test]
+fn a_table_prints_each_kind_of_value_in_its_written_form() {
+    let cases: [Case; 6] = [
+        ("\\W:k \\$:v", "a $120.50 a $35.25", &["--sum", "--max", "--avg"], &["155.75", "120.5", "77.875"], "\"--sum v\":\"155.75\""),
+        ("\\W:k \\%:v", "a 5.5% a 3%", &["--sum", "--max"], &["8.5", "5.5"], "\"--max v\":\"5.5\""),
+        ("\\W:k \\V:v", "a v1.2.3 a v1.10.0", &["--min", "--max"], &["1.2.3", "1.10.0"], "\"--min v\":{\"parts\": [1, 2, 3]}"),
+        ("\\W:k \\I:v", "a 10.0.0.7 a 10.0.0.12", &["--min", "--max"], &["10.0.0.7", "10.0.0.12"], "\"--min v\":\"167772167\""),
+        (
+            "\\W:k \\T:v",
+            "a 2026-10-08T09:00:01Z a 2026-10-08T09:00:02.5+02:00",
+            &["--min", "--max"],
+            &["2026-10-08T09:00:02.5+02:00", "2026-10-08T09:00:01Z"],
+            "\"--max v\":1791450001",
+        ),
+        (
+            "\\W:k \\{quantity}:v",
+            "a 5 kg a 2 kg a 30 kg",
+            &["--sum", "--min", "--avg", "--p50"],
+            &["37000 g", "2000 g", "12333.(3) g", "5000 g"],
+            "\"--sum v\":37000",
+        ),
+    ];
+    for (pattern, text, flags, cells, json) in cases {
+        let mut args = vec!["count-by", pattern, "${k}", "--text", text];
+        for flag in flags {
+            args.extend([*flag, "${v}"]);
+        }
+        let table = ok(&args);
+        let row = table.lines().nth(1).expect("the row of the key");
+        let printed: Vec<&str> = row.split("  ").map(str::trim).filter(|cell| !cell.is_empty()).skip(2).collect();
+        assert_eq!(printed, cells, "{table}");
+        args.push("--json");
+        let report = ok(&args);
+        assert!(report.contains(json), "{report}");
+    }
+}
+
+/// A run that gives no key reads its file name as the key: the error names the
+/// file. A key of fixed text that is not a file name is one row for all.
+#[test]
+fn a_file_name_read_as_the_key_is_refused() {
+    let path = std::env::temp_dir().join(format!("trex-aggregates-no-key-{}.txt", std::process::id()));
+    std::fs::write(&path, "a 1\nb 2\n").expect("the input writes");
+    let file = path.to_str().expect("the path is UTF-8");
+    let missing = trex(&["top", "\\W", file]);
+    let fixed = trex(&["count-by", "\\N:n", "all numbers", file, "--sum", "${n}"]);
+    std::fs::remove_file(&path).expect("the input is removed");
+    assert!(!missing.status.success(), "{}", stdout(&missing));
+    let said = format!("trex top: '{file}' is read as the key, and it is the name of a file; give a key such as '${{0}}' before the files\n");
+    assert_eq!(stderr(&missing).replace("\r\n", "\n"), said);
+    assert_eq!(stdout(&fixed), "             count  --sum n\nall numbers      2        3\n", "{}", stderr(&fixed));
+}
+
+/// Quantities of two families have no sum, no average and no order, and a
+/// message names the families and the key.
+#[test]
+fn quantities_of_two_families_have_no_total() {
+    let text = "a 5 kg a 3 GHz b 2 kg";
+    let out = trex(&["count-by", "\\W:k \\{quantity}:v", "${k}", "--text", text, "--sum", "${v}", "--max", "${v}"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "     count  --sum v  --max v\na        2        -        -\nb        1   2000 g   2000 g\n");
+    let why = "has no value for 1 of 2 keys: 'a' has quantities of different families, as mass and frequency; \
+               add {family:mass} to the pattern to use one family";
+    assert_eq!(stderr(&out).replace("\r\n", "\n"), format!("trex: --sum v {why}\ntrex: --max v {why}\n"));
+    let one = ok(&["count-by", "\\W:k \\{quantity}{family:mass}:v", "${k}", "--text", text, "--sum", "${v}"]);
+    assert_eq!(one, "     count  --sum v\na        1   5000 g\nb        1   2000 g\n");
+}
+
 #[test]
 fn a_table_with_no_aggregate_writes_the_count_after_the_key() {
     // The rows a caller asking for no aggregate sees: no heading, no columns,

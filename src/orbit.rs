@@ -59,7 +59,7 @@ pub type CollapseTable = BTreeMap<String, Vec<String>>;
 /// folding reads as one, simple folding does, and every two simple folding
 /// reads as one, full folding does. Lowercase is none of them, since what a
 /// letter lowercases to can turn on where it is in its text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CaseFold {
     /// ASCII letters alone: `A` to `Z` fold to `a` to `z`, and every other
     /// character is itself.
@@ -106,7 +106,7 @@ impl CaseFold {
 
 /// A symmetry group whose orbits define token identity. The E8 Weyl orbit is
 /// the next rung and slots in here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OrbitGroup {
     /// No symmetry: the token is its literal bytes (standard tokenization).
     Identity,
@@ -301,7 +301,8 @@ pub fn canonical(span: &[u8], group: OrbitGroup) -> String {
         // The typed rungs fold a representation onto the value it names; text
         // that is not of the type is its own representative.
         OrbitGroup::Ip => match crate::typed::parse_ip(&text) {
-            Some(ip) => ip.to_string(),
+            // An IPv4 address in its IPv6 form is that IPv4 address.
+            Some(ip) => ip.to_canonical().to_string(),
             None => text.into_owned(),
         },
         OrbitGroup::Url => crate::typed::canonical_url(&text),

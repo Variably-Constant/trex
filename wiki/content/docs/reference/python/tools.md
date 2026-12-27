@@ -94,7 +94,7 @@ $ cat week/tuesday.log
 | `files`, `len(index)` | The number of files in the index. |
 | `root`, `path` | The folder, and the file with the index. |
 
-[Some patterns](../../tools/indexes/#patterns-that-need---no-index) do not work with an index.
+[Indexes](../../tools/indexes/#when-trex-opens-a-file) lists the patterns that open every file.
 
 ## Prefilter
 

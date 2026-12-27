@@ -24,11 +24,11 @@ def test_a_raw_search_matches_inside_a_token():
 
 
 def test_what_a_raw_search_cannot_take_is_refused_naming_why():
-    with pytest.raises(ValueError, match="takes bytes=True"):
+    with pytest.raises(ValueError, match="goes with bytes=True"):
         trex.Pattern("a", decode=True)
     with pytest.raises(ValueError, match="bytes=True takes no lib="):
         trex.Pattern("a", lib=trex.Library(), bytes=True)
-    with pytest.raises(ValueError, match="raw searches"):
+    with pytest.raises(ValueError, match="has regular expressions"):
         trex.Pattern("a", lib=trex.Library(bytes=True))
     with pytest.raises(ValueError, match="bytes=True takes no lib="):
         trex.query("a", "a", lib=trex.Library(), bytes=True)
@@ -164,7 +164,7 @@ def test_a_sets_members_each_read_their_own_longest_end():
 def test_a_set_reads_its_sources_as_raw_searches_under_bytes(tmp_path):
     s = trex.PatternSet(["rr", "o"], bytes=True)
     assert [m.text for _, m in s.scan(b"error")] == [b"rr", b"o"]
-    with pytest.raises(ValueError, match="takes bytes=True"):
+    with pytest.raises(ValueError, match="goes with bytes=True"):
         trex.PatternSet(["a"], decode=True)
     members = tmp_path / "set.trex"
     members.write_text("let inner = rr\n", encoding="utf-8")
@@ -333,5 +333,5 @@ def test_a_followed_rule_file_holds_a_raw_search(tmp_path):
 def test_a_span_beside_a_token_assertion_refuses_to_follow(tmp_path):
     f = tmp_path / "log.txt"
     f.write_text("a 1\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="no match of this pattern is final"):
+    with pytest.raises(ValueError, match="the text around a match needs the whole input, and a followed file has no end"):
         list(trex.follow(r"\{bytes:a} ~>2(\N)", f, from_end=False))

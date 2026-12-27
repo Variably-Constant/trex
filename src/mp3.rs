@@ -9,8 +9,9 @@
 //! start where there is no tag; its frame must be followed by another
 //! agreeing header, end where the input ends, or be cut short by the input's
 //! end while carrying a Xing, Info or VBRI frame, so a header alone, with no
-//! frame behind it, names nothing. A Xing, Info or VBRI frame carries the
-//! frame count the duration is read from.
+//! frame behind it, names nothing. The samples of a layer I frame fit into
+//! it, and no frame has its own header inside it again. A Xing, Info or VBRI
+//! frame carries the frame count the duration is read from.
 
 use crate::detect::Field;
 
@@ -161,10 +162,45 @@ impl Stream {
     }
 }
 
-/// Whether the header at `next` agrees with `first` in what a stream keeps:
-/// the version, the layer and the sample rate.
-fn agrees(b: &[u8], next: usize, first: &Header) -> bool {
-    header(b, next).is_some_and(|h| h.version == first.version && h.layer == first.layer && h.rate == first.rate)
+/// The frame header at `at`, where it can be in one stream with the frame at
+/// `first` that has the header `found`. A stream keeps the version, the layer,
+/// the sample rate and the emphasis, which is the last two bits.
+fn agreeing(b: &[u8], at: usize, first: usize, found: &Header) -> Option<Header> {
+    header(b, at).filter(|h| (h.version, h.layer, h.rate) == (found.version, found.layer, found.rate) && b[at + 3] & 3 == b[first + 3] & 3)
+}
+
+/// Whether the samples of the layer I frame with the header `h` at `at` fit
+/// into it. After the header and its CRC, each band of each channel has four
+/// bits for the size of its samples, and a band with samples has a scale
+/// factor of 6 bits and 12 samples. No band has the size 15.
+fn bands_fit(b: &[u8], at: usize, h: &Header) -> bool {
+    const BANDS: usize = 32;
+    let crc = usize::from(b[at + 1] & 1 == 0);
+    let channels = usize::from(h.channels);
+    // From this band on, joint stereo has one size for both channels.
+    let joined = if h.mode == "joint_stereo" { 4 * (1 + usize::from((b[at + 3] >> 4) & 3)) } else { BANDS };
+    let sizes = joined * channels + (BANDS - joined);
+    let mut bits = 32 + 16 * crc + 4 * sizes;
+    for k in 0..sizes {
+        let Some(&two) = b.get(at + 4 + 2 * crc + k / 2) else { return true };
+        let size = usize::from(if k % 2 == 0 { two >> 4 } else { two & 15 });
+        if size == 15 {
+            return false;
+        }
+        if size > 0 {
+            let factors = if k < joined * channels { 1 } else { channels };
+            bits += 6 * factors + 12 * (size + 1);
+        }
+    }
+    bits <= 8 * h.frame_len
+}
+
+/// Whether the bytes after the header `h` at `at` can be the rest of its
+/// frame: the samples of a layer I frame fit into it, and the header does not
+/// come again inside the frame, as it does in a table of equal records.
+fn can_be_a_frame(b: &[u8], at: usize, h: &Header) -> bool {
+    let end = (at + h.frame_len).min(b.len());
+    (h.layer != 1 || bands_fit(b, at, h)) && crate::byte_simd::find(&b[at + 1..end], &b[at..at + 4]).is_none()
 }
 
 /// The Xing, Info or VBRI frame count in the first frame at `at`.
@@ -204,15 +240,31 @@ pub fn stream(b: &[u8]) -> Option<Stream> {
         let next = at + h.frame_len;
         let frames = counted(b, at, &h);
         let found = match next.cmp(&b.len()) {
-            std::cmp::Ordering::Less => agrees(b, next, &h),
+            std::cmp::Ordering::Less => agreeing(b, next, at, &h).is_some(),
             std::cmp::Ordering::Equal => true,
             std::cmp::Ordering::Greater => frames.is_some(),
         };
-        if found {
+        if found && can_be_a_frame(b, at, &h) {
             return Some(Stream { tag_len, first: at, header: h, frames });
         }
     }
     None
+}
+
+/// How many frames follow each other from the first frame of the stream
+/// `found` in `b`, and where the last one ends, an ID3v1 tag after it
+/// included. A last frame that the input cuts short ends with the input.
+pub(crate) fn run(b: &[u8], found: &Stream) -> (usize, usize) {
+    const TAG: usize = 128;
+    let (mut frames, mut at) = (0, found.first);
+    while let Some(h) = agreeing(b, at, found.first, &found.header).filter(|h| can_be_a_frame(b, at, h)) {
+        frames += 1;
+        at += h.frame_len;
+    }
+    if b.get(at..).is_some_and(|rest| rest.starts_with(b"TAG")) {
+        at += TAG;
+    }
+    (frames, at.min(b.len()))
 }
 
 /// The fields of the stream: `encoding` by the layer, `version`, `layer`,
@@ -324,5 +376,52 @@ mod tests {
         assert!(stream(&[&[0u8][..], &frame(V1L3)].concat()).is_none(), "a byte before the frame, with no tag to search past");
         assert!(stream(b"plain text").is_none());
         assert_eq!(encoding(1), "mp1");
+    }
+
+    /// A layer I frame of 312 bytes with the header `head`, whose sizes of the
+    /// bands start with `sizes`.
+    fn layer_one(head: [u8; 4], sizes: &[u8]) -> Vec<u8> {
+        let mut out = frame(head);
+        assert_eq!(out.len(), 312);
+        let start = if head[1] & 1 == 0 { 6 } else { 4 };
+        out[start..start + sizes.len()].copy_from_slice(sizes);
+        out
+    }
+
+    /// Two equal headers at the distance of a frame are frequent in the
+    /// instructions and the tables of a program. The bytes between them are
+    /// not a frame.
+    #[test]
+    fn a_header_that_comes_again_is_not_enough_for_a_stream() {
+        const MONO: [u8; 4] = [0xFF, 0xFF, 0x90, 0xC0];
+        const JOINT: [u8; 4] = [0xFF, 0xFF, 0x90, 0x50];
+        let opens = |one: Vec<u8>| stream(&one.repeat(2)).is_some();
+        assert!(opens(layer_one(MONO, &[0x99; 4])));
+        assert!(opens(layer_one([0xFF, 0xFE, 0x90, 0xC0], &[0x99; 4])), "with a CRC before the sizes");
+        assert!(!opens(layer_one(MONO, &[0x9F])), "no band has the size 15");
+        assert!(!opens(layer_one(MONO, &[0xDD; 16])), "more samples than the frame has bits for");
+        // Joint stereo with eight bands for each channel and 24 for both:
+        // the size 3 in all 40 fills the frame's 2496 bits.
+        assert!(opens(layer_one(JOINT, &[0x33; 20])));
+        assert!(!opens(layer_one(JOINT, &[&[0x34][..], &[0x33; 19]].concat())));
+        // Records of eight bytes, 48 of them as long as the layer III frame
+        // that each one's first four bytes name.
+        let records = [0xFF, 0xFB, 0x94, 0x64, 1, 2, 3, 4].repeat(200);
+        assert_eq!(header(&records, 0).map(|h| h.frame_len), Some(384));
+        assert!(stream(&records).is_none());
+    }
+
+    #[test]
+    fn a_run_of_frames_ends_where_the_next_one_does_not_agree() {
+        let frames = layer_one([0xFF, 0xFF, 0x90, 0xC0], &[0x99; 4]).repeat(5);
+        let found = stream(&frames).expect("a stream");
+        assert_eq!(run(&frames, &found), (5, 5 * 312));
+        assert_eq!(run(&[&frames[..], &[0; 50]].concat(), &found), (5, 5 * 312));
+        assert_eq!(run(&frames[..1400], &found), (5, 1400), "the last frame is cut short");
+        let tagged = [&frames[..], b"TAG", &[b' '; 125], b"other bytes"].concat();
+        assert_eq!(run(&tagged, &found), (5, 5 * 312 + 128));
+        assert_eq!(run(&[&frames[..], &frame(V1L3)].concat(), &found), (5, 5 * 312), "a frame of another layer");
+        let emphasized = layer_one([0xFF, 0xFF, 0x90, 0xC1], &[0x99; 4]);
+        assert_eq!(run(&[&frames[..], &emphasized].concat(), &found), (5, 5 * 312), "a frame with another emphasis");
     }
 }

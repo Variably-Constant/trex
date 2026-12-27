@@ -43,6 +43,7 @@ There are three forms. [Kinds](../../pattern-files/kinds/), [shapes](../../patte
 |---|---|
 | `-Name` | The name. It can have letters, digits and `_`. |
 | `-After` | With `-Shape`, uses the shape only where TREX does not find another kind of token. |
+| `-Prefix` | With `-Shape`, allows the [start of a longer word](../../pattern-files/shapes/#the-start-of-a-longer-word). |
 | `-Accepts` | Texts that the name must match as a whole. [Test-TrexAtom](#test-trexatom) checks them. |
 | `-Rejects` | Texts in which the name must not match. |
 | `-Force` | Replaces a name that exists. |
@@ -236,7 +237,7 @@ PS> Get-TrexInfo
 
 Version DeviceAvailable
 ------- ---------------
-0.4.1   True
+0.5.0   True
 ```
 
 ## Set-TrexLatticeMemory
@@ -253,4 +254,5 @@ PS> Set-TrexLatticeMemory -Bytes 512MB
 | `-Share 16` | The limit as a part of the memory of the computer. 16 is one sixteenth, and this is the default. |
 
 If the memory is full, TREX first removes the results of the text that you did not use for the longest time. The variable
-`TREX_LATTICE_MEMORY` sets the limit before the module starts.
+`TREX_LATTICE_MEMORY` sets the limit before the module starts, as `2GB` or `1/16`. With a wrong value in this or another
+[variable of TREX](../../cli/environment-variables/), `Import-Module Trex` fails, and the message has the correct values.

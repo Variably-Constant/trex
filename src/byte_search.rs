@@ -739,6 +739,12 @@ impl ByteSpan {
         &self.source
     }
 
+    /// Whether the source is spaces alone, which match only themselves.
+    #[must_use]
+    pub(crate) fn is_of_spaces(&self) -> bool {
+        !self.source.is_empty() && self.source.chars().all(char::is_whitespace)
+    }
+
     /// Whether a reading can take no byte, and so no token.
     #[must_use]
     pub fn can_be_empty(&self) -> bool {

@@ -41,6 +41,19 @@ Describe 'Indexes' {
         { Get-TrexIndex $tree -ErrorAction Stop } | Should -Throw '*holds no index*'
     }
 
+    It 'scans every file and warns where another version wrote the index' {
+        $index = (New-TrexIndex $tree).Path
+        $bytes = [System.IO.File]::ReadAllBytes($index)
+        $bytes[7] = 3
+        [System.IO.File]::WriteAllBytes($index, $bytes)
+        $found = Select-TrexMatch '\E' -Path $tree -WarningVariable said -WarningAction SilentlyContinue
+        $found.Text | Should -BeExactly 'bob@x.com'
+        "$said" | Should -BeLike 'this version cannot read the index of *so it scans every file; New-TrexIndex * writes a new one'
+        Select-TrexMatch '\E' -Path $tree -NoIndex -WarningVariable quiet -WarningAction SilentlyContinue | Out-Null
+        $quiet | Should -BeNullOrEmpty
+        { Get-TrexIndex $tree -ErrorAction Stop } | Should -Throw '*holds no index*'
+    }
+
     It 'reports a tree with no index as an error' {
         { Get-TrexIndex $tree -ErrorAction Stop } | Should -Throw '*holds no index*'
     }

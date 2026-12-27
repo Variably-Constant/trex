@@ -41,6 +41,22 @@ pub struct Change<'a> {
     pub total: usize,
 }
 
+impl Change<'_> {
+    /// The change as the reviewer sees it: its unified diff with `context` lines
+    /// around it. A change whose new text is the same has no diff, and is one
+    /// line with its place and the text.
+    #[must_use]
+    pub fn shown(&self, context: usize) -> String {
+        let diff = crate::files::unified_diff(self.name, self.text, std::slice::from_ref(self.edit), context);
+        if !diff.is_empty() {
+            return diff;
+        }
+        let (line, column) = crate::files::LineIndex::new(self.text).line_col(self.text, self.edit.start);
+        let same = String::from_utf8_lossy(&self.edit.replacement);
+        format!("{}:{line}:{column}: the new text is the same: {same}\n", self.name)
+    }
+}
+
 /// What the reviewer answered for one change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -232,6 +248,20 @@ mod tests {
                 Skipped { input: 1, start: eb[0].start, end: eb[0].end },
             ]
         );
+    }
+
+    #[test]
+    fn a_change_is_shown_as_its_diff_or_with_the_text_that_stays() {
+        let text = b"one\nx 1 y\n";
+        let edits = [edit(text, "one", "One"), edit(text, "1", "1")];
+        let mut shown = Vec::new();
+        let queue = [Queued { name: "a", text, edits: &edits }];
+        let reviewed = review(&queue, |c| -> Result<Answer, ()> {
+            shown.push(c.shown(0));
+            Ok(Answer::Accept)
+        });
+        assert_eq!(shown, ["--- a\n+++ a\n@@ -1,1 +1,1 @@\n-one\n+One\n", "a:2:3: the new text is the same: 1\n"]);
+        assert_eq!(reviewed, Ok(Some(Reviewed { kept: vec![edits.to_vec()], skipped: Vec::new() })));
     }
 
     #[test]

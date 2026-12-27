@@ -14,13 +14,16 @@ PowerShell and in Rust.
 | A text file | Reads it. | |
 | A hidden file or folder | Leaves it out. | `--hidden` |
 | A file that `.gitignore`, `.ignore` or `.rgignore` excludes | Leaves it out. | `--no-ignore` |
+| An archive | Reads each file inside. | `--no-open` |
+| A compressed file, such as `app.log.gz` | Reads the text inside. | `--no-open` |
 | A binary file | Leaves it out. | `--binary` |
-| An archive or a program | Reads its parts. | `--no-open` |
+| A program or a database | Leaves out each part that is binary. | `--binary` |
 
 A binary file is a file with a zero byte. UTF-16 and UTF-32 text with a byte order mark is not binary. A byte order mark
 is a few bytes at the start of a file that name its encoding.
 
-A file that you name is always read, even if it is hidden or ignored. Only a binary file still needs `--binary`.
+A file that you name is always read, even if it is hidden or ignored. A search also reads every part of a program or a
+database that you name. Any other binary file still needs `--binary`.
 
 ```console
 $ cat tree/counts.txt
@@ -107,7 +110,7 @@ d.txt          2     11 queue
 | `--hidden` | `hidden=True` | `-Hidden` | Also reads hidden files. |
 | `--no-ignore` | `no_ignore=True` | `-NoIgnore` | Also reads ignored files. |
 | `--binary` | `binary=True` | `-Binary` | Also reads binary files. |
-| `--no-open` | `no_open=True` | `-NoOpen` | Reads an archive or a program as one file. |
+| `--no-open` | `no_open=True` | `-NoOpen` | Reads an archive, a compressed file or a program as the bytes that it is. |
 
 A type is a group of file names, such as `rust` for `*.rs`. `trex scan --type-list` prints all types.
 [Texture](../texture/) chooses files by their main kind of text.
@@ -219,15 +222,20 @@ c.txt
 ## Archives and programs
 
 TREX reads the parts of an archive like the files of a folder. The name of a part comes after the name of the archive,
-such as `bundle.zip/docs/a.txt`. An archive inside an archive is read, too. A program has sections as its parts, such as
-`app.exe/.text`. [Files inside files](../../detection/files-inside-files/) lists all formats and the names of their
-parts.
+such as `bundle.zip/docs/a.txt`. A path can also name a folder in the archive: `bundle.zip/docs` has every file in it. An
+archive inside an archive is read, too.
+
+A compressed file without an archive in it, such as `app.log.gz`, is read as the text inside, under its own name.
+
+A program has sections as its parts, such as `app.exe/.text`. A database has its tables, such as `shop.db/orders`. Each row
+of a table is a line, with a tab between two cells. [Files inside files](../../detection/files-inside-files/) lists all
+formats and the names of their parts.
 
 - TREX prints the name of a part that it cannot read, such as an encrypted file, and reads the other parts.
-- TREX cannot change a part. An in-place rewrite of a part prints an error. A dry run shows the changes.
-- `--follow` searches the parts of an archive once, and does not wait for more.
+- TREX cannot change a part or a compressed file. An in-place rewrite prints an error. A dry run shows the changes.
+- `--follow` searches an archive or a compressed file once, and does not wait for more.
 - An [index](../../tools/indexes/) contains an archive as one file.
-- The default command and `trex grep` do not read the parts. Use `trex scan`.
+- `trex grep` does not open files, like GNU grep. The default command opens them.
 
 ## Files that cannot be read
 

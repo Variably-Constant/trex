@@ -42,8 +42,8 @@ pub(crate) struct Compiled {
 /// The switch that names the other grammar than `grammar`.
 fn other_switch(grammar: trex::pattern_reading::Grammar) -> &'static str {
     match grammar {
-        trex::pattern_reading::Grammar::Tokens => "for a byte search, give -Bytes or write it /PATTERN/",
-        trex::pattern_reading::Grammar::Bytes => "for a token pattern, give -Tokens",
+        trex::pattern_reading::Grammar::Tokens => "for a regular expression, give -Bytes or write it /PATTERN/",
+        trex::pattern_reading::Grammar::Bytes => "for a TREX pattern, give -Tokens",
     }
 }
 
@@ -58,14 +58,29 @@ impl Compiled {
         let signs = SwitchSigns { tokens: usize::from(library), bytes: 0 };
         let reading = match read_against(source, None, &shapes, signs, None) {
             Ok(reading) => reading,
-            Err(ReadError::Neither { tokens, .. }) => return Err(parse_err(source, &tokens)),
-            Err(ReadError::Hinted(_grammar, why) | ReadError::Signed(_grammar, why)) => return Err(parse_err(source, &why)),
+            Err(refused) => {
+                let one = refused.only_one_refused(source).filter(|_grammar| !library);
+                let by_both = refused.refused_by_both(source);
+                let (pos, mut msg) = match refused {
+                    // Neither kind of pattern takes the source, each for its own reason.
+                    ReadError::Neither { tokens, bytes } if tokens != bytes => {
+                        (tokens.pos, format!("{}; read as a regular expression: {} (byte {})", tokens.msg, bytes.msg, bytes.pos))
+                    }
+                    ReadError::Neither { tokens: why, .. } | ReadError::Hinted(_, why) | ReadError::Signed(_, why) => (why.pos, why.msg),
+                };
+                if let Some(grammar) = one {
+                    msg = format!("{msg}\nThis is read as {}; {}", grammar.described(), other_switch(grammar));
+                } else if by_both {
+                    msg = format!("{msg}\nTo find this text itself, put it in quotes: {}", trex::escape(source));
+                }
+                return Err(parse_err(source, &trex::ParseError { pos, msg }));
+            }
         };
         let reason = format!("{}; {}", reading.reason(source, None), other_switch(reading.grammar));
         match reading.grammar {
             Grammar::Tokens => {
-                let compiled = Compiled::new(source, shapes)?;
-                Ok(Compiled { reason, ..compiled })
+                let compiled = Compiled::new(&source_of(source, &reading), shapes)?;
+                Ok(Compiled { source: source.to_string(), reason, ..compiled })
             }
             // -Library says the source is meant as a token pattern, so where
             // the token grammar refused it, its refusal is the error.
@@ -73,7 +88,7 @@ impl Compiled {
                 Some(refused) => Err(parse_err(source, refused)),
                 None => Err(arg_err(
                     "TrexBytes",
-                    format!("-Library declares what a token pattern reads, and the pattern reads as a byte search: {reason}"),
+                    format!("-Library is for a TREX pattern, and this pattern is read as a regular expression: {reason}"),
                 )),
             },
             Grammar::Bytes => {
@@ -103,7 +118,7 @@ impl Compiled {
     /// [`Self::new`], its grammar named by `switch`, -Tokens or -Bytes.
     pub(crate) fn named(source: &str, shapes: trex::ShapeSet, switch: &str) -> PsResult<Self> {
         let compiled = Compiled::new(source, shapes)?;
-        let reason = format!("{switch} names the grammar; {}", other_switch(compiled.reading));
+        let reason = format!("{switch} is given; {}", other_switch(compiled.reading));
         Ok(Compiled { reason, ..compiled })
     }
 
@@ -321,7 +336,7 @@ impl Compiled {
     /// rendered at it, as a string, a stray byte a raw search kept read as
     /// U+FFFD.
     pub(crate) fn replace(&self, read: &Read, template: &str, limit: Option<usize>) -> PsResult<String> {
-        let t = trex::Template::parse(template, &self.inner.capture_names())
+        let t = trex::Template::parse_of_kinds(template, &self.inner.capture_kinds())
             .map_err(|e| arg_err("TrexTemplateError", format!("template error at byte {}: {}", e.pos, e.msg)))?;
         self.refuse_split(&read.bytes, read.offsets)?;
         let bytes = read.bytes.as_slice();
@@ -503,16 +518,16 @@ pub(crate) fn splice(input: &[u8], edits: &[trex::files::Edit]) -> Vec<u8> {
     out
 }
 
-/// What one register bound.
+/// One saved name of a match, with its text and value.
 #[psclass(name = "Trex.Capture", show = "{Name}={Text}")]
 #[derive(Clone, Default)]
 pub struct TrexCapture {
-    /// The register's name.
+    /// The saved name.
     pub name: String,
-    /// The text it bound; for a register bound under a repetition, the last
-    /// binding. A byte that is not text reads as U+FFFD.
+    /// The saved text; where a repetition saves the name several times, the
+    /// last text. A byte that is not text reads as U+FFFD.
     pub text: String,
-    /// The bytes it bound, as a byte[], under -Bytes and through a Trex.Input
+    /// The saved bytes, as a byte[], under -Bytes and through a Trex.Input
     /// that maps a file; `$null` otherwise.
     pub bytes: PsObject,
     /// Where the text starts in the input, in UTF-16 code units, or in bytes
@@ -521,15 +536,16 @@ pub struct TrexCapture {
     pub start: i64,
     /// How many of those units the text spans.
     pub length: i64,
-    /// The token kind the register binds, such as `ip` or `timestamp`, a
-    /// declared shape or kind by the name its declaration gave it, or empty
-    /// where it binds more than one kind.
+    /// The kind of the saved token, such as `ip` or `timestamp`, or the
+    /// declared name of a shape or kind; empty where it can be of several
+    /// kinds.
     pub kind: String,
     /// The text parsed as its kind: a number as `long` or `decimal`, a
     /// duration as `TimeSpan`, an instant as `DateTimeOffset`, an address
     /// or a version as its canonical text; `$null` where it has none.
     pub value: PsObject,
-    /// Every binding of a register bound under a repetition, oldest first.
+    /// Every text saved as this name, where a repetition saves it several
+    /// times, first one first.
     pub items: Vec<String>,
 }
 
@@ -558,16 +574,15 @@ pub struct TrexMatch {
     /// Where the match's longest reading ends, exclusive, in the units Start
     /// counts, under -LongestEnd; `$null` otherwise.
     pub longest_end: PsObject,
-    /// A hashtable of each register's name to the text it bound, so
-    /// `$m.Captures.name` reads one, and `$null` for a register that took no
-    /// part in the match. It keeps its names in order, and they read back
-    /// sorted by name, as Groups lists them: on PowerShell 7 it is
+    /// A hashtable from each saved name to its text, so `$m.Captures.name`
+    /// reads one, and to `$null` where the match saved nothing as that name.
+    /// The names are sorted, as Groups lists them. On PowerShell 7 it is
     /// PowerShell's own ordered hashtable, and on Windows PowerShell 5.1,
     /// which has none, the PWRS runtime's Pwrs.OrderedHashtable.
     pub captures: PsObject,
-    /// Each register that took part in the match, sorted by name, capitals
-    /// ahead of small letters, with its span, its kind and its parsed value.
-    /// The order the pattern writes them in is the pattern's CaptureNames.
+    /// Each name that the match saved, sorted, capitals ahead of small
+    /// letters, with its position, its kind and its value. CaptureNames of
+    /// the pattern gives the order in the pattern.
     pub groups: Vec<TrexCapture>,
     /// The pattern's name within a pattern set, or empty.
     pub pattern: String,
@@ -747,14 +762,14 @@ pub(crate) fn explanation_of(e: &trex::explain::Explanation) -> PsResult<PsObjec
 pub struct TrexPattern {
     /// The pattern's source text.
     pub source: String,
-    /// The registers the pattern binds, in the order it writes them.
+    /// The names under which the pattern saves text, in its order.
     pub capture_names: Vec<String>,
-    /// The grammar the source was read in: `tokens` for a token pattern,
-    /// `bytes` for a raw search.
+    /// What the source was read as: `tokens` for a TREX pattern, `bytes` for a
+    /// regular expression.
     pub reading: String,
-    /// Why the source was read in that grammar: the switch that named it, or
-    /// what trex's inference read in it, as `trex --explain` says it, with
-    /// the switch for the other grammar.
+    /// Why the source was read as that: the switch that asks for it, or what in
+    /// the source decides, as `trex --explain` prints it, and the switch for
+    /// the other kind of pattern.
     pub reason: String,
     #[psfield(skip)]
     pub(crate) compiled: Compiled,
@@ -814,8 +829,8 @@ impl TrexPattern {
     }
 
     /// `input`, a string, a byte[] or a Trex.Input, as a string with each
-    /// match replaced by `template` rendered at it: `${name}` a register,
-    /// `${0}` the match, `${ip:octet1-2}` a typed slice.
+    /// match replaced by `template` rendered at it: `${name}` a saved text,
+    /// `${0}` the match, `${ip:octet1-2}` a part of a saved text.
     pub fn replace(&self, input: PsObject, template: String) -> PsResult<String> {
         self.compiled.replace(&self.compiled.read_of(Given::remembered(&input)?), &template, None)
     }
@@ -837,12 +852,12 @@ pub(crate) fn raw_read_of(
     library: &Option<PsProxy<TrexLibrary>>,
 ) -> PsResult<Option<ReadAs>> {
     if decode && !bytes {
-        return Err(arg_err("TrexBytes", "-Decode reads a raw search's input as a scan reads it, and takes -Bytes"));
+        return Err(arg_err("TrexBytes", "-Decode goes with -Bytes; it reads the input as text, as a scan does"));
     }
     if bytes && library.is_some() {
         return Err(arg_err(
             "TrexBytes",
-            "-Bytes takes no -Library; a raw search reads bytes, not tokens, so a declaration names nothing it reads",
+            "-Bytes takes no -Library; a regular expression reads bytes, not tokens, so it cannot use a declaration",
         ));
     }
     Ok(bytes.then_some(if decode { ReadAs::Decoded } else { ReadAs::Bytes }))
@@ -864,7 +879,7 @@ pub(crate) fn atoms_under(
     if set.is_raw() {
         return Err(arg_err(
             "TrexBytes",
-            "this library's patterns are raw searches, and -Library reads what a token pattern declares; -Bytes reads a raw search",
+            "this library has regular expressions, which a TREX pattern cannot use; for a regular expression, give -Bytes and no -Library",
         ));
     }
     Ok(set)
@@ -891,7 +906,7 @@ pub(crate) fn pattern_arg(
             if !compiled.is_raw() {
                 return Err(arg_err(
                     "TrexBytes",
-                    "this Trex.Pattern is a token pattern, and this call reads raw searches; compile it with New-TrexPattern -Bytes",
+                    "this Trex.Pattern is a TREX pattern, and -Bytes needs a regular expression; make one with New-TrexPattern -Bytes",
                 ));
             }
             compiled.raw_read = raw;
@@ -911,15 +926,15 @@ pub(crate) fn pattern_arg(
 /// commands and as an object with IsMatch, Find, FindAll, Replace and Split
 /// methods.
 ///
-/// The source is read as `trex PATTERN` reads it: a raw search where its
-/// signs are a byte search's, a token pattern where they are a token
-/// pattern's; -Tokens names a token pattern, and the pattern's Reading and
-/// Reason say which was read and why. The pattern keeps the atoms it was
-/// compiled against, so it matches the same way wherever it is passed later.
-/// -Bytes compiles a raw search, a byte-pattern matched anywhere in the
-/// input, which keeps how -Bytes and -Decode read a file. Each method takes a
-/// string, a byte[] read as a file containing those bytes is read, or a
-/// Trex.Input from New-TrexInput, read as the string it was made from.
+/// The source is read by its form, as `trex PATTERN` reads it: as a TREX
+/// pattern or as a regular expression. -Tokens asks for a TREX pattern and
+/// -Bytes for a regular expression, and the properties Reading and Reason tell
+/// which of the two it is, and why. The pattern keeps the atoms it was
+/// compiled against, so it matches the same way wherever it is passed later. A
+/// regular expression matches anywhere in the input, and keeps how -Bytes and
+/// -Decode read a file. Each method takes a string, a byte[] read as a file
+/// containing those bytes is read, or a Trex.Input from New-TrexInput, read as
+/// the string it was made from.
 ///
 /// # Examples
 /// $email = New-TrexPattern '\E:e'
@@ -936,16 +951,15 @@ pub struct NewTrexPattern {
     /// The atoms to compile against, in place of the session's.
     #[param]
     pub library: Option<PsProxy<TrexLibrary>>,
-    /// Compiles a raw search: a byte-pattern matched anywhere in the input,
-    /// which reads a file as its own bytes, a byte order mark among them,
-    /// binary or not, at byte offsets.
+    /// Compiles a regular expression, which matches anywhere in the input and
+    /// reads a file as its own bytes, a byte order mark among them, binary or
+    /// not, at byte offsets.
     #[param]
     pub bytes: bool,
-    /// Compiles a token pattern, whatever trex's inference would read in the
-    /// source.
+    /// Compiles a TREX pattern, whatever the form of the source.
     #[param]
     pub tokens: bool,
-    /// With -Bytes, reads a file decoded, as a token pattern's scan reads
+    /// With -Bytes, reads a file decoded, as the scan of a TREX pattern reads
     /// one, in place of its own bytes.
     #[param]
     pub decode: bool,
@@ -956,7 +970,7 @@ impl Cmdlet for NewTrexPattern {
         if self.bytes && self.tokens {
             return Err(arg_err(
                 "TrexGrammar",
-                "-Bytes and -Tokens name two grammars; give one, or neither for the pattern to be read by inference",
+                "-Bytes and -Tokens name two kinds of pattern; give one, or neither, and the form of the pattern decides",
             ));
         }
         let raw = raw_read_of(self.bytes, self.decode, &self.library)?;

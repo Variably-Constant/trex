@@ -20,7 +20,8 @@ pub(crate) fn run_detect(args: &[String]) -> ExitCode {
     let mut text: Option<Vec<u8>> = None;
     let mut paths: Vec<String> = Vec::new();
     let mut json = false;
-    let mut walk = trex::files::WalkOptions { whole_first: true, ..trex::files::WalkOptions::default() };
+    let mut walk =
+        trex::files::WalkOptions { whole_first: true, contents: trex::files::Contents::Stored, ..trex::files::WalkOptions::default() };
     let mut paths_only = false;
     let mut i = 0;
     while i < args.len() {
@@ -40,11 +41,10 @@ pub(crate) fn run_detect(args: &[String]) -> ExitCode {
             }
             "--text" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    crate::out::say!("trex: --text needs a value");
-                    return ExitCode::FAILURE;
+                text = match crate::text_arg("detect", args.get(i), text.is_some()) {
+                    Ok(given) => Some(given),
+                    Err(failed) => return failed,
                 };
-                text = Some(v.clone().into_bytes());
             }
             "--json" => json = true,
             "--hidden" => walk.hidden = true,
@@ -56,8 +56,7 @@ pub(crate) fn run_detect(args: &[String]) -> ExitCode {
     }
     if let Some(bytes) = text {
         if !paths.is_empty() {
-            crate::out::say!("trex detect: give INPUT or --text STRING, not both");
-            return ExitCode::FAILURE;
+            return crate::text_and_path("detect");
         }
         write(&trex::detect::detect_in(&trex::lattice::Input::new(&bytes)), None, false, json);
         return ExitCode::SUCCESS;

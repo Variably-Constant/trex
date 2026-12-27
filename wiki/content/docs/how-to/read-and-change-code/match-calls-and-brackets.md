@@ -298,8 +298,8 @@ LineNumber Text
 
 ### A call with several lines is not found
 
-The default command compares one line at a time. Use `trex scan` for calls that continue on the next line. In the
-other languages, search the whole text and not each line:
+The default command compares one line at a time. For calls that continue on the next line, use `trex scan`, or give the
+default command the option `--spans`. In the other languages, search the whole text and not each line:
 
 ```console
 $ cat long.py
@@ -313,7 +313,7 @@ answer = fetch(
 {{< tab name="CLI" >}}
 ```console
 $ trex '"fetch" !~#("timeout") \B(.*)' long.py
-
+trex: no line has a match; to find a match that covers several lines, give --spans
 $ trex scan '"fetch" !~#("timeout") \B(.*)' long.py -H
 long.py:1:10: "fetch(\n    url,\n    retries=3,\n)"
 ```

@@ -33,13 +33,13 @@ These are example times for one search of a log of 10 MB, on a desktop computer:
 
 | Command | Time |
 |---|---|
-| `trex scan '\I' access.log --cpu` | 0.20 s |
-| `trex scan '\I' access.log --gpu` | 0.32 s |
+| `trex scan '\I' access.log --cpu` | 0.12 s |
+| `trex scan '\I' access.log --gpu` | 0.24 s |
 
 There are two reasons:
 
 - TREX divides the text into tokens on the CPU in both cases, and that is most of the work.
-- The GPU needs about 0.15 seconds to start, and each command starts it again.
+- The GPU needs more than 0.1 seconds to start, and each command starts it again.
 
 ## Choose for one scan
 

@@ -95,7 +95,7 @@ fn what_follows_two_dashes_is_read_whatever_it_begins_with() {
         assert!(out.status.success(), "{args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
     };
-    assert_eq!(run(&["escape", "--", "-x"]), "\"-\" \"x\"\n");
+    assert_eq!(run(&["escape", "--", "-x"]), "\"-x\"\n");
     assert_eq!(
         run(&["tokens", "--", "-notes.txt"]),
         "[0..5] word \"alpha\"\n[6..7] punct \"-\"\n[7..11] word \"beta\"\n[12..14] number \"12\"\n"
@@ -110,6 +110,111 @@ fn what_follows_two_dashes_is_read_whatever_it_begins_with() {
         .output()
         .expect("run trex");
     assert!(String::from_utf8_lossy(&out.stderr).contains("--now"), "--now after -- is a path");
+    std::fs::remove_dir_all(&dir).expect("the temporary directory is removed");
+}
+
+#[test]
+fn a_command_that_reads_one_input_refuses_a_second_one() {
+    let dir = std::env::temp_dir().join(format!("trex-one-input-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let commands: [&[&str]; 18] = [
+        &["prefilter", "--literal", "1"], &["spectral"], &["shape"], &["magnitude"], &["stress"], &["echo"],
+        &["relation"], &["flow"], &["observe"], &["gravity"], &["context"], &["seam"], &["orbit"], &["memory"],
+        &["redundancy"], &["clock"], &["units"], &["bpe", "encode", "--model", "words.bpe"],
+    ];
+    let given: [(&[&str], &str); 4] = [
+        (&["a.txt", "b.txt"], "b.txt"),
+        (&["a.txt", "--text", "7"], "--text"),
+        (&["--text", "7", "b.txt"], "b.txt"),
+        (&["--text", "7", "--text", "8"], "--text"),
+    ];
+    std::fs::write(dir.join("a.txt"), "1 + 2\n").expect("written");
+    std::fs::write(dir.join("b.txt"), "3 + 4\n").expect("written");
+    let refused = |args: &[&str], second: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trex")).args(args).current_dir(&dir).output().expect("run trex");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let said = format!(": reads one input, and {second} is a second one\n");
+        assert!(!out.status.success() && stderr.replace("\r\n", "\n").ends_with(&said), "{args:?}: {stderr}");
+    };
+    for command in commands {
+        for (inputs, second) in given {
+            refused(&[command, inputs].concat(), second);
+        }
+    }
+    refused(&["bpe", "train", "a.txt", "b.txt"], "b.txt");
+    std::fs::remove_dir_all(&dir).expect("the temporary directory is removed");
+}
+
+#[test]
+fn a_command_that_reads_several_files_refuses_a_second_text_and_a_text_beside_a_file() {
+    let commands: [&[&str]; 9] = [
+        &["scan", "\\N"], &["rewrite", "\\N", "9"], &["redact", "\\N"], &["count-by", "\\N", "${0}"], &["top", "\\N", "${0}"],
+        &["uniq", "\\N", "${0}"], &["templates"], &["tokens"], &["detect"],
+    ];
+    for command in commands {
+        let refused = |inputs: &[&str], said: &str| {
+            let out = trex(&[command, inputs].concat());
+            let stderr = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+            assert!(!out.status.success() && out.stdout.is_empty(), "{command:?} {inputs:?}");
+            assert_eq!(stderr, format!("trex {}: {said}\n", command[0]), "{command:?} {inputs:?}");
+        };
+        refused(&["--text", "7", "--text", "8"], "--text is given twice, and only one text is read");
+        refused(&["--text", "7", "Cargo.toml"], "--text and a path cannot both be given");
+        refused(&["Cargo.toml", "--text", "7"], "--text and a path cannot both be given");
+    }
+}
+
+#[test]
+fn grammar_says_what_is_wrong_with_its_arguments() {
+    let sum = ["grammar", "--grammar-text", "sum := <sum> \"+\" number | number"];
+    let refused = |args: &[&str], said: &str| {
+        let args = [&sum[..], args].concat();
+        let out = trex(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains(said), "{args:?}: {stderr}");
+    };
+    refused(&["--text", "1", "--start", "total"], "trex: the grammar declares no rule \"total\"");
+    refused(&["--text", "1", "--count", "--best"], "trex grammar: --list, --count, --best and --prob each say what is printed; give one");
+    refused(&["--segment", "12", "--dict", "words.txt", "--prob"], "--prob is for a FILE or --text");
+    refused(&["--text", "1", "--dict", "words.txt"], "trex grammar: --dict gives the words that --segment TEXT is cut into");
+    refused(&["--text", "1", "--segment", "12"], "trex grammar: reads one input, and --text is a second one");
+    refused(&["--text", "1", "Cargo.toml"], "trex grammar: reads one input, and Cargo.toml is a second one");
+    refused(&["--text", "1", "--grammar-text", "sum := <total>"], "trex: grammar error at line 1: <total> names no rule of this grammar\n");
+    refused(&["--count"], "trex grammar: no input given (pass a FILE or --text STRING)");
+    for flag in ["--grammar-text", "--text", "--start", "--segment", "--dict"] {
+        refused(&[flag], &format!("trex: {flag} needs a value"));
+    }
+}
+
+#[test]
+fn grammar_and_bpe_read_files_in_utf_16_and_utf_8_alike() {
+    let dir = std::env::temp_dir().join(format!("trex-tool-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let write = |name: &str, text: &str| {
+        std::fs::write(dir.join(name), text).expect("written");
+        let utf16: Vec<u8> = format!("\u{feff}{}", text.replace('\n', "\r\n")).encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(dir.join(format!("utf16-{name}")), utf16).expect("written");
+    };
+    write("pair.grammar", "pair := number | number \",\" number\n");
+    write("words.txt", "note\nbook\nnotebook\n");
+    write("low.bpe", "l\to\nlo\tw\nlow\t</w>\n");
+    write("numbers.txt", "1, 2\n");
+    let run = |args: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_trex")).args(args).current_dir(&dir).output().expect("run trex");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+    };
+    for encoding in ["", "utf16-"] {
+        let file = |name: &str| format!("{encoding}{name}");
+        // The shorter alternative is written first, and the text has a tree
+        // all the same.
+        assert_eq!(run(&["grammar", &file("pair.grammar"), &file("numbers.txt")]), "(pair 1 , 2)\n");
+        let words = run(&["grammar", "--segment", "notebook", "--dict", &file("words.txt"), "--count", "--grammar-text", "name := ident+"]);
+        assert_eq!(words, "2\n");
+        assert_eq!(run(&["bpe", "encode", "--text", "low", "--model", &file("low.bpe")]), "low</w>\n");
+    }
+    // The input can come before the grammar's text.
+    assert_eq!(run(&["grammar", "numbers.txt", "--grammar-text", "pair := number \",\" number"]), "(pair 1 , 2)\n");
     std::fs::remove_dir_all(&dir).expect("the temporary directory is removed");
 }
 
@@ -175,7 +280,7 @@ fn magnitude_reads_the_numbers_of_a_lens_with_numbers() {
     // Each supertoken of the reading is listed over its tile, the tiles end to
     // end, their numbers adding up to the whole's.
     let supers = run(&["magnitude", "--numbers", "--lens", LENS, "--grain", "super", &file]);
-    assert!(supers.contains("\n  each supertoken's numbers over its tile (read through samples), every 1 of "), "{supers}");
+    assert!(supers.contains("\n  each supertoken's numbers over its tile (read through samples), all "), "{supers}");
     let tiles: Vec<(usize, usize, usize, usize)> = supers
         .lines()
         .filter_map(|line| line.trim_start().strip_prefix('@'))
@@ -214,13 +319,27 @@ fn magnitude_lists_each_supertoken_over_its_tile_at_the_super_grain() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
     assert!(text.starts_with("trex magnitude (super grain): 11 bytes, 3 tokens, 3 supertokens, total energy 36.1, 2 scale-jump(s)\n"), "{text}");
-    assert!(text.contains("\n  each supertoken over its tile (tokens, mean and peak magnitude, energy, numbers read), every 1 of 3:\n"), "{text}");
+    assert!(text.contains("\n  each supertoken over its tile (tokens, mean and peak magnitude, energy, numbers read), all 3:\n"), "{text}");
     for (at, word, m, e) in [(0, "1", 0.0, 0.0), (2, "1000000", 6.0, 36.0), (10, "2", 2f32.log10(), 2f32.log10() * 2f32.log10())] {
         let line = format!("\n    @{at:>6}  {word:<14} n={:<4} m={m:>6.2} max={m:>6.2} E={e:>7.1} numbers=1\n", 1);
         assert!(text.contains(&line), "{line:?} in {text}");
     }
     let plain = trex(&["magnitude", "--text", "1\n1000000\n2"]);
     assert!(!String::from_utf8_lossy(&plain.stdout).contains("supertoken"), "listed only at the super grain");
+}
+
+/// A long token with the largest magnitude is shown by its first 60 characters,
+/// with its length beside them.
+#[test]
+fn magnitude_shows_the_start_of_a_long_peak_token() {
+    let peak = |text: &str| {
+        let out = trex(&["magnitude", "--text", text]);
+        let report = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        report.lines().find(|line| line.starts_with("  peak magnitude: ")).expect("a peak").to_string()
+    };
+    assert_eq!(peak("ab cd 500"), "  peak magnitude: 2.70 at '500'");
+    let long = peak(&format!("ab {}", "x".repeat(700)));
+    assert!(long.ends_with(&format!(" at '{}', the first 60 of the token's 700 characters", "x".repeat(60))), "{long}");
 }
 
 #[test]
@@ -289,7 +408,7 @@ fn redundancy_lists_each_supertoken_over_its_tile_at_the_super_grain() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
     assert!(text.starts_with("trex redundancy (super grain): 11 bytes, 3 supertokens\n  copied: 7 bytes (63.6%)\n"), "{text}");
-    assert!(text.contains("\n  each supertoken over its tile (copied bytes of its bytes), every 1 of 3:\n"), "{text}");
+    assert!(text.contains("\n  each supertoken over its tile (copied bytes of its bytes), all 3:\n"), "{text}");
     for (at, copied, bytes) in [(0, 0, 3), (4, 3, 4), (8, 4, 4)] {
         let line = format!("\n    @{at:>6}  {:<14} {copied:>6} of {bytes}\n", "abc");
         assert!(text.contains(&line), "{line:?} in {text}");
@@ -297,6 +416,16 @@ fn redundancy_lists_each_supertoken_over_its_tile_at_the_super_grain() {
     let cut = trex(&["redundancy", "--grain", "super", "--layer", "role", "--limit", "1", "--text", "abc\nabc\nabc"]);
     let cut = String::from_utf8_lossy(&cut.stdout).replace("\r\n", "\n");
     assert!(cut.contains("), the first 1 of 3:\n") && cut.contains("\n    ... (+2 more supertokens; raise --limit)\n"), "{cut}");
+    // The line says which supertokens the list has: all of them, also under a
+    // limit that leaves none out, or a selection at equal steps.
+    let line_of = |args: &[&str]| -> String {
+        let out = trex(&[&["redundancy", "--grain", "super", "--layer", "role"], args].concat());
+        let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let line = text.lines().find(|line| line.starts_with("  each supertoken")).expect("a line above the list");
+        line.rsplit("), ").next().expect("the end of the line").to_string()
+    };
+    assert_eq!(line_of(&["--limit", "3", "--text", "abc\nabc\nabc"]), "all 3:");
+    assert_eq!(line_of(&["--text", "abc\n".repeat(72).trim_end()]), "every 3 of 72:");
     let plain = trex(&["redundancy", "--text", "abc\nabc\nabc"]);
     assert!(!String::from_utf8_lossy(&plain.stdout).contains("supertoken"), "listed only at the super grain");
     let bad = trex(&["redundancy", "--grain", "line", "--text", "a"]);
@@ -319,7 +448,7 @@ fn stress_lists_each_supertoken_over_its_tile_at_the_super_grain() {
     // the depth outside its pair, so only blue is one deep.
     let text = super_listing(&["stress", "--grain", "super", "--layer", "role", "--text", "red (blue)\nred green\nblue red"]);
     assert!(text.starts_with("trex stress (super grain): 29 bytes, 8 tokens, 4 supertokens, max depth 1, "), "{text}");
-    assert!(text.contains("\n  each supertoken over its tile (tokens, deepest and mean depth), every 1 of 4:\n"), "{text}");
+    assert!(text.contains("\n  each supertoken over its tile (tokens, deepest and mean depth), all 4:\n"), "{text}");
     for (at, words, n, d, mean) in [(0, "red", 1, 0, 0.0), (5, "blue", 2, 1, 0.5), (11, "red green", 3, 0, 0.0), (21, "blue red", 2, 0, 0.0)] {
         let line = format!("\n    @{at:>6}  {words:<14} n={n:<4} d={d:>3} mean={mean:>5.2}\n");
         assert!(text.contains(&line), "{line:?} in {text}");
@@ -336,7 +465,7 @@ fn echo_lists_each_supertoken_over_its_tile_at_the_super_grain() {
     let text = super_listing(&["echo", "--grain", "super", "--layer", "role", "--text", "red blue\nred green\nblue red"]);
     assert!(text.starts_with("trex echo (super grain): 27 bytes, "), "{text}");
     assert!(text.contains(" (6 keyed, 3 distinct), 3 supertokens, "), "{text}");
-    assert!(text.contains("\n  each supertoken over its tile (tokens, first occurrences, echoed), every 1 of 3:\n"), "{text}");
+    assert!(text.contains("\n  each supertoken over its tile (tokens, first occurrences, echoed), all 3:\n"), "{text}");
     for (at, words, novel, echoed) in [(0, "red blue", 2, 2), (9, "red green", 1, 1), (19, "blue red", 0, 2)] {
         let line = format!("\n    @{at:>6}  {words:<14} n={:<4} novel={novel:<4} echoed={echoed}\n", 2);
         assert!(text.contains(&line), "{line:?} in {text}");
@@ -349,7 +478,7 @@ fn shape_lists_each_supertoken_over_its_tile_at_the_super_grain() {
     // token, so they list one sequence of classes.
     let text = super_listing(&["shape", "--grain", "super", "--text", "id=1 ok\nid=2 ok\nid=3 fail"]);
     assert!(text.starts_with("trex shape (super grain): 25 bytes, 12 tokens, 3 supertokens, "), "{text}");
-    assert!(text.contains("\n  each supertoken over its tile (tokens, their shape classes in order), every 1 of 3:\n"), "{text}");
+    assert!(text.contains("\n  each supertoken over its tile (tokens, their shape classes in order), all 3:\n"), "{text}");
     let classes = |at: usize, record: &str| {
         let head = format!("\n    @{at:>6}  {record:<14} n=4    ");
         let Some(k) = text.find(&head) else { panic!("{head:?} in {text}") };
@@ -368,11 +497,11 @@ fn spectral_and_seam_list_each_supertoken_over_its_tile_at_the_super_grain() {
     let input = "red blue\nred green\nblue red";
     let spectral = super_listing(&["spectral", "--grain", "super", "--layer", "role", "--text", input]);
     assert!(spectral.starts_with("trex spectral (super grain): 27 bytes, 3 supertokens, "), "{spectral}");
-    assert!(spectral.contains("\n  each supertoken over its tile (tokens, mean entropy, strongest period), every 1 of 3:\n"), "{spectral}");
+    assert!(spectral.contains("\n  each supertoken over its tile (tokens, mean entropy, strongest period), all 3:\n"), "{spectral}");
     let seam = super_listing(&["seam", "--grain", "super", "--layer", "role", "--text", input]);
     assert!(seam.starts_with("trex seam (super grain): 27 bytes, 3 supertokens, order 3, "), "{seam}");
     let what = "tokens, mean forward and backward entropy, cuts, strongest seam";
-    assert!(seam.contains(&format!("\n  each supertoken over its tile ({what}), every 1 of 3:\n")), "{seam}");
+    assert!(seam.contains(&format!("\n  each supertoken over its tile ({what}), all 3:\n")), "{seam}");
     for (at, words) in [(0, "red blue"), (9, "red green"), (19, "blue red")] {
         let head = format!("\n    @{at:>6}  {words:<14} n=2    H=");
         assert!(spectral.contains(&head), "{head:?} in {spectral}");
@@ -387,7 +516,7 @@ fn relation_lists_each_supertoken_s_references_at_the_super_grain() {
     let text = super_listing(&["relation", "--grain", "super", "--references", "--text", "5:hello,\n5:world,"]);
     assert!(text.starts_with("trex relation (super grain): 17 bytes, "), "{text}");
     assert!(text.contains(" tokens, 2 supertokens, max depth 0, "), "{text}");
-    assert!(text.contains("\n  each supertoken over its tile (numbers, lengths, offsets and counts matched), every 1 of 2:\n"), "{text}");
+    assert!(text.contains("\n  each supertoken over its tile (numbers, lengths, offsets and counts matched), all 2:\n"), "{text}");
     for (at, record) in [(0, "5:hello,"), (9, "5:world,")] {
         let head = format!("\n    @{at:>6}  {record:<14} numbers=1   lengths=");
         assert!(text.contains(&head), "{head:?} in {text}");
@@ -399,14 +528,20 @@ fn relation_lists_each_supertoken_s_references_at_the_super_grain() {
 
 #[test]
 fn every_listing_a_limit_cuts_says_how_much_it_cut() {
-    // More than one of everything a listing holds: tokens, keyed tokens,
-    // edges of each kind, reuse chords, enclosed tokens, orbits, segments,
-    // spectral frames and supertokens.
-    let text = "total = f(a, b) + g(c, d) ; x = 12 ; y = 3400 ;\n".repeat(8);
-    let runs: [&[&str]; 17] = [
+    // More than one entry for each listing: tokens, keyed tokens, edges of
+    // each kind, reuse chords, enclosed tokens, orbits, segments, spectral
+    // frames and supertokens, the places where the nesting is deepest or ends
+    // early, and the places where the size jumps, is an outlier or turns.
+    let text = "total = f(a, b) + g(c, [d, {e, (k, [m])}]) ; x = 12 ; y = 3400 ;\n".repeat(8);
+    let runs: [&[&str]; 22] = [
         &["magnitude", "--field"],
+        &["magnitude", "--jumps"],
+        &["magnitude", "--outliers"],
         &["stress", "--field"],
+        &["stress", "--peaks"],
+        &["stress", "--fractures"],
         &["flow", "--field"],
+        &["flow", "--reversals"],
         &["flow", "--analytic"],
         &["echo", "--field"],
         &["relation", "--edges"],
@@ -507,21 +642,29 @@ fn memory_reads_how_far_bytes_and_tokens_depend_on_the_ones_before() {
 
 #[test]
 fn memory_lists_each_supertoken_over_its_tile_at_the_super_grain() {
-    // Three supertokens, a line each. Each tile runs back to the end of the
-    // one before, the first from the input's start: 0..8, 8..17 and 17..26,
-    // each holding one significant token, too few for a distance.
+    // The role cut's three supertokens, a line each, named with --layer role,
+    // since detection reads these lines as prose and their one sentence would
+    // be the unit. Each tile runs back to the end of the one before, the first
+    // from the input's start: 0..8, 8..17 and 17..26, each with one
+    // significant token, too few for a distance.
     let input = "abcdabcd\nefghefgh\nabcdabcd";
-    let text = super_listing(&["memory", "--grain", "super", "--text", input]);
+    let text = super_listing(&["memory", "--grain", "super", "--layer", "role", "--text", input]);
     assert!(text.starts_with("trex memory (super grain): 26 bytes, 3 tokens, 3 supertokens\n  bytes:\n"), "{text}");
-    let heading = "\n  each supertoken over its tile (bytes and significant tokens: units, I(1) in bits and the Hurst exponent), every 1 of 3:\n";
+    let heading = "\n  each supertoken over its tile (bytes and significant tokens: units, I(1) in bits and the Hurst exponent), all 3:\n";
     assert!(text.contains(heading), "{text}");
     for (at, tile) in [(0, &input[0..8]), (9, &input[8..17]), (18, &input[17..26])] {
         let bits = trex::dependence::information_at(tile.as_bytes(), 1).expect("a pair");
         let line = format!("\n    @{at:>6}  {:<14} bytes n={:<5} i1={bits:<6.3} hurst=none   tokens n=1     i1=none   hurst=none\n", tile.trim(), tile.len());
         assert!(text.contains(&line), "{line:?} in {text}");
     }
-    let cut = super_listing(&["memory", "--grain", "super", "--limit", "1", "--text", input]);
+    let cut = super_listing(&["memory", "--grain", "super", "--layer", "role", "--limit", "1", "--text", input]);
     assert!(cut.contains("), the first 1 of 3:\n") && cut.contains("\n    ... (+2 more supertokens; raise --limit)\n"), "{cut}");
+    // A layer named reads its own units, here the text's three lines.
+    let lines = super_listing(&["memory", "--grain", "super", "--layer", "line", "--text", input]);
+    assert!(lines.starts_with("trex memory (super grain, line layer): 26 bytes, 3 tokens, 3 supertokens\n"), "{lines}");
+    let refused = trex(&["memory", "--layer", "line", "--text", input]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("read the supertoken grain: give --grain super"));
     for grain in ["byte", "token"] {
         let plain = super_listing(&["memory", "--grain", grain, "--text", input]);
         assert!(plain.starts_with("trex memory: 26 bytes, 3 tokens\n") && !plain.contains("supertoken"), "listed only at the super grain: {plain}");
@@ -657,7 +800,7 @@ fn siblings_at_the_supertoken_grain_lists_the_first_files_supertokens_over_their
     };
     // A supertoken runs to the line's end, so each line is one.
     let listed = [
-        "\n  each supertoken over its tile (token positions: by text n, match and differ, then by kind match and differ), every 1 of 2:\n".to_string(),
+        "\n  each supertoken over its tile (token positions: by text n, match and differ, then by kind match and differ), all 2:\n".to_string(),
         line(0, "id=1 ok", [4, 4, 0, 4, 0]),
         line(8, "id=2 ok", [4, 3, 1, 4, 0]),
     ]
@@ -882,7 +1025,7 @@ fn clock_counts_how_the_timestamps_of_the_lines_move() {
     let head = format!("trex clock (super grain): {} bytes, 6 supertokens, dated timestamps: 6, timestamps with no date: 0\n", text.len());
     assert!(units.starts_with(&head), "{units}");
     let what = "dated timestamps; steps forward, at the same time and back";
-    assert!(units.contains(&format!("\n  each supertoken over its tile ({what}), every 1 of 6:\n")), "{units}");
+    assert!(units.contains(&format!("\n  each supertoken over its tile ({what}), all 6:\n")), "{units}");
     for at in [0, 27, 50, 73, 96, 119] {
         let line = format!("\n    @{at:>6}  {:<14} n=1    fwd=0    same=0    back=0\n", "2026-11-22T10:");
         assert!(units.contains(&line), "{line:?} in {units}");

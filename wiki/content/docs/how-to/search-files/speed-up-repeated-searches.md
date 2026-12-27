@@ -186,6 +186,8 @@ TREX compares each pattern with the summaries and opens only the files that can 
 | `\N{>1000}` | `thursday.log` | Its largest number is over 1000. |
 | `\T{>2026-03-05}` | `thursday.log` | Its last time is after the start of March 5. |
 | `"INFO"` | All four | Every file has the word. |
+| `\R{>1s}` | All four | Every file has a duration, and the summary does not have the longest one. |
+| `"10.0.0.7"` | All four | The filter has only words, and an address is not a word. |
 | `"ERROR"\|"WARN"` | All four | TREX opens every file for a choice between patterns. |
 
 ## When an index helps
@@ -364,7 +366,7 @@ ann@y.org
 Search the text for each word that is left, to be sure that it is there. The command does this itself
 and prints `confirmed`.
 
-For a log of 10 MB, TREX needs about 0.2 seconds to make a filter. The filter then checks a thousand
+For a log of 10 MB, TREX needs about 0.1 seconds to make a filter. The filter then checks a thousand
 words in less than a millisecond. A thousand searches take more than a second. For a few words, search
 for them directly.
 
@@ -390,44 +392,6 @@ after ten minutes without a search.
 | Most files can match the pattern. | Add a rarer word to the pattern, or search without an index. |
 | You searched a folder above the one with the index. | Name the folder where the index is: `week/`. |
 | You used the default command. | Use `trex scan`. The default command does not read an index. |
-
-### The search finds nothing with an index
-
-Two kinds of pattern do not work with an index: a limit on a value with a unit, such as `\R{>1s}`, and quoted text that is
-not a word, such as `"10.0.0.7"`. Search without the index for them:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '"10.0.0.7"' week/ --no-index
-week/monday.log:1:47: "10.0.0.7"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let monday = "2026-03-02T09:14:02Z INFO login user=ann from 10.0.0.7
-2026-03-02T09:20:41Z INFO request took 120ms
-";
-let address = trex::parse(r#""10.0.0.7""#).expect("valid pattern");
-let numbers: Vec<usize> = (1..).zip(monday.lines()).filter(|(_, line)| trex::is_match(&address, line.as_bytes())).map(|(n, _)| n).collect();
-assert_eq!(numbers, [1]);
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> [line.number for line in trex.Pattern('"10.0.0.7"').grep(path="week/monday.log")]
-[1]
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Select-TrexMatch '"10.0.0.7"' -Path ./week -NoIndex -Raw
-10.0.0.7
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-[Indexes](../../../reference/tools/indexes/#patterns-that-need---no-index) lists all of these patterns.
 
 ### A file is missing from the index
 

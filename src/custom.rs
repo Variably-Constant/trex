@@ -37,6 +37,10 @@ pub struct TokenShape {
     /// A check on the bytes the pattern accepted, where the shape's standard
     /// defines one: a token the check refuses is not this shape.
     pub guard: Option<fn(&[u8]) -> bool>,
+    /// Whether the shape can be the start of a longer word. Without it, a
+    /// token of the shape does not end between a letter or a digit and a
+    /// following letter, digit or `_`.
+    pub prefix: bool,
 }
 
 /// A check on the span a kind's pattern matched, where the kind's standard
@@ -427,6 +431,17 @@ pub struct ShapeSet {
     raw: bool,
 }
 
+/// The text of the pattern file at `path`, decoded by its byte-order mark.
+fn text_of_pattern_file(path: &std::path::Path) -> Result<String, ShapeError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&crate::encoding::decode(bytes)).into_owned()),
+        Err(e) => {
+            let file = path.display().to_string();
+            Err(ShapeError { msg: format!("cannot read the pattern file {file}: {e}"), decl: file })
+        }
+    }
+}
+
 impl ShapeSet {
     /// An empty set.
     #[must_use]
@@ -456,7 +471,7 @@ impl ShapeSet {
         if self.raw {
             return Err(ShapeError {
                 decl: decl.to_string(),
-                msg: format!("a raw search reads bytes, not tokens, so {what} names nothing it reads"),
+                msg: format!("a regular expression reads bytes, not tokens, so it cannot use {what}"),
             });
         }
         Ok(())
@@ -499,15 +514,7 @@ impl ShapeSet {
     ///
     /// The file cannot be read, or a line of it is refused.
     pub fn declare_file(&mut self, path: &std::path::Path) -> Result<(), ShapeError> {
-        let text = match std::fs::read(path) {
-            Ok(bytes) => String::from_utf8_lossy(&crate::encoding::decode(bytes)).into_owned(),
-            Err(e) => {
-                return Err(ShapeError {
-                    decl: path.display().to_string(),
-                    msg: format!("cannot read the pattern file: {e}"),
-                });
-            }
-        };
+        let text = text_of_pattern_file(path)?;
         let before = self.base.take();
         self.base = path.parent().map(std::path::Path::to_path_buf);
         let tests_before = self.tests.len();
@@ -543,15 +550,7 @@ impl ShapeSet {
     ///
     /// The file cannot be read, or a line of it is refused.
     pub fn declare_file_members(&mut self, path: &std::path::Path) -> Result<Vec<(String, Pattern)>, ShapeError> {
-        let text = match std::fs::read(path) {
-            Ok(bytes) => String::from_utf8_lossy(&crate::encoding::decode(bytes)).into_owned(),
-            Err(e) => {
-                return Err(ShapeError {
-                    decl: path.display().to_string(),
-                    msg: format!("cannot read the pattern file: {e}"),
-                });
-            }
-        };
+        let text = text_of_pattern_file(path)?;
         let before = self.base.take();
         self.base = path.parent().map(std::path::Path::to_path_buf);
         let tests_before = self.tests.len();
@@ -762,7 +761,7 @@ impl ShapeSet {
     pub fn is_free(&self, name: &str) -> bool {
         !name.is_empty()
             && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
-            && !BUILTIN_ATOM_NAMES.contains(&name)
+            && !crate::parser::is_built_in_name(name)
             && self.id_of(name).is_none()
             && self.let_of(name).is_none()
             && crate::library::id_of(name).is_none()
@@ -772,15 +771,15 @@ impl ShapeSet {
     /// `name` checked as a declaration name: alphanumerics and underscores,
     /// not a built-in atom's, and not already a shape or kind here.
     fn check_name(&self, decl: &str, name: &str) -> Result<(), ShapeError> {
-        let err = |msg: &str| ShapeError { decl: decl.to_string(), msg: msg.to_string() };
+        let err = |msg: String| ShapeError { decl: decl.to_string(), msg };
         if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
-            return Err(err("a name is alphanumerics and underscores"));
+            return Err(err(format!("'{name}' is no name; a name has only letters, digits and underscores")));
         }
-        if BUILTIN_ATOM_NAMES.contains(&name) {
-            return Err(err("that name belongs to a built-in atom; pick another"));
+        if crate::parser::is_built_in_name(name) {
+            return Err(err(format!("TREX has a kind with the name {name}; choose another name")));
         }
         if self.id_of(name).is_some() {
-            return Err(err("a shape or kind with that name exists"));
+            return Err(err(format!("a shape or kind with the name {name} is declared already")));
         }
         Ok(())
     }
@@ -798,7 +797,8 @@ impl ShapeSet {
         Ok(id)
     }
 
-    /// Declare a shape from `name = ` followed by a backtick byte-pattern.
+    /// Declare a shape from `name = ` followed by a backtick byte-pattern, and
+    /// by the word `prefix` where the shape can be the start of a longer word.
     ///
     /// # Errors
     ///
@@ -809,17 +809,24 @@ impl ShapeSet {
     pub fn declare(&mut self, decl: &str, precedence: Precedence) -> Result<u8, ShapeError> {
         self.takes_tokens(decl, "a shape")?;
         let err = |msg: &str| ShapeError { decl: decl.to_string(), msg: msg.to_string() };
-        let (name, rest) = decl.split_once('=').ok_or_else(|| err("expected `name = `pattern`"))?;
+        let form = "a shape is a name, = and a regular expression between backticks, as in ticket = `OPS-\\d{1,6}`";
+        let (name, rest) = decl.split_once('=').ok_or_else(|| err(form))?;
         let name = name.trim();
         self.check_name(decl, name)?;
         let body = rest.trim();
-        let inner = body
-            .strip_prefix('`')
-            .and_then(|b| b.strip_suffix('`'))
-            .ok_or_else(|| err("the pattern must be enclosed in backticks"))?;
+        let (body, prefix) = match body.strip_suffix("prefix").map(str::trim_end) {
+            Some(before) if before.ends_with('`') => (before, true),
+            Some(_) | None => (body, false),
+        };
+        let inner = body.strip_prefix('`').and_then(|b| b.strip_suffix('`')).ok_or_else(|| match body.strip_prefix('`') {
+            Some(open) if open.contains('`') => {
+                err("only the word prefix can follow the regular expression of a shape; it lets the shape be the start of a longer word")
+            }
+            Some(_) | None => err(form),
+        })?;
         let pat = parse_bytepat(inner.as_bytes()).map_err(|m| err(&m))?;
         if pat.binds() {
-            return Err(err("a shape names a kind of token and binds no part of one, so its byte-pattern takes no named group and no :name after a group; write \\: for a colon"));
+            return Err(err("a shape names a whole token and no part of it, so its regular expression takes no named group and no :name after a group; write \\: for a colon"));
         }
         let window = pat.max_len().ok_or_else(|| {
             err("the pattern must be bounded; `*`, `+` and `{m,}` have no fixed length")
@@ -828,7 +835,7 @@ impl ShapeSet {
             return Err(err("the pattern matches nothing, so it would never end a token"));
         }
         let id = self.take_id(decl)?;
-        self.shapes.push(TokenShape { name: name.to_string(), pat, window, precedence, id, guard: None });
+        self.shapes.push(TokenShape { name: name.to_string(), pat, window, precedence, id, guard: None, prefix });
         Ok(id)
     }
 
@@ -850,7 +857,8 @@ impl ShapeSet {
     pub fn declare_kind(&mut self, decl: &str) -> Result<u8, ShapeError> {
         self.takes_tokens(decl, "a kind")?;
         let err = |msg: &str| ShapeError { decl: decl.to_string(), msg: msg.to_string() };
-        let (name, rest) = decl.split_once('=').ok_or_else(|| err("expected `name = pattern`"))?;
+        let (name, rest) =
+            decl.split_once('=').ok_or_else(|| err("a kind is a name, = and a pattern, as in pair = \\W \\N"))?;
         let name = name.trim();
         self.check_name(decl, name)?;
         let pattern = crate::parser::parse_with_shapes(rest.trim(), self)
@@ -868,7 +876,8 @@ impl ShapeSet {
 
     /// Declare a named sub-pattern from `name = ` followed by a pattern,
     /// parsed against the declarations so far; a later declaration of the
-    /// same name shadows this one.
+    /// same name shadows this one. The sub-pattern can read a name that only
+    /// the pattern around it saves.
     ///
     /// # Errors
     ///
@@ -876,10 +885,11 @@ impl ShapeSet {
     /// name held by a built-in atom or by a shape or kind here.
     pub fn declare_let(&mut self, decl: &str) -> Result<(), ShapeError> {
         let err = |msg: &str| ShapeError { decl: decl.to_string(), msg: msg.to_string() };
-        let (name, rest) = decl.split_once('=').ok_or_else(|| err("expected `name = pattern`"))?;
+        let (name, rest) =
+            decl.split_once('=').ok_or_else(|| err("a let is a name, = and a pattern, as in pair = \\W \\N"))?;
         let name = name.trim();
         self.check_name(decl, name)?;
-        let pattern = crate::parser::parse_with_shapes(rest.trim(), self)
+        let pattern = crate::parser::parse_part(rest.trim(), self)
             .map_err(|e| err(&format!("pattern error at byte {}: {}", e.pos, e.msg)))?;
         self.lets.push((name.to_string(), pattern));
         Ok(())
@@ -1099,7 +1109,7 @@ impl ShapeSet {
         };
         let name = name.trim();
         if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
-            return Err(err("a lens name is alphanumerics and underscores".to_string()));
+            return Err(err(format!("'{name}' is no name for a lens; a name has only letters, digits and underscores")));
         }
         if matches!(name, "accepts" | "rejects" | "reads") {
             return Err(err(format!("{name} opens a test line's clause, so no lens takes it as its name")));
@@ -1279,7 +1289,9 @@ impl ShapeSet {
     /// = GLOBS`, `unless NAME = PATTERN`, `record NAME = UNIT`, `record-start
     /// NAME = PATTERN` and `record-span NAME = PATTERN` lines below it. Blank
     /// lines and lines opening with `#` are skipped. A `fields` line gives a
-    /// sub-pattern's fields, as [`Self::declare_fields`] reads it.
+    /// sub-pattern's fields, as [`Self::declare_fields`] reads it. The word
+    /// `prefix` after a shape lets it be the start of a longer word, as
+    /// [`Self::declare`] reads it.
     ///
     /// # Errors
     ///
@@ -1573,7 +1585,7 @@ impl ShapeSet {
         let mut rule = self.rules[position].clone();
         self.rule_field(&mut rule, &key, value)?;
         if let Some(fix) = &rule.fix {
-            crate::rewrite::Template::parse(fix, &rule.pattern.capture_names()).map_err(|e| {
+            crate::rewrite::Template::parse_of_kinds(fix, &rule.pattern.capture_kinds()).map_err(|e| {
                 err(format!("fix error at byte {}: {}", e.pos, e.msg))
             })?;
         }
@@ -1590,11 +1602,11 @@ impl ShapeSet {
         if self.rules.iter().any(|r| r.name == rule.name) {
             return Err(err(format!("rule {} is declared twice", rule.name)));
         }
-        let bound = rule.pattern.capture_names();
-        crate::rewrite::Template::parse_report(&rule.message, &bound)
+        let kinds = rule.pattern.capture_kinds();
+        crate::rewrite::Template::parse_report_of_kinds(&rule.message, &kinds)
             .map_err(|e| err(format!("message error at byte {}: {}", e.pos, e.msg)))?;
         if let Some(fix) = &rule.fix {
-            crate::rewrite::Template::parse(fix, &bound)
+            crate::rewrite::Template::parse_of_kinds(fix, &kinds)
                 .map_err(|e| err(format!("fix error at byte {}: {}", e.pos, e.msg)))?;
         }
         self.lets.push((rule.name.clone(), rule.pattern.clone()));
@@ -1620,9 +1632,17 @@ impl ShapeSet {
         set
     }
 
+    /// The shapes of this set without its kinds, for a lex that asks where a
+    /// token can be cut: a kind joins whole tokens and cuts none.
+    #[must_use]
+    pub(crate) fn without_kinds(&self) -> ShapeSet {
+        ShapeSet { shapes: self.shapes.clone(), ..ShapeSet::default() }
+    }
+
     /// The longest shape matching at `i`, as `(id, end)`, among those with the
-    /// given precedence whose guard accepts the bytes. A longer span wins;
-    /// equal spans go to the earlier declaration.
+    /// given precedence whose guard accepts the bytes. A shape that is no
+    /// `prefix` does not cut a word. A longer span wins; equal spans go to the
+    /// earlier declaration.
     #[must_use]
     pub fn longest_at(&self, input: &[u8], i: usize, when: Precedence) -> Option<(u8, usize)> {
         let mut best: Option<(u8, usize)> = None;
@@ -1631,26 +1651,15 @@ impl ShapeSet {
                 continue;
             }
             // The window is the shape's own maximum match length, bounding the
-            // slice each position reads. A guarded shape takes the longest
-            // end its guard accepts: the longest the pattern reaches may run
-            // into what follows, and a shorter end can still be the token.
+            // slice each position reads. The longest the pattern reaches may
+            // run into what follows, and a shorter end can still be the token.
             let hi = (i + s.window).min(input.len());
-            let len = match s.guard {
-                None => match s.pat.longest_prefix(&input[i..hi]) {
-                    Some(len) => len,
-                    None => continue,
-                },
-                Some(guard) => {
-                    let ends = s.pat.prefix_ends(&input[i..hi]);
-                    match ends.iter().rev().find(|&&len| len > 0 && guard(&input[i..i + len])) {
-                        Some(&len) => len,
-                        None => continue,
-                    }
-                }
+            let accepts = |len: usize| {
+                len > 0 && (s.prefix || !crate::lexer::cuts_a_word(input, i + len)) && s.guard.is_none_or(|guard| guard(&input[i..i + len]))
             };
-            if len == 0 {
+            let Some(len) = s.pat.longest_inside(input, i, hi, accepts) else {
                 continue;
-            }
+            };
             if best.is_none_or(|(_, e)| i + len > e) {
                 best = Some((s.id, i + len));
             }
@@ -1659,46 +1668,35 @@ impl ShapeSet {
     }
 }
 
-/// Names held by built-in `\{name}` atoms.
-const BUILTIN_ATOM_NAMES: &[&str] = &[
-    "number",
-    "word",
-    "quoted",
-    "ip",
-    "url",
-    "email",
-    "timestamp",
-    "punct",
-    "whitespace",
-    "version",
-    "uuid",
-    "mac",
-    "hexcolor",
-    "cidr",
-    "bytesize",
-    "percent",
-    "money",
-    "hash",
-    "hashdigest",
-    "duration",
-    "path",
-    "jwt",
-    "creditcard",
-    "card",
-    "base64",
-    "b64",
-    "hex",
-    "geo",
-    "coord",
-    "phone",
-    "tel",
-    "quantity",
-    "qty",
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every name the parser reads before it looks for a declaration is
+    /// refused in each form of declaration, and a name read after it is not.
+    #[test]
+    fn a_name_that_a_declaration_could_never_give_is_refused() {
+        for name in ["number", "qty", "hash", "name", "string", "boolean", "tag", "comment", "value", "event", "sample"] {
+            let mut set = ShapeSet::new();
+            let refused = [
+                set.declare(&format!("{name} = `A\\d{{3}}`"), Precedence::Before).err(),
+                set.declare(&format!("{name} = `A\\d{{3}}`"), Precedence::After).err(),
+                set.declare_kind(&format!("{name} = \"a\" \\N")).err(),
+                set.declare_let(&format!("{name} = \"a\" \\N")).err(),
+            ];
+            for why in refused {
+                let why = why.unwrap_or_else(|| panic!("{name} is accepted"));
+                assert_eq!(why.msg, format!("TREX has a kind with the name {name}; choose another name"));
+            }
+            assert!(!set.is_free(name), "{name}");
+        }
+        for name in ["title", "row", "text", "null", "call"] {
+            let mut set = ShapeSet::new();
+            set.declare_let(&format!("{name} = \"a\" \\N")).unwrap_or_else(|why| panic!("{name}: {}", why.msg));
+            let pattern = crate::parser::parse_with_shapes(&format!("\\{{{name}}}"), &set).expect("a declared name");
+            assert_eq!(crate::scan_with_shapes(&pattern, b"a 5", &set).len(), 1, "{name}");
+        }
+    }
 
     #[test]
     fn declares_and_matches_a_bounded_shape() {
@@ -1751,8 +1749,8 @@ mod tests {
     fn a_name_may_not_shadow_a_builtin_atom_or_repeat() {
         let mut set = ShapeSet::new();
         assert!(set.declare("ip = `[0-9]{3}`", Precedence::Before).is_err());
-        set.declare("tag = `[A-Z]{2}`", Precedence::Before).expect("declares");
-        assert!(set.declare("tag = `[a-z]{2}`", Precedence::Before).is_err());
+        set.declare("area = `[A-Z]{2}`", Precedence::Before).expect("declares");
+        assert!(set.declare("area = `[a-z]{2}`", Precedence::Before).is_err());
     }
 
     #[test]
@@ -1768,20 +1766,20 @@ mod tests {
     fn a_pattern_file_declares_sub_patterns_kinds_and_shapes() {
         let mut set = ShapeSet::new();
         set.declare_text(
-            "# a file\nlet kv = \\W \"=\" \\N\nkind pair = \\{kv}\nshape tag = `[A-Z]{3}`\n\nshape-after code = `[0-9]{2}`\n",
+            "# a file\nlet kv = \\W \"=\" \\N\nkind pair = \\{kv}\nshape area = `[A-Z]{3}`\n\nshape-after code = `[0-9]{2}`\n",
         )
         .expect("declares");
         assert!(set.let_of("kv").is_some());
         assert_eq!(set.id_of("pair"), Some(0));
-        assert_eq!(set.id_of("tag"), Some(1));
+        assert_eq!(set.id_of("area"), Some(1));
         assert_eq!(set.id_of("code"), Some(2));
         assert_eq!(set.name_of(0), Some("pair"));
         assert_eq!(set.pattern_kinds().len(), 1);
         assert!(!set.is_empty());
         let e = set.declare_text("shrug x = `a`").unwrap_err();
         assert!(e.msg.contains("line 1"), "{e}");
-        let e = set.declare_text("let tag = \\W").unwrap_err();
-        assert!(e.msg.contains("exists"), "{e}");
+        let e = set.declare_text("let area = \\W").unwrap_err();
+        assert_eq!(e.msg, "line 1: a shape or kind with the name area is declared already");
         set.declare_text("let kv = \\N").expect("a later let is accepted");
         assert!(matches!(set.let_of("kv"), Some(Pattern::Atom(_))), "a later let shadows an earlier one");
     }
@@ -1810,7 +1808,7 @@ mod tests {
             vec![
                 "line 2: rhs accepts \"\\\"bob\\\"\": no match\n  tokens: quoted \"\\\"bob\\\"\"".to_string(),
                 "line 2: rhs rejects \"4 2\": matched \"4\" at 0..1".to_string(),
-                "line 3: nosuch cannot be tested: unknown named atom \\{nosuch}; it is neither a built-in, a declared shape, kind or sub-pattern, a library entry, nor a supertoken role".to_string(),
+                "line 3: nosuch cannot be tested: unknown name \\{nosuch}; TREX has no kind or unit of this name, and nothing declares one".to_string(),
             ]
         );
 
@@ -1898,7 +1896,7 @@ mod tests {
             ("lens never = compress base64", "no way through compress base64 reads an input"),
             ("lens later = sooner\nlens sooner = base64", "there is no lens named sooner"),
             ("lens accepts = base64", "accepts opens a test line's clause"),
-            ("lens b-c = base64", "a lens name is alphanumerics and underscores"),
+            ("lens b-c = base64", "'b-c' is no name for a lens; a name has only letters, digits and underscores"),
             ("lens b64", "expected `lens NAME = EXPR`"),
             ("test lens b64 accepts \"aGk=\" as", "`as` names no bytes"),
             ("test lens b64 as \"x\"", "`as` follows an input that accepts covers"),
@@ -1928,10 +1926,44 @@ mod tests {
     #[test]
     fn a_guarded_shape_takes_the_longest_end_its_check_accepts() {
         let mut set = ShapeSet::new();
-        set.declare("digits = `[0-9]{4,8}`", Precedence::Before).expect("declares");
+        set.declare("digits = `[0-9]{4}( [0-9]{2}){0,2}`", Precedence::Before).expect("declares");
         set.shapes[0].guard = Some(|text: &[u8]| text.len() % 2 == 1);
-        assert_eq!(set.longest_at(b"12345678 x", 0, Precedence::Before), Some((0, 7)));
+        assert_eq!(set.longest_at(b"1234 56 78 x", 0, Precedence::Before), Some((0, 7)));
         assert_eq!(set.longest_at(b"1234 x", 0, Precedence::Before), None);
+    }
+
+    /// A shape ends at the end of a word, unless its declaration says that it
+    /// can be the start of a longer one.
+    #[test]
+    fn a_shape_does_not_cut_a_word() {
+        let end = |decl: &str, text: &str| {
+            let mut set = ShapeSet::new();
+            set.declare(decl, Precedence::Before).unwrap_or_else(|e| panic!("{decl}: {e}"));
+            set.longest_at(text.as_bytes(), 0, Precedence::Before).map(|(_, end)| end)
+        };
+        let customer = r"customer = `C\d{5}`";
+        for whole in ["C00042", "C00042 paid", "C00042-7", "C00042.", "C00042\u{5df2}\u{53d1}\u{8d27}"] {
+            assert_eq!(end(customer, whole), Some(6), "{whole:?}");
+        }
+        for longer in ["C0004217", "C00042x", "C00042_a", "C00042\u{e9}", "C00042\u{44f}"] {
+            assert_eq!(end(customer, longer), None, "{longer:?}");
+            assert_eq!(end(&format!("{customer} prefix"), longer), Some(6), "{longer:?}");
+        }
+        // A shorter end that cuts nothing is taken.
+        assert_eq!(end(r"pair = `\d{2}(-\d{2})?`", "12-345"), Some(2));
+        // The last letter can have two bytes.
+        assert_eq!(end("short = `[a-z\u{e9}]{2}`", "f\u{e9}s"), None);
+        assert_eq!(end("short = `[a-z\u{e9}]{2}`", "f\u{e9} s"), Some(3));
+        // A shape that ends with a sign or with `_` cuts no word.
+        assert_eq!(end("key = `sk_`", "sk_live"), Some(3));
+        assert_eq!(end("arrow = `=>`", "=>x"), Some(2));
+        assert_eq!(end("order = `\u{8ba2}\u{5355}`", "\u{8ba2}\u{5355}\u{53f7}42"), Some(6), "a text without spaces");
+        // An edge that the shape itself names is read from the input.
+        assert_eq!(end(r"stem = `[a-z]{3}\B` prefix", "running"), Some(3));
+        assert_eq!(end(r"stem = `[a-z]{3}\B` prefix", "run fast"), None);
+        let mut set = ShapeSet::new();
+        let refused = set.declare(r"customer = `C\d{5}` anywhere", Precedence::Before).expect_err("another word");
+        assert_eq!(refused.msg, "only the word prefix can follow the regular expression of a shape; it lets the shape be the start of a longer word");
     }
 
     #[test]

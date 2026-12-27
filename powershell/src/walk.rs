@@ -6,7 +6,7 @@ use pwrs::prelude::*;
 
 use crate::atoms::like;
 use crate::common::{Pager, arg_err, read_err};
-use crate::matching::{SortKey, files_of, next_file};
+use crate::matching::{SortKey, next_file, resolved, walk_of, warn_unread};
 use crate::structure::{RegionKind, region_kind};
 
 /// One file a walk found.
@@ -39,8 +39,9 @@ pub struct TrexFileType {
 /// hidden files skipped unless -Hidden asks for them, and -Include and
 /// -FileType keeping what it finds, while a file named outright is listed
 /// whatever they say. A file holding a NUL byte is binary and is left out,
-/// named or found, as Select-TrexMatch leaves it unread, unless -Binary asks
-/// for it. -Texture and -ExcludeTexture read every file listed,
+/// as Select-TrexMatch leaves it unread, unless -Binary asks for it; one that
+/// is named outright gets a warning. -Texture and -ExcludeTexture read every
+/// file listed,
 /// named or found, as the `trex` command's `--files` does, and -Classify
 /// reads each file's texture into its Texture without filtering. -First and
 /// -Skip write a page of the files, and -IncludeTotalCount counts them all.
@@ -67,9 +68,9 @@ pub struct GetTrexFile {
     /// Lists files an ignore rule excludes.
     #[param]
     pub no_ignore: bool,
-    /// Lists an archive or an executable as one file rather than each of
-    /// its members as a file of its own, named a.zip/dir/file or
-    /// app.exe/.text.
+    /// Lists an archive, a compressed file or an executable as one file with
+    /// the bytes that it is. Otherwise each member of an archive and of an
+    /// executable is a file of its own, named a.zip/dir/file or app.exe/.text.
     #[param]
     pub no_open: bool,
     /// Lists files that hold a NUL byte, which a scan treats as binary and
@@ -130,17 +131,17 @@ impl Cmdlet for GetTrexFile {
             hidden: self.hidden,
             no_ignore: self.no_ignore,
             no_open: self.no_open,
-            follow: false,
-            archives_only: false,
-            whole_first: false,
+            contents: trex::files::Contents::for_search(self.binary),
             globs: self.include.clone(),
             types: self.file_type.clone(),
             types_not: self.exclude_file_type.clone(),
             sort: self.sort.map(|k| trex::files::Sort { key: k.key(), reverse: self.descending }),
+            ..trex::files::WalkOptions::default()
         };
         opts.check().map_err(|e| arg_err("TrexWalk", e))?;
         let filters = !self.texture.is_empty() || !self.exclude_texture.is_empty();
-        let mut inputs = files_of(ps, &given, literal, &opts)?;
+        let named = resolved(ps, &given, literal)?;
+        let mut inputs = walk_of(ps, &named, &opts)?;
         while let Some(source) = next_file(ps, &mut inputs)? {
             if ps.stopping() || self.pager.is_full() {
                 break;
@@ -152,12 +153,15 @@ impl Cmdlet for GetTrexFile {
             if !self.binary {
                 let holds_nul = match &source {
                     trex::files::Source::File(path) => trex::files::is_binary_file(path),
-                    trex::files::Source::Member { bytes, .. } => Ok(trex::files::is_binary(bytes)),
+                    trex::files::Source::Member { bytes, .. } => Ok(source.is_binary(bytes)),
                     trex::files::Source::Stdin => Ok(false),
                 };
                 match holds_nul {
                     Ok(false) => {}
-                    Ok(true) => continue,
+                    Ok(true) => {
+                        warn_unread(ps, &source, &named, |path| format!("{path} holds a NUL byte and is binary; -Binary lists it"))?;
+                        continue;
+                    }
                     Err(e) => {
                         ps.write_error(&read_err(&file.path, e))?;
                         continue;

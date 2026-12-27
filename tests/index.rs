@@ -102,6 +102,55 @@ fn a_scan_reports_the_same_matches_with_the_index_as_without() {
     }
 }
 
+/// The index is asked for a value as the token it is, so a file with a value
+/// of any kind is read for a literal of it and for a bound it satisfies.
+#[test]
+fn a_literal_and_a_bound_of_every_kind_are_found_with_the_index() {
+    let dir = Dir::new("kinds");
+    dir.write("a.log", "2026-09-15 10:00:00 took 2400ms, sent 80MB at 45% from 10.0.0.1 with v2.4.1 #A3F2B1\n")
+        .write("b.log", "nothing of interest here\n");
+    assert!(dir.trex(&["index", "."]).status.success());
+    for pattern in [
+        "\"2400ms\"",
+        "\"80MB\"",
+        "\"45%\"",
+        "\"10.0.0.1\"",
+        "\"v2.4.1\"",
+        "\"#A3F2B1\"",
+        "\"2026-09-15 10:00:00\"",
+        "\\R{>2s}",
+        "\\R{>1.5s}",
+        "\\Z{>50MB}",
+        "\\%{>40}",
+        "\\V{>=2.4}",
+        "\\T{>2026-09-15T09:00:00}",
+        "\\T{<2026-09-16}",
+        "\\I{in:10.0.0.0/8}",
+    ] {
+        let out = dir.trex(&["scan", pattern, "."]);
+        assert!(stdout(&out).starts_with("./a.log:1:"), "{pattern}: {}{}", stdout(&out), stderr(&out));
+        assert_eq!(stdout(&out), stdout(&dir.trex(&["scan", pattern, ".", "--no-index"])), "{pattern}");
+    }
+}
+
+#[test]
+fn a_tree_whose_index_another_version_wrote_is_scanned_and_named() {
+    let dir = tree("version");
+    assert!(dir.trex(&["index", "."]).status.success());
+    let path = dir.0.join(".trex-index");
+    let mut bytes = std::fs::read(&path).expect("read the index");
+    bytes[7] = 3;
+    std::fs::write(&path, bytes).expect("write the index");
+    let out = dir.trex(&["scan", "\\E", "."]);
+    assert_eq!(stdout(&out), "./notes/c.txt:1:6: \"bob@x.com\"\n");
+    assert_eq!(
+        stderr(&out),
+        "trex: this version cannot read the index of ., so it scans every file; run trex index . to write a new one\n"
+    );
+    let out = dir.trex(&["scan", "\\E", ".", "--no-index"]);
+    assert_eq!((stdout(&out).as_str(), stderr(&out).as_str()), ("./notes/c.txt:1:6: \"bob@x.com\"\n", ""));
+}
+
 #[test]
 fn a_changed_file_is_scanned_though_the_index_answered_for_it() {
     let dir = tree("stale");

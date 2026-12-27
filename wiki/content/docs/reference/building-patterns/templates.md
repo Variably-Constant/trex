@@ -234,3 +234,61 @@ took <duration>
 {{< /tabs >}}
 
 `--record-start` and `--record-span` take a pattern for the start of a record, or for the whole record.
+
+## Declared tokens
+
+With a [declaration](../../pattern-files/), a token of your own format is one part of the form, with its name:
+
+```console
+$ cat tickets.log
+OPS-1203 opened for anna
+OPS-1204 opened for ben
+OPS-1300 opened for carla
+```
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex templates tickets.log
+3  OPS-<number> opened for <word>
+$ trex templates tickets.log --shape 'ticket = `OPS-\d{1,6}`'
+3  <ticket> opened for <word>
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::{Precedence, ShapeSet, records::RecordUnit, templates::Mining};
+
+let log = b"OPS-1203 opened for anna\nOPS-1204 opened for ben\nOPS-1300 opened for carla\n";
+let mut names = ShapeSet::new();
+names.declare(r"ticket = `OPS-\d{1,6}`", Precedence::Before).expect("a declaration");
+let lines = RecordUnit::Line.records(log).expect("lines");
+let forms = Mining::mine_parts(log, &lines, &names).templates;
+assert_eq!(forms[0].readable(), "<ticket> opened for <word>");
+assert_eq!(forms[0].pattern(), r#"\{ticket} "opened" "for" \W"#);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> names = trex.Library()
+>>> names.shape("ticket", r"OPS-\d{1,6}")
+>>> for form in trex.templates(path="tickets.log", lib=names):
+...     print(form["readable"], "|", form["pattern"])
+<ticket> opened for <word> | \{ticket} "opened" "for" \W
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Register-TrexAtom ticket -Shape 'OPS-\d{1,6}'
+PS> Get-TrexRecordShape -Path ./tickets.log | Select-Object Readable, Pattern
+
+Readable                   Pattern
+--------                   -------
+<ticket> opened for <word> \{ticket} "opened" "for" \W
+
+PS> Unregister-TrexAtom ticket
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+A search with the pattern of such a form needs the same declaration.

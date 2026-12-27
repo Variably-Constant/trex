@@ -1642,9 +1642,9 @@ mod tests {
         // A pattern reading an image over a sample stream is refused.
         let sound = read(&bytes, &parse("samples{bits=8,channels=1}").expect("parses")).expect("reads");
         let p = crate::parse(r"@row \{pixel}").expect("parses");
-        assert!(crate::engine::scan_reading(&p, &sound).expect_err("no image").contains("not an image"));
+        assert!(crate::engine::scan_reading(&p, &sound).expect_err("no image").contains("is for a picture, and the input was read as sound"));
         let p = crate::parse(r"@frame \{sample}").expect("parses");
-        assert!(crate::engine::scan_reading(&p, &reading).expect_err("no stream").contains("this reading is an image"));
+        assert!(crate::engine::scan_reading(&p, &reading).expect_err("no stream").contains("is for sound, and the input was read as a picture"));
     }
 
     #[test]

@@ -46,6 +46,27 @@ pub fn decode(raw: Vec<u8>) -> Vec<u8> {
     }
 }
 
+/// The text of the file at `path`, in any encoding that [`decode`] reads.
+///
+/// # Errors
+///
+/// The file cannot be read, or its text is not UTF-8.
+///
+/// # Examples
+///
+/// ```
+/// let path = std::env::temp_dir().join("trex_doc_read_text.txt");
+/// let utf16: Vec<u8> = "\u{feff}item\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+/// std::fs::write(&path, utf16)?;
+/// assert_eq!(trex::encoding::read_text(&path)?, "item\n");
+/// # std::fs::remove_file(&path)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn read_text(path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+    String::from_utf8(decode(std::fs::read(path)?))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("its text is not UTF-8: {e}")))
+}
+
 /// The text of `raw` as [`decode`] reads it, borrowed from `raw` wherever
 /// the bytes past the mark are the text.
 #[must_use]
@@ -468,14 +489,40 @@ pub fn complete_prefix(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
-/// The first byte of the character holding byte `b` of the UTF-8 text
-/// `text`: `b` itself where a character begins there or the text ends.
+/// The first byte of the character that byte `b` of `text` is part of: `b`
+/// itself where a character begins there or the text ends. Bytes that are no
+/// UTF-8 are characters too, each run of them that
+/// [`String::from_utf8_lossy`] shows as one U+FFFD.
 #[must_use]
-pub fn char_start(text: &[u8], mut b: usize) -> usize {
-    while b > 0 && b < text.len() && text[b] & 0xC0 == 0x80 {
-        b -= 1;
+pub fn char_start(text: &[u8], b: usize) -> usize {
+    let continues = |at: usize| text[at] & 0xC0 == 0x80;
+    if b == 0 || b >= text.len() || !continues(b) {
+        return b;
     }
-    b
+    // A character has at most four bytes, so one that goes on at `b` begins
+    // in the three bytes ahead of it.
+    match (b.saturating_sub(3)..b).rev().find(|&at| !continues(at)) {
+        Some(lead) if char_end(text, lead) > b => lead,
+        _ => b,
+    }
+}
+
+/// Where the character that begins at byte `b` of `text` ends, bytes that are
+/// no UTF-8 read as [`char_start`] reads them; the text's length where `b` is
+/// at its end.
+#[must_use]
+pub fn char_end(text: &[u8], b: usize) -> usize {
+    let rest = &text[b.min(text.len())..];
+    if rest.first().is_none_or(u8::is_ascii) {
+        return text.len().min(b + 1);
+    }
+    let Some(opening) = rest[..rest.len().min(4)].utf8_chunks().next() else {
+        return text.len();
+    };
+    match opening.valid().chars().next() {
+        Some(c) => b + c.len_utf8(),
+        None => b + opening.invalid().len(),
+    }
 }
 
 /// What a surface counts the offsets it hands back in: the unit its own
@@ -502,18 +549,40 @@ impl OffsetUnit {
             OffsetUnit::Utf16 => utf16_units(text),
         }
     }
+
+    /// [`OffsetUnit::count`] for bytes that can be other than UTF-8: how many
+    /// of this unit [`String::from_utf8_lossy`] of them has, where each run of
+    /// bytes that is no character is one U+FFFD; in bytes, their own number.
+    #[must_use]
+    pub fn count_lossy(self, bytes: &[u8]) -> usize {
+        if self == OffsetUnit::Bytes {
+            return bytes.len();
+        }
+        let (mut rest, mut units) = (bytes, 0);
+        while let Err(broken) = std::str::from_utf8(rest) {
+            let (text, after) = rest.split_at(broken.valid_up_to());
+            units += self.count(text) + 1;
+            // A character that the bytes end inside has no length of its own.
+            rest = &after[broken.error_len().unwrap_or(after.len())..];
+        }
+        units + self.count(rest)
+    }
 }
 
-/// Byte offsets of a UTF-8 text read in one [`OffsetUnit`]. The cursor moves
-/// from the offset last asked to the next, forward or back, counting only the
+/// Byte offsets of a text read in one [`OffsetUnit`]. The cursor moves from
+/// the offset last asked to the next, forward or back, counting only the
 /// bytes between, so a scan's matches in order cost one pass over the text; a
-/// text counted in bytes, or holding only ASCII, is its own offsets.
+/// text counted in bytes, or holding only ASCII, is its own offsets. Bytes
+/// that are no UTF-8 count as the U+FFFD that [`String::from_utf8_lossy`]
+/// shows them as.
 #[derive(Clone, Debug)]
 pub struct Offsets<'a> {
     text: &'a [u8],
     unit: OffsetUnit,
     /// Whether every byte offset is its own offset in the unit.
     plain: bool,
+    /// Whether some of the bytes are no UTF-8.
+    broken: bool,
     /// The byte offset last asked, and its offset in the unit.
     byte: usize,
     at: usize,
@@ -523,13 +592,21 @@ impl<'a> Offsets<'a> {
     /// The offsets of `text` in `unit`, counted from its first byte.
     #[must_use]
     pub fn new(text: &'a [u8], unit: OffsetUnit) -> Self {
-        Offsets { text, unit, plain: unit == OffsetUnit::Bytes || text.is_ascii(), byte: 0, at: 0 }
+        let plain = unit == OffsetUnit::Bytes || text.is_ascii();
+        let broken = !plain && std::str::from_utf8(text).is_err();
+        Offsets { text, unit, plain, broken, byte: 0, at: 0 }
     }
 
     /// The unit in which these offsets are counted.
     #[must_use]
     pub fn unit(&self) -> OffsetUnit {
         self.unit
+    }
+
+    /// How many of the unit are between two characters' offsets.
+    fn between(&self, start: usize, end: usize) -> usize {
+        let bytes = &self.text[start..end];
+        if self.broken { self.unit.count_lossy(bytes) } else { self.unit.count(bytes) }
     }
 
     /// The offset of byte offset `b` in this unit. Counted in code points or
@@ -541,9 +618,9 @@ impl<'a> Offsets<'a> {
         }
         let b = char_start(self.text, b);
         if b >= self.byte {
-            self.at += self.unit.count(&self.text[self.byte..b]);
+            self.at += self.between(self.byte, b);
         } else {
-            self.at -= self.unit.count(&self.text[b..self.byte]);
+            self.at -= self.between(b, self.byte);
         }
         self.byte = b;
         self.at
@@ -552,7 +629,7 @@ impl<'a> Offsets<'a> {
 
 /// Whether `bytes` could still grow into a longer byte order mark than the
 /// one in them, so the encoding they declare is not decided yet.
-fn opens_a_longer_mark(bytes: &[u8]) -> bool {
+pub(crate) fn opens_a_longer_mark(bytes: &[u8]) -> bool {
     const MARKS: [&[u8]; 5] =
         [&[0xFF, 0xFE, 0x00, 0x00], &[0x00, 0x00, 0xFE, 0xFF], &[0xFF, 0xFE], &[0xFE, 0xFF], &[0xEF, 0xBB, 0xBF]];
     MARKS.iter().any(|mark| mark.len() > bytes.len() && mark.starts_with(bytes))
@@ -585,6 +662,25 @@ impl Incremental {
     #[must_use]
     pub fn after(encoding: Encoding) -> Self {
         Incremental { encoding: Some(encoding), held: Vec::new() }
+    }
+
+    /// A decoder for what an input gains after its first `read` bytes, which
+    /// were read in `encoding`. An input that was still empty then has
+    /// declared no encoding, so its first bytes are read for a mark.
+    #[must_use]
+    pub fn resuming(encoding: Encoding, read: usize) -> Self {
+        if read == 0 { Incremental::from_start() } else { Incremental::after(encoding) }
+    }
+
+    /// [`Self::decode`] up to the last whole character: where the piece ends
+    /// inside a UTF-8 character, its first bytes wait for the next piece, so
+    /// the characters of the texts given add up to those of the input.
+    pub fn decode_whole(&mut self, piece: &[u8]) -> Vec<u8> {
+        let mut text = self.decode(piece);
+        if self.encoding == Some(Encoding::Utf8) {
+            self.held = text.split_off(complete_prefix(&text));
+        }
+        text
     }
 
     /// The text of `piece`, the input's next bytes, in UTF-8; what cannot be
@@ -886,6 +982,56 @@ mod tests {
             assert_eq!(Offsets::new(b, OffsetUnit::Utf16).at(inside), 1, "UTF-16 at {inside}");
         }
         assert_eq!(Offsets::new(b, OffsetUnit::Bytes).at(3), 3);
+    }
+
+    #[test]
+    fn bytes_that_are_no_text_have_the_offsets_of_the_text_that_shows_them() {
+        // A character of each width; and a byte that begins none, one that
+        // no character has, a form of two bytes that is refused, and a
+        // character cut after one byte, two and three.
+        let pieces: [&[u8]; 10] = [
+            b"a",
+            "\u{E9}".as_bytes(),
+            "\u{4E2D}".as_bytes(),
+            "\u{1F600}".as_bytes(),
+            &[0x80],
+            &[0xFF],
+            &[0xC0, 0x80],
+            &[0xC3],
+            &[0xE4, 0xB8],
+            &[0xF0, 0x9F, 0x98],
+        ];
+        let mut texts = vec![Vec::new()];
+        for a in pieces {
+            for b in pieces {
+                texts.extend(pieces.map(|c| [a, b, c].concat()));
+            }
+        }
+        for bytes in texts {
+            let shown = String::from_utf8_lossy(&bytes).into_owned();
+            let mut spans = Vec::new();
+            let mut at = 0;
+            while at < bytes.len() {
+                let end = char_end(&bytes, at);
+                spans.push(at..end);
+                at = end;
+            }
+            assert_eq!(spans.len(), shown.chars().count(), "{bytes:02X?} shown as {shown:?}");
+            for unit in [OffsetUnit::CodePoints, OffsetUnit::Utf16] {
+                let mut offsets = Offsets::new(&bytes, unit);
+                let mut units = 0;
+                for (span, c) in spans.iter().zip(shown.chars()) {
+                    for b in span.clone() {
+                        assert_eq!(char_start(&bytes, b), span.start, "byte {b} of {bytes:02X?}");
+                        assert_eq!(offsets.at(b), units, "{unit:?} at byte {b} of {bytes:02X?}");
+                    }
+                    units += unit.count(c.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                assert_eq!(offsets.at(bytes.len()), units, "{unit:?} at the end of {bytes:02X?}");
+                assert_eq!(unit.count_lossy(&bytes), units, "{unit:?} of {bytes:02X?}");
+                assert_eq!(offsets.at(0), 0, "{unit:?} back at the start of {bytes:02X?}");
+            }
+        }
     }
 
     #[test]

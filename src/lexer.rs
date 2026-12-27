@@ -1234,7 +1234,7 @@ fn lex_counted<S: TokenSink, P: Profile>(
 /// holds no byte beyond ASCII and otherwise by the cold form's, whose word
 /// branch hands a run of such letters to [`word_end_past_ascii`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Route {
+pub(crate) enum Route {
     /// The whole input to the plain form, with no byte read ahead of the lex.
     Plain,
     /// The whole input to the span form.
@@ -1255,31 +1255,40 @@ const LEX_SPAN: usize = 4096;
 /// in plain text with a few marks or names beyond it.
 const LEX_ROUTE: Route = Route::Chunks { bytes: 16 * 1024, beyond: 2 * 1024 };
 
-/// The route [`lex_counted`] takes: `TREX_LEX_ROUTE` names it, `plain`,
-/// `spans`, `input` for the whole input as one chunk that holds one byte
-/// beyond ASCII, the bytes a chunk holds, or those bytes and the bytes beyond
-/// ASCII that send one to the span form, as `16384/2048`; and it is
-/// [`LEX_ROUTE`] where the setting is not there. Read once a process.
+/// The route [`lex_counted`] takes: the one [`route_from_env`] reads, or
+/// [`LEX_ROUTE`] where the environment names none. Read once a process.
 fn lex_route() -> Route {
     static ROUTE: crate::set_once::SetOnce<Route> = crate::set_once::SetOnce::new();
-    *ROUTE.get_or_build(|| match std::env::var("TREX_LEX_ROUTE") {
-        Ok(setting) => match setting.as_str() {
-            "plain" => Route::Plain,
-            "spans" => Route::Spans,
-            "input" => Route::Chunks { bytes: usize::MAX, beyond: 1 },
-            chunks => {
-                let (bytes, beyond) = chunks.split_once('/').unwrap_or((chunks, "1"));
-                let count = |text: &str| match text.parse::<usize>() {
-                    Ok(count) if count > 0 => count,
-                    Ok(_) => panic!("TREX_LEX_ROUTE {chunks:?} names a count of none"),
-                    Err(e) => panic!("TREX_LEX_ROUTE is plain, spans, input, or a chunk's bytes with its bytes beyond ASCII after a slash, not {chunks:?}: {e}"),
-                };
-                Route::Chunks { bytes: count(bytes), beyond: count(beyond) }
-            }
-        },
-        Err(std::env::VarError::NotPresent) => LEX_ROUTE,
-        Err(std::env::VarError::NotUnicode(setting)) => panic!("TREX_LEX_ROUTE is not text: {setting:?}"),
-    })
+    *ROUTE.get_or_build(|| route_from_env().unwrap_or_else(|why| panic!("{why}")).unwrap_or(LEX_ROUTE))
+}
+
+/// The route `TREX_LEX_ROUTE` names, `None` where the variable is not set or is
+/// blank: `plain`, `spans`, `input` for the whole input as one chunk that holds
+/// one byte beyond ASCII, the bytes a chunk holds, or those bytes and the bytes
+/// beyond ASCII that send one to the span form, as `16384/2048`.
+///
+/// # Errors
+///
+/// Any other value, a count of 0 included.
+pub(crate) fn route_from_env() -> Result<Option<Route>, String> {
+    const VARIABLE: &str = "TREX_LEX_ROUTE";
+    let Some(setting) = crate::environment::text_of(VARIABLE)? else {
+        return Ok(None);
+    };
+    let route = match setting.as_str() {
+        "plain" => Route::Plain,
+        "spans" => Route::Spans,
+        "input" => Route::Chunks { bytes: usize::MAX, beyond: 1 },
+        chunks => {
+            let (bytes, beyond) = chunks.split_once('/').unwrap_or((chunks, "1"));
+            let count = |text: &str| match text.parse::<std::num::NonZeroUsize>() {
+                Ok(count) => Ok(count.get()),
+                Err(why) => Err(format!("{VARIABLE} is {chunks:?}; it takes plain, spans, input, or the bytes of a chunk such as 16384 or 16384/2048 ({why})")),
+            };
+            Route::Chunks { bytes: count(bytes)?, beyond: count(beyond)? }
+        }
+    };
+    Ok(Some(route))
 }
 
 /// [`lex_counted`] by the route given. Each run of the input goes to one form;
@@ -1299,7 +1308,7 @@ fn lex_routed<S: TokenSink, P: Profile>(
 
     // The first blob that ends past the cursor, the one it can be inside.
     let first = blobs.next();
-    let mut place = Place { i: 0, blob: first, pairing: Pairing::default() };
+    let mut place = Place { i: 0, blob: first, pairing: Pairing::default(), ahead: Ahead::default() };
 
     match route {
         Route::Plain => place = lex_plain::<S, P>(input, n, &mut blobs, place, shapes, toks, bare_closes),
@@ -1335,11 +1344,13 @@ fn run_of_chunks(input: &[u8], i: usize, bytes: usize, beyond: usize) -> (usize,
 }
 
 /// The state of a lex between two of its runs: the cursor, the first blob
-/// that ends past it, and the bracket pairing.
+/// that ends past it, the bracket pairing, and what the walks past the cursor
+/// found.
 struct Place {
     i: usize,
     blob: Option<(usize, usize)>,
     pairing: Pairing,
+    ahead: Ahead,
 }
 
 /// The tokens that open from `place`'s cursor up to `to` by the plain form,
@@ -1359,7 +1370,8 @@ fn lex_plain<S: TokenSink, P: Profile>(
     // The run's end, never past the input's, so the loop's own test bounds
     // every index the body takes at the cursor.
     let n = to.min(input.len());
-    let Place { mut i, mut blob, mut pairing } = place;
+    let Place { mut i, mut blob, mut pairing, ahead: mut kept } = place;
+    let ahead = &mut kept;
 
     while i < n {
         // Collapse a high-entropy blob covering the cursor into one token.
@@ -1373,7 +1385,7 @@ fn lex_plain<S: TokenSink, P: Profile>(
         {
             // A high-entropy blob that is exactly base64-shaped is a Base64
             // token; every other blob stays Other.
-            let kind = if try_base64(input, i) == Some(end) {
+            let kind = if ahead.base64(input, i) == Some(end) {
                 TokenKind::Base64
             } else {
                 TokenKind::Other
@@ -1405,7 +1417,7 @@ fn lex_plain<S: TokenSink, P: Profile>(
             toks.emit(TokenKind::Whitespace, start, i);
         } else if P::QUOTES
             && b == b'"'
-            && let Some(end) = double_quoted_end(input, i)
+            && let Some(end) = ahead.strings.double(input, i)
         {
             toks.emit(TokenKind::Quoted, i, end);
             i = end;
@@ -1422,7 +1434,7 @@ fn lex_plain<S: TokenSink, P: Profile>(
             toks.emit(TokenKind::Quoted, start, i);
         } else if P::QUOTES
             && b == b'\''
-            && let Some(end) = single_quoted_end(input, i)
+            && let Some(end) = ahead.strings.single(input, i)
         {
             toks.emit(TokenKind::Quoted, i, end);
             i = end;
@@ -1430,11 +1442,15 @@ fn lex_plain<S: TokenSink, P: Profile>(
             // The typed recognizers and the word branch both begin by walking
             // the word run at `i`; it is walked once here and both read it.
             let (typed, word_end) = if P::TYPED {
-                if typed_token_possible(b) { try_typed_token(input, i) } else { (None, i) }
+                if typed_token_possible(b) { try_typed_token(input, i, ahead) } else { (None, i) }
             } else if b == b'#' {
                 (css_color_end(input, i).map(|end| (TokenKind::HexColor, end)), i)
             } else {
                 (None, i)
+            };
+            let typed = match typed {
+                None if P::TYPED && !shapes.is_empty() => address_before_shapes(input, i, word_end, ahead),
+                read => read,
             };
             if let Some((kind, end)) = typed {
                 toks.emit(kind, i, end);
@@ -1472,11 +1488,18 @@ fn lex_plain<S: TokenSink, P: Profile>(
                 // multi-byte letter joins the word instead of shattering into
                 // per-byte tokens. An ASCII word start already has its run.
                 i = if word_end > i { word_end } else { i + crate::byte_simd::word_run(&input[i..]) };
-                while let Some(len) = utf8_letter_at(input, i) {
-                    i += len;
-                    i += crate::byte_simd::word_run(&input[i..]);
+                let mut kind = TokenKind::Word;
+                if input.get(i).is_some_and(|&c| c >= 0x80) {
+                    let ascii = i;
+                    while let Some(len) = utf8_letter_at(input, i) {
+                        i += len;
+                        i += crate::byte_simd::word_run(&input[i..]);
+                    }
+                    if P::TYPED && address_goes_on(input, i, i > ascii) {
+                        (kind, i) = address_or_word(input, start, i, ahead);
+                    }
                 }
-                toks.emit(TokenKind::Word, start, i);
+                toks.emit(kind, start, i);
             } else if let Some(bk) = open_bracket(b) {
                 let idx = toks.emit(TokenKind::Open(bk), i, i + 1);
                 pairing.open(toks, idx);
@@ -1509,7 +1532,7 @@ fn lex_plain<S: TokenSink, P: Profile>(
             }
         }
     }
-    Place { i, blob, pairing }
+    Place { i, blob, pairing, ahead: kept }
 }
 
 /// The tokens that open from `place`'s cursor up to `to` by the span form,
@@ -1523,16 +1546,16 @@ fn lex_spans<S: TokenSink, P: Profile>(
     toks: &mut S,
     bare_closes: &mut Vec<usize>,
 ) -> Place {
-    let Place { mut i, mut blob, mut pairing } = place;
+    let Place { mut i, mut blob, mut pairing, mut ahead } = place;
     while i < to {
         let end = (i + LEX_SPAN).min(to);
         i = if crate::byte_simd::beyond_ascii(&input[i..end]) {
-            lex_span::<S, P, true>(input, i, end, blobs, &mut blob, shapes, toks, &mut pairing, bare_closes)
+            lex_span::<S, P, true>(input, i, end, blobs, &mut blob, shapes, toks, &mut pairing, &mut ahead, bare_closes)
         } else {
-            lex_span::<S, P, false>(input, i, end, blobs, &mut blob, shapes, toks, &mut pairing, bare_closes)
+            lex_span::<S, P, false>(input, i, end, blobs, &mut blob, shapes, toks, &mut pairing, &mut ahead, bare_closes)
         };
     }
-    Place { i, blob, pairing }
+    Place { i, blob, pairing, ahead }
 }
 
 /// The tokens of [`lex_spans`] that open in `i..to`, by the cold form where
@@ -1548,6 +1571,7 @@ fn lex_span<S: TokenSink, P: Profile, const COLD: bool>(
     shapes: &crate::custom::ShapeSet,
     toks: &mut S,
     pairing: &mut Pairing,
+    ahead: &mut Ahead,
     bare_closes: &mut Vec<usize>,
 ) -> usize {
     while i < to {
@@ -1562,7 +1586,7 @@ fn lex_span<S: TokenSink, P: Profile, const COLD: bool>(
         {
             // A high-entropy blob that is exactly base64-shaped is a Base64
             // token; every other blob stays Other.
-            let kind = if try_base64(input, i) == Some(end) {
+            let kind = if ahead.base64(input, i) == Some(end) {
                 TokenKind::Base64
             } else {
                 TokenKind::Other
@@ -1594,7 +1618,7 @@ fn lex_span<S: TokenSink, P: Profile, const COLD: bool>(
             toks.emit(TokenKind::Whitespace, start, i);
         } else if P::QUOTES
             && b == b'"'
-            && let Some(end) = double_quoted_end(input, i)
+            && let Some(end) = ahead.strings.double(input, i)
         {
             toks.emit(TokenKind::Quoted, i, end);
             i = end;
@@ -1611,7 +1635,7 @@ fn lex_span<S: TokenSink, P: Profile, const COLD: bool>(
             toks.emit(TokenKind::Quoted, start, i);
         } else if P::QUOTES
             && b == b'\''
-            && let Some(end) = single_quoted_end(input, i)
+            && let Some(end) = ahead.strings.single(input, i)
         {
             toks.emit(TokenKind::Quoted, i, end);
             i = end;
@@ -1619,11 +1643,15 @@ fn lex_span<S: TokenSink, P: Profile, const COLD: bool>(
             // The typed recognizers and the word branch both begin by walking
             // the word run at `i`; it is walked once here and both read it.
             let (typed, word_end) = if P::TYPED {
-                if typed_token_possible(b) { try_typed_token(input, i) } else { (None, i) }
+                if typed_token_possible(b) { try_typed_token(input, i, ahead) } else { (None, i) }
             } else if b == b'#' {
                 (css_color_end(input, i).map(|end| (TokenKind::HexColor, end)), i)
             } else {
                 (None, i)
+            };
+            let typed = match typed {
+                None if P::TYPED && !shapes.is_empty() => address_before_shapes(input, i, word_end, ahead),
+                read => read,
             };
             if let Some((kind, end)) = typed {
                 toks.emit(kind, i, end);
@@ -1662,17 +1690,22 @@ fn lex_span<S: TokenSink, P: Profile, const COLD: bool>(
                 // multi-byte letter joins the word instead of shattering into
                 // per-byte tokens. An ASCII word start already has its run.
                 i = if word_end > i { word_end } else { i + crate::byte_simd::word_run(&input[i..]) };
-                if COLD {
-                    if input.get(i).is_some_and(|&c| c >= 0x80) {
+                let mut kind = TokenKind::Word;
+                if input.get(i).is_some_and(|&c| c >= 0x80) {
+                    let ascii = i;
+                    if COLD {
                         i = word_end_past_ascii(input, i);
+                    } else {
+                        while let Some(len) = utf8_letter_at(input, i) {
+                            i += len;
+                            i += crate::byte_simd::word_run(&input[i..]);
+                        }
                     }
-                } else {
-                    while let Some(len) = utf8_letter_at(input, i) {
-                        i += len;
-                        i += crate::byte_simd::word_run(&input[i..]);
+                    if P::TYPED && address_goes_on(input, i, i > ascii) {
+                        (kind, i) = address_or_word(input, start, i, ahead);
                     }
                 }
-                toks.emit(TokenKind::Word, start, i);
+                toks.emit(kind, start, i);
             } else if let Some(bk) = open_bracket(b) {
                 let idx = toks.emit(TokenKind::Open(bk), i, i + 1);
                 pairing.open(toks, idx);
@@ -1856,18 +1889,30 @@ pub(crate) fn newline_breaks(input: &[u8], newline: usize) -> bool {
 /// reading from `from`, a byte it starts one at: the end of the last of them,
 /// at `to` or past it. `blobs` are the input's blob runs.
 pub(crate) fn lexed_past(input: &[u8], blobs: &[(usize, usize)], from: usize, to: usize) -> usize {
-    let mut ahead = blobs[blobs.partition_point(|&(_, end)| end <= from)..].iter().copied();
-    let place = Place { i: from, blob: ahead.next(), pairing: Pairing::default() };
-    lex_plain::<Count, Standard>(input, to, ahead, place, &crate::custom::ShapeSet::new(), &mut Count::default(), &mut Vec::new()).i
+    let mut later = blobs[blobs.partition_point(|&(_, end)| end <= from)..].iter().copied();
+    let place = Place { i: from, blob: later.next(), pairing: Pairing::default(), ahead: Ahead::default() };
+    lex_plain::<Count, Standard>(input, to, later, place, &crate::custom::ShapeSet::new(), &mut Count::default(), &mut Vec::new()).i
 }
 
-/// Whether a token opening with `b` reads the byte before it: a path's slash,
-/// a single quote, a sign and the lead byte of the minus sign. A lex that
-/// starts at such a token with the bytes before it gone reads the input's
-/// start there, where the lex of the whole input reads that byte, so a part
-/// of an input is not cut to begin with one.
-pub(crate) fn reads_back(b: u8) -> bool {
+/// Whether a token that opens at `at`, or after one space there, reads bytes
+/// before `at`. A path's slash, a single quote, a sign and the lead byte of the
+/// minus sign read the byte before them. A number after a comma, with at most
+/// one space between, reads the comma, which makes it a column and no latitude
+/// ([`try_geo`]). A group in a list of hex digits, as `CD` in `AB:CD`, reads the
+/// groups before it ([`goes_on_a_list`]).
+///
+/// A lex that starts there with those bytes gone reads the input's start, where
+/// the lex of the whole input reads the bytes, so a part of an input is not cut
+/// to begin at such a byte.
+pub(crate) fn reads_back(input: &[u8], at: usize) -> bool {
+    let Some(&b) = input.get(at) else {
+        return false;
+    };
+    let in_a_list = |b: u8| b.is_ascii_hexdigit() || matches!(b, b':' | b'-');
+    let before = input[..at].strip_suffix(b" ").unwrap_or(&input[..at]);
     matches!(b, b'/' | b'\'' | b'-' | b'+' | 0xE2)
+        || ((b.is_ascii_digit() || b == b' ') && before.ends_with(b","))
+        || (at > 0 && in_a_list(input[at - 1]) && in_a_list(b))
 }
 
 /// More separators than any recognizer reads across: a card's groups, a
@@ -1877,11 +1922,10 @@ pub(crate) fn reads_back(b: u8) -> bool {
 const SEPARATORS_READ: usize = 8;
 
 /// Whether every recognizer that reads from a token's start stops at `b`,
-/// unless it crosses `b` as one of a bounded number of separators: a URL's
-/// body runs to the next whitespace, `"`, `<` or `>`, and every other
-/// recognizer's bytes are a subset of a URL's.
+/// unless it crosses `b` as one of a bounded number of separators: a URL ends
+/// there, and every other recognizer's bytes are a subset of a URL's.
 const fn stops_recognizers(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b'"' | b'<' | b'>')
+    ends_a_url(b)
 }
 
 /// How many of `toks`, the tokens a lex of `input` made from its first byte on
@@ -1899,10 +1943,10 @@ const fn stops_recognizers(b: u8) -> bool {
 /// that no backslash or char literal carries over, and the bytes
 /// [`char_literal_holds`] reads beside that newline; a byte no recognizer
 /// opens at and no branch reads past, only itself; any other byte beyond
-/// ASCII, its character; a plain word or number the chain is not entered
-/// for, its runs, the bytes [`refused_before_the_chain`] reads, and the
-/// character after the word or the byte after the number; and any other
-/// start, past the [`SEPARATORS_READ`]th byte at or after it that
+/// ASCII, its character; a plain word or number that its runs decide
+/// ([`decided_by_its_runs`]), those runs, the bytes
+/// [`refused_before_the_chain`] reads and the byte after the runs; and any
+/// other start, past the [`SEPARATORS_READ`]th byte at or after it that
 /// [`stops_recognizers`] names.
 ///
 /// A kind declared from a pattern fuses the tokens its pattern matches over
@@ -1985,7 +2029,7 @@ fn settled_unfused(input: &[u8], toks: &[Token], blobs: &[(usize, usize)], shape
                 end
             } else if b >= 0x80 && b != 0xE2 && utf8_letter_at(input, start).is_none() {
                 (start + 4).max(end)
-            } else if b.is_ascii_alphanumeric() && refused_before_the_chain(input, start, &RunFacts::at(input, start)) {
+            } else if b.is_ascii_alphanumeric() && decided_by_its_runs(input, start) {
                 (end + 4).max(start + 6)
             } else {
                 while stops.front().is_some_and(|&s| s < start) {
@@ -2012,113 +2056,160 @@ fn settled_unfused(input: &[u8], toks: &[Token], blobs: &[(usize, usize)], shape
     toks.len()
 }
 
-/// If a double-quoted string starts at byte `i`, return the byte just past its
-/// closing quote: the first unescaped quote after it on the same line. Inside
-/// the string a backslash escapes the byte after it, so an escaped quote does
-/// not close it and an escaped line ending, LF or CRLF, continues it onto the
-/// next line, as a C string continues. A newline reached first, or the input's
-/// end, means no string opened, and the quote is a plain byte.
+/// The strings of one scan, which comes to the quotes of an input in order.
 ///
-/// The string is held to its line so an odd quote cannot invert the reading
-/// of every line after it: a stray quote in a comment, a regular expression,
-/// a raw string of another syntax or a sentence costs the rest of its own
-/// line and no more. A multi-line string, a Python docstring among them, lexes
-/// as the tokens it holds, as a single-quoted string that runs past its line
-/// does.
-pub(crate) fn double_quoted_end(input: &[u8], i: usize) -> Option<usize> {
-    if input.get(i) != Some(&b'"') {
-        return None;
-    }
-    let mut j = i + 1;
-    while j < input.len() {
-        match input[j] {
-            b'\\' => j += escape_width(input, j),
-            b'"' => return Some(j + 1),
-            b'\n' => return None,
-            _ => j += 1,
-        }
-    }
-    None
+/// The walk from a quote ends at the quote that closes the string, or at the
+/// byte that shows that no string opened. Each quote of its kind before that
+/// byte is one that a backslash escapes, and a walk from there takes the same
+/// steps to the same byte. So the scan keeps what the last walk found, and
+/// answers a quote inside it without a walk: a line of a thousand `\"` is read
+/// once and not a thousand times.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Strings {
+    double: Walk,
+    single: Walk,
 }
 
-/// [`double_quoted_end`] read off `closes`, the double quotes and newlines of
-/// `input`, rather than walked to: the first of them after the opening quote
-/// that no backslash escapes decides, a quote closing the string and a newline
-/// leaving none, as the input's end does. A byte is escaped where an odd run of
-/// backslashes is directly before it, or before the CR of the CRLF whose LF
-/// it is, counted back no further than the opening quote, which is the walk's
-/// pairing read from the other end.
-///
-/// The parallel lexer's and the byte routes' quote scans visit only a file's
-/// quote bytes, and a walk would cost them every byte of every string - on
-/// JSON, half the file. Reading the positions instead costs a string only the
-/// quotes and newlines inside it, its bytes classified a block at a time. Two
-/// searches per string, one for the close and one for a newline before it,
-/// measured 1.6 to 1.9 times as slow on 4 and 16 MB of configuration and data
-/// files, whose strings are short enough that a search's setup costs more than
-/// its speed saves. The lexer, which reads every byte of a string anyway,
-/// walks. A test holds the two to one answer at every double quote of real
-/// source.
-pub(crate) fn double_quoted_end_at(
-    input: &[u8],
-    i: usize,
-    closes: &mut crate::byte_simd::CloseOrNewlinePositions<'_>,
-) -> Option<usize> {
-    if input.get(i) != Some(&b'"') {
-        return None;
-    }
-    let mut from = i + 1;
-    loop {
-        let q = closes.next_at_or_after(from)?;
-        let at = if input[q] == b'\n' && q > i + 1 && input[q - 1] == b'\r' { q - 1 } else { q };
-        let mut run = 0;
-        while at - run > i + 1 && input[at - run - 1] == b'\\' {
-            run += 1;
-        }
-        if run % 2 == 0 {
-            return (input[q] == b'"').then_some(q + 1);
-        }
-        from = q + 1;
-    }
+/// What the last walk from a quote found.
+#[derive(Clone, Copy, Default)]
+struct Walk {
+    /// The byte the walk ended at: a quote of its kind before it has the same
+    /// answer.
+    to: usize,
+    /// The byte just past the close, or `None` where no string opened.
+    end: Option<usize>,
 }
 
-/// If a single-quoted string starts at byte `i`, return the byte just past
-/// its closing quote. The quote opens one only where no word byte precedes
-/// it, so the apostrophe of `don't`, the elision of `Γι' αυτό` and the foot
-/// mark of `5'10` open nothing; nor does a quote followed by one lowercase
-/// letter and whitespace, the article and elisions Afrikaans and Dutch write
-/// as `'n`, `'t`, `'s` and `'k`, while `'I was there,'` opens; nor does a
-/// quote beside another, the `''` of wiki markup and of an empty string. The
-/// first unescaped quote after it on the same line decides: it closes the
-/// string where no word byte follows it, and where one does nothing opened,
-/// since no language that writes such strings holds an unescaped quote
-/// inside one - so the second quote of `&'a str) -> &'a str` and of `'90s
-/// and '80s` leaves those without a string, while `'n 'massiewe aanval'`
-/// holds one string. A backslash escapes the byte after it, or
-/// the CRLF after it. An opener with no quote after it on its line -
-/// `'static` - is left to the ordinary paths.
-pub(crate) fn single_quoted_end(input: &[u8], i: usize) -> Option<usize> {
-    if input.get(i) != Some(&b'\'') || (i > 0 && joins_word(input[i - 1])) {
-        return None;
-    }
-    if (i > 0 && input[i - 1] == b'\'') || input.get(i + 1) == Some(&b'\'') {
-        return None;
-    }
-    if input.get(i + 1).is_some_and(u8::is_ascii_lowercase)
-        && input.get(i + 2).is_none_or(|&c| c.is_ascii_whitespace())
-    {
-        return None;
-    }
-    let mut j = i + 1;
-    while j < input.len() {
-        match input[j] {
-            b'\\' => j += escape_width(input, j),
-            b'\n' => return None,
-            b'\'' => return (!input.get(j + 1).is_some_and(|&c| joins_word(c))).then_some(j + 1),
-            _ => j += 1,
+impl Strings {
+    /// If a double-quoted string starts at byte `i`, return the byte just past
+    /// its closing quote: the first unescaped quote after it on the same line.
+    /// Inside the string a backslash escapes the byte after it, so an escaped
+    /// quote does not close it and an escaped line ending, LF or CRLF,
+    /// continues it onto the next line, as a C string continues. A newline
+    /// reached first, or the input's end, means no string opened, and the quote
+    /// is a plain byte.
+    ///
+    /// The string is held to its line so an odd quote cannot invert the reading
+    /// of every line after it: a stray quote in a comment, a regular
+    /// expression, a raw string of another syntax or a sentence costs the rest
+    /// of its own line and no more. A multi-line string, a Python docstring
+    /// among them, lexes as the tokens it holds, as a single-quoted string that
+    /// runs past its line does.
+    pub(crate) fn double(&mut self, input: &[u8], i: usize) -> Option<usize> {
+        if input.get(i) != Some(&b'"') {
+            return None;
         }
+        if i >= self.double.to {
+            let mut j = i + 1;
+            let mut end = None;
+            while j < input.len() {
+                match input[j] {
+                    b'\\' => j += escape_width(input, j),
+                    b'"' => {
+                        end = Some(j + 1);
+                        break;
+                    }
+                    b'\n' => break,
+                    _ => j += 1,
+                }
+            }
+            self.double = Walk { to: j, end };
+        }
+        self.double.end
     }
-    None
+
+    /// [`Strings::double`] read off `closes`, the double quotes and newlines of
+    /// `input`, rather than walked to: the first of them after the opening quote
+    /// that no backslash escapes decides, a quote closing the string and a
+    /// newline leaving none, as the input's end does. A byte is escaped where an
+    /// odd run of backslashes is directly before it, or before the CR of the
+    /// CRLF whose LF it is, counted back no further than the opening quote,
+    /// which is the walk's pairing read from the other end.
+    ///
+    /// The parallel lexer's and the byte routes' quote scans visit only a file's
+    /// quote bytes, and a walk would cost them every byte of every string - on
+    /// JSON, half the file. Reading the positions instead costs a string only
+    /// the quotes and newlines inside it, its bytes classified a block at a
+    /// time. Two searches per string, one for the close and one for a newline
+    /// before it, measured 1.6 to 1.9 times as slow on 4 and 16 MB of
+    /// configuration and data files, whose strings are short enough that a
+    /// search's setup costs more than its speed saves. The lexer, which reads
+    /// every byte of a string anyway, walks. A test holds the two to one answer
+    /// at every double quote of real source.
+    pub(crate) fn double_at(
+        &mut self,
+        input: &[u8],
+        i: usize,
+        closes: &mut crate::byte_simd::CloseOrNewlinePositions<'_>,
+    ) -> Option<usize> {
+        if input.get(i) != Some(&b'"') {
+            return None;
+        }
+        if i >= self.double.to {
+            let mut from = i + 1;
+            self.double = loop {
+                let Some(q) = closes.next_at_or_after(from) else {
+                    break Walk { to: input.len(), end: None };
+                };
+                let at = if input[q] == b'\n' && q > i + 1 && input[q - 1] == b'\r' { q - 1 } else { q };
+                let mut run = 0;
+                while at - run > i + 1 && input[at - run - 1] == b'\\' {
+                    run += 1;
+                }
+                if run % 2 == 0 {
+                    break Walk { to: q, end: (input[q] == b'"').then_some(q + 1) };
+                }
+                from = q + 1;
+            };
+        }
+        self.double.end
+    }
+
+    /// If a single-quoted string starts at byte `i`, return the byte just past
+    /// its closing quote. The quote opens one only where no word byte precedes
+    /// it, so the apostrophe of `don't`, the elision of `Γι' αυτό` and the foot
+    /// mark of `5'10` open nothing; nor does a quote followed by one lowercase
+    /// letter and whitespace, the article and elisions Afrikaans and Dutch write
+    /// as `'n`, `'t`, `'s` and `'k`, while `'I was there,'` opens; nor does a
+    /// quote beside another, the `''` of wiki markup and of an empty string. The
+    /// first unescaped quote after it on the same line decides: it closes the
+    /// string where no word byte follows it, and where one does nothing opened,
+    /// since no language that writes such strings holds an unescaped quote
+    /// inside one - so the second quote of `&'a str) -> &'a str` and of `'90s
+    /// and '80s` leaves those without a string, while `'n 'massiewe aanval'`
+    /// holds one string. A backslash escapes the byte after it, or
+    /// the CRLF after it. An opener with no quote after it on its line -
+    /// `'static` - is left to the ordinary paths.
+    pub(crate) fn single(&mut self, input: &[u8], i: usize) -> Option<usize> {
+        if input.get(i) != Some(&b'\'') || (i > 0 && joins_word(input[i - 1])) {
+            return None;
+        }
+        if (i > 0 && input[i - 1] == b'\'') || input.get(i + 1) == Some(&b'\'') {
+            return None;
+        }
+        if input.get(i + 1).is_some_and(u8::is_ascii_lowercase)
+            && input.get(i + 2).is_none_or(|&c| c.is_ascii_whitespace())
+        {
+            return None;
+        }
+        if i >= self.single.to {
+            let mut j = i + 1;
+            let mut end = None;
+            while j < input.len() {
+                match input[j] {
+                    b'\\' => j += escape_width(input, j),
+                    b'\n' => break,
+                    b'\'' => {
+                        end = (!input.get(j + 1).is_some_and(|&c| joins_word(c))).then_some(j + 1);
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+            self.single = Walk { to: j, end };
+        }
+        self.single.end
+    }
 }
 
 /// The end of the number that opens at the digit `input[start]`.
@@ -2185,6 +2276,47 @@ fn word_end_past_ascii(input: &[u8], mut i: usize) -> usize {
         }
     }
     i
+}
+
+/// Whether an email address that has the word before `at` in its local part can
+/// go on at `at`. Where the word has a letter `beyond` ASCII, an `@`, a sign of
+/// a local part or a combining mark can follow it, and every byte beyond ASCII
+/// can be a mark's. Where it has none, the mark is one for Latin letters,
+/// `U+0300` to `U+036F`, whose first byte is `0xCC` or `0xCD`.
+#[inline(always)]
+fn address_goes_on(input: &[u8], at: usize, beyond: bool) -> bool {
+    match input.get(at) {
+        Some(b'@' | b'.' | b'%' | b'+' | b'-' | 0x80..) if beyond => true,
+        Some(0xCC | 0xCD) => true,
+        _ => false,
+    }
+}
+
+/// The token at `start`, where the word from there to `end` can be in an email
+/// address by [`address_goes_on`]: the address, the word, or the word as far as
+/// an address that opens inside it. Kept out of line and cold, as
+/// [`word_end_past_ascii`] is.
+#[cold]
+#[inline(never)]
+fn address_or_word(input: &[u8], start: usize, end: usize, ahead: &mut Ahead) -> (TokenKind, usize) {
+    if let Some(address) = try_email(input, start, ahead) {
+        return (TokenKind::Email, address);
+    }
+    let cut = if start < ahead.address && ahead.address < end { ahead.address } else { end };
+    (TokenKind::Word, cut)
+}
+
+/// The email address at `i`, where the ASCII word bytes from there end at
+/// `word_end`, before a byte beyond ASCII. Read before the shapes that are
+/// tried after the built-in kinds, as an address of ASCII letters is.
+#[cold]
+#[inline(never)]
+fn address_before_shapes(input: &[u8], i: usize, word_end: usize, ahead: &mut Ahead) -> Option<(TokenKind, usize)> {
+    let opens = is_word_byte(input[i]) || utf8_letter_at(input, i).is_some();
+    if !opens || !matches!(input.get(word_end), Some(0x80..)) {
+        return None;
+    }
+    try_email(input, i, ahead).map(|end| (TokenKind::Email, end))
 }
 
 /// The end of the word of letters starting at `i`, under a profile with
@@ -2424,6 +2556,46 @@ impl RunFacts {
     }
 }
 
+/// What one lex keeps of the walks that read past its cursor.
+///
+/// Some tokens show only at the far end of a run: an email address at its `@`,
+/// a URL at its `://`. Where that byte is missing, each word of the run would
+/// walk to the same end again, and the time of a long `a.a.a.a` would grow with
+/// the square of its length. The cursor of a lex only moves forward, so a start
+/// before one of these bytes is inside the run that was walked last, and the
+/// run has the same answer for it.
+#[derive(Clone, Copy, Default)]
+struct Ahead {
+    strings: Strings,
+    /// No URL opens before this byte.
+    url: usize,
+    /// No email address opens before this byte.
+    email: usize,
+    /// Where an email address opens that was found from a start before it. A
+    /// word that reaches past this byte ends there, as `联系` does in
+    /// `联系ann@example.com`.
+    address: usize,
+    /// No JWT opens before this byte.
+    jwt: usize,
+    /// No version has a suffix that opens before this byte.
+    suffix: usize,
+    /// The end of the run of base64 characters that was walked last. Whether a
+    /// start in it opens a token depends on the length from there, so only the
+    /// end is kept.
+    base64: usize,
+}
+
+impl Ahead {
+    /// [`try_base64`] at `i`, the end of the run walked to once for all the
+    /// starts in it.
+    fn base64(&mut self, input: &[u8], i: usize) -> Option<usize> {
+        if i >= self.base64 {
+            self.base64 = base64_run_end(input, i);
+        }
+        base64_end(input, i, self.base64)
+    }
+}
+
 /// Recognize a typed token at `i`, also returning the end of the word run
 /// there so the word branch that follows a refusal does not walk it again.
 ///
@@ -2432,14 +2604,16 @@ impl RunFacts {
 /// byte follows and that does not open a JWT header, or a bare digit run
 /// under thirteen digits that no joining byte follows and that is not a
 /// four-digit group before a space. Such a start is refused here, inside the
-/// lexer loop this is inlined into, without entering the chain's frame.
+/// lexer loop this is inlined into, without entering the chain's frame. Where
+/// a letter beyond ASCII continues such a word, the word branch reads the email
+/// address that can open there ([`address_or_word`]).
 #[inline(always)]
-fn try_typed_token(input: &[u8], i: usize) -> (Option<(TokenKind, usize)>, usize) {
+fn try_typed_token(input: &[u8], i: usize, ahead: &mut Ahead) -> (Option<(TokenKind, usize)>, usize) {
     let facts = RunFacts::at(input, i);
     if refused_before_the_chain(input, i, &facts) {
         return (None, facts.word_end);
     }
-    (try_typed_token_chain(input, i, Some(&facts)), facts.word_end)
+    (try_typed_token_chain(input, i, Some(&facts), ahead), facts.word_end)
 }
 
 /// Whether the start at `i`, whose runs are `facts`, is a plain word or a
@@ -2474,12 +2648,22 @@ fn refused_before_the_chain(input: &[u8], i: usize, facts: &RunFacts) -> bool {
     plain_word || plain_number
 }
 
+/// Whether the runs at `start`, a letter or a digit, decide the token there:
+/// the chain is not entered, and no byte beyond ASCII follows them. A letter
+/// there continues the word, and the word can open an email address, whose
+/// `@` is further on.
+fn decided_by_its_runs(input: &[u8], start: usize) -> bool {
+    let facts = RunFacts::at(input, start);
+    refused_before_the_chain(input, start, &facts) && !matches!(input.get(facts.word_end), Some(0x80..))
+}
+
 /// The recognizer chain, most distinctive first: each recognizer checks its
 /// start byte and returns `None` cheaply when the span is not its shape, so an
 /// ordinary number or word falls through to the default classifier. With
 /// `facts`, a recognizer is called only where the bytes after the runs leave
 /// it a way to succeed; without, every recognizer its start byte allows is
-/// called. The two must agree everywhere, which is what the gate test checks.
+/// called. The two must agree everywhere, which is what the gate test checks,
+/// and so must a chain with what `ahead` keeps and one with nothing in it.
 /// Kept out of line: its frame holds every recognizer's locals, and the plain
 /// starts [`try_typed_token`] refuses never enter it.
 #[inline(never)]
@@ -2487,6 +2671,7 @@ fn try_typed_token_chain(
     input: &[u8],
     i: usize,
     facts: Option<&RunFacts>,
+    ahead: &mut Ahead,
 ) -> Option<(TokenKind, usize)> {
     // Each recognizer already refuses a start byte it cannot begin with, but
     // reaching that refusal costs a call, and the chain runs at every token
@@ -2512,13 +2697,13 @@ fn try_typed_token_chain(
     // at the colon or at one of those three.
     if alpha
         && gate(&|f| matches!(after_word(f), Some(b':' | b'+' | b'.' | b'-')))
-        && let Some(end) = try_url(input, i)
+        && let Some(end) = try_url(input, i, &mut ahead.url)
     {
         return Some((TokenKind::Url, end));
     }
     // A JWT is anchored by its `eyJ` header prefix, so it never steals a plain
     // dotted identifier.
-    if b == b'e' && let Some(end) = try_jwt(input, i) {
+    if b == b'e' && let Some(end) = try_jwt(input, i, &mut ahead.jwt) {
         return Some((TokenKind::Jwt, end));
     }
     // Anchored by a leading `+`, so it never steals a bare number.
@@ -2567,10 +2752,11 @@ fn try_typed_token_chain(
     if digit && gate(&octet_then_dot) && let Some(end) = try_cidr(input, i) {
         return Some((TokenKind::Cidr, end));
     }
-    // A local part runs over the word bytes and `.%+-` to the `@`.
-    if (alpha || digit)
-        && gate(&|f| matches!(after_word(f), Some(b'@' | b'.' | b'%' | b'+' | b'-')))
-        && let Some(end) = try_email(input, i)
+    // A local part has word bytes, `.%+-` and letters beyond ASCII before
+    // its `@`.
+    if (alpha || digit || b == b'_')
+        && gate(&|f| matches!(after_word(f), Some(b'@' | b'.' | b'%' | b'+' | b'-' | 0x80..)))
+        && let Some(end) = try_email(input, i, ahead)
     {
         return Some((TokenKind::Email, end));
     }
@@ -2615,7 +2801,7 @@ fn try_typed_token_chain(
     // The first part, `v`-prefixed or not, is the word run and ends at a dot.
     if (digit || b == b'v' || b == b'V')
         && gate(&|f| after_word(f) == Some(b'.'))
-        && let Some(end) = try_semver(input, i)
+        && let Some(end) = try_semver(input, i, &mut ahead.suffix)
     {
         return Some((TokenKind::Version, end));
     }
@@ -2665,7 +2851,7 @@ fn try_typed_token_chain(
     // fourteen bytes when it is inside the word run, and continues past
     // the run only through `+` or `/`.
     if gate(&|f| f.word_end - i >= TYPED_WORD_RUN || matches!(after_word(f), Some(b'+' | b'/')))
-        && let Some(end) = try_base64(input, i)
+        && let Some(end) = ahead.base64(input, i)
     {
         return Some((TokenKind::Base64, end));
     }
@@ -2681,30 +2867,29 @@ fn try_typed_token_chain(
     None
 }
 
-/// A JSON Web Token: three `.`-separated base64url segments. Anchored by the
-/// `eyJ` header prefix (the base64url of a JSON object's `{"`), which every JWT
-/// carries and which makes a false positive essentially impossible.
-fn try_jwt(input: &[u8], i: usize) -> Option<usize> {
-    if !input[i..].starts_with(b"eyJ") {
+/// A JSON Web Token: three `.`-separated base64url segments, the last of them
+/// empty where the token has no signature (RFC 7519 section 6.1). Anchored by
+/// the `eyJ` header prefix (the base64url of a JSON object's `{"`), which every
+/// JWT carries and which makes a false positive essentially impossible.
+///
+/// What follows the header does not depend on where in it the walk starts, so a
+/// header with no token refuses every start in it: `none_before` is its end.
+fn try_jwt(input: &[u8], i: usize, none_before: &mut usize) -> Option<usize> {
+    if i < *none_before || !input[i..].starts_with(b"eyJ") {
         return None;
     }
-    let is_b64url = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
-    let seg = |mut j: usize| -> Option<usize> {
-        let start = j;
-        while j < input.len() && is_b64url(input[j]) {
-            j += 1;
+    let is_b64url = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    let segment_end = |j: usize| j + input[j..].iter().take_while(|&b| is_b64url(b)).count();
+    let dot_at = |j: usize| input.get(j) == Some(&b'.');
+    let header = segment_end(i);
+    if dot_at(header) {
+        let payload = segment_end(header + 1);
+        if payload > header + 1 && dot_at(payload) {
+            return Some(segment_end(payload + 1));
         }
-        (j > start).then_some(j)
-    };
-    let a = seg(i)?;
-    if input.get(a) != Some(&b'.') {
-        return None;
     }
-    let b = seg(a + 1)?;
-    if input.get(b) != Some(&b'.') {
-        return None;
-    }
-    seg(b + 1)
+    *none_before = header;
+    None
 }
 
 /// The group lengths a grouped card number is printed in, longest first so
@@ -2879,11 +3064,18 @@ fn luhn_ok(digits: &[u8]) -> bool {
 /// base64-only char (`+` `/` `=`) or a mix of a digit with both cases - so a
 /// plain word or a camelCase identifier is not read as base64.
 pub(crate) fn try_base64(input: &[u8], i: usize) -> Option<usize> {
-    let mut j = i;
-    while j < input.len() && (input[j].is_ascii_alphanumeric() || matches!(input[j], b'+' | b'/')) {
-        j += 1;
-    }
-    let body = j;
+    base64_end(input, i, base64_run_end(input, i))
+}
+
+/// The end of the run of `[A-Za-z0-9+/]` from `i` on.
+fn base64_run_end(input: &[u8], i: usize) -> usize {
+    i + input[i..].iter().take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')).count()
+}
+
+/// The end of the token that [`try_base64`] reads at `i`, a start in a run that
+/// ends at `body`.
+fn base64_end(input: &[u8], i: usize, body: usize) -> Option<usize> {
+    let mut j = body;
     let mut pad = 0;
     while j < input.len() && input[j] == b'=' && pad < 2 {
         j += 1;
@@ -2922,9 +3114,10 @@ const GEO_MIN_FRACTION: usize = 4;
 /// digits.
 fn try_geo(input: &[u8], i: usize) -> Option<usize> {
     // A comma just before, over at most one literal space, puts this inside
-    // a longer run. Only a space is stepped over, never a newline, so a
-    // chunk-local lex reads this the same as a whole-input one: every chunk
-    // boundary directly follows a newline.
+    // a longer run. Only a space is stepped over, never a newline, and no part
+    // of an input that is lexed alone begins at such a number on its line
+    // ([`reads_back`] and the parallel lexer's cuts), so a part reads this as
+    // the whole input does.
     let before = input[..i].strip_suffix(b" ").unwrap_or(&input[..i]);
     if before.ends_with(b",") {
         return None;
@@ -3091,64 +3284,246 @@ fn url_kept(body: &[u8]) -> usize {
     end
 }
 
-/// `scheme://rest`, where `rest` runs to the next whitespace, quote, or
-/// angle bracket, less the punctuation [`url_kept`] leaves out.
-fn try_url(input: &[u8], i: usize) -> Option<usize> {
-    let n = input.len();
-    let mut j = i;
-    if j >= n || !input[j].is_ascii_alphabetic() {
-        return None;
-    }
-    j += 1;
-    while j < n
-        && (input[j].is_ascii_alphanumeric() || matches!(input[j], b'+' | b'.' | b'-'))
-    {
-        j += 1;
-    }
-    if j + 3 > n || &input[j..j + 3] != b"://" {
-        return None;
-    }
-    j += 3;
-    let body = j;
-    while j < n && !input[j].is_ascii_whitespace() && !matches!(input[j], b'"' | b'<' | b'>') {
-        j += 1;
-    }
-    let kept = url_kept(&input[body..j]);
-    if kept == 0 { None } else { Some(body + kept) }
+/// Whether a URL's body ends at `b`, which is not part of it: a space or a
+/// control byte, such as a newline or the NUL between two strings of a program,
+/// a double quote or an angle bracket.
+pub(crate) const fn ends_a_url(b: u8) -> bool {
+    b.is_ascii_control() || matches!(b, b' ' | b'"' | b'<' | b'>')
 }
 
-/// `local@domain.tld`, with a 2+ letter top-level domain. A dot after the
-/// domain is the text's, as the one ending a sentence is.
-fn try_email(input: &[u8], i: usize) -> Option<usize> {
-    let n = input.len();
-    let mut j = i;
-    let local = j;
-    while j < n
-        && (input[j].is_ascii_alphanumeric() || matches!(input[j], b'.' | b'_' | b'%' | b'+' | b'-'))
-    {
-        j += 1;
-    }
-    if j == local || j >= n || input[j] != b'@' {
+/// `scheme://rest`, where `rest` runs to the next byte that [`ends_a_url`]
+/// names, less the punctuation [`url_kept`] leaves out.
+///
+/// What follows the scheme does not depend on where in it the walk starts, so a
+/// scheme with no URL refuses every start in it: `none_before` is its end.
+fn try_url(input: &[u8], i: usize, none_before: &mut usize) -> Option<usize> {
+    if i < *none_before || !input.get(i).is_some_and(u8::is_ascii_alphabetic) {
         return None;
     }
-    j += 1;
-    let domain = j;
-    while j < n && (input[j].is_ascii_alphanumeric() || matches!(input[j], b'.' | b'-')) {
-        j += 1;
+    let scheme = i + input[i..].iter().take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-')).count();
+    if input[scheme..].starts_with(b"://") {
+        let body = scheme + 3;
+        let end = body + input[body..].iter().take_while(|&&b| !ends_a_url(b)).count();
+        let kept = url_kept(&input[body..end]);
+        if kept > 0 {
+            return Some(body + kept);
+        }
     }
-    let end = domain + input[domain..j].iter().rposition(|&c| c != b'.').map_or(0, |last| last + 1);
-    let dom = &input[domain..end];
-    let last_dot = dom.iter().rposition(|&c| c == b'.')?;
-    let tld = &dom[last_dot + 1..];
-    if tld.len() < 2 || !tld.iter().all(u8::is_ascii_alphabetic) {
+    *none_before = scheme;
+    None
+}
+
+/// `local@domain.tld`, with letters of any script (RFC 6531 and RFC 5890) and a
+/// top-level domain of two letters or more. A dot or a hyphen after the domain
+/// is the text's, as the dot ending a sentence is.
+///
+/// A text in another script directly before or after an address is not a part
+/// of it: `联系ann@example.com谢谢` has the address `ann@example.com`. Where the
+/// address opens after `i`, there is none at `i`, and `ahead` keeps where it
+/// opens.
+///
+/// What follows the local part does not depend on where in it the walk starts,
+/// so a local part with no address refuses every start in it: `ahead` keeps its
+/// end.
+fn try_email(input: &[u8], i: usize, ahead: &mut Ahead) -> Option<usize> {
+    if i < ahead.email {
         return None;
     }
-    Some(end)
+    let ascii = i + input[i..].iter().take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')).count();
+    let local = match input.get(ascii) {
+        Some(0x80..) => local_part(input, i),
+        _ => LocalPart { start: i, end: ascii, tail: None },
+    };
+    let end = if local.end > i && input.get(local.end) == Some(&b'@') { domain_end(input, local.end + 1) } else { None };
+    let Some(end) = end else {
+        ahead.email = local.end;
+        return None;
+    };
+    let opens = local.opens(input, &input[local.end + 1..end]);
+    if opens == i {
+        return Some(end);
+    }
+    ahead.email = opens;
+    ahead.address = opens;
+    None
+}
+
+/// The scripts that the email recognizer tells apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Script {
+    /// Latin, with the letters of ASCII.
+    Latin,
+    /// A script with no space between two words, such as Chinese, Japanese and
+    /// Thai, or Korean, whose endings follow a foreign word with no space.
+    Unspaced,
+    /// Every other script.
+    Spaced,
+}
+
+impl Script {
+    /// The script of the letter `c`. `None` for a digit, a sign and a combining
+    /// mark, which are written with the letters of any script.
+    fn of(c: char) -> Option<Self> {
+        if c.is_ascii() {
+            return c.is_ascii_alphabetic().then_some(Self::Latin);
+        }
+        is_letter(c).then(|| match u32::from(c) {
+            0x00AA..=0x02FF | 0x1D00..=0x1DBF | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xAB30..=0xAB6F => Self::Latin,
+            0x0E00..=0x109F | 0x1100..=0x11FF | 0x1780..=0x17FF | 0x1950..=0x19FF | 0x1A20..=0x1AAF | 0x2E80..=0xA4CF
+            | 0xA960..=0xA9FF | 0xAA60..=0xAADF | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFF66..=0xFFDC | 0x1B000..=0x1B2FF
+            | 0x20000..=0x3FFFF => Self::Unspaced,
+            _ => Self::Spaced,
+        })
+    }
+}
+
+/// Whether a token that ends at `end` cuts a word: it ends with a letter or a
+/// digit, and a letter, a digit or `_` follows. No word is cut beside a letter
+/// of a script with no space between two words, since nothing in such a text
+/// shows where a word ends.
+pub(crate) fn cuts_a_word(input: &[u8], end: usize) -> bool {
+    let in_a_word = |c: char| crate::bytepat::is_word_char(c) && Script::of(c) != Some(Script::Unspaced);
+    let after = match input.get(end) {
+        Some(&b) if b < 0x80 => Some(char::from(b)),
+        Some(_wide) => utf8_wide_at(input, end).map(|(c, _)| c),
+        None => None,
+    };
+    if !after.is_some_and(in_a_word) {
+        return false;
+    }
+    let before = match end.checked_sub(1).map(|at| input[at]) {
+        Some(b) if b < 0x80 => Some(char::from(b)),
+        Some(_wide) => (2..=end.min(4)).find_map(|width| utf8_wide_at(input, end - width).filter(|&(_, length)| length == width)).map(|(c, _)| c),
+        None => None,
+    };
+    before.is_some_and(|c| c != '_' && in_a_word(c))
+}
+
+/// The character at `at` and its length, where an address can have it: a letter
+/// of any script, a combining mark, a digit of ASCII or of a script's own
+/// block, or one of `signs`.
+fn address_char(input: &[u8], at: usize, signs: &[u8]) -> Option<(char, usize)> {
+    let &b = input.get(at)?;
+    if b < 0x80 {
+        return (b.is_ascii_alphanumeric() || signs.contains(&b)).then_some((char::from(b), 1));
+    }
+    utf8_wide_at(input, at).filter(|&(c, _)| {
+        is_letter(c)
+            || unicode_normalization::char::is_combining_mark(c)
+            || (c.is_numeric() && matches!(u32::from(c), 0x0660..=0x1A99 | 0xA620..=0xABF9))
+    })
+}
+
+/// The local part of an address, with the text directly before the address.
+struct LocalPart {
+    /// Where the characters after the last letter of another script start.
+    start: usize,
+    /// Where the characters end, which is at the `@` of an address.
+    end: usize,
+    /// Where the digits and signs after the last letter start, where the
+    /// script of that letter is [`Script::Unspaced`].
+    tail: Option<usize>,
+}
+
+/// The local part whose characters start at `i`.
+fn local_part(input: &[u8], i: usize) -> LocalPart {
+    let (mut start, mut at, mut letters_end) = (i, i, i);
+    let mut script = None;
+    while let Some((c, len)) = address_char(input, at, b"._%+-") {
+        if let Some(of) = Script::of(c) {
+            if script.is_some_and(|before| before != of) {
+                start = letters_end;
+            }
+            script = Some(of);
+            letters_end = at + len;
+        } else if letters_end == at && !c.is_ascii() {
+            letters_end = at + len;
+        }
+        at += len;
+    }
+    LocalPart { start, end: at, tail: (script == Some(Script::Unspaced)).then_some(letters_end) }
+}
+
+impl LocalPart {
+    /// Where the address opens, `domain` being its domain name. Digits after a
+    /// letter of a script without spaces are an address of their own, as in
+    /// `发到12345@qq.com`, unless the domain name is in such a script too.
+    fn opens(&self, input: &[u8], domain: &[u8]) -> usize {
+        let past_signs = |at: usize| at + input[at..self.end].iter().take_while(|b| matches!(b, b'.' | b'%' | b'+' | b'-')).count();
+        let unspaced = std::str::from_utf8(domain).is_ok_and(|name| name.chars().any(|c| Script::of(c) == Some(Script::Unspaced)));
+        match self.tail.map(past_signs) {
+            Some(tail) if tail < self.end && !unspaced => tail,
+            _ => past_signs(self.start),
+        }
+    }
+}
+
+/// The end of the domain name at `domain`, or `None` where the letters, digits,
+/// dots and hyphens there have no top-level domain.
+fn domain_end(input: &[u8], domain: usize) -> Option<usize> {
+    let ascii = domain + input[domain..].iter().take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')).count();
+    let run = if let Some(0x80..) = input.get(ascii) { domain_run(input, domain) } else { ascii };
+    let name = without_closing_signs(&input[domain..run]);
+    let last_dot = name.iter().rposition(|&c| c == b'.')?;
+    is_top_level(&name[last_dot + 1..]).then_some(domain + name.len())
+}
+
+/// Where the characters of the domain name at `domain` end: before a letter of
+/// another script than the letters before it, where those are a top-level
+/// domain, as in `example.com谢谢`, and otherwise after its last character.
+fn domain_run(input: &[u8], domain: usize) -> usize {
+    let (mut label, mut at) = (domain, domain);
+    let mut script = None;
+    while let Some((c, len)) = address_char(input, at, b".-") {
+        if c == '.' {
+            label = at + 1;
+            script = None;
+        } else if let Some(of) = Script::of(c) {
+            if label > domain && script.is_some_and(|before| before != of) && is_top_level(without_closing_signs(&input[label..at])) {
+                return at;
+            }
+            script = Some(of);
+        }
+        at += len;
+    }
+    at
+}
+
+/// `name` without the dots and hyphens at its end.
+fn without_closing_signs(name: &[u8]) -> &[u8] {
+    &name[..name.iter().rposition(|&c| !matches!(c, b'.' | b'-')).map_or(0, |last| last + 1)]
+}
+
+/// Whether `label` is written as a top-level domain is: two letters or more of
+/// one script with their combining marks, or `xn--` and the ASCII form of such
+/// a name (RFC 5890).
+fn is_top_level(label: &[u8]) -> bool {
+    if label.is_ascii() {
+        return match label {
+            [b'x' | b'X', b'n' | b'N', b'-', b'-', name @ ..] => !name.is_empty(),
+            _ => label.len() >= 2 && label.iter().all(u8::is_ascii_alphabetic),
+        };
+    }
+    std::str::from_utf8(label).is_ok_and(|label| {
+        let scripts: Vec<Option<Script>> =
+            label.chars().filter(|&c| !unicode_normalization::char::is_combining_mark(c)).map(Script::of).collect();
+        scripts.len() >= 2 && scripts[0].is_some() && scripts.iter().all(|&of| of == scripts[0])
+    })
 }
 
 /// Dotted-quad IPv4 with each octet in `0..=255`, and no fifth part, which a
 /// dot with a letter or digit after it would begin.
 fn try_ipv4(input: &[u8], i: usize) -> Option<usize> {
+    let end = octets_end(input, i)?;
+    if input.get(end).is_some_and(u8::is_ascii_alphanumeric) || joins_on(input, end, |b| b == b'.') {
+        return None;
+    }
+    Some(end)
+}
+
+/// Where four octets joined by dots, each in `0..=255`, end from `i` on, or
+/// `None` where the bytes there are not that.
+fn octets_end(input: &[u8], i: usize) -> Option<usize> {
     let n = input.len();
     let mut j = i;
     for group in 0..4 {
@@ -3172,61 +3547,84 @@ fn try_ipv4(input: &[u8], i: usize) -> Option<usize> {
             j += 1;
         }
     }
-    if input.get(j).is_some_and(u8::is_ascii_alphanumeric) || joins_on(input, j, |b| b == b'.') {
-        return None;
-    }
     Some(j)
 }
 
 /// An IPv6 address: groups of one to four hex digits joined by single
 /// colons, eight of them, or up to seven with one `::` standing for the
-/// rest, at least one group written, and no word byte after the last. A
-/// clock time is told apart by the address needing a hex letter or a `::`,
-/// and a path separator between identifiers by the boundary: `std::alpha`
-/// carries a word byte after `::a`, and `Vec::new` writes no group.
+/// rest, at least one group written, and no word byte after the last. The
+/// last two groups can be written as an IPv4 address, as in
+/// `::ffff:10.0.0.7` (RFC 4291, section 2.2); where the dots after the last
+/// group are not that, as in the port of `fe80::1.5353`, the address ends
+/// before them. A clock time has at most three groups, and a path separator
+/// between identifiers is told apart by the boundary: `std::alpha` carries a
+/// word byte after `::a`, and `Vec::new` writes no group. The end of a longer
+/// list is no address ([`goes_on_a_list`]).
 fn try_ipv6(input: &[u8], i: usize) -> Option<usize> {
     let n = input.len();
     let mut j = i;
     let mut groups = 0usize;
-    let mut colons = 0usize;
-    let mut hex_letter = false;
     let mut double_colon = false;
-    loop {
+    let last = loop {
         let start = j;
         while j < n && input[j].is_ascii_hexdigit() {
-            hex_letter |= input[j].is_ascii_alphabetic();
             j += 1;
-        }
-        if j - start > 4 {
-            return None;
         }
         if j > start {
             groups += 1;
+        }
+        // Past the eighth group no address is left to read, so a long list
+        // costs each of its groups a few bytes and not the rest of the list.
+        if j - start > 4 || groups > 8 {
+            return None;
         }
         if j + 1 < n && input[j] == b':' && input[j + 1] == b':' {
             if double_colon {
                 return None;
             }
             double_colon = true;
-            colons += 2;
             j += 2;
             continue;
         }
         if j > start && j + 1 < n && input[j] == b':' && input[j + 1].is_ascii_hexdigit() {
-            colons += 1;
             j += 1;
             continue;
         }
-        break;
-    }
-    let complete = if double_colon { (1..=7).contains(&groups) } else { groups == 8 };
-    if !complete || colons < 2 || (!hex_letter && !double_colon) {
+        break start;
+    };
+    let complete = |groups: usize| if double_colon { (1..=7).contains(&groups) } else { groups == 8 };
+    let ends_at = |end: usize| !input.get(end).copied().is_some_and(is_word_byte);
+    let end = if j > last
+        && input.get(j) == Some(&b'.')
+        && complete(groups + 1)
+        && let Some(end) = octets_end(input, last)
+        && ends_at(end)
+    {
+        end
+    } else if complete(groups) && ends_at(j) {
+        j
+    } else {
         return None;
-    }
-    if input.get(j).is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_') {
-        return None;
-    }
-    Some(j)
+    };
+    (!goes_on_a_list(input, i, b':', 1..=4)).then_some(end)
+}
+
+/// Whether what starts at `i` is the rest of a longer list and no address: two
+/// groups of hex digits are directly before it, each as long as `lengths`
+/// allows and with `sep` after it, as before the third pair of a certificate's
+/// fingerprint `AB:CD:EF:01`. One group before an address is a label or the
+/// number of a line, as in `12:AB:CD:EF:01:23:45`. After a number, `i` can be
+/// inside a group, as at the `D` of `5D`, whose `5` is the number.
+fn goes_on_a_list(input: &[u8], i: usize, sep: u8, lengths: std::ops::RangeInclusive<usize>) -> bool {
+    let i = i - input[..i].iter().rev().take(*lengths.end()).take_while(|b| b.is_ascii_hexdigit()).count();
+    let group_before = |end: usize| -> Option<usize> {
+        let close = end.checked_sub(1).filter(|&at| input[at] == sep)?;
+        let len = input[..close].iter().rev().take(lengths.end() + 1).take_while(|b| b.is_ascii_hexdigit()).count();
+        let start = close - len;
+        let bounded = start == 0 || !is_word_byte(input[start - 1]);
+        (lengths.contains(&len) && bounded).then_some(start)
+    };
+    group_before(i).and_then(group_before).is_some()
 }
 
 /// A timestamp in any of the forms logs write: ISO `YYYY-MM-DD`, the slash
@@ -3401,7 +3799,9 @@ fn try_uuid(input: &[u8], i: usize) -> Option<usize> {
 
 /// A MAC / EUI-48 address: six two-hex-digit groups joined by a single
 /// separator, either `:` or `-`. The separator is fixed by the byte after
-/// the first pair so a mixed-separator run is rejected.
+/// the first pair so a mixed-separator run is rejected. Six pairs of a longer
+/// list, such as the last six of a fingerprint, are no address
+/// ([`goes_on_a_list`]).
 fn try_mac(input: &[u8], i: usize) -> Option<usize> {
     let n = input.len();
     let sep = *input.get(i + 2)?;
@@ -3421,7 +3821,10 @@ fn try_mac(input: &[u8], i: usize) -> Option<usize> {
             j += 1;
         }
     }
-    if input.get(j).is_some_and(u8::is_ascii_alphanumeric) || joins_on(input, j, |b| matches!(b, b':' | b'-')) {
+    if input.get(j).is_some_and(u8::is_ascii_alphanumeric)
+        || joins_on(input, j, |b| matches!(b, b':' | b'-'))
+        || goes_on_a_list(input, i, sep, 2..=2)
+    {
         return None;
     }
     Some(j)
@@ -3456,7 +3859,11 @@ fn try_cidr(input: &[u8], i: usize) -> Option<usize> {
 /// A semantic version: three dot-separated numeric parts, with an optional
 /// `-prerelease` and/or `+build` suffix. Rejected when a fourth dotted
 /// number follows (that is an IPv4 address, not a version).
-fn try_semver(input: &[u8], i: usize) -> Option<usize> {
+///
+/// Every suffix that opens inside another one ends where that one ends, so
+/// where a word byte follows it and there is no version, `none_before` is that
+/// end, and the suffixes that open before it are refused without a walk.
+fn try_semver(input: &[u8], i: usize, none_before: &mut usize) -> Option<usize> {
     let n = input.len();
     let mut j = i;
     // An optional `v` / `V` prefix (the git-tag style `v1.2.3`), taken only
@@ -3493,15 +3900,20 @@ fn try_semver(input: &[u8], i: usize) -> Option<usize> {
             *j -= 1;
         }
     };
-    if j + 1 < n && input[j] == b'-' && input[j + 1].is_ascii_alphanumeric() {
+    let opens = |j: usize, introducer: u8| input.get(j) == Some(&introducer) && input.get(j + 1).is_some_and(u8::is_ascii_alphanumeric);
+    if j < *none_before && (opens(j, b'-') || opens(j, b'+')) {
+        return None;
+    }
+    if opens(j, b'-') {
         j += 1;
         ident(&mut j);
     }
-    if j + 1 < n && input[j] == b'+' && input[j + 1].is_ascii_alphanumeric() {
+    if opens(j, b'+') {
         j += 1;
         ident(&mut j);
     }
     if j < n && (input[j].is_ascii_alphanumeric() || input[j] == b'_') {
+        *none_before = j;
         return None;
     }
     Some(j)
@@ -3628,10 +4040,18 @@ fn try_bytesize(input: &[u8], i: usize) -> Option<usize> {
         return None;
     }
     j += 1;
-    if j < n && input[j].is_ascii_alphanumeric() {
+    if j < n && input[j].is_ascii_alphanumeric() || opens_a_rate(input, i, j) {
         return None;
     }
     Some(j)
+}
+
+/// Whether the size or the duration `input[i..end]` is the front of a rate, as
+/// in `10MB/s` and `5m/s`: a `/` follows it, and the quantity that starts at `i`
+/// goes on past it. The chain reads the whole as that quantity. A slash before
+/// anything else, as in `100MB/5`, joins nothing.
+fn opens_a_rate(input: &[u8], i: usize, end: usize) -> bool {
+    input.get(end) == Some(&b'/') && crate::quantity::recognize(input, i).is_some_and(|whole| whole > end)
 }
 
 /// A duration: one or more `number + time-unit` segments (`1500ms`, `2.5s`,
@@ -3679,7 +4099,7 @@ fn try_duration(input: &[u8], i: usize) -> Option<usize> {
             break;
         }
     }
-    if segments == 0 || (j < n && input[j].is_ascii_alphanumeric()) {
+    if segments == 0 || (j < n && input[j].is_ascii_alphanumeric()) || opens_a_rate(input, i, j) {
         return None;
     }
     Some(j)
@@ -3878,11 +4298,13 @@ mod tests {
         (mates, seams)
     }
 
-    /// Inputs that carry what a lex reads past a token: strings that close,
-    /// run past a backslash-ended line or never close, char literals holding
-    /// a newline, brackets, the typed recognizers including those that read
-    /// across spaces, blobs, letters and symbols beyond ASCII, and binary
-    /// bytes with a word, a number and a URL among NULs.
+    /// Inputs that carry what a lex reads past a token or before one: strings
+    /// that close, run past a backslash-ended line or never close, char
+    /// literals holding a newline, brackets, the typed recognizers including
+    /// those that read across spaces, lists of hex pairs, columns of
+    /// coordinates, blobs, letters and symbols beyond ASCII, email addresses
+    /// with such letters and beside them, and binary bytes with a word, a number
+    /// and a URL among NULs.
     fn reaching_corpora() -> Vec<(&'static str, Vec<u8>)> {
         let code = b"let s = \"a \\\"quoted\\\" str\";\nlet c = '\n';\nlet q = '\\'';\nlet t = 'x'; // a \"stray quote\n\
 let r = \"carried \\\nover\" + \"crlf \\\r\nnext\";\nfn f<'a>(x: &'a str) -> [u8; 4] { [1, 2, 3, 4] }\n\
@@ -3894,7 +4316,11 @@ Mar  1 12:00:00 sshd[42]: user=alice@example.org card 4111 1111 1111 1111 phone 
 uuid 123e4567-e89b-12d3-a456-426614174000 mac 00:1A:2B:3C:4D:5E sha 9e107d9d372bb6826bd81d3542a419d6\n\
 v1.2.3-beta.1+build.5 50% 10MB 1500ms #ff8800 ./src/lib.rs C:\\Users\\x ~/notes \\\\server\\share\\f\n\
 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fw 0x1.8p-1 1_000.5e-3 -12.5 +7 \xE2\x88\x923 V\n\
-2001:db8::1 fe80::1%eth0 3h20m 1.5GiB 25\xC2\xB0C 4111-1111-1111-1111 (202) 555-0100 2024-01-15 10:30:00,123 x\n"
+status=200 bytes=5120 ms=48 took 5 ms:48 after 12 ms: ok at 10MB/s 5m/s 100MB/5 of 7 km/h=2\n\
+::ffff:10.0.0.7 ::ffff:10.0.0.7.51022 ::ffff:10.0.0 0:0:0:0:0:ffff:192.168.1.10 0:0:0:0:0:0:0:1 fe80::1.5353: x\n\
+2001:db8::1 fe80::1%eth0 3h20m 1.5GiB 25\xC2\xB0C 4111-1111-1111-1111 (202) 555-0100 2024-01-15 10:30:00,123 x\n\
+MD5 Fingerprint=16:27:AC:A5:76:28:2D:36:63:1B:56:4D:EB:DF:A6:48 serial 0A:1B:2C:3D:4E:5F:60:71:82 eui 00-1A-2B-FF-FE-3C-4D-5E x\n\
+at 1.2345, 2.3456, 3.4567 12:00:1A:2B:3C:4D:5E 1:2:3:4:5:6:7:8:9:10 a.b.c-d%e.f 1.2.3-1.2.3-rc_1 \\\"k\\\": \\\"v.w.x\\\" x\n"
             .to_vec();
         let mut binary = vec![0u8; 300];
         binary.extend_from_slice(b"word");
@@ -3919,9 +4345,16 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fw 0x1.8p-1 1_000.5e-3 -1
 \u{2bb}okina \u{3b1}\u{3b2}\u{3b3} x\u{301}y 25\u{b0}C 5\u{a0}\u{b5}s \u{2212}3 V \u{43a}\u{438}\u{440}\n"
             .repeat(6)
             .into_bytes();
+        let addresses = "jürgen@müller.de, 请联系ann@example.com谢谢。发到12345@qq.com 5émile@x.org _ann@x.org-\n\
+пишитеann@example.comспасибо иван.п@пример.рф! 联系①ann@x.org②bob@x.org 张三90@例子.中国 @x é@ ü.ö%ß\n\
+संपर्क@डाटामेल.भारत 이메일은ann@xn--mller-kva.de으로 ann@例子 internationalé@x.org x=é.ann@a.b.c谢谢\n"
+            .repeat(2)
+            .into_bytes();
         let mut blobs = blobbed();
         blobs.truncate(2500);
-        vec![("code", code), ("typed", typed), ("binary", binary), ("letters", letters), ("blobs", blobs)]
+        vec![
+            ("code", code), ("typed", typed), ("binary", binary), ("letters", letters), ("addresses", addresses), ("blobs", blobs),
+        ]
     }
 
     /// Every token of a prefix's lex that [`settled_count`] calls settled is
@@ -3975,7 +4408,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fw 0x1.8p-1 1_000.5e-3 -1
                 let ends_at = |k: usize| if k == 0 { 0 } else { toks[k - 1].end() };
                 let kept = (0..=settled)
                     .rev()
-                    .find(|&k| k == 0 || ends_at(k) >= input.len() || !reads_back(input[ends_at(k)]))
+                    .find(|&k| k == 0 || !reads_back(input, ends_at(k)))
                     .unwrap_or(0);
                 let cut = ends_at(kept);
                 let moved: Vec<(usize, usize)> =
@@ -4150,6 +4583,68 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fw 0x1.8p-1 1_000.5e-3 -1
         assert_eq!(read("the 00:1a:2b:3c:4d:5e: next")[1], ("00:1a:2b:3c:4d:5e", TokenKind::Mac));
     }
 
+    /// An email address has letters of any script, with their combining marks,
+    /// in the local part, in the domain name or in both.
+    #[test]
+    fn an_address_with_letters_of_any_script_is_one_email() {
+        let addresses = [
+            "jürgen@müller.de", "jurgen@müller.de", "jürgen@mueller.de", "ju\u{308}rgen@mu\u{308}ller.de", "Dörte@Sörensen.example.com",
+            "5émile@example.com", "Pelé@example.com", "internationalé@example.com", "kɔkɔ@example.com", "иван@пример.рф",
+            "иван1990@example.com", "чебурашка@ящик-с-апельсинами.рф", "二ノ宮@黒川.日本", "χρήστης@παράδειγμα.ελ", "संपर्क@डाटामेल.भारत", "用户@例子.广告", "用户@example.com", "张三1990@例子.中国", "ann@例子.中国",
+            "山田タロウ@例え.テスト", "사용자@예시.한국", "ผู้ใช้@ตัวอย่าง.ไทย", "משתמש@דוגמה.ישראל", "مستخدم@مثال.السعودية",
+            "_ann@example.com", "ann@xn--mller-kva.de", "ivan@xn--e1afmkfd.xn--p1ai",
+        ];
+        for address in addresses {
+            for (before, after) in [("", ""), ("to ", " now"), ("<", ">"), ("x=", ",y"), ("", "."), ("", "-->"), ("(", ").")] {
+                let text = format!("{before}{address}{after}");
+                assert!(read(&text).contains(&(address, TokenKind::Email)), "{text}: {:?}", read(&text));
+            }
+        }
+        for text in ["用户@例子", "ann@例子", "ü@host", "é@", "a@b.c谢谢", "ann@example.1é", "谢谢"] {
+            assert!(read(text).iter().all(|t| t.1 != TokenKind::Email), "{text}: {:?}", read(text));
+        }
+    }
+
+    /// A text in another script directly before or after an address is not a
+    /// part of it. In a script without spaces, digits after a word are an
+    /// address of their own.
+    #[test]
+    fn a_text_in_another_script_beside_an_address_is_not_a_part_of_it() {
+        use TokenKind::{Email, Number, Punct, Word};
+        let cases: [(&str, &[(&str, TokenKind)]); 10] = [
+            ("请联系ann@example.com谢谢", &[("请联系", Word), ("ann@example.com", Email), ("谢谢", Word)]),
+            ("メールはann.lee@example.co.jpまで", &[("メールは", Word), ("ann.lee@example.co.jp", Email), ("まで", Word)]),
+            ("이메일은ann@example.com으로", &[("이메일은", Word), ("ann@example.com", Email), ("으로", Word)]),
+            ("пишитеann@example.comспасибо", &[("пишите", Word), ("ann@example.com", Email), ("спасибо", Word)]),
+            ("发到12345@qq.com即可", &[("发到", Word), ("12345@qq.com", Email), ("即可", Word)]),
+            ("联系.ann@example.com-谢谢", &[("联系", Word), (".", Punct), ("ann@example.com", Email), ("-", Punct), ("谢谢", Word)]),
+            ("第5章ann@x.org", &[("第5章", Word), ("ann@x.org", Email)]),
+            ("5章ann@x.org", &[("5", Number), ("章", Word), ("ann@x.org", Email)]),
+            ("ann@x.org的邮箱.txt", &[("ann@x.org", Email), ("的邮箱", Word), (".", Punct), ("txt", Word)]),
+            ("①ann@x.org②bob@x.org", &[("①", Punct), ("ann@x.org", Email), ("②", Punct), ("bob@x.org", Email)]),
+        ];
+        for (text, tokens) in cases {
+            assert_eq!(read(text), tokens, "{text}");
+        }
+    }
+
+    /// An address with a letter beyond ASCII goes before a shape that is tried
+    /// after the built-in kinds, as one of ASCII letters does.
+    #[test]
+    fn an_address_goes_before_a_shape_tried_after_the_built_in_kinds() {
+        let mut set = crate::custom::ShapeSet::new();
+        set.declare("run = `[^ ]{1,40}`", crate::custom::Precedence::After).expect("declares");
+        for address in ["ann@example.com", "jürgen@example.com", "用户@例子.广告", "ann@müller.de", "u\u{308}mit@example.com"] {
+            let text = format!("{address} jürgen {address}");
+            let kinds: Vec<TokenKind> = lex_with_shapes(text.as_bytes(), &blob_runs(text.as_bytes()), &set, 0)
+                .iter()
+                .filter(|t| t.is_significant())
+                .map(|t| t.kind)
+                .collect();
+            assert!(matches!(kinds[..], [TokenKind::Email, TokenKind::Custom(_), TokenKind::Email]), "{address}: {kinds:?}");
+        }
+    }
+
     /// A URL leaves out the punctuation closing the text around it, and a
     /// closing bracket only where the URL did not open it, however they mix.
     /// The expected ends are what GitHub's autolinks give, read off goldmark's
@@ -4230,18 +4725,121 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fw 0x1.8p-1 1_000.5e-3 -1
         assert_eq!(kinds("12:30:45"), vec![TokenKind::Timestamp]);
     }
 
+    /// An address writes its last two groups as an IPv4 address or all eight in
+    /// digits, and the dot before a port ends it.
+    #[test]
+    fn an_ipv6_address_is_read_in_each_form_of_rfc_4291() {
+        for addr in [
+            "::ffff:10.0.0.7",
+            "::10.0.0.7",
+            "64:ff9b::192.0.2.33",
+            "0:0:0:0:0:ffff:10.0.0.7",
+            "1:2:3:4:5:6:10.0.0.7",
+            "0:0:0:0:0:0:0:1",
+            "1:2:3:4:5:6:7:8",
+        ] {
+            assert_eq!(read(addr), [(addr, TokenKind::Ip)], "{addr}");
+        }
+        for (text, addr) in [
+            ("[::ffff:10.0.0.7]:51022", "::ffff:10.0.0.7"),
+            ("::ffff:10.0.0.7.51022: Flags", "::ffff:10.0.0.7"),
+            ("fe80::1.5353: x", "fe80::1"),
+            ("from ::ffff:10.0.0.7, next", "::ffff:10.0.0.7"),
+        ] {
+            assert!(read(text).contains(&(addr, TokenKind::Ip)), "{text}: {:?}", read(text));
+        }
+        for text in ["1:2:3:4:5:6:7", "1:2:3:4:5:10.0.0.7", "12:30:45"] {
+            assert!(read(text)[0].1 != TokenKind::Ip, "{text}: {:?}", read(text));
+        }
+    }
+
+    /// The last pairs of a longer list, such as a certificate's fingerprint, are
+    /// neither a MAC address nor an IPv6 address; one group before an address is
+    /// a label or the number of a line.
+    #[test]
+    fn the_end_of_a_longer_list_is_no_address() {
+        let address = |t: &(&str, TokenKind)| matches!(t.1, TokenKind::Mac | TokenKind::Ip);
+        for sep in [":", "-"] {
+            for pairs in [10, 16, 20, 32] {
+                let list = (0..pairs).map(|k| format!("{:02X}", (k * 37 + 0xA1) % 256)).collect::<Vec<_>>().join(sep);
+                for text in [list.clone(), format!("Fingerprint={list}"), format!("{list}\nnext")] {
+                    assert!(!read(&text).iter().any(address), "{text}: {:?}", read(&text));
+                }
+            }
+        }
+        assert!(!read("00-1A-2B-FF-FE-3C-4D-5E").iter().any(address), "an EUI-64 is no MAC address");
+        assert!(!read("1:2:3:4:5:6:7:8:9:10").iter().any(address), "ten numbers are no address");
+        for (text, addr) in [
+            ("12:AB:CD:EF:01:23:45", ("AB:CD:EF:01:23:45", TokenKind::Mac)),
+            ("7-AB-CD-EF-01-23-45", ("AB-CD-EF-01-23-45", TokenKind::Mac)),
+            ("12:2001:db8:0:0:0:0:0:1", ("2001:db8:0:0:0:0:0:1", TokenKind::Ip)),
+        ] {
+            assert_eq!(read(text).last(), Some(&addr), "{text}");
+        }
+    }
+
+    /// A rate written without a space is one quantity, and a slash before
+    /// anything else ends the size or the duration before it.
+    #[test]
+    fn a_rate_without_a_space_is_one_quantity() {
+        for rate in ["10MB/s", "10KiB/s", "5B/s", "5m/s", "1.5GB/s"] {
+            assert_eq!(read(rate), [(rate, TokenKind::Quantity)], "{rate}");
+        }
+        assert_eq!(read("100MB/5")[0], ("100MB", TokenKind::ByteSize));
+        assert_eq!(read("5m/x")[0], ("5m", TokenKind::Duration));
+        assert_eq!(read("3h20m/s")[0], ("3h20m", TokenKind::Duration));
+    }
+
+    /// A URL ends at a control byte, as at the NUL between two strings of a
+    /// program and at the escape byte of a terminal's color.
+    #[test]
+    fn a_url_ends_at_a_control_byte() {
+        for end in ["\0", "\u{1b}[0m", "\u{7f}", "\u{1}", "\r\n", "\t"] {
+            let text = format!("https://a.com/x{end}next");
+            assert_eq!(read(&text)[0], ("https://a.com/x", TokenKind::Url), "before {end:?}");
+        }
+    }
+
+    /// A long run costs one read, whichever token each of its words could open.
+    /// Read again from each word, one of these would take a minute or more;
+    /// read once it takes a few milliseconds.
+    #[test]
+    fn a_long_run_is_read_once_and_not_once_for_each_word() {
+        let units = [
+            "a.", "a-", "a%", "1.", "1-", "1:", "a:", "ab:", "+1.", "4111-", "eyJ-", "eyJ.", "1.2.3-", "abc/", "abc+", "\\\"", "\\'",
+            "é", "é.", "1é-", "联a.", "联1", "x\u{301}",
+        ];
+        for unit in units {
+            for tail in ["z", "_", "=x", "@", "@a", "@a.bc", "://", "\"", "' "] {
+                let mut input = unit.repeat(1 << 18).into_bytes();
+                input.extend_from_slice(tail.as_bytes());
+                let clock = std::time::Instant::now();
+                let tokens = lex(&input).len();
+                let strings = crate::parallel_lex::quoted_spans(&input).len();
+                let took = clock.elapsed();
+                assert!(took.as_secs() < 10, "{unit:?} and {tail:?}: {tokens} tokens and {strings} strings in {took:?}");
+            }
+        }
+    }
+
     #[test]
     fn recognizer_gates_skip_only_refusals() {
         // Every typed shape the chain recognizes, each also in a form one
         // byte short of it, plus the plain identifiers and numbers the gates
-        // exist to spare; the gated chain must agree with the ungated one at
-        // every position a typed token could start.
+        // exist to spare, and runs that a walk reads to their end for nothing.
+        // The gated chain, which keeps what its walks found, must agree at
+        // every position a typed token could start with the ungated one, which
+        // keeps nothing.
         let corpus = concat!(
+            "a.b.c-d%e.f x.y.z://. x.y.z:// a.b@c.d.e 1.2.3-1.2.3-rc.1_ 1.2.3-a+b.c-1.2.3-d_ 1.2.3-a.b. 1.2.3-a.1.2.3-b+c\n",
+            "eyJa-eyJb-eyJ.c eyJ.eyJ-eyJ eyJa-eyJb.eyJc.d abc/def/ghi/jkl/m=x abc+def+ghi+jkl+mn abc/def/ghi/jk==\n",
+            "AB:CD:EF:01:23:45:67:89:0A:1B AB-CD-EF-01-23-45-67-89 7:AB:CD:EF:01:23:45 1:2:3:4:5:6:7:8:9:10:11 a:b:c:d\n",
             "https://example.com/a?b=1 svn+ssh://host/x ftp.example.com eyJhbGci.eyJzdWI.SflKx eyJ\n",
             "+1 555-123-4567 550e8400-e29b-41d4-a716-446655440000 550e8400-e29b 00:1a:2b:3c:4d:5e 00-1a-2b\n",
             "d41d8cd98f00b204e9800998ecf8427e da39a3ee5e6b4b0d3255bfef95601890afd80709 d41d8cd98f00b204e9800998ecf8427eX\n",
             "192.168.1.0/24 192.168.1.1 10.0.0.256 1234 fe80::1 2001:db8::ff00:42:8329 12:30 12:30:45 ::1\n",
-            "user@example.com first.last+tag@mail.co a.b-c%d@x.y user@ user_name@host.org\n",
+            "user@example.com first.last+tag@mail.co a.b-c%d@x.y user@ user_name@host.org _ann@x.org- ann@xn--p1ai.xn--p1ai\n",
+            "jürgen@müller.de jurgen@müller.de 5émile@x.org internationalé@x.org ann@例子.中国 ann@example.com谢谢 5é 5°C 90日 x_é@\n",
             "4111111111111111 4111 1111 1111 1111 4111-1111-1111-1111 1234567890123 12345678901234567\n",
             "698 27 54 164 196 330 3782 822463 10005 4111 1111 1111 1111 003 4111 1111-1111 1111 10000 00000 00009\n",
             "212-555-1234 1-800-555-0199 123-456-7890 555-123-4567 2024-01-02 12-34-56 +1 555-123-4567\n",
@@ -4249,6 +4847,8 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fw 0x1.8p-1 1_000.5e-3 -1
             "37.7749,-122.4194 55.7558, 37.6173 12.5,34.7 1.25,2.50,3.75 40.7,-74.0 x,37.7749,-122.4194\n",
             "40.7128,-74.0060 -33.8688, 151.2093 12,34 $1,234.56 $5 $ v1.2.3 1.2.3 1.2 version\n",
             "10MB 1.5GiB 512KB 10M 50% 12.5% 1500ms 2.5s 3h20m 5string 5x 90s\n",
+            "10MB/s 10KiB/s 5B/s 5m/s 3km/h 100MB/5 5m/x 3h20m/s 5120 ms=48 5120 ms:48 12 ms: ok 5 GB/s=4\n",
+            "::ffff:10.0.0.7 ::10.1.2.3 ::ffff:10.0.0.7.51022 ::ffff:10.0.0.256 0:0:0:0:0:0:0:1 1:2:3:4:5:6:10.0.0.7 fe80::1.53\n",
             "#fff #a1b2c3 #ab C:\\Users\\x D:/data ./rel/path ../up ~/home /usr/bin a/b </div>\n",
             "SGVsbG8gV29ybGQhIQ== YWJjZGVmZ2hpamtsbW5vcA abcdefghijklmnop_x abc+def/ghi+jkl/mnop==\n",
             "2024-01-02 2024-01-02T12:30:00 2024-1-2 let value_123 = 4551 ; call_7(alpha, beta, 7) ;\n",
@@ -4260,19 +4860,42 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fw 0x1.8p-1 1_000.5e-3 -1
             "2026-09-01T12:00:00.123456+02:00 2026-09-01 12:00:00 12:30:45-13:00:00 12:30-13:00 12:30:45 -0700\n",
         );
         let input = corpus.as_bytes();
+        let mut ahead = Ahead::default();
         for i in 0..input.len() {
             if !typed_token_possible(input[i]) {
                 continue;
             }
             let facts = RunFacts::at(input, i);
-            let gated = try_typed_token_chain(input, i, Some(&facts));
-            let ungated = try_typed_token_chain(input, i, None);
+            let gated = try_typed_token_chain(input, i, Some(&facts), &mut ahead);
+            let ungated = try_typed_token_chain(input, i, None, &mut Ahead::default());
             assert_eq!(
                 gated,
                 ungated,
                 "at {i} ({:?})",
                 String::from_utf8_lossy(&input[i..(i + 24).min(input.len())])
             );
+        }
+    }
+
+    /// An unsigned token ends with its second dot, whatever follows, and a dot
+    /// after a signed token stays outside it.
+    #[test]
+    fn a_token_without_a_signature_is_one_jwt() {
+        let unsigned = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJldmUiLCJleHAiOjE3NzI1MzU2MDB9.";
+        let jwts = |input: &str| -> Vec<String> {
+            lex(input.as_bytes())
+                .iter()
+                .filter(|t| t.kind == TokenKind::Jwt)
+                .map(|t| input[t.start()..t.end()].to_string())
+                .collect()
+        };
+        for after in ["", "\n", "\r\nnext", " ok", ", ok", "; ok", ")", "\\", ".", "/x"] {
+            assert_eq!(jwts(&format!("eve {unsigned}{after}")), [unsigned], "before {after:?}");
+        }
+        assert_eq!(kinds(&format!("{unsigned},ok")), [TokenKind::Jwt, TokenKind::Punct, TokenKind::Word]);
+        assert_eq!(jwts(&format!("See {unsigned}c2ln. Next")), [format!("{unsigned}c2ln")]);
+        for two_segments in ["eyJhbGciOiJub25lIn0.eyJzdWIiOiJldmUifQ", "eyJhbGciOiJub25lIn0.eyJzdWIiOiJldmUifQ next.", "eyJhbGciOiJub25lIn0..sig"] {
+            assert!(jwts(two_segments).is_empty(), "{two_segments}");
         }
     }
 
@@ -4651,11 +5274,14 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fw 0x1.8p-1 1_000.5e-3 -1
         // tokens and leave the same seams wherever a run ends.
         const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let plain_pieces: [&str; 3] = ["plain words and_more 123 ", "(a [b] {c}) ", "} (a ] [ "];
-        let other_pieces: [&str; 4] = [
+        let other_pieces: [&str; 7] = [
             "\u{41c}\u{43e}\u{441}\u{43a}\u{432}\u{430} ",
             "caf\u{e9}s ",
             "\u{6771}\u{4eac}x ",
             "x\u{301}y ",
+            "j\u{fc}rgen@m\u{fc}ller.de. ",
+            "\u{8054}\u{7cfb}ann@example.com\u{8c22}\u{8c22} ",
+            "\u{8054}.\u{7cfb}ann@x ",
         ];
         let mut input = Vec::new();
         let mut x = 0x9E37_79B9_7F4A_7C15_u64;
@@ -4682,7 +5308,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fw 0x1.8p-1 1_000.5e-3 -1
                 } else if plain_only || pick % 2 == 0 {
                     input.extend_from_slice(plain_pieces[(pick >> 8) as usize % 3].as_bytes());
                 } else {
-                    input.extend_from_slice(other_pieces[(pick >> 8) as usize % 4].as_bytes());
+                    input.extend_from_slice(other_pieces[(pick >> 8) as usize % other_pieces.len()].as_bytes());
                 }
             }
         }
@@ -4949,12 +5575,45 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fw 0x1.8p-1 1_000.5e-3 -1
             for (&up, &down) in quotes.iter().zip(quotes.iter().rev()) {
                 for (i, closes) in [(up, &mut ascending), (down, &mut descending)] {
                     let context = String::from_utf8_lossy(&input[i.saturating_sub(24)..(i + 40).min(input.len())]);
-                    assert_eq!(double_quoted_end_at(input, i, closes), double_quoted_end(input, i), "at {i}: {context:?}");
+                    let read_off = Strings::default().double_at(input, i, closes);
+                    assert_eq!(read_off, Strings::default().double(input, i), "at {i}: {context:?}");
                 }
                 read += 1;
             }
         }
         assert!(read > 1000, "the two sources hold the quotes this is about: {read}");
+    }
+
+    /// A scan keeps what its last walk found and gives, at every quote of
+    /// either kind, the answer that a walk from there gives: over two real
+    /// source files and over lines of escaped quotes that close, that a word
+    /// byte follows, and that never close.
+    #[test]
+    fn a_quote_inside_the_last_walk_has_the_answer_of_a_walk_from_it() {
+        let sources: [&[u8]; 2] = [include_bytes!("lexer.rs"), include_bytes!("parallel_lex.rs")];
+        let edges: [&[u8]; 8] = [
+            b"\\\"a\\\"b\\\"c\" d",
+            b"\\\"a\\\"b\\\"c\n\" d",
+            b"\\\"a\\\"b\\\"c",
+            b"\\'a\\' b\\' c' d",
+            b"\\' a\\' b\\' c'd e'",
+            b"\\' a\\' b\\' c\n' d",
+            b"\\' a\\' b\\' c",
+            b"\\' a\\\\' b\\\\\\' c\\",
+        ];
+        let mut inside = 0usize;
+        for input in sources.into_iter().chain(edges) {
+            let mut closes = crate::byte_simd::CloseOrNewlinePositions::new(input);
+            let (mut walked, mut read_off) = (Strings::default(), Strings::default());
+            for i in (0..input.len()).filter(|&i| matches!(input[i], b'"' | b'\'')) {
+                inside += usize::from(i < walked.double.to || i < walked.single.to);
+                let double = Strings::default().double(input, i);
+                assert_eq!(walked.double(input, i), double, "at {i}");
+                assert_eq!(read_off.double_at(input, i, &mut closes), double, "at {i}");
+                assert_eq!(walked.single(input, i), Strings::default().single(input, i), "at {i}");
+            }
+        }
+        assert!(inside > 20, "only {inside} quotes were inside the last walk");
     }
 
     /// A backslash ending a line inside a quoted string continues the string

@@ -149,6 +149,29 @@ def test_a_setting_the_reading_does_not_take_raises_valueerror(tmp_path):
     assert "TREX_SPILL is sometimes, and the one value it takes is always" in found["words"], found
 
 
+@pytest.mark.parametrize(
+    ("name", "value", "words"),
+    [
+        ("TREX_CPU_MAX", "fast", 'TREX_CPU_MAX is "fast"; it takes scalar'),
+        ("TREX_LATTICE_MEMORY", "lots", 'TREX_LATTICE_MEMORY: "lots" is not a size; it takes a size such as 2GB'),
+        ("TREX_PARALLEL_LEX_THRESHOLD", "big", 'TREX_PARALLEL_LEX_THRESHOLD is "big"; it takes a number of bytes'),
+    ],
+)
+def test_a_wrong_variable_raises_valueerror_at_the_import(name, value, words, tmp_path):
+    body = "try:\n    import trex\nexcept ValueError as e:\n    print(e)\n"
+    env = dict(os.environ)
+    env.update({"PYTHONPATH": str(PACKAGE_ROOT), "PYTHONDONTWRITEBYTECODE": "1", name: value})
+    # Python looks for a module in the working folder before PYTHONPATH.
+    done = subprocess.run([sys.executable, "-c", body], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=600, check=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.startswith(words), done
+    assert done.stderr == "", done
+
+
+def test_the_module_says_what_it_is():
+    assert trex.__doc__.startswith("TREX (Token Regular EXpression) searches text")
+
+
 @pytest.mark.skipif(sys.platform not in ("win32", "linux"), reason="the child bounds its memory by a job object on Windows and by RLIMIT_AS on Linux; macOS does not hold a process to RLIMIT_AS, and other systems have neither")
 def test_memory_the_system_refuses_raises_memoryerror(tmp_path):
     # A gigabyte of zero bytes in a megabyte of gzip, read under a bound of

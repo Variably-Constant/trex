@@ -139,6 +139,18 @@ fn a_pattern_file_s_carriage_returns_end_its_lines() {
     assert_eq!(stdout(&out), "[2..10] \"10.0.0.1\"\n[11..20] \"bob@x.com\"\n");
 }
 
+/// Windows PowerShell 5.1 writes a file in UTF-16 with `>`, and `-f` reads the
+/// patterns of such a file.
+#[test]
+fn a_pattern_file_in_utf_16_gives_its_patterns() {
+    let dir = Dir::new("utf16-patterns");
+    let patterns: Vec<u8> = "\u{feff}\\I\r\n\\E\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(dir.0.join("pats.txt"), patterns).expect("write input");
+    let out = dir.trex(&["scan", "-f", "pats.txt", "--text", "x 10.0.0.1 bob@x.com"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "[2..10] \"10.0.0.1\"\n[11..20] \"bob@x.com\"\n");
+}
+
 #[test]
 fn files_with_and_without_a_match_and_the_files_alone() {
     let dir = inputs("files");
@@ -214,7 +226,7 @@ fn files_lists_what_a_scan_reads_leaving_out_binary_files() {
     let out = dir.trex(&["scan", "--files", "d.bin"]);
     assert!(!out.status.success());
     assert_eq!(stdout(&out), "");
-    assert!(stderr(&out).contains("d.bin holds a NUL byte and is binary; --binary scans it"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("d.bin holds a NUL byte and is binary; --binary lists it"), "{}", stderr(&out));
     let out = dir.trex(&["scan", "--files", "d.bin", "a.log"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(names(&out), ["a.log"]);

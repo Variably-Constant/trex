@@ -31,9 +31,18 @@ pub struct Template {
     /// mining grouped them by, which a comparison across two inputs needs
     /// and the cells alone no longer carry once a position is a literal.
     kinds: Vec<TokenKind>,
+    /// The name of each declared shape or kind among `kinds`, by its id, where
+    /// the mining had its declaration.
+    names: Vec<(u8, String)>,
 }
 
 impl Template {
+    /// The name that the declared shape or kind `id` has, if the mining had
+    /// its declaration.
+    fn declared(&self, id: u8) -> Option<&str> {
+        self.names.iter().find(|(declared, _)| *declared == id).map(|(_, name)| name.as_str())
+    }
+
     /// How many records have this template.
     #[must_use]
     pub fn count(&self) -> usize {
@@ -73,7 +82,10 @@ impl Template {
                 Cell::Literal(text) => out.push_str(text),
                 Cell::Slot(kind) => {
                     out.push('<');
-                    out.push_str(kind.name());
+                    out.push_str(match kind {
+                        TokenKind::Custom(id) => self.declared(*id).unwrap_or(kind.name()),
+                        _ => kind.name(),
+                    });
                     out.push('>');
                 }
             }
@@ -82,10 +94,11 @@ impl Template {
     }
 
     /// The template as a pattern the scanner accepts as written: each
-    /// literal quoted, each slot as its kind's atom, one space between. A
-    /// declared kind has no atom without its declaration, and a bracket or
-    /// an unclassified token has none at all; each is spelled `.`, which
-    /// matches the token it stands for.
+    /// literal quoted, each slot as its kind's atom, one space between. The
+    /// atom of a declared token reads under its declaration. A declared token
+    /// whose declaration the mining did not have, a bracket and an
+    /// unclassified token have no atom; each is spelled `.`, which matches the
+    /// token it stands for.
     #[must_use]
     pub fn pattern(&self) -> String {
         let parts: Vec<String> = self
@@ -93,9 +106,10 @@ impl Template {
             .iter()
             .map(|cell| match cell {
                 Cell::Literal(text) => quote(text),
-                Cell::Slot(
-                    TokenKind::Custom(_) | TokenKind::Open(_) | TokenKind::Close(_) | TokenKind::Other,
-                ) => ".".to_string(),
+                Cell::Slot(TokenKind::Custom(id)) => {
+                    self.declared(*id).map_or_else(|| ".".to_string(), |name| format!("\\{{{name}}}"))
+                }
+                Cell::Slot(TokenKind::Open(_) | TokenKind::Close(_) | TokenKind::Other) => ".".to_string(),
                 Cell::Slot(kind) => match kind.escape() {
                     Some(c) => format!("\\{c}"),
                     None => format!("\\{{{}}}", kind.name()),
@@ -253,7 +267,7 @@ impl Mining {
     #[must_use]
     pub fn mine_stream<S: crate::nfa::SigStream>(stream: &S, input: &[u8]) -> Mining {
         let records = crate::records::lines(input);
-        Self::mine_over(&Stream(stream), input, &records)
+        Self::mine_over(&Stream(stream), input, &records, None)
     }
 
     /// Mine `input` as `toks` lexes it, grouping the byte spans `records`
@@ -265,12 +279,34 @@ impl Mining {
     /// between two records belongs to neither and is grouped by nothing.
     #[must_use]
     pub fn mine_records(toks: &[Token], input: &[u8], records: &[(usize, usize)]) -> Mining {
-        Self::mine_over(toks, input, records)
+        Self::mine_over(toks, input, records, None)
     }
 
-    /// [`Mining::mine_records`] over the tokens `source` holds, the token
-    /// table indexed as `source` indexes them.
-    fn mine_over<M: Mined + ?Sized>(source: &M, input: &[u8], records: &[(usize, usize)]) -> Mining {
+    /// Mine the byte spans `records` of `input` over its lex under the
+    /// declarations of `shapes`, as [`Mining::mine_records`] does: a declared
+    /// shape or kind is one token, and a slot of it has its name. Every record
+    /// has its own tokens: a token of one line that a record starts or ends in,
+    /// such as a long word that the records divide, is cut there and each part
+    /// lexed alone.
+    #[must_use]
+    pub fn mine_parts(input: &[u8], records: &[(usize, usize)], shapes: &crate::ShapeSet) -> Mining {
+        let lex = |text: &[u8]| match shapes.is_empty() {
+            true => crate::lexer::lex(text),
+            false => crate::lexer::lex_with_shapes(text, &crate::lexer::blob_runs(text), shapes, 0),
+        };
+        let toks = cut_at_records(lex(input), input, records, lex);
+        Self::mine_over(toks.as_slice(), input, records, Some(shapes))
+    }
+
+    /// [`Mining::mine_records`] over the tokens of `source`, the token table
+    /// indexed as `source` indexes them, each declared token under the name
+    /// that `shapes` gives it.
+    fn mine_over<M: Mined + ?Sized>(
+        source: &M,
+        input: &[u8],
+        records: &[(usize, usize)],
+        shapes: Option<&crate::ShapeSet>,
+    ) -> Mining {
         // Each record's significant tokens: a token belongs to the record
         // whose span holds its start, and to none where no span does.
         // One array of token indexes and one of where each record's run begins,
@@ -365,6 +401,7 @@ impl Mining {
                         gaps,
                         records: Vec::new(),
                         kinds: key.clone(),
+                        names: shapes.map_or_else(Vec::new, |shapes| declared_names(&key, shapes)),
                     });
                     groups.insert(key.clone(), templates.len() - 1);
                     templates.len() - 1
@@ -480,6 +517,70 @@ impl Mining {
             .map(|mine| other.templates.iter().any(|theirs| theirs.admits(mine)))
             .collect()
     }
+}
+
+/// The name that `shapes` gives each declared kind among `kinds`, by its id,
+/// each once.
+fn declared_names(kinds: &[TokenKind], shapes: &crate::ShapeSet) -> Vec<(u8, String)> {
+    let mut names: Vec<(u8, String)> = Vec::new();
+    for kind in kinds {
+        if let TokenKind::Custom(id) = *kind
+            && names.iter().all(|(named, _)| *named != id)
+            && let Some(name) = shapes.name_of(id)
+        {
+            names.push((id, name.to_string()));
+        }
+    }
+    names
+}
+
+/// `toks`, the lex of `input`, with each token of one line that a record of
+/// `records` starts or ends in cut there: its parts take its place, each as
+/// `lex` lexes it alone. A token over several lines, such as a quoted text,
+/// stays whole.
+fn cut_at_records(
+    toks: Vec<Token>,
+    input: &[u8],
+    records: &[(usize, usize)],
+    lex: impl Fn(&[u8]) -> Vec<Token>,
+) -> Vec<Token> {
+    let mut edges: Vec<usize> = records.iter().flat_map(|&(from, to)| [from, to]).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let mut cuts: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+    let mut at = 0;
+    for (t, token) in toks.iter().enumerate() {
+        while edges.get(at).is_some_and(|&edge| edge <= token.start()) {
+            at += 1;
+        }
+        let first = at;
+        while edges.get(at).is_some_and(|&edge| edge < token.end()) {
+            at += 1;
+        }
+        if first < at && !input[token.span()].contains(&b'\n') {
+            cuts.push((t, first..at));
+        }
+    }
+    if cuts.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + edges.len());
+    let mut cuts = cuts.into_iter().peekable();
+    for (t, token) in toks.into_iter().enumerate() {
+        let Some((_, inside)) = cuts.next_if(|&(cut, _)| cut == t) else {
+            out.push(token);
+            continue;
+        };
+        let mut from = token.start();
+        for &to in edges[inside].iter().chain([&token.end()]) {
+            out.extend(lex(&input[from..to]).into_iter().map(|mut part| {
+                part.shift(from);
+                part
+            }));
+            from = to;
+        }
+    }
+    out
 }
 
 /// The tokens a mining reads, by index: how many there are, whether one is
@@ -613,6 +714,49 @@ mod tests {
         let first_only = Mining::mine_records(&toks, input, &paragraphs[..1]);
         assert_eq!(first_only.covered(), 1);
         assert_eq!(first_only.templates[0].readable(), "job alpha\nstatus ok");
+    }
+
+    /// The parts of one long word are records with a token each, and a text over
+    /// several lines keeps the one token it has.
+    #[test]
+    fn a_record_inside_a_word_has_its_own_token() {
+        let spellings = |mined: &Mining| -> Vec<(String, usize)> { mined.templates.iter().map(|t| (t.readable(), t.count())).collect() };
+        let names = b"readfileopenfilereadfile end\n";
+        let parts = [(0, 8), (8, 16), (16, 24), (24, 29)];
+        let none = crate::ShapeSet::new();
+        assert_eq!(spellings(&Mining::mine_parts(names, &parts, &none)), [("<word>".to_string(), 4)]);
+        assert_eq!(spellings(&Mining::mine_records(&crate::lexer::lex(names), names, &parts)).iter().map(|(_, count)| count).sum::<usize>(), 2);
+        let quoted = b"say \"one\ntwo\nthree\" now\nsay four now\n";
+        let lines = crate::records::lines(quoted);
+        assert_eq!(spellings(&Mining::mine_parts(quoted, &lines, &none)), spellings(&Mining::mine(quoted)));
+    }
+
+    /// A declared shape and a declared kind are one position each, with the name
+    /// of the declaration in both spellings, also in a part of a token that the
+    /// records divide.
+    #[test]
+    fn a_declared_token_is_a_position_with_its_name() {
+        let mut shapes = crate::ShapeSet::new();
+        shapes.declare_text("shape ticket = `OPS-\\d{1,6}`\nkind host = \"web\" \"-\" \\N\n").expect("declarations");
+        let log = b"OPS-12 on web-1\nOPS-7 on web-20\nOPS-300 on db\n";
+        let mined = Mining::mine_parts(log, &crate::records::lines(log), &shapes);
+        let spelled: Vec<(String, String, usize)> =
+            mined.templates.iter().map(|t| (t.readable(), t.pattern(), t.count())).collect();
+        assert_eq!(
+            spelled,
+            [
+                ("<ticket> on <host>".to_string(), "\\{ticket} \"on\" \\{host}".to_string(), 2),
+                ("OPS-300 on db".to_string(), "\"OPS-300\" \"on\" \"db\"".to_string(), 1),
+            ]
+        );
+        // The mining of a lex alone has no declarations to take a name from.
+        let toks = crate::lexer::lex_with_shapes(log, &crate::lexer::blob_runs(log), &shapes, 0);
+        let unnamed = Mining::mine_tokens(&toks, log);
+        assert_eq!((unnamed.templates[0].readable(), unnamed.templates[0].pattern()), ("<custom> on <custom>".to_string(), ". \"on\" .".to_string()));
+        let mut codes = crate::ShapeSet::new();
+        codes.declare_text("shape code = `[A-Z]{3}`\n").expect("a declaration");
+        let parts = Mining::mine_parts(b"ABCDEF", &[(0, 3), (3, 6)], &codes);
+        assert_eq!((parts.templates[0].readable(), parts.templates[0].count()), ("<code>".to_string(), 2));
     }
 
     /// Mining the significant tokens of a lex as a stream, whether read from

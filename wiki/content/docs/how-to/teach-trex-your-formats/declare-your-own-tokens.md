@@ -195,8 +195,58 @@ customer C00042
 
 ## Use the names in a pattern
 
-This search makes a table of the opened tickets. The default command does not read declarations, so the example
-uses `trex scan`:
+The default command prints the lines that have a ticket and a customer:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex '\{ticket} .* \{customer}' --lib support.trex support.log
+2026-03-02 09:00 OPS-1234 opened for C00042 by ann
+2026-03-02 09:07 OPS-1250 opened for C00077 by bob
+2026-03-02 09:12 OPS-1234 closed for C00042
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let log = "2026-03-02 09:00 OPS-1234 opened for C00042 by ann
+2026-03-02 09:05 DB-77 linked to OPS-1234
+2026-03-02 09:07 OPS-1250 opened for C00077 by bob
+2026-03-02 09:09 export for C00042 saved as UTF-8
+2026-03-02 09:12 OPS-1234 closed for C00042
+";
+let declarations = r#"kind ticket = `OPS|DB|WEB` "-" \N
+kind customer = `C\d{5}`
+"#;
+let mut names = trex::ShapeSet::new();
+names.declare_text(declarations).expect("valid declarations");
+let both = trex::parser::parse_with_shapes(r"\{ticket} .* \{customer}", &names).expect("valid pattern");
+let found = |line: &str| !trex::scan_with_shapes(&both, line.as_bytes(), &names).is_empty();
+let numbers: Vec<usize> = (1..).zip(log.lines()).filter(|(_, line)| found(line)).map(|(n, _)| n).collect();
+assert_eq!(numbers, [1, 3, 5]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> both = trex.Pattern(r"\{ticket} .* \{customer}", lib="support.trex")
+>>> for line in log.splitlines():
+...     if both.is_match(line):
+...         print(line)
+2026-03-02 09:00 OPS-1234 opened for C00042 by ann
+2026-03-02 09:07 OPS-1250 opened for C00077 by bob
+2026-03-02 09:12 OPS-1234 closed for C00042
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Get-Content ./support.log | Where-Object { Test-TrexMatch '\{ticket} .* \{customer}' $_ -Library $names }
+2026-03-02 09:00 OPS-1234 opened for C00042 by ann
+2026-03-02 09:07 OPS-1250 opened for C00077 by bob
+2026-03-02 09:12 OPS-1234 closed for C00042
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+This search makes a table of the opened tickets. Each name that is saved in the pattern becomes a column:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
@@ -414,11 +464,11 @@ arn:aws:s3:::shop-backup/2026/users          1
 | `kind` | The format is made of words, numbers and signs. | `OPS-1234` |
 | `shape` | The format has many tokens, or TREX splits it in the wrong place. | `arn:aws:s3:::shop-backup/2026/users` |
 
-Start with `kind`. A `shape` has two limits:
+Start with `kind`. A `shape` needs a largest length, such as `{1,30}`. TREX does not accept `+` and `*` in it.
 
-- It needs a largest length, such as `{1,30}`. TREX does not accept `+` and `*`.
-- It also takes the first part of a longer word. The shape `` `C\d{5}` `` finds `C00042` in `C0004217`. A `kind`
-  compares whole tokens, so it does not.
+Both match whole words only. The shape `` `C\d{5}` `` finds `C00042`, and nothing in `C0004217`. If a format can be the
+[start of a longer word](../../../reference/pattern-files/shapes/#the-start-of-a-longer-word), write `prefix` after the
+shape.
 
 ## Common mistakes
 
@@ -474,7 +524,7 @@ kind email = \W "@" \W
 {{< tab name="CLI" >}}
 ```console
 $ trex scan '\{email}' --lib mail.trex support.log
-trex: mail.trex: line 1: that name belongs to a built-in atom; pick another
+trex: mail.trex: line 1: TREX has a kind with the name email; choose another name
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -482,7 +532,7 @@ trex: mail.trex: line 1: that name belongs to a built-in atom; pick another
 let mut names = trex::ShapeSet::new();
 let error = names.declare_text(r#"kind email = \W "@" \W
 "#).unwrap_err();
-assert!(error.msg.contains("that name belongs to a built-in atom"));
+assert!(error.msg.contains("TREX has a kind with the name email"));
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -491,13 +541,13 @@ assert!(error.msg.contains("that name belongs to a built-in atom"));
 ...     trex.Library.load("mail.trex")
 ... except ValueError as error:
 ...     print(str(error).split(": ", 1)[1])
-line 1: that name belongs to a built-in atom; pick another
+line 1: TREX has a kind with the name email; choose another name
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
 PS> try { New-TrexLibrary -Path ./mail.trex } catch { $_.Exception.Message }
-C:\Temp\demo\mail.trex: line 1: that name belongs to a built-in atom; pick another
+C:\Temp\demo\mail.trex: line 1: TREX has a kind with the name email; choose another name
 ```
 {{< /tab >}}
 {{< /tabs >}}

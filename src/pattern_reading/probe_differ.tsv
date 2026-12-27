@@ -2,10 +2,11 @@
 # real text, from the regex crate's test data (github.com/rust-lang/regex, MIT
 # or Apache-2.0), trex's wiki and trex's tests. A line: the source, the grammar
 # the source means, the reading pattern_reading gives with no input (tokens,
-# bytes, or even for a tie), its token signs, its byte signs, and the
-# pattern's UTF-8 bytes in hex, - for the empty pattern.
-regex-crate	bytes	even	0	0	28616263292b
-regex-crate	bytes	even	0	0	28616263292b3f
+# bytes, or even for a tie), its token signs, its byte signs without the one a
+# word without quotes gives, and the pattern's UTF-8 bytes in hex, - for the
+# empty pattern.
+regex-crate	bytes	bytes	0	0	28616263292b
+regex-crate	bytes	bytes	0	0	28616263292b3f
 regex-crate	bytes	bytes	0	2	5c625c772b5c62
 regex-crate	bytes	even	0	0	2e63
 regex-crate	bytes	bytes	0	1	2e635b612d7a5d
@@ -23,7 +24,7 @@ regex-crate	bytes	even	0	0	5c42785c42
 regex-crate	bytes	even	0	0	5c42
 regex-crate	bytes	bytes	0	1	5b2d2b5d3f5b302d395d2a5c2e3f5b302d395d2b
 regex-crate	bytes	bytes	0	1	5e24
-regex-crate	bytes	even	0	0	245e
+regex-crate	bytes	bytes	0	0	245e
 regex-crate	bytes	bytes	0	1	5e245e245e24
 regex-crate	bytes	bytes	0	1	5e5e5e242424
 regex-crate	bytes	bytes	0	1	5b5e61635d
@@ -34,7 +35,7 @@ regex-crate	bytes	bytes	0	1	5b5e5b3a73706163653a5d5d
 regex-crate	bytes	bytes	0	1	5b5e2c5b3a73706163653a5d5d
 regex-crate	bytes	bytes	0	1	5b5e5b3a73706163653a5d2c5d
 regex-crate	bytes	bytes	0	1	5b5e5b3a616c7068613a5d5a5d
-regex-crate	bytes	even	0	0	-
+regex-crate	bytes	bytes	0	0	-
 regex-crate	bytes	bytes	0	1	612b
 regex-crate	bytes	bytes	0	1	6162632b
 regex-crate	bytes	bytes	0	1	612b3f
@@ -46,15 +47,15 @@ regex-crate	bytes	even	0	0	7c62
 regex-crate	bytes	even	0	0	627c
 regex-crate	bytes	even	0	0	7c7a
 regex-crate	bytes	even	0	0	7a7c
-regex-crate	bytes	even	0	0	7c
-regex-crate	bytes	even	0	0	7c7c
+regex-crate	bytes	bytes	0	0	7c
+regex-crate	bytes	bytes	0	0	7c7c
 regex-crate	bytes	even	0	0	7c7c62
 regex-crate	bytes	even	0	0	627c7c
 regex-crate	bytes	even	0	0	7c7c7a
-regex-crate	bytes	even	0	0	-
+regex-crate	bytes	bytes	0	0	-
 regex-crate	bytes	bytes	0	1	5e2e7b312c323530307d
 regex-crate	bytes	tokens	0	0	61
-regex-crate	bytes	even	0	0	-
+regex-crate	bytes	bytes	0	0	-
 regex-crate	bytes	bytes	0	1	5e61
 regex-crate	bytes	bytes	0	2	6162637c2e2a3f
 regex-crate	bytes	bytes	0	1	666f6f7c666f6f626172
@@ -74,17 +75,17 @@ regex-crate	bytes	bytes	0	1	5b5e615d
 regex-crate	bytes	bytes	0	1	5c772b
 regex-crate	bytes	bytes	0	1	5c642b
 regex-crate	bytes	bytes	0	1	5c732b
-regex-crate	bytes	even	0	0	-
+regex-crate	bytes	bytes	0	0	-
 regex-crate	bytes	bytes	0	1	5b612d7a5d
 regex-crate	bytes	bytes	0	1	2e2a3f
 regex-crate	bytes	bytes	0	1	2e2a
 regex-crate	bytes	bytes	0	1	612b
-regex-crate	bytes	even	0	0	28616263292b
+regex-crate	bytes	bytes	0	0	28616263292b
 regex-crate	bytes	bytes	0	1	612a
-regex-crate	bytes	even	0	0	28616263292a
+regex-crate	bytes	bytes	0	0	28616263292a
 regex-crate	bytes	even	0	0	285e24292a
 regex-crate	bytes	bytes	0	1	6162637c61
-regex-crate	bytes	even	0	0	-
+regex-crate	bytes	bytes	0	0	-
 regex-crate	bytes	even	0	0	7c62
 regex-crate	bytes	even	0	0	627c
 regex-crate	bytes	tokens	0	0	73616d
@@ -93,7 +94,7 @@ regex-crate	bytes	bytes	0	1	5c73
 regex-crate	bytes	bytes	0	1	5c77
 regex-crate	bytes	bytes	0	1	5c62
 regex-crate	bytes	even	0	0	5c42
-regex-crate	bytes	even	0	0	-
+regex-crate	bytes	bytes	0	0	-
 regex-crate	bytes	even	0	0	2e
 regex-crate	bytes	bytes	0	1	5b5e615d
 regex-crate	bytes	tokens	0	0	73
@@ -110,7 +111,7 @@ regex-crate	bytes	even	0	0	615e7b327d
 regex-crate	bytes	even	0	0	247b327d61
 regex-crate	bytes	bytes	0	2	6128622a28587c2429293f
 regex-crate	bytes	bytes	0	2	612862632a28587c2429293f
-regex-crate	bytes	even	0	0	28616124293f
+regex-crate	bytes	bytes	0	0	28616124293f
 regex-crate	bytes	bytes	0	2	2861295c642a5c2e3f5c642b5c62
 regex-crate	bytes	bytes	0	1	5c622e2e5c62
 regex-crate	bytes	bytes	0	1	5b302d345d5b302d345d5b302d345d303030
@@ -124,12 +125,12 @@ regex-crate	bytes	bytes	0	2	61285b62635d2a29632a
 regex-crate	bytes	even	0	0	2861297b307d286129
 regex-crate	bytes	bytes	0	1	5c422e2a
 regex-crate	bytes	bytes	0	2	5c735b412d5a612d7a5d7b302c31327d696e675c73
-regex-crate	bytes	bytes	0	2	2e2b5c625c6e
+regex-crate	bytes	bytes	0	3	2e2b5c625c6e
 regex-crate	bytes	bytes	0	2	5e5b5b3a616c6e756d3a5d2e2f2d5d2b24
 regex-crate	bytes	bytes	0	2	61622a627c61622a63
 regex-crate	bytes	bytes	0	2	612a3f627c612a3f61
 regex-crate	bytes	bytes	0	2	623f615b5e615d2a61
-regex-crate	bytes	bytes	0	1	203f615b5e615d2a62
+regex-crate	bytes	bytes	0	2	203f615b5e615d2a62
 regex-crate	bytes	tokens	0	0	61
 regex-crate	bytes	tokens	0	0	62
 regex-crate	bytes	bytes	0	1	617c62
@@ -147,12 +148,12 @@ regex-crate	bytes	bytes	0	1	5c62615c62
 regex-crate	bytes	bytes	0	1	5c62655c62
 regex-crate	bytes	bytes	0	1	2e2a61
 regex-crate	bytes	tokens	0	0	6162
-regex-crate	bytes	even	0	0	-
+regex-crate	bytes	bytes	0	0	-
 regex-crate	bytes	tokens	0	0	7a
 regex-crate	bytes	bytes	0	2	5e285c772b2920285c772b2924
-regex-crate	bytes	bytes	0	1	5e285c532b2920285c532b2924
+regex-crate	bytes	bytes	0	2	5e285c532b2920285c532b2924
 regex-crate	bytes	bytes	0	1	285c772b2920285c772b29
-regex-crate	bytes	even	0	0	285c532b2920285c532b29
+regex-crate	bytes	bytes	0	1	285c532b2920285c532b29
 regex-crate	bytes	bytes	0	2	5c625b302d395d2b5c62
 regex-crate	bytes	bytes	0	2	5c645c62
 regex-crate	bytes	bytes	0	1	5c645c42
@@ -161,8 +162,8 @@ regex-crate	bytes	even	0	0	5c572b
 regex-crate	bytes	bytes	0	1	5c642b
 regex-crate	bytes	even	0	0	5c442b
 regex-crate	bytes	bytes	0	1	5c732b
-regex-crate	bytes	even	0	0	5c532b
-regex-crate	bytes	even	0	0	-
+regex-crate	bytes	bytes	0	1	5c532b
+regex-crate	bytes	bytes	0	0	-
 regex-crate	bytes	bytes	0	1	5c62
 regex-crate	bytes	bytes	0	2	5e5c62
 regex-crate	bytes	bytes	0	2	5c6224
@@ -174,15 +175,15 @@ regex-crate	bytes	bytes	0	1	5c625c62
 regex-crate	bytes	bytes	0	1	5c62666f6f5c62
 regex-crate	bytes	bytes	0	1	5c625e
 regex-crate	bytes	bytes	0	1	245c62
-regex-crate	bytes	even	0	0	5c42666f6f5c42
+regex-crate	bytes	bytes	0	0	5c42666f6f5c42
 regex-crate	bytes	even	0	0	615c42
-regex-crate	bytes	even	0	0	5c42626172
-regex-crate	bytes	even	0	0	6261725c42
+regex-crate	bytes	bytes	0	0	5c42626172
+regex-crate	bytes	bytes	0	0	6261725c42
 regex-crate	bytes	even	0	0	5c42
 regex-crate	bytes	bytes	1	2	5c42283f3a666f6f7c6261727c5b412d5a5d29
 regex-crate	bytes	bytes	1	2	5c42283f3a666f6f7c6261727c5b412d5a5d295c42
-regex-crate	bytes	even	1	1	5c42283f3a666f7c666f6f295c42
-regex-crate	bytes	even	1	1	5c42283f3a666f6f7c666f295c42
+regex-crate	bytes	bytes	1	1	5c42283f3a666f7c666f6f295c42
+regex-crate	bytes	bytes	1	1	5c42283f3a666f6f7c666f295c42
 regex-crate	bytes	even	0	0	5c425c42
 regex-crate	bytes	bytes	0	1	5c4224
 regex-crate	bytes	bytes	0	1	5c422e24
@@ -203,7 +204,7 @@ regex-crate	bytes	even	0	0	5c5d
 regex-crate	bytes	bytes	0	1	5e61
 regex-crate	bytes	bytes	0	1	6124
 regex-crate	bytes	bytes	0	1	5e24
-regex-crate	bytes	even	0	0	245e
+regex-crate	bytes	bytes	0	0	245e
 regex-crate	bytes	even	0	0	61282429
 regex-crate	bytes	bytes	0	1	612a285e6129
 regex-crate	bytes	even	0	0	282e2e292a282e2e2e292a
@@ -231,9 +232,9 @@ regex-crate	bytes	bytes	0	1	5b612d6d2d5d2a
 regex-crate	bytes	bytes	0	1	5b5b3a75707065723a5d5d
 regex-crate	bytes	bytes	0	1	5b5b3a6c6f7765723a5d5d2b
 regex-crate	bytes	bytes	0	1	5b5b3a75707065723a5d5d2b
-regex-crate	bytes	even	0	0	5c6e
+regex-crate	bytes	bytes	0	1	5c6e
 regex-crate	bytes	bytes	0	1	5b5e615d
-regex-crate	bytes	even	0	0	5c6e61
+regex-crate	bytes	bytes	0	1	5c6e61
 regex-crate	bytes	even	0	0	286129286229286329
 regex-crate	bytes	tokens	0	0	787878
 regex-crate	bytes	bytes	0	2	613f2861627c6261292a
@@ -247,7 +248,7 @@ regex-crate	bytes	bytes	0	1	61622a63
 regex-crate	bytes	bytes	0	1	61622a6263
 regex-crate	bytes	bytes	0	1	61623f6263
 regex-crate	bytes	bytes	0	1	61623f63
-regex-crate	bytes	even	0	0	612e63
+regex-crate	bytes	bytes	0	0	612e63
 regex-crate	bytes	bytes	0	1	612e2a63
 regex-crate	bytes	bytes	0	1	615b62635d64
 regex-crate	bytes	bytes	0	1	615b622d645d65
@@ -292,7 +293,7 @@ regex-crate	bytes	bytes	0	2	2862632b64247c65662a672e7c683f69286a7c6b2929
 regex-crate	bytes	even	0	0	28282828282828282861292929292929292929
 regex-crate	bytes	bytes	0	1	282e2a2963282e2a29
 regex-crate	bytes	tokens	0	0	61626364
-regex-crate	bytes	even	0	0	612862632964
+regex-crate	bytes	bytes	0	0	612862632964
 regex-crate	bytes	bytes	0	2	615b5c7830312d5c7830335d3f63
 regex-crate	bytes	bytes	0	2	612b28627c63292a642b
 regex-crate	bytes	bytes	0	2	5e2e2b24
@@ -376,8 +377,8 @@ wiki	tokens	tokens	1	0	4073686170653a72617265205c57
 wiki	tokens	tokens	1	0	406e6f76656c205c57
 wiki	tokens	tokens	1	0	40616d626967756f75733a746f6b656e202e
 wiki	tokens	tokens	1	0	4063616c6c
-wiki	tokens	tokens	2	1	5c5720217e232822726574726965732229205c42282e2a29
-wiki	tokens	tokens	1	0	5c573a77203d73686170652077
+wiki	tokens	tokens	3	1	5c5720217e232822726574726965732229205c42282e2a29
+wiki	tokens	tokens	2	0	5c573a77203d73686170652077
 wiki	bytes	bytes	0	2	5b412d5a5d7b322c347d2d5c647b312c347d
 wiki	tokens	tokens	1	0	22504f535422
 wiki	tokens	tokens	1	0	4073757065723a63616c6c205c57
@@ -391,7 +392,7 @@ wiki	tokens	tokens	2	0	5c57207c7c205c57205c57
 wiki	tokens	tokens	1	0	5c7b7174797d3a71
 wiki	tokens	tokens	1	0	5c7b7174797d
 wiki	tokens	tokens	2	0	22766563746f72227e31
-wiki	tokens	tokens	2	0	5c573a772022616e6422203d65646974312077
+wiki	tokens	tokens	3	0	5c573a772022616e6422203d65646974312077
 wiki	tokens	tokens	1	0	406563686f3e32205c57
 wiki	tokens	tokens	1	0	406563686f3a6e74683d2d31205c57
 wiki	tokens	tokens	1	0	407365616d3a746f6b656e205c57
@@ -400,8 +401,8 @@ wiki	tokens	tokens	1	0	4073747261696e3e3930202e
 wiki	tokens	tokens	1	0	4073747261696e3e3062202e
 wiki	tokens	tokens	1	0	40626f756e643c3130202e
 wiki	bytes	bytes	0	1	494e464f7c5741524e7c4552524f52
-wiki	tokens	tokens	1	0	406b696e3a627974652822652229205c57
-wiki	tokens	tokens	1	0	5c573a77203d6b696e3a627974652077
+wiki	tokens	tokens	2	0	406b696e3a627974652822652229205c57
+wiki	tokens	tokens	2	0	5c573a77203d6b696e3a627974652077
 wiki	tokens	tokens	1	0	40616d626967756f75733a746f6b656e3e302e33202e
 wiki	tokens	tokens	1	0	407365616d3a62797465205c57
 wiki	tokens	tokens	1	0	407365616d3a627974653e312e35205c57
@@ -414,9 +415,9 @@ wiki	tokens	tokens	1	0	406e65737465643e32205c57
 wiki	tokens	tokens	1	0	406e65737465643e3d32205c57
 wiki	tokens	tokens	1	0	5c57205c7a
 wiki	tokens	tokens	1	0	226b65792220223a22205c57
-wiki	tokens	tokens	1	0	5c573a78203d78
+wiki	tokens	tokens	2	0	5c573a78203d78
 wiki	tokens	even	0	0	5c42
-wiki	tokens	even	0	0	5c57207e22454e4422
+wiki	tokens	tokens	1	0	5c57207e22454e4422
 tests/bytes	bytes	bytes	0	1	617c6162
 tests/bytes	bytes	bytes	0	1	612a
 tests/bytes	bytes	bytes	0	1	6124
@@ -435,7 +436,7 @@ tests/tokens	tokens	tokens	1	0	407365616d3a7375706572205c57
 tests/bytes	bytes	tokens	0	0	78
 tests/tokens	tokens	tokens	1	0	226c657422205c57
 tests/tokens	tokens	tokens	1	0	5c5720223d22
-tests/tokens	tokens	even	0	0	2e207e224552524f5222
+tests/tokens	tokens	tokens	1	0	2e207e224552524f5222
 tests/bytes	bytes	bytes	0	1	612b
 tests/bytes	bytes	bytes	0	1	612b62
 tests/tokens	tokens	even	0	0	5c57
@@ -443,6 +444,6 @@ tests/tokens	tokens	tokens	1	0	5c7b62797465733a617c6120627d
 tests/tokens	tokens	tokens	1	0	60283f3c613e5b612d7a5d2b29283f3c623e5c642b2960
 tests/tokens	tokens	tokens	1	0	60283f3c613e7829283f3c623e79293f60
 tests/tokens	tokens	tokens	1	0	2860283f3c773e5b612d7a5d29283f3c6e3e5c642960292b
-tests/tokens	tokens	tokens	1	0	285c7b62797465733a283f3c6e3e5c64297d20222c22292b205c57
+tests/tokens	tokens	tokens	2	0	285c7b62797465733a283f3c6e3e5c64297d20222c22292b205c57
 tests/tokens	tokens	tokens	1	0	60283f3c633e2e2960
 tests/tokens	tokens	tokens	1	0	5c573a6b205c573a76

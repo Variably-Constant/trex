@@ -85,6 +85,7 @@ Every token has a size, not only the numbers:
 | Token | Size | Example |
 |---|---|---|
 | Number | Its power of ten. Every way to write a number counts: `6.02e23`, `0x1F`, `1_000`. | `8080` is 3.91. |
+| Value with a unit | The power of ten of its [value](#values-with-a-unit). | `5s` and `5000ms` are 3.70. |
 | Word or other text | The base-2 logarithm of its length in bytes. | `port` has 4 bytes, so it is 2. |
 | Single sign | Always 0. | `=` is 0. |
 
@@ -93,8 +94,60 @@ Every token has a size, not only the numbers:
 | `m=` | The size. |
 | `dm=` | The difference from the token before. |
 | `E=` | The [energy](#places-with-many-large-values) of the last 16 tokens. |
-| `peak magnitude` | The largest token. |
+| `peak magnitude` | The largest token. TREX prints the first 60 characters of a long one, and its length. |
 | `4 scale-jump(s)` | The number of [jumps](#jumps-and-outliers). |
+
+### Values with a unit
+
+The size of a value does not depend on the unit in which it is written. TREX changes each kind of value into one unit first:
+
+| Kind of value | Unit | Example |
+|---|---|---|
+| Duration | Milliseconds | `2s` is 2000 ms, so its size is 3.30. |
+| Size of data | Bytes | `1.5MiB` is 1572864 bytes, so its size is 6.20. |
+| Percentage, amount of money | The number as it is | `50%` is 1.70. |
+| Quantity | One unit for each family, such as grams | `5 kg` and `5000g` are 3.70. |
+
+Here one job is a hundred times as slow as the first one, and it is written in another unit:
+
+```console
+$ cat waits.log
+job 1 took 20ms
+job 2 took 35ms
+job 3 took 2s
+```
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex scan '\M{>3}' waits.log -H
+waits.log:3:12: "2s"
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let log = "job 1 took 20ms
+job 2 took 35ms
+job 3 took 2s
+";
+let slow = trex::parse(r"\M{>3}").expect("valid pattern");
+let found: Vec<&str> = trex::scan(&slow, log.as_bytes()).iter().map(|span| &log[span.range()]).collect();
+assert_eq!(found, ["2s"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> [m.text for m in trex.Pattern(r"\M{>3}").scan(trex.read("waits.log"))]
+['2s']
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Select-TrexMatch '\M{>3}' -Path ./waits.log -Raw
+2s
+```
+{{< /tab >}}
+{{< /tabs >}}
 
 ## Conditions in a pattern
 
@@ -298,7 +351,7 @@ The highest place is a few tokens after the large value, because the sum include
 $ trex magnitude limits.ini --grain super
 trex magnitude (super grain): 61 bytes, 12 tokens, 4 supertokens, total energy 142.8, 4 scale-jump(s)
   peak magnitude: 9.70 at '5000000000'
-  each supertoken over its tile (tokens, mean and peak magnitude, energy), every 1 of 4:
+  each supertoken over its tile (tokens, mean and peak magnitude, energy), all 4:
     @     0  timeout = 30   n=3    m=  1.43 max=  2.81 E=   10.1
     @    13  retries = 5    n=3    m=  1.17 max=  2.81 E=    8.4
     @    25  max_upload = 5 n=3    m=  4.34 max=  9.70 E=  105.1
@@ -346,8 +399,7 @@ Mean  Max Text
 {{< /tabs >}}
 
 `n` is the number of tokens in the line, `m` the average size, `max` the largest size, and `E` the sum of the squared sizes.
-[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units, and explains
-`every 1 of 4`.
+[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units.
 
 ## What the numbers have in common
 

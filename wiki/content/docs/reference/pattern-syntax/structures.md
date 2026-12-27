@@ -84,7 +84,7 @@ match, so `order(41)` is found only by the second pattern. For a condition on th
 | `@nesting` | Any brackets, as `\B`. | `[1, 2]` |
 | `@assignment` | A name and `=`. | `x =` |
 | `@kv` | A name and `:` or `=`. | `port:` |
-| `@flag` | An option of a command. | `-v`, `--name` |
+| `@flag` | An option of a command, without its value. | `-v`, `--no-pager` |
 | `@list` | Values with commas between them. | `1, 2, 3` |
 | `@range` | Two numbers with `..`, `-` or `:` between them. | `1..5` |
 | `@string`, `@number`, `@ident` | A quoted text, a number or a word. | `"a"`, `42`, `name` |

@@ -355,4 +355,5 @@ changes.txt Version 4.2
 - Without a file, or with `-` as the file, the command reads its standard input.
 - A file in UTF-16 or UTF-32 with a byte order mark is [converted to UTF-8](../detection/text-encodings/). Lines and places are
   counted in the converted text.
+- A compressed file, such as `app.log.gz`, is read as the text inside. `--no-open` reads its own bytes.
 - A binary file is an error without `--binary`.

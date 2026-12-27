@@ -507,7 +507,9 @@ fn certain_names(pattern: &Pattern, out: &mut Vec<String>) {
 pub fn static_token_extent(pattern: &Pattern) -> Option<usize> {
     match pattern {
         Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Assert(..) => Some(0),
-        Pattern::Atom(_) => Some(1),
+        // A unit has any number of tokens, and a text of several tokens can be
+        // cut into them in more than one way.
+        Pattern::Atom(a) => (a.max_tokens() == Some(1)).then_some(1),
         // A raw match is counted in bytes and can start or end inside a token,
         // and a span atom offers any number of tokens.
         Pattern::Raw(_) | Pattern::ByteSpan(_) => None,

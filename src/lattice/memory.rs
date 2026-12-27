@@ -11,10 +11,11 @@
 //! memory limit on Windows, or a cgroup's on Linux.
 //!
 //! `TREX_LATTICE_MEMORY` is read the first time a reading is kept. It takes a
-//! size (`4GiB`, `512MiB`, or a count of bytes), a fraction of the memory the
+//! size (`2GB`, `512MiB`, or a count of bytes), a fraction of the memory the
 //! process may use (`1/16`), or `0`, which keeps nothing once an operation
 //! ends. Any other value panics then, saying what is wrong with it and what
-//! the variable takes.
+//! the variable takes; [`crate::environment::check`] gives the same words as
+//! an error.
 //!
 //! A reading that does not fit is made for its operation and then dropped. To
 //! make room, the readings of the inputs read least recently are dropped first,
@@ -83,7 +84,7 @@ pub const CAPPED: Memory = Memory::Share(4);
 pub const VARIABLE: &str = "TREX_LATTICE_MEMORY";
 
 /// What the setting takes, as its errors say it.
-const TAKES: &str = "a size such as 4GiB or 512MiB, a share such as 1/16, or 0";
+const TAKES: &str = "a size such as 2GB or 512MiB, a share such as 1/16, or 0";
 
 /// A setting not read yet.
 const UNREAD: u64 = u64::MAX;
@@ -107,8 +108,10 @@ fn decode(word: u64) -> Memory {
     }
 }
 
-/// The setting `text` names: a count of bytes, one with `KiB`, `MiB`, `GiB` or
-/// `TiB` after it, a share written `1/` and a count of parts, or `0`.
+/// The setting `text` names: a size as `\Z` reads one, so `4GB` is 4 billion
+/// bytes and `4GiB` is 4 times 1024 to the third power, or a count of bytes with
+/// no unit; a share written `1/` and a count of parts; or `0`. A part of a byte
+/// is dropped.
 ///
 /// # Errors
 ///
@@ -122,20 +125,18 @@ pub fn parse(text: &str) -> Result<Memory, String> {
             Err(why) => Err(format!("{text:?} has no count of parts after 1/ ({why}); it takes {TAKES}")),
         };
     }
-    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-    let count = match trimmed[..digits].parse::<u64>() {
-        Ok(count) => count,
-        Err(why) => return Err(format!("{text:?} has no count of bytes ({why}); it takes {TAKES}")),
+    let Some(size) = crate::typed::parse_bytes(trimmed) else {
+        return Err(format!("{text:?} is not a size; it takes {TAKES}"));
     };
-    let scale: u64 = match &trimmed[digits..] {
-        "" => 1,
-        "KiB" => 1 << 10,
-        "MiB" => 1 << 20,
-        "GiB" => 1 << 30,
-        "TiB" => 1 << 40,
-        unit => return Err(format!("{text:?} names the unit {unit:?}; it takes {TAKES}")),
+    let written = size.plain_text(usize::MAX).expect("a text of any length is allowed");
+    let whole = match written.split_once('.') {
+        Some((whole, _part_of_a_byte)) => whole,
+        None => written.as_str(),
     };
-    count.checked_mul(scale).map(Memory::Bytes).ok_or_else(|| format!("{text:?} is past the largest size, {} bytes; it takes {TAKES}", u64::MAX))
+    match whole.parse() {
+        Ok(bytes) => Ok(Memory::Bytes(bytes)),
+        Err(why) => Err(format!("{text:?} is more than the largest size, {} bytes ({why}); it takes {TAKES}", u64::MAX)),
+    }
 }
 
 /// How much memory one process's kept readings take, the limit they must fit,
@@ -190,7 +191,11 @@ impl Accountant {
         if word != UNREAD {
             return decode(word);
         }
-        let read = if self.reads_the_variable { from_variable() } else { DEFAULT };
+        let read = if self.reads_the_variable {
+            from_variable().unwrap_or_else(|why| panic!("{why}")).unwrap_or_else(default_memory)
+        } else {
+            DEFAULT
+        };
         match self.setting.compare_exchange(UNREAD, encode(read), Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_unread) => read,
             Err(set) => decode(set),
@@ -315,21 +320,16 @@ impl Accountant {
     }
 }
 
-/// The setting `TREX_LATTICE_MEMORY` names, [`default_memory`] where it is
-/// unset or empty.
+/// The setting `TREX_LATTICE_MEMORY` names, or `None` where it is not set or is
+/// blank.
 ///
-/// # Panics
+/// # Errors
 ///
-/// For any other value than [`parse`] takes, saying what is wrong with it.
-fn from_variable() -> Memory {
-    match std::env::var(VARIABLE) {
-        Err(std::env::VarError::NotPresent) => default_memory(),
-        Ok(text) if text.trim().is_empty() => default_memory(),
-        Ok(text) => match parse(&text) {
-            Ok(memory) => memory,
-            Err(why) => panic!("{VARIABLE}: {why}"),
-        },
-        Err(std::env::VarError::NotUnicode(text)) => panic!("{VARIABLE} is {text:?}, which is not text; it takes {TAKES}"),
+/// What is wrong with a value that [`parse`] does not take.
+pub(crate) fn from_variable() -> Result<Option<Memory>, String> {
+    match crate::environment::text_of(VARIABLE)? {
+        Some(text) => parse(&text).map(Some).map_err(|why| format!("{VARIABLE}: {why}")),
+        None => Ok(None),
     }
 }
 
@@ -441,13 +441,18 @@ mod tests {
             ("512MiB", Memory::Bytes(512 << 20)),
             (" 64KiB ", Memory::Bytes(64 << 10)),
             ("2TiB", Memory::Bytes(2 << 40)),
+            ("2GB", Memory::Bytes(2_000_000_000)),
+            ("2 GB", Memory::Bytes(2_000_000_000)),
+            ("1.5kB", Memory::Bytes(1500)),
+            ("0.3KiB", Memory::Bytes(307)),
+            ("15EiB", Memory::Bytes(15 << 60)),
             ("123456", Memory::Bytes(123_456)),
             ("0", Memory::Bytes(0)),
             ("1/16", Memory::Share(16)),
         ] {
             assert_eq!(parse(text).expect(text), memory, "{text:?}");
         }
-        for bad in ["", "4GB", "4 GiB", "1/0", "2/16", "-1", "GiB", "1/", "lots", "99999999999999999999TiB", "17179869184TiB"] {
+        for bad in ["", "4G", "4 miles", "1/0", "2/16", "-1", "GiB", "1/", "lots", "99999999999999999999TiB", "17179869184TiB", "16EiB"] {
             let why = parse(bad).expect_err(bad);
             assert!(why.contains(TAKES), "{bad:?}: the error says what the setting takes: {why}");
         }

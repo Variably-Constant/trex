@@ -32,6 +32,9 @@ app.log 4 09:14:11 WARN GET /cart took 1700ms
 old.log 2 09:01:12 WARN GET /cart took 3100ms
 ```
 
+`grep` searches each file as one text, so a match can continue on the next line. The result is then the line where the
+match starts. The default command searches each line alone. To do the same in Python, use `is_match` on each line.
+
 | Argument | Effect |
 |---|---|
 | `before=2`, `after=2`, `context=2` | Also returns lines around each match. |
@@ -50,7 +53,17 @@ all functions that read folders:
 | `hidden=True` | Also reads hidden files. |
 | `no_ignore=True` | Also reads files that `.gitignore` names. |
 | `binary=True` | Also reads binary files. |
-| `no_open=True` | Reads an archive or a program as one file, not each of its parts. |
+| `no_open=True` | Reads an archive, a compressed file or a program as the bytes that it is. |
+
+These functions read each file in an archive, and the text in a compressed file such as `app.log.gz`. A search also reads
+every part of a program or a database that you name. `grep` then returns each text of a program, and each row of a table,
+as a line:
+
+```python
+>>> for line in trex.Pattern("connection").grep(path="libreport.so"):
+...     print(line.path, line.text)
+libreport.so/.rodata connection to 192.0.2.15:9100 failed
+```
 
 ### Line
 
@@ -109,8 +122,12 @@ A `Record` has these attributes:
 ['app.log', 'old.log']
 ```
 
-`trex.files("release.zip")` lists the files inside an archive. `trex.read` cannot read these, but `Pattern.grep(path=...)` and
-`trex.tokens(path=...)` can.
+`trex.files("release.zip")` lists the files inside an archive, and `trex.files("release.zip/config")` the ones in a folder of
+it. Every function with `path=` reads a file by such a path, for example `release.zip/README.txt`.
+
+- For one named binary file, `trex.files` raises a `ValueError`. `binary=True` lists it.
+- `trex.read`, `trex.head`, `trex.tail` and `trex.lines` raise a `ValueError` for a file with bytes that are not text. A
+  pattern can still search it with `path=`.
 
 `trex.files` has more arguments to choose files:
 

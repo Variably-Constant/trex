@@ -85,7 +85,7 @@ A match appears when no later data can change it:
 | A search for bytes, such as `(?bytes:[a-z]+)` | After the next line. |
 | A repetition without a limit, such as `\W+ \R` | When the repetition cannot continue. This is often on a later line. |
 | A condition on the text around it: `~(...)`, `~<(...)` | At the end of the data. |
-| A pair of brackets, such as `\B(.*)` | At the end of the data. |
+| A pair of brackets or a supertoken, such as `\B(.*)` or `\{assign}` | At the end of the data. |
 | A comparison with the whole text, such as `@echoed` or `@seam` | At the end of the data. |
 
 For a match that appears at the end, the scanner keeps all data in memory. `trex scan` then prints how many bytes it kept.

@@ -16,6 +16,9 @@ trex stress: 16 bytes, 14 tokens, max depth 3, 2 peak(s), 1 fracture(s)
 Each command accepts a `FILE` or `--text TEXT`, except for `trex siblings`, which compares two or more files. The page of each axis
 describes its options and its output.
 
+In a compressed file, such as `app.log.gz`, a command measures the text inside. A path such as `release.zip/startup.log`
+names a file in an archive. For the bytes of the compressed file itself, add `--no-open`.
+
 ## Commands
 
 | Command | What it measures |
@@ -50,15 +53,14 @@ describes its options and its output.
 
 `--field` works with `context`, `echo`, `flow`, `gravity`, `magnitude`, `observe`, `relation`, `seam` and `stress`.
 
-`--limit` has no effect on the lists of `--fractures`, `--jumps`, `--outliers`, `--peaks` and `--reversals`. They are always
-complete.
+A list that `--limit` cuts ends with a line that gives the number of the entries it left out.
 
 `clock`, `redundancy`, `seam`, `siblings` and `spectral` accept no declarations. `observe` and `gravity` accept them with
 `--grain token` and `--grain super`.
 
 ## The units of `--grain super`
 
-`--layer NAME` chooses the units. It also works with `context` and `units`. `memory` has no `--layer`, and always uses `role`.
+`--layer NAME` chooses the units. It also works with `context` and `units`, which always measure units.
 
 | Name | One unit is |
 |---|---|
@@ -77,7 +79,7 @@ All commands except `flow`, `gravity` and `observe` then list the supertokens. I
 
 | Above the list | Meaning |
 |---|---|
-| `every 1 of 9` | The list has all 9 supertokens. |
+| `all 9` | The list has all 9 supertokens. |
 | `every 6 of 149` | The list has the first supertoken, the seventh, the thirteenth, and so on. |
 | `the first 5 of 149` | The list has the first five, because of `--limit 5`. |
 

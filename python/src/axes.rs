@@ -101,7 +101,9 @@ struct AxisInput {
 
 impl AxisInput {
     /// The text positionally, a str, bytes or a `trex.Input`, or the file at
-    /// `path`, decoded as a scan reads one and read as the str it decodes to.
+    /// `path`, its bytes decoded as the `trex` command decodes them. A byte
+    /// of the file that is no part of a UTF-8 character stays as it is, and a
+    /// report shows it as U+FFFD and counts it as that one character.
     fn read(py: Python<'_>, text: Option<&Bound<'_, PyAny>>, path: Option<PathBuf>) -> PyResult<AxisInput> {
         if let (Some(obj), None) = (text, &path)
             && let Some(kept) = crate::input::kept_of(obj)?
@@ -115,11 +117,6 @@ impl AxisInput {
         }
         let as_bytes = text.is_some_and(|t| t.is_instance_of::<PyBytes>());
         let (bytes, path) = crate::tools::one_input(py, text, path)?;
-        let bytes = match (&path, String::from_utf8(bytes)) {
-            (_, Ok(s)) => s.into_bytes(),
-            (Some(_), Err(e)) => String::from_utf8_lossy(e.as_bytes()).into_owned().into_bytes(),
-            (None, Err(e)) => e.into_bytes(),
-        };
         Ok(AxisInput { bytes: AxisBytes::Own(bytes), path, as_bytes })
     }
 
@@ -134,7 +131,7 @@ impl AxisInput {
         let bytes = if as_bytes {
             AxisBytes::File(raw.clone())
         } else {
-            AxisBytes::Own(String::from_utf8_lossy(&trex::encoding::text_of(&raw)).into_owned().into_bytes())
+            AxisBytes::Own(trex::encoding::text_of(&raw).into_owned())
         };
         Ok((AxisInput { bytes, path: Some(name), as_bytes }, raw))
     }
@@ -150,15 +147,17 @@ impl AxisInput {
         }
     }
 
-    /// The input as text, for one read as text: the str a `trex.Input` holds,
-    /// or the bytes read for this call, which are UTF-8.
-    fn as_text(&self) -> PyResult<&str> {
-        if let AxisBytes::Kept(kept, None) = &self.bytes
-            && let Some(crate::Input::Text(text)) = kept.fixed()
-        {
-            return Ok(text);
-        }
-        std::str::from_utf8(&self.bytes).map_err(|e| PyRuntimeError::new_err(format!("the text read is not UTF-8: {e}")))
+    /// The text of byte `b`'s frame: of bytes, the byte itself; of a text, the
+    /// character that begins at `b`, or an empty str inside a character.
+    fn byte_text(&self, py: Python<'_>, b: usize) -> Py<PyAny> {
+        let end = if self.as_bytes {
+            b + 1
+        } else if self.snapped(b) == b {
+            trex::encoding::char_end(&self.bytes, b)
+        } else {
+            b
+        };
+        self.piece(py, (b, end))
     }
 
     /// The unit the input's offsets count: bytes of bytes, characters of a
@@ -174,7 +173,7 @@ impl AxisInput {
 
     /// The input's length in its own units.
     fn length(&self) -> usize {
-        self.unit().count(&self.bytes)
+        self.unit().count_lossy(&self.bytes)
     }
 
     /// Byte `b`, or where the character holding it starts when the input is
@@ -214,7 +213,7 @@ impl AxisInput {
 
     /// How long a byte span is in the input's units.
     fn span_length(&self, (s, e): (usize, usize)) -> usize {
-        self.unit().count(&self.bytes[s..e])
+        self.unit().count_lossy(&self.bytes[s..e])
     }
 
     /// The frames of the tokens at `indices`, each built by `frame` from the
@@ -247,15 +246,14 @@ impl AxisInput {
         }
         let mut order: Vec<usize> = (0..at.len()).collect();
         order.sort_by_key(|&i| at[i]);
-        let mut starts = self.bytes.iter().enumerate().filter(|(_, b)| **b & 0xC0 != 0x80).map(|(i, _)| i);
-        let (mut counted, mut start) = (0usize, starts.next());
+        let (mut counted, mut byte) = (0usize, 0usize);
         let mut out = vec![0usize; at.len()];
         for i in order {
             while counted < at[i] {
-                start = starts.next();
+                byte = trex::encoding::char_end(&self.bytes, byte);
                 counted += 1;
             }
-            out[i] = start.unwrap_or(self.bytes.len());
+            out[i] = byte;
         }
         Ok(out)
     }
@@ -446,8 +444,9 @@ axis_class! {
         offset: usize,
         /// The token's text, in the input's type.
         text: Py<PyAny>,
-        /// The token's order of magnitude: log10 of a number's absolute
-        /// value, log2 of any other token's length in bytes.
+        /// The token's order of magnitude: log10 of the absolute value of a
+        /// number or of a value with a unit, log2 of any other token's length
+        /// in bytes. A duration counts in milliseconds, a size in bytes.
         magnitude: f32,
         /// The change in magnitude from the token before.
         gradient: f32,
@@ -612,9 +611,11 @@ fn number_report(py: Python<'_>, n: &trex::numbers::NumberProfile, width: Option
 }
 
 /// The magnitude axis: each token's order of magnitude, its change from the
-/// token before, and the energy of the window behind it. A number's
-/// magnitude is log10 of its value and any other token's log2 of its
-/// length. Jumps are the tokens where it changes by at least
+/// token before, and the energy of the window behind it. The magnitude of a
+/// number is log10 of its value, and so is that of a duration in
+/// milliseconds, a size in bytes, a percentage, an amount of money and a
+/// quantity; any other token's is log2 of its length. Jumps are the tokens
+/// where it changes by at least
 /// `jump_threshold` orders from the token before, three by default;
 /// outliers the tokens at least `outlier_sigma` standard deviations from
 /// the input's mean, two and a half by default. `lib=` lexes under a
@@ -1507,7 +1508,6 @@ pub(crate) fn observation(
             (std::sync::Arc::new(trex::observation::analyze_supertokens(&units, &cfg)), Some(spans))
         }
     });
-    let chars = if input.as_bytes { None } else { Some(input.as_text()?) };
     let frames_of = |at: &[usize]| -> PyResult<Vec<Py<ObservationFrame>>> {
         let starts: Vec<usize> = match &spans {
             Some(s) => at.iter().map(|&i| s[i].0).collect(),
@@ -1519,16 +1519,9 @@ pub(crate) fn observation(
             .zip(at)
             .map(|(offset, &i)| {
                 let r = &f.frames[i];
-                let text = match (&spans, chars) {
-                    (Some(s), _) => input.piece(py, s[i]),
-                    (None, None) => PyBytes::new(py, &bytes[i..i + 1]).into_any().unbind(),
-                    (None, Some(s)) => {
-                        let c = match s.get(i..).and_then(|rest| rest.chars().next()) {
-                            Some(c) => c.to_string(),
-                            None => String::new(),
-                        };
-                        PyString::new(py, &c).into_any().unbind()
-                    }
+                let text = match &spans {
+                    Some(s) => input.piece(py, s[i]),
+                    None => input.byte_text(py, i),
                 };
                 Py::new(
                     py,
@@ -2596,19 +2589,9 @@ pub(crate) fn seam(
     };
     let mut frames = Vec::new();
     if detail {
-        let chars = if input.as_bytes { None } else { Some(input.as_text()?) };
         let all: Vec<usize> = (0..bytes.len()).collect();
         for (b, offset) in input.offsets(&all).into_iter().enumerate() {
-            let text = match chars {
-                None => PyBytes::new(py, &bytes[b..b + 1]).into_any().unbind(),
-                Some(s) => {
-                    let c = match s.get(b..).and_then(|rest| rest.chars().next()) {
-                        Some(c) => c.to_string(),
-                        None => String::new(),
-                    };
-                    PyString::new(py, &c).into_any().unbind()
-                }
-            };
+            let text = input.byte_text(py, b);
             frames.push(Py::new(
                 py,
                 SeamFrame { offset, text, forward: f.fwd_entropy[b], backward: f.bwd_entropy[b], boundary: f.boundary[b] },
@@ -2737,6 +2720,10 @@ axis_class! {
         /// The grain read: `"byte"`, `"token"` or `"super"` for the
         /// supertokens.
         grain: String,
+        /// The layer the supertokens are, with `grain="super"`: `"role"`,
+        /// `"line"`, `"sentence"`, `"clause"`, `"paragraph"`, `"document"`,
+        /// `"partition"` or `"record"`.
+        layer: Option<String>,
         /// Each supertoken's reading over its tile, with `grain="super"`.
         supertokens: Vec<Py<MemorySupertoken>>,
     }
@@ -2789,42 +2776,67 @@ fn dependence_of(py: Python<'_>, reading: &trex::dependence::Dependence, decay_f
 /// values, a byte's value and a token's magnitude, by detrended fluctuation.
 /// The whole input reads the same at every grain; `grain="super"` adds each
 /// supertoken's reading over its tile, the supertoken and the bytes back to
-/// the one before it. A `trex.Input` keeps the reading, the supertokens and
-/// their fluctuations.
+/// the one before it. The supertokens are the units of the layer named by
+/// `layer=`, cut by the rules `sentence_marks=`, `line_ends=` and
+/// `clause_marks=` name, or the spans `partition=` gives; with none of them
+/// given, they are the default layer's: lines for a log, sentences for
+/// prose and the role cut otherwise. A `trex.Input` keeps the
+/// reading, the role cut's and the text layers' units, and their
+/// fluctuations.
 #[pyfunction]
-#[pyo3(signature = (text = None, *, path = None, grain = "byte", lib = None))]
+#[pyo3(signature = (text = None, *, path = None, grain = "byte", lib = None, layer = None, sentence_marks = None, line_ends = None, clause_marks = None, partition = None))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn memory(
     py: Python<'_>,
     text: Option<&Bound<'_, PyAny>>,
     path: Option<PathBuf>,
     grain: &str,
     lib: Option<&Bound<'_, PyAny>>,
+    layer: Option<&str>,
+    sentence_marks: Option<&str>,
+    line_ends: Option<&str>,
+    clause_marks: Option<&str>,
+    partition: Option<Vec<(usize, usize)>>,
 ) -> PyResult<MemoryReport> {
+    use std::sync::Arc;
     use trex::ast::Grain;
+    use trex::lattice::Rung;
     let Some(unit) = Grain::parse(grain) else {
         return Err(PyValueError::new_err(format!("grain takes 'byte', 'token' or 'super', not {grain:?}")));
     };
     let shapes = crate::shapes_of(lib)?;
     let input = AxisInput::read(py, text, path)?;
+    let layered = layer_of(unit, layer, sentence_marks, line_ends, clause_marks, partition, &input)?;
     let bytes = &input.bytes[..];
-    // The reading, and at the supertoken grain each supertoken with its tile's
-    // reading: those of a `trex.Input` where the lex is the default one, else
-    // read from a lex of the bytes.
+    // Each unit of the layer over the lex `toks`, with its tile's reading.
+    let tiles_over = |toks: &[trex::token::Token]| {
+        let units = Arc::new(layered.units(toks, bytes));
+        let spans: Vec<(usize, usize)> = trex::supertoken::tile_spans(&units, bytes.len()).collect();
+        let readings = trex::dependence::read_spans(bytes, &trex::dependence::TokenUnits::read(toks, bytes), &spans);
+        (units, readings)
+    };
+    // The reading, and at the supertoken grain each unit of the layer with
+    // its tile's reading: a `trex.Input`'s where the lex is the default one,
+    // the role cut's kept and a text layer's joined from the kept chunks;
+    // else read from a lex of the bytes.
     let (reading, tiles) = py.detach(|| match input.kept().filter(|_| shapes.is_empty()) {
         Some(whole) => {
             let read = whole.read();
-            let tiles = (unit == Grain::Super).then(|| (std::sync::Arc::clone(read.supertokens()), read.supertoken_memory()));
-            (std::sync::Arc::clone(read.memory()), tiles)
+            let tiles = (unit == Grain::Super).then(|| match Rung::of_layer(&layered) {
+                Some(Rung::Text(text_layer)) => {
+                    let units = Arc::clone(read.text_units(text_layer));
+                    let readings = trex::supertoken::tile_spans(&units, bytes.len()).map(|(start, end)| read.memory_of(start, end)).collect();
+                    (units, readings)
+                }
+                Some(_) => (Arc::clone(read.supertokens()), read.supertoken_memory()),
+                None => tiles_over(&lexed(bytes, &shapes, false)),
+            });
+            (Arc::clone(read.memory()), tiles)
         }
         None => {
             let toks = lexed(bytes, &shapes, false);
-            let tiles = (unit == Grain::Super).then(|| {
-                let units = std::sync::Arc::new(trex::supertoken::supertokens_from(&toks, bytes));
-                let spans: Vec<(usize, usize)> = trex::supertoken::tile_spans(&units, bytes.len()).collect();
-                let readings = trex::dependence::read_spans(bytes, &trex::dependence::TokenUnits::read(&toks, bytes), &spans);
-                (units, readings)
-            });
-            (std::sync::Arc::new(trex::dependence::read(bytes, &toks)), tiles)
+            let tiles = (unit == Grain::Super).then(|| tiles_over(&toks));
+            (Arc::new(trex::dependence::read(bytes, &toks)), tiles)
         }
     });
     let mut supertokens = Vec::new();
@@ -2847,6 +2859,7 @@ pub(crate) fn memory(
         bytes: dependence_of(py, &reading.bytes, trex::dependence::BYTE_DECAY_FROM)?,
         tokens: dependence_of(py, &reading.tokens, trex::dependence::TOKEN_DECAY_FROM)?,
         grain: unit.name().to_string(),
+        layer: layer_name(unit, &layered),
         supertokens,
         path: input.path,
     })
@@ -3917,7 +3930,9 @@ axis_class! {
 /// input; or `"role"`,`"line"`, `"sentence"`,
 /// `"clause"`, `"paragraph"`, `"document"` or `"record"`, read by the rules
 /// `sentence_marks=`, `line_ends=` and `clause_marks=` name; `partition=`
-/// gives the caller's own.
+/// gives the caller's own. A `trex.Input` keeps the readings at each grain,
+/// and those over the role cut's and each text layer's units, where neither
+/// `group=` nor `lib=` is given.
 #[pyfunction]
 #[pyo3(signature = (text = None, *, path = None, lib = None, grain = "token", group = None, top = 8, detail = false, layer = None, sentence_marks = None, line_ends = None, clause_marks = None, partition = None))]
 #[allow(clippy::too_many_arguments)]
@@ -3958,19 +3973,32 @@ pub(crate) fn gravity(
     let input = AxisInput::read(py, text, path)?;
     let layered = layer_of(unit, layer, sentence_marks, line_ends, clause_marks, partition, &input)?;
     let bytes = &input.bytes[..];
+    // The readings a `trex.Input` keeps where the lex is the default one and
+    // no group types the tokens: at the byte and token grains, and at the
+    // supertoken grain over the role cut's units or a text layer's; a
+    // partition's or a lens's units are read over the lex it keeps. Else read
+    // from a lex of the bytes.
     let r = py.detach(|| {
-        let toks = if unit == Grain::Byte { Vec::new() } else { lexed(bytes, &shapes, false) };
-        match (orbit, unit) {
-            (Some(g), _) => trex::gravity::Readings::read_orbits(g, bytes, &toks),
-            (None, Grain::Super) => trex::gravity::Readings::read_units(&layered.units(&toks, bytes), &toks),
-            (None, _) => trex::gravity::Readings::read(unit, bytes, &toks),
+        let read_over = |toks: &[trex::token::Token]| match (orbit, unit) {
+            (Some(g), _) => trex::gravity::Readings::read_orbits(g, bytes, toks),
+            (None, Grain::Super) => trex::gravity::Readings::read_units(&layered.units(toks, bytes), toks),
+            (None, _) => trex::gravity::Readings::read(unit, bytes, toks),
+        };
+        match input.kept().filter(|_| shapes.is_empty() && orbit.is_none()) {
+            Some(whole) => {
+                let read = whole.read();
+                match (unit, trex::lattice::Rung::of_layer(&layered)) {
+                    (Grain::Super, Some(trex::lattice::Rung::Text(text_layer))) => std::sync::Arc::clone(read.text_gravity(text_layer)),
+                    (Grain::Super, None) => std::sync::Arc::new(read_over(read.tokens())),
+                    _ => std::sync::Arc::clone(read.gravity(unit)),
+                }
+            }
+            None => {
+                let toks = if unit == Grain::Byte { Vec::new() } else { lexed(bytes, &shapes, false) };
+                std::sync::Arc::new(read_over(&toks))
+            }
         }
     });
-    let chars = if input.as_bytes {
-        None
-    } else {
-        Some(std::str::from_utf8(bytes).map_err(|e| PyRuntimeError::new_err(format!("the text read is not UTF-8: {e}")))?)
-    };
     let frames_of = |at: &[usize]| -> PyResult<Vec<Py<GravityFrame>>> {
         let starts: Vec<usize> = at.iter().map(|&u| r.start_of(u)).collect();
         input
@@ -3978,16 +4006,9 @@ pub(crate) fn gravity(
             .into_iter()
             .zip(at)
             .map(|(offset, &u)| {
-                let text = match (unit, chars) {
-                    (Grain::Token | Grain::Super, _) => input.piece(py, r.span_of(u)),
-                    (Grain::Byte, None) => PyBytes::new(py, &bytes[u..u + 1]).into_any().unbind(),
-                    (Grain::Byte, Some(s)) => {
-                        let c = match s.get(u..).and_then(|rest| rest.chars().next()) {
-                            Some(c) => c.to_string(),
-                            None => String::new(),
-                        };
-                        PyString::new(py, &c).into_any().unbind()
-                    }
+                let text = match unit {
+                    Grain::Token | Grain::Super => input.piece(py, r.span_of(u)),
+                    Grain::Byte => input.byte_text(py, u),
                 };
                 let reading = r.reading_of(u);
                 Py::new(
@@ -4852,13 +4873,8 @@ pub(crate) fn siblings(
     let mut texts = Vec::with_capacity(paths.len());
     let mut names = Vec::with_capacity(paths.len());
     for path in paths {
-        let shown = path.display().to_string();
-        let (bytes, name) = crate::tools::one_input(py, None, Some(path))?;
-        texts.push(bytes);
-        names.push(match name {
-            Some(name) => name,
-            None => shown,
-        });
+        texts.push(crate::tools::text_at(py, &path, "siblings compares text files")?);
+        names.push(path.display().to_string());
     }
     if by_content {
         // Pairing reads each file's own units, so the layer is one cut from

@@ -148,11 +148,71 @@ impl Accessor {
         !matches!(self, Accessor::Upper | Accessor::Lower)
     }
 
-    /// The byte range of the value within `v`: `None` for a transform, and
-    /// where the value is absent or empty. Every slicing accessor renders
-    /// exactly the bytes it locates, so [`Self::apply`] reads through here
-    /// and a kept field is the same bytes a template would render.
+    /// The typed part the accessor reads, as a template writes it; `None` for
+    /// a transform and a slice by characters, which every text has.
+    fn part(&self) -> Option<&'static str> {
+        match self {
+            Accessor::Upper | Accessor::Lower | Accessor::Trim | Accessor::First(_) | Accessor::Last(_) => None,
+            Accessor::Octet(..) => Some("octetN"),
+            Accessor::Group(..) => Some("groupN"),
+            Accessor::UrlScheme => Some("scheme"),
+            Accessor::UrlHost => Some("host"),
+            Accessor::UrlPort => Some("port"),
+            Accessor::UrlPath => Some("path"),
+            Accessor::UrlQuery => Some("query"),
+            Accessor::EmailUser => Some("user"),
+            Accessor::EmailDomain => Some("domain"),
+            Accessor::VerMajor => Some("major"),
+            Accessor::VerMinor => Some("minor"),
+            Accessor::VerPatch => Some("patch"),
+            Accessor::TsField(i) => TIMESTAMP_PARTS.get(*i).copied(),
+            Accessor::PathDir => Some("dir"),
+            Accessor::PathName => Some("name"),
+            Accessor::PathExt => Some("ext"),
+            Accessor::QtyValue => Some("value"),
+            Accessor::QtyUnit => Some("unit"),
+        }
+    }
+
+    /// Whether `v` is written as a value that has the part the accessor reads:
+    /// an IPv4 address for an octet, a text with `://` for a URL's host. A
+    /// transform and a slice by characters fit every text.
+    fn fits(&self, v: &str) -> bool {
+        use std::net::IpAddr;
+        let address = || crate::typed::parse_ip(v.split('/').next().unwrap_or(v));
+        match self {
+            Accessor::Upper | Accessor::Lower | Accessor::Trim | Accessor::First(_) | Accessor::Last(_) => true,
+            Accessor::Octet(..) => matches!(address(), Some(IpAddr::V4(_))),
+            Accessor::Group(..) => {
+                let pair = |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit());
+                matches!(address(), Some(IpAddr::V6(_))) || (v.split(':').count() == 6 && v.split(':').all(pair))
+            }
+            Accessor::UrlScheme | Accessor::UrlHost | Accessor::UrlPort | Accessor::UrlPath | Accessor::UrlQuery => {
+                v.contains("://")
+            }
+            Accessor::EmailUser | Accessor::EmailDomain => {
+                v.contains('@') && !v.contains("://") && !v.contains(char::is_whitespace)
+            }
+            Accessor::VerMajor | Accessor::VerMinor | Accessor::VerPatch => {
+                v.contains('.') && address().is_none() && crate::typed::Version::parse(v).is_some()
+            }
+            Accessor::TsField(_) => crate::typed::parse_civil(v).is_some(),
+            Accessor::PathDir | Accessor::PathName | Accessor::PathExt => v.contains(['/', '\\']),
+            Accessor::QtyValue | Accessor::QtyUnit => crate::quantity::is_written(v) || is_money(v),
+        }
+    }
+
+    /// The byte range of the value within `v`: `None` for a transform, where
+    /// the value is absent or empty, and where `v` is not written as a value
+    /// that has the part. The parts of a path are read from any text, since a
+    /// file's name alone is a path. Every slicing accessor renders exactly the
+    /// bytes it locates, so [`Self::apply`] reads through here and a kept
+    /// field is the same bytes a template would render.
     fn locate(&self, v: &str) -> Option<ByteRange> {
+        let of_a_path = matches!(self, Accessor::PathDir | Accessor::PathName | Accessor::PathExt);
+        if !of_a_path && !self.fits(v) {
+            return None;
+        }
         let r = match self {
             Accessor::Upper | Accessor::Lower => return None,
             Accessor::Trim => {
@@ -179,6 +239,8 @@ impl Accessor {
             Accessor::PathDir => path_range(v, PathPart::Dir),
             Accessor::PathName => path_range(v, PathPart::Name),
             Accessor::PathExt => path_range(v, PathPart::Ext),
+            Accessor::QtyValue if is_money(v) => 1..v.len(),
+            Accessor::QtyUnit if is_money(v) => 0..1,
             Accessor::QtyValue => 0..crate::quantity::split(v)?.0.len(),
             Accessor::QtyUnit => v.len() - crate::quantity::split(v)?.1.len()..v.len(),
         };
@@ -192,6 +254,12 @@ impl Accessor {
             _ => self.locate(v).map_or_else(String::new, |r| v[r].to_string()),
         }
     }
+}
+
+/// Whether `v` is an amount of money, as in `$1,234.56`: the unit and then the
+/// number.
+fn is_money(v: &str) -> bool {
+    v.strip_prefix('$').is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()) && n.bytes().all(|b| b.is_ascii_digit() || matches!(b, b',' | b'.')))
 }
 
 /// The accessors a template writes after a capture of a `kind` token to read
@@ -228,7 +296,7 @@ pub(crate) fn accessors_locating(kind: TokenKind, text: &str, part: Range<usize>
             ("name", Accessor::PathName),
             ("ext", Accessor::PathExt),
         ]),
-        TokenKind::Quantity | TokenKind::ByteSize | TokenKind::Duration | TokenKind::Percent => {
+        TokenKind::Quantity | TokenKind::ByteSize | TokenKind::Duration | TokenKind::Percent | TokenKind::Money => {
             typed = named(&[("value", Accessor::QtyValue), ("unit", Accessor::QtyUnit)]);
         }
         TokenKind::Ip => {
@@ -254,6 +322,67 @@ pub(crate) fn accessors_locating(kind: TokenKind, text: &str, part: Range<usize>
         found.push(format!("last{chars}"));
     }
     found
+}
+
+/// The calendar fields of a timestamp, as a template writes them.
+const TIMESTAMP_PARTS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
+
+/// The typed parts a value of `kind` has, as a template writes them: none for
+/// a number or a credit card, and `None` for a kind whose values are written in
+/// many ways, as a quoted string's are.
+fn parts_of(kind: TokenKind) -> Option<&'static [&'static str]> {
+    match kind {
+        TokenKind::Url => Some(&["scheme", "host", "port", "path", "query"]),
+        TokenKind::Email => Some(&["user", "domain"]),
+        TokenKind::Version => Some(&["major", "minor", "patch"]),
+        TokenKind::Timestamp => Some(&TIMESTAMP_PARTS),
+        TokenKind::Path => Some(&["dir", "name", "ext"]),
+        TokenKind::Quantity | TokenKind::ByteSize | TokenKind::Duration | TokenKind::Percent | TokenKind::Money => Some(&["value", "unit"]),
+        TokenKind::Ip | TokenKind::Cidr => Some(&["octetN", "groupN"]),
+        TokenKind::Mac => Some(&["groupN"]),
+        TokenKind::Number
+        | TokenKind::Word
+        | TokenKind::Punct
+        | TokenKind::CreditCard
+        | TokenKind::Uuid
+        | TokenKind::HexColor
+        | TokenKind::HashDigest
+        | TokenKind::Jwt
+        | TokenKind::Phone => Some(&[]),
+        _ => None,
+    }
+}
+
+/// Refuse `accs`, the accessors on the capture `name`, where the first typed
+/// part they read is one that no value of the capture's kind has. A capture
+/// that `kinds` gives no kind is not refused, since only its matches show how
+/// its value is written.
+fn check_part(
+    name: &str,
+    accs: &[Accessor],
+    kinds: &[(String, Option<TokenKind>)],
+    pos: usize,
+) -> Result<(), TemplateError> {
+    let first = accs.iter().find(|a| !matches!(a, Accessor::Upper | Accessor::Lower | Accessor::Trim));
+    let Some(part) = first.and_then(Accessor::part) else {
+        return Ok(());
+    };
+    let Some(kind) = kinds.iter().find(|(bound, _)| bound == name).and_then(|(_, kind)| *kind) else {
+        return Ok(());
+    };
+    match parts_of(kind) {
+        Some(has) if !has.contains(&part) => {
+            let own = if has.is_empty() { String::new() } else { format!("its parts are {}; ", has.join(", ")) };
+            Err(TemplateError {
+                pos,
+                msg: format!(
+                    "`{name}` is a value of kind {}, which has no part `{part}`; {own}trim, firstN and lastN work for every value",
+                    kind.name()
+                ),
+            })
+        }
+        Some(_) | None => Ok(()),
+    }
 }
 
 /// What the accessor pipeline `accs`, as a template writes it after the
@@ -430,10 +559,10 @@ pub(crate) enum PathPart {
 }
 
 /// The byte range of one part of a filesystem path within `v`: its
-/// directory, basename, or extension, empty where the part is absent.
+/// directory, basename, or extension, empty where the part is absent. A path
+/// can have both separators, as in `C:\logs/old/a.log`.
 fn path_range(v: &str, part: PathPart) -> ByteRange {
-    let sep = if v.contains('\\') { '\\' } else { '/' };
-    let name_start = v.rfind(sep).map_or(0, |i| i + 1);
+    let name_start = v.rfind(['/', '\\']).map_or(0, |i| i + 1);
     match part {
         PathPart::Dir => 0..name_start.saturating_sub(1),
         PathPart::Name => name_start..v.len(),
@@ -631,6 +760,14 @@ pub struct TemplateError {
     pub msg: String,
 }
 
+impl std::fmt::Display for TemplateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "template error at byte {}: {}", self.pos, self.msg)
+    }
+}
+
+impl std::error::Error for TemplateError {}
+
 impl Template {
     /// Parse `src` into a template, validating every `${name}` against
     /// `bound` (the pattern's capture names). `${0}` is always valid.
@@ -640,7 +777,30 @@ impl Template {
     /// Returns a [`TemplateError`] for an unterminated `${...}`, an
     /// unknown transform, or a capture name the pattern does not bind.
     pub fn parse(src: &str, bound: &[String]) -> Result<Template, TemplateError> {
-        Self::parse_full(src, bound, false)
+        Self::parse_full(src, bound, &[], false)
+    }
+
+    /// [`Self::parse`] against the kind of each capture too, as
+    /// [`Pattern::capture_kinds`] gives them, so a part that no value of the
+    /// kind has is refused: `${card:host}` for a credit card.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::parse`], and a part the capture's kind does not have.
+    pub fn parse_of_kinds(src: &str, kinds: &[(String, Option<TokenKind>)]) -> Result<Template, TemplateError> {
+        let bound: Vec<String> = kinds.iter().map(|(name, _)| name.clone()).collect();
+        Self::parse_full(src, &bound, kinds, false)
+    }
+
+    /// [`Self::parse_report`] against the kind of each capture too, as
+    /// [`Self::parse_of_kinds`] is for a rewrite's template.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::parse_report`], and a part the capture's kind does not have.
+    pub fn parse_report_of_kinds(src: &str, kinds: &[(String, Option<TokenKind>)]) -> Result<Template, TemplateError> {
+        let bound: Vec<String> = kinds.iter().map(|(name, _)| name.clone()).collect();
+        Self::parse_full(src, &bound, kinds, true)
     }
 
     /// [`Self::parse`] for a report's template, which may also write the
@@ -656,10 +816,15 @@ impl Template {
     /// As [`Self::parse`], and an axis or a piece of one that the explainer
     /// does not read.
     pub fn parse_report(src: &str, bound: &[String]) -> Result<Template, TemplateError> {
-        Self::parse_full(src, bound, true)
+        Self::parse_full(src, bound, &[], true)
     }
 
-    fn parse_full(src: &str, bound: &[String], report: bool) -> Result<Template, TemplateError> {
+    fn parse_full(
+        src: &str,
+        bound: &[String],
+        kinds: &[(String, Option<TokenKind>)],
+        report: bool,
+    ) -> Result<Template, TemplateError> {
         let b = src.as_bytes();
         let mut parts: Vec<Part> = Vec::new();
         let mut lit = String::new();
@@ -694,29 +859,32 @@ impl Template {
                                 return Err(TemplateError {
                                     pos: start,
                                     msg: format!(
-                                        "${{{name}}} is a report field and the pattern also binds a register named {name}; rename the register to write its value"
+                                        "${{{name}}} is a report field, and the pattern also saves a text as {name}; use another name in the pattern to write the saved text"
                                     ),
                                 });
                             }
                             let accs = if accs.is_empty() { Vec::new() } else { parse_accessors(accs, start)? };
                             parts.push(Part::Where(field, accs));
                         }
-                        _ => parts.push(parse_ref(body, start, bound, report)?),
+                        _ => {
+                            let part = parse_ref(body, start, bound, report)?;
+                            if let Part::Capture(name, accs) | Part::Item(name, _, accs) | Part::All(name, accs) = &part {
+                                check_part(name, accs, kinds, start)?;
+                            }
+                            parts.push(part);
+                        }
                     }
                     i = close + 1;
                 }
                 b'\\' => {
-                    let escaped = match b.get(i + 1) {
-                        Some(b'n') => '\n',
-                        Some(b't') => '\t',
-                        Some(b'\\') => '\\',
-                        Some(&other) => {
+                    let escaped = match src[i + 1..].chars().next() {
+                        Some('n') => '\n',
+                        Some('t') => '\t',
+                        Some('\\') => '\\',
+                        Some(other) => {
                             return Err(TemplateError {
                                 pos: i,
-                                msg: format!(
-                                    "unknown escape \\{}; a template knows \\n, \\t and \\\\",
-                                    other as char
-                                ),
+                                msg: format!("unknown escape \\{other}; a template knows \\n, \\t and \\\\"),
                             });
                         }
                         None => {
@@ -729,9 +897,13 @@ impl Template {
                     lit.push(escaped);
                     i += 2;
                 }
-                c => {
-                    lit.push(c as char);
-                    i += 1;
+                // The text up to the next `$` or backslash; a `$` that begins
+                // nothing is text itself.
+                _ => {
+                    let text = b[i + 1..].iter().take_while(|&&c| c != b'$' && c != b'\\').count();
+                    let end = i + 1 + text;
+                    lit.push_str(&src[i..end]);
+                    i = end;
                 }
             }
         }
@@ -955,6 +1127,8 @@ fn parse_count(r: &str, name: &str, pos: usize) -> Result<usize, TemplateError> 
 pub struct Keep {
     field: Field,
     accessors: Vec<Accessor>,
+    /// The field as the list writes it.
+    written: String,
 }
 
 impl Keep {
@@ -967,6 +1141,19 @@ impl Keep {
     /// transforming accessor (`upper`, `lower`), whose value has no place in
     /// the original text.
     pub fn parse_list(src: &str, bound: &[String]) -> Result<Vec<Keep>, TemplateError> {
+        let kinds: Vec<(String, Option<TokenKind>)> = bound.iter().map(|name| (name.clone(), None)).collect();
+        Self::parse_list_of_kinds(src, &kinds)
+    }
+
+    /// [`Self::parse_list`] against the kind of each capture too, as
+    /// [`Pattern::capture_kinds`] gives them, so a part that no value of the
+    /// kind has is refused: `card:host` for a credit card.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::parse_list`], and a part the capture's kind does not have.
+    pub fn parse_list_of_kinds(src: &str, kinds: &[(String, Option<TokenKind>)]) -> Result<Vec<Keep>, TemplateError> {
+        let bound: Vec<String> = kinds.iter().map(|(name, _)| name.clone()).collect();
         let mut out = Vec::new();
         let mut pos = 0;
         for entry in src.split(',') {
@@ -976,7 +1163,10 @@ impl Keep {
             if body.is_empty() {
                 continue;
             }
-            let (field, accessors) = parse_field(body, at, bound)?;
+            let (field, accessors) = parse_field(body, at, &bound)?;
+            if let Field::Register(name) | Field::Item(name, _) | Field::All(name) = &field {
+                check_part(name, &accessors, kinds, at)?;
+            }
             if let Some(transform) = accessors.iter().find(|a| !a.slices()) {
                 let name = if *transform == Accessor::Upper { "upper" } else { "lower" };
                 return Err(TemplateError {
@@ -986,31 +1176,63 @@ impl Keep {
                     ),
                 });
             }
-            out.push(Keep { field, accessors });
+            out.push(Keep { field, accessors, written: body.to_string() });
         }
         Ok(out)
     }
 
-    /// The byte range of this field within `input` for one match: `None`
-    /// where the match did not bind the register, the field is absent, the
-    /// span is not UTF-8, whose offsets no character count reaches, or the
-    /// field is every binding, which are at several ranges and not one.
-    fn locate<M: Spanned>(&self, m: &M, input: &[u8]) -> Option<ByteRange> {
-        let base = match &self.field {
-            Field::All(_) => return None,
-            Field::Whole => m.start()..m.end(),
+    /// Where the bytes this field reads are within one match: the whole match,
+    /// a register's span or one binding of it. `None` where the match did not
+    /// bind the register, and for a field that is every binding, which are at
+    /// several ranges and not one.
+    fn base<M: Spanned>(&self, m: &M) -> Option<ByteRange> {
+        match &self.field {
+            Field::All(_) => None,
+            Field::Whole => Some(m.start()..m.end()),
             Field::Register(name) => {
                 let i = m.names().iter().position(|k| k == name)?;
-                m.register(i)?.range()
+                Some(m.register(i)?.range())
             }
-            Field::Item(name, index) => m.history(name)?.get(*index)?.range(),
-        };
+            Field::Item(name, index) => Some(m.history(name)?.get(*index)?.range()),
+        }
+    }
+
+    /// The byte range of this field within `input` for one match: `None`
+    /// where the match did not bind the register, the field is absent, the
+    /// text is not written as a value that has this part, or the span is not
+    /// UTF-8, whose offsets no character count reaches.
+    fn locate<M: Spanned>(&self, m: &M, input: &[u8]) -> Option<ByteRange> {
+        let base = self.base(m)?;
         let text = match String::from_utf8_lossy(&input[base.clone()]) {
             Cow::Borrowed(t) => t,
             Cow::Owned(_) => return None,
         };
+        if self.accessors.first().is_some_and(|part| !part.fits(text)) {
+            return None;
+        }
         let r = locate_all(&self.accessors, text)?;
         Some(base.start + r.start..base.start + r.end)
+    }
+
+    /// The field as `--keep` writes it, `card:last4`.
+    #[must_use]
+    pub fn written(&self) -> &str {
+        &self.written
+    }
+
+    /// How many of `matches` over `input` have the field's value written as
+    /// one without this part, as a card number for `host`. A redaction keeps
+    /// nothing of such a value readable, so a caller says so.
+    #[must_use]
+    pub fn misfits<M: Spanned>(&self, matches: &[M], input: &[u8]) -> usize {
+        let Some(part) = self.accessors.first() else {
+            return 0;
+        };
+        matches
+            .iter()
+            .filter_map(|m| self.base(m))
+            .filter(|base| !base.is_empty() && !part.fits(&String::from_utf8_lossy(&input[base.clone()])))
+            .count()
     }
 }
 
@@ -1072,9 +1294,11 @@ pub enum Mask {
     PerChar(char),
     /// One copy of the token for each masked run, whatever the run's length.
     Token(String),
-    /// Every letter and digit masked and every other byte kept, so the run
-    /// keeps the shape its kind is recognized by and the redacted copy still
-    /// lexes as the original did.
+    /// Every letter of any script becomes `a` and every digit `0`, one for
+    /// each character, and every other character is kept, so the run keeps the
+    /// shape its kind is recognized by and the redacted copy still lexes as
+    /// the original did. An accent written as a character of its own goes with
+    /// its letter, and a byte that is not UTF-8 counts as a letter.
     Shape,
     /// Each distinct value replaced by a stable name per kind, so a value
     /// that recurred still recurs and the axes that read recurrence - echo,
@@ -1143,11 +1367,22 @@ impl Mask {
                 }
             }
             Mask::Token(t) => out.extend_from_slice(t.as_bytes()),
-            Mask::Shape => out.extend(run.iter().map(|&b| match b {
-                b'0'..=b'9' => MASKED_DIGIT,
-                b'A'..=b'Z' | b'a'..=b'z' => MASKED_LETTER,
-                other => other,
-            })),
+            Mask::Shape => {
+                for piece in run.utf8_chunks() {
+                    for c in piece.valid().chars() {
+                        if c.is_alphabetic() {
+                            out.push(MASKED_LETTER);
+                        } else if c.is_numeric() {
+                            out.push(MASKED_DIGIT);
+                        } else if !unicode_normalization::char::is_combining_mark(c) {
+                            out.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes());
+                        }
+                    }
+                    // A byte that is not UTF-8 can be a letter of another
+                    // encoding.
+                    out.extend(piece.invalid().iter().map(|_not_utf8| MASKED_LETTER));
+                }
+            }
             Mask::Pseudonym(book) => {
                 let kind = Mask::kind_of(run, lexing);
                 out.extend_from_slice(book.name(&kind, run).as_bytes());
@@ -1612,17 +1847,17 @@ fn parse_field(
             Some(found) => Ok((field(found.clone()), accs)),
             None => Err(TemplateError {
                 pos,
-                msg: format!(
-                    "template references ${{{n}}} but the pattern binds {} capture(s)",
-                    bound.len()
-                ),
+                msg: match bound.len() {
+                    0 => format!("${{{n}}} is the saved text number {n}, and the pattern saves none"),
+                    some => format!("${{{n}}} is the saved text number {n}, and the pattern saves only {some}"),
+                },
             }),
         };
     }
     if !bound.contains(&name) {
         return Err(TemplateError {
             pos,
-            msg: format!("template references ${{{name}}} but the pattern binds no such capture"),
+            msg: format!("${{{name}}} is the text saved as {name}, and the pattern saves nothing as {name}"),
         });
     }
     Ok((field(name), accs))
@@ -2367,6 +2602,110 @@ mod tests {
         assert_eq!(fields("10:11:12"), "|||10|11|12");
     }
 
+    /// A template's own text is written as it was given, in every script.
+    #[test]
+    fn a_template_writes_its_own_text_in_every_script() {
+        let pattern = parse("\"anna\"").expect("a pattern");
+        for text in ["J\u{fc}rgen \u{2192} ", "\u{4e2d}\u{6587}", "\u{1f600}$ ", "5 $\u{e9} "] {
+            let template = Template::parse(&format!("{text}${{0}}\\t{text}"), &[]).expect("a template");
+            let written = rewrite(&pattern, &template, b"x anna y");
+            assert_eq!(String::from_utf8(written).expect("UTF-8"), format!("x {text}anna\t{text} y"));
+        }
+        let refused = Template::parse("\\\u{fc}", &[]).expect_err("no such escape");
+        assert!(refused.msg.contains("unknown escape \\\u{fc};"), "{}", refused.msg);
+    }
+
+    /// The shape mask leaves no letter and no digit of any script readable.
+    #[test]
+    fn the_shape_mask_covers_the_letters_and_digits_of_every_script() {
+        let masked = |run: &[u8]| {
+            let mut out = Vec::new();
+            Mask::Shape.cover(run, &mut out, &crate::ShapeSet::new());
+            String::from_utf8(out).expect("a mask writes UTF-8")
+        };
+        for (text, shape) in [
+            ("\u{418}\u{432}\u{430}\u{43d} \u{674e}\u{96f7} \u{d1}and\u{fa}", "aaaa aa aaaaa"),
+            ("J\u{fc}rgen K\u{f6}hler", "aaaaaa aaaaaa"),
+            ("\u{663}\u{664}\u{665} 12", "000 00"),
+            ("Jose\u{301} 7", "aaaa 0"),
+            ("#A3F2B1 a-b_c@d.e", "#a0a0a0 a-a_a@a.a"),
+        ] {
+            assert_eq!(masked(text.as_bytes()), shape, "{text}");
+        }
+        assert_eq!(masked(b"J\xfcrgen 7"), "aaaaaa 0");
+    }
+
+    /// A part that no value of the capture's kind has is refused before a
+    /// byte is read, in a redaction and in a template.
+    #[test]
+    fn a_part_that_the_kind_does_not_have_is_refused() {
+        for (pattern, part, says) in [
+            ("\\{creditcard}:v", "octet1", "kind creditcard, which has no part `octetN`; trim, firstN"),
+            ("\\{creditcard}:v", "host", "no part `host`"),
+            ("\\E:v", "host", "its parts are user, domain;"),
+            ("\\E:v", "name", "no part `name`"),
+            ("\\I:v", "host", "its parts are octetN, groupN;"),
+            ("\\N:v", "major", "kind number"),
+            ("\\T{>2026-01-01}:v", "octet1", "its parts are year, month, day, hour, minute, second;"),
+        ] {
+            let kinds = parse(pattern).expect("a pattern").capture_kinds();
+            let kept = Keep::parse_list_of_kinds(&format!("v:{part}"), &kinds).expect_err(part);
+            assert!(kept.msg.contains(says), "{pattern} {part}: {}", kept.msg);
+            let template = Template::parse_of_kinds(&format!("<${{v:upper|{part}}}>"), &kinds).expect_err(part);
+            assert!(template.msg.contains(says), "{pattern} {part}: {}", template.msg);
+            assert_eq!(template.pos, 1);
+        }
+        for (pattern, part) in [("\\E:v", "domain"), ("\\{creditcard}:v", "last4"), ("(\\E:v | \\I:v)", "octet1"), ("(\\W \\N):v", "host")] {
+            let kinds = parse(pattern).expect("a pattern").capture_kinds();
+            assert!(Keep::parse_list_of_kinds(&format!("v:{part}"), &kinds).is_ok(), "{pattern} {part}");
+        }
+    }
+
+    /// Where only the match shows how the value is written, a part that it
+    /// does not have keeps nothing of it readable.
+    #[test]
+    fn a_kept_part_that_the_value_does_not_have_masks_all_of_it() {
+        let url = ["scheme", "host", "port", "path", "query", "dir", "name", "ext"];
+        let version = ["major", "minor", "patch"];
+        let time = ["year", "month", "day", "hour", "minute", "second"];
+        let quantity = ["value", "unit"];
+        let path = ["dir", "name", "ext"];
+        let (email, v4, v6) = (["user", "domain"], ["octet1", "octet1-4"], ["group1", "group1-3"]);
+        let every = [&url[..], &version, &time, &quantity, &email, &v4, &v6].concat();
+        for (text, has) in [
+            ("4111 1111 1111 1111", &[][..]),
+            ("4111", &[]),
+            ("anna", &[]),
+            ("anna k\u{f6}hler", &[]),
+            ("https://a.example:80/b.html?c=1", &url),
+            ("ann@example.com", &email),
+            ("10.0.0.7", &v4),
+            ("2001:db8:0:1::7", &v6),
+            ("aa:bb:cc:dd:ee:ff", &v6),
+            ("v14.2.1", &version),
+            ("2026-03-04T10:00:00Z", &time),
+            ("/var/log/app.log", &path),
+            ("80MB", &quantity),
+            ("$1,234.56", &quantity),
+        ] {
+            for part in &every {
+                let keeps = Keep::parse_list(&format!("0:{part}"), &[]).expect("a list");
+                let matches = [Match::plain(0, text.len())];
+                let edits = redactions(text.as_bytes(), &matches, &keeps, &mut Mask::PerChar('*'));
+                let written = String::from_utf8(edits[0].replacement.clone()).expect("UTF-8");
+                let all_masked = "*".repeat(text.chars().count());
+                if has.contains(part) {
+                    assert_ne!(written, all_masked, "{text} has {part}");
+                    assert_eq!(keeps[0].misfits(&matches, text.as_bytes()), 0, "{text} {part}");
+                } else {
+                    assert_eq!(written, all_masked, "{text} has no {part}");
+                    assert_eq!(keeps[0].misfits(&matches, text.as_bytes()), 1, "{text} {part}");
+                }
+            }
+        }
+        assert_eq!(Keep::parse_list("0:last4", &[]).expect("a list")[0].written(), "0:last4");
+    }
+
     /// Rendering once and copying produces what rendering at every match
     /// produces, and only the templates whose every part is a literal take that
     /// path: `${0}` carries no register and still renders differently at each.
@@ -2522,7 +2861,7 @@ mod tests {
     fn unbound_capture_is_a_template_error() {
         let pat = parse("\\W:a").unwrap();
         let e = Template::parse("${b}", &pat.capture_names()).unwrap_err();
-        assert!(e.msg.contains("binds no such capture"));
+        assert!(e.msg.contains("the pattern saves nothing as "), "{}", e.msg);
     }
 
     #[test]
@@ -2537,8 +2876,8 @@ mod tests {
         for name in ["path", "line", "col", "start", "end", "longest_end", "pattern", "rule", "severity", "message", "fix"] {
             let pat = parse(&format!("\"at\" \\N:{name}")).unwrap();
             let e = Template::parse_report(&format!("${{{name}}}"), &pat.capture_names()).unwrap_err();
-            assert!(e.msg.contains(&format!("register named {name}")), "{name}: {}", e.msg);
-            // The same register in a rewrite template is the register.
+            assert!(e.msg.contains(&format!("the pattern also saves a text as {name}; use another name")), "{name}: {}", e.msg);
+            // The same name in a rewrite template is the saved text.
             assert!(Template::parse(&format!("${{{name}}}"), &pat.capture_names()).is_ok(), "{name}");
         }
         // A report field the pattern binds no register of is the field.

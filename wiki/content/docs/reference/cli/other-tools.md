@@ -53,6 +53,9 @@ the form of a grammar.
 | `--segment TEXT --dict FILE` | Splits a text without spaces into words of the file. |
 | `--list` | With `--segment`, prints each result. |
 
+Without an option, the command prints the structure of the text. Use only one of `--count`, `--best`, `--prob` and `--list`.
+With `--segment`, `--prob` is not possible.
+
 ## `trex bpe`
 
 ```text

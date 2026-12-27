@@ -113,7 +113,7 @@ lines                4            4      2       2    50.0%                 0   
 tokens              12           12     10       2    83.3%                 2            5
 token kinds         12           12     12       0   100.0%                12           12
 
-  each supertoken over its tile (token positions: by text n, match and differ, then by kind match and differ), every 1 of 4:
+  each supertoken over its tile (token positions: by text n, match and differ, then by kind match and differ), all 4:
     @     0  host = web1    n=3    match=2    differ=1    kinds match=3    differ=0
     @    12  port = 8080    n=3    match=3    differ=0    kinds match=3    differ=0
     @    24  timeout = 30   n=3    match=2    differ=1    kinds match=3    differ=0
@@ -150,8 +150,7 @@ timeout = 30
 {{< /tabs >}}
 
 The host name must be different on each server. The `timeout` is the setting to check.
-[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units, and explains
-`every 1 of 4`.
+[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units.
 
 This axis counts, and does not print the other values. [Compare two files](../../../how-to/identify-and-read-other-files/compare-two-files/)
 prints the lines that are different.

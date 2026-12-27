@@ -321,6 +321,32 @@ fn a_record_unit_groups_records_rather_than_lines() {
 }
 
 #[test]
+fn a_declared_token_is_one_position_with_its_name() {
+    let log = "OPS-1203 opened for anna\nOPS-1204 opened for ben\nOPS-1300 opened for carla\n";
+    let out = trex(&["templates", "--text", log]);
+    assert_eq!(stdout(&out), "3  OPS-<number> opened for <word>\n");
+    for declared in [["--shape", "ticket = `OPS-\\d{1,6}`"], ["--kind", "ticket = \"OPS\" \"-\" \\N"]] {
+        let run = |args: &[&str]| {
+            let out = trex(&[args, &["--text", log], &declared].concat());
+            assert!(out.status.success(), "{args:?} {declared:?}: {}", String::from_utf8_lossy(&out.stderr));
+            stdout(&out)
+        };
+        assert_eq!(run(&["templates"]), "3  <ticket> opened for <word>\n");
+        // The pattern finds the lines under the same declaration.
+        let printed = run(&["templates", "--pattern"]);
+        assert_eq!(printed, "3  \\{ticket} \"opened\" \"for\" \\W\n");
+        let (_, pattern) = printed.trim_end().split_once("  ").expect("a count, then the pattern");
+        assert_eq!(run(&["scan", pattern]).lines().count(), 3, "{pattern}");
+    }
+    // Both logs of a comparison are read with the declarations.
+    let logs = Logs::new("declared");
+    std::fs::write(logs.0.join("new.log"), "OPS-1203 opened\nAB12 opened\n").expect("write new.log");
+    std::fs::write(logs.0.join("old.log"), "OPS-7 opened\nOPS-9 opened\n").expect("write old.log");
+    let out = logs.trex(&["templates", "new.log", "--against", "old.log", "--shape", "ticket = `OPS-\\d{1,6}|AB\\d\\d`"]);
+    assert_eq!(stdout(&out), "shared  2  <ticket> opened\n", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
 fn a_binary_file_named_alone_is_refused_as_a_scan_refuses_one() {
     let logs = Logs::new("binary");
     std::fs::write(logs.0.join("blob.log"), "user bob logged in\0\n").expect("write blob.log");

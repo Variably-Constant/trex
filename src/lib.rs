@@ -44,6 +44,7 @@
 // `deny` (not `forbid`) is what lets those opt in.
 #![deny(unsafe_code)]
 
+pub(crate) mod ac3;
 pub mod action;
 pub mod aggregate;
 pub(crate) mod ahead;
@@ -93,6 +94,7 @@ pub(crate) mod span_simd;
 pub(crate) mod utf16_simd;
 pub(crate) mod utf8_simd;
 pub mod entanglement;
+pub mod environment;
 pub mod event_time;
 pub mod exact;
 pub mod files;
@@ -185,6 +187,7 @@ pub mod events;
 pub mod message;
 pub mod midi;
 pub mod quantity;
+pub mod quoted;
 pub mod record_orbit;
 pub mod records;
 pub mod templates;
@@ -325,6 +328,37 @@ mod wiki;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A function whose error is `Box<dyn std::error::Error + Send + Sync>`
+    /// can use `?` on every result of the library.
+    #[test]
+    fn every_error_type_is_a_standard_error() {
+        fn is_error<E: std::error::Error + Send + Sync + 'static>() {}
+        is_error::<ParseError>();
+        is_error::<TemplateError>();
+        is_error::<GrammarError>();
+        is_error::<aggregate::ColumnError>();
+        is_error::<custom::ShapeError>();
+        is_error::<declarations::DeclareError>();
+        is_error::<infer::InferError>();
+        is_error::<infer::build::BuildError>();
+        is_error::<infer::marks::MarkError>();
+        is_error::<inflate::InflateError>();
+        is_error::<pattern_reading::ReadError>();
+        is_error::<prefilter::WindowRefusal>();
+        is_error::<repeats::Overflow>();
+        is_error::<spill::ReadError>();
+        is_error::<spill::Refused>();
+    }
+
+    /// An error prints what is wrong and where, as the command line does.
+    #[test]
+    fn an_error_prints_what_is_wrong_and_where() {
+        let template = Template::parse("${host", &[]).expect_err("the brace is not closed");
+        assert_eq!(template.to_string(), "template error at byte 0: unterminated ${...}");
+        let grammar = Grammar::parse("total = price").expect_err("a rule is written with `:=`");
+        assert_eq!(grammar.to_string(), "grammar error at line 1: expected `name := ...`");
+    }
 
     #[test]
     fn version_is_non_empty() {

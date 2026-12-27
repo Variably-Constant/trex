@@ -9,26 +9,38 @@
 //!
 //! ## Grammar syntax
 //!
-//! One rule per line, `name := alt | alt | ...`. A `#` starts a comment.
-//! Within an alternative, whitespace separates symbols:
+//! One rule per line, `name := alt | alt | ...`. A `#` outside a literal
+//! starts a comment. Within an alternative, whitespace separates symbols:
 //!
 //! - `<name>` references another rule.
 //! - `"lit"` is a literal token matched by its text (`"+"`, `"("`).
 //! - a terminal keyword is a token kind: `number`, `ident`, `string`,
 //!   `ip`, `url`, `email`, `time`, `punct`.
 //! - any symbol takes an EBNF quantifier suffix: `<x>*` (zero or more),
-//!   `<x>+` (one or more), `<x>?` (optional). A quantified symbol matches
-//!   greedily, so `call := ident "(" number* ")"` reads a call with a run
-//!   of arguments without a recursive list rule.
-//! - `( a b | c )` is a group: its own ordered alternatives, matched as a
-//!   committed choice with no rule name. A group composes with a quantifier
-//!   to repeat a sequence or a choice, so `( ident number )+` and
-//!   `( number | ident )*` both parse, and an internal `|` is local to the
-//!   group rather than splitting the rule.
+//!   `<x>+` (one or more), `<x>?` (optional), so
+//!   `call := ident "(" number* ")"` reads a call with a run of arguments
+//!   without a recursive list rule.
+//! - `( a b | c )` is a group: its own alternatives, with no rule name. A
+//!   group composes with a quantifier to repeat a sequence or a choice, so
+//!   `( ident number )+` and `( number | ident )*` both parse, and an
+//!   internal `|` is local to the group rather than splitting the rule.
+//! - an alternative with no symbols matches no tokens, as the second one of
+//!   `sign := "-" |` does.
 //! - `@p` after a top-level alternative weights it (default 1.0), making
 //!   the grammar a PCFG the probability semirings score (see below).
 //!
 //! The first rule is the start symbol unless one is named explicitly.
+//!
+//! ## The tree of a text
+//!
+//! [`Grammar::parse_input`] gives one tree. Each rule takes the first of its
+//! alternatives that matches, in the order they are written, and each
+//! repetition takes as many rounds as it can. This ordered parse never goes
+//! back to a choice, so it can end before a text that the grammar accepts
+//! does: `pair := number | number "," number` reads only the `1` of `1 , 2`.
+//! The tree is then the first one, in the order of the alternatives, that has
+//! the whole text. So a text has a tree wherever [`Grammar::recognizes`]
+//! accepts it.
 //!
 //! ## Left recursion and precedence
 //!
@@ -42,46 +54,48 @@
 //! factor := number | ident | "(" <expr> ")"
 //! ```
 //!
-//! The engine grows each left-recursive rule from a seed: it parses the
-//! non-recursive base, then re-parses the rule with the recursive
+//! The ordered parse grows each left-recursive rule from a seed: it parses
+//! the non-recursive base, then re-parses the rule with the recursive
 //! references at that position returning the current result, growing it
 //! left-associatively until it stops consuming tokens. The precedence falls
 //! out of the rule layering (`expr` defers to `term` defers to `factor`),
 //! so `2 + 3 * 4` parses as `2 + (3 * 4)` with no precedence annotations.
-//! Nested groups ride the same recursion through the `"(" <expr> ")"`
-//! alternative.
 //!
 //! Left recursion is detected through the full left-corner relation, so it
 //! is handled the same whether a rule begins with itself (`<expr> "+" ...`)
 //! or returns to itself through other rules (`expr := <sum>`, `sum :=
-//! <expr> "+" ...`). Both terminate -- the seed bottoms out the recursion
-//! -- and both build the left-associative tree.
+//! <expr> "+" ...`). Both build the left-associative tree.
 //!
 //! ## Semiring parsing
 //!
-//! `parse_input` returns one ordered-choice parse. The same grammar also
-//! has a value over *every* derivation, computed by one inside chart
-//! parameterized by a [`Semiring`] (Goodman 1999): swap the semiring to
-//! swap the answer. [`Grammar::recognizes`] is the boolean instance
-//! (recognition), [`Grammar::count_parses`] the counting instance (the
-//! number of derivations, which quantifies ambiguity), and
-//! [`Grammar::value`] the general entry for any semiring.
+//! The same grammar also has a value over *every* derivation of a text,
+//! computed by one chart parameterized by a [`Semiring`] (Goodman 1999): swap
+//! the semiring to swap the answer. [`Grammar::recognizes`] asks whether there
+//! is a derivation, [`Grammar::count_parses`] how many there are, which
+//! quantifies ambiguity, and [`Grammar::value`] is the general entry for any
+//! semiring.
 //!
 //! A rule alternative may carry a weight (`expr := <a> "+" <b> @0.7 | ...`,
 //! default 1.0), making the grammar a PCFG. [`Grammar::best_parse_prob`] is
 //! the Viterbi instance (the most probable derivation's probability, which
 //! *resolves* ambiguity) and [`Grammar::total_prob`] the inside instance
-//! (the summed probability). The EBNF quantifiers and groups desugar to BNF
-//! first; the inside recursion is cubic in the token count, so long input
-//! is parsed a sentence at a time.
+//! (the summed probability). Groups and repetitions have no weight.
 //!
-//! ## Complexity of each entry point
+//! A derivation in which a rule has itself inside over the same tokens is not
+//! counted, since such a grammar has derivations without end: `a := <a> |
+//! "x"` has one derivation of `x`. Each round of a repetition takes at least
+//! one token.
 //!
-//! [`Grammar::parse_input`] is a packrat descent: a rule's result at a
-//! position is memoized for the whole parse, except where the rule can reach a
-//! left-recursive one, whose in-progress seed makes a cached result unsound.
-//! The semiring chart is cubic in the token count. Neither carries the
-//! pattern engine's linear bound, and a reader should not carry it across.
+//! ## Time and memory
+//!
+//! The ordered parse matches each rule once at each position, and a
+//! left-recursive rule once more for each step it grows, so its time grows
+//! with the number of tokens. The chart keeps the places in the rules that the
+//! tokens so far can have reached. Their number has a limit where one token of
+//! lookahead is enough to read the grammar, and the time then grows with the
+//! number of tokens too. For a grammar with many derivations of one text it
+//! grows with the cube of that number. No part of a parse uses recursion over
+//! the text, so the depth of a tree is limited by memory alone.
 //!
 //! The chart parses over a [`Lattice`] -- a DAG of candidate tokens -- not
 //! just a linear token stream, so ambiguous tokenizations stay alive and
@@ -91,10 +105,22 @@
 //! parse over it, and [`Grammar::segment`] lists each tiling the grammar
 //! accepts. The linear token stream is the trivial lattice.
 
-use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+mod by_definition;
+mod chart;
+mod compiled;
+mod descent;
+mod node;
+mod trees;
 
+use std::collections::HashMap;
+
+use self::chart::{Accept, Chart, Values};
+use self::compiled::{Compiled, Steps};
+pub use self::node::Node;
+use self::trees::{FirstTree, Trees};
 use crate::lexer::text;
-use crate::token::TokenKind;
+use crate::token::{Token, TokenKind};
 
 /// One symbol in an alternative.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,13 +131,11 @@ enum Sym {
     Lit(String),
     /// A terminal token kind keyword.
     Kind(TokenKind),
-    /// A quantified symbol: `<x>*`, `<x>+`, or `<x>?`. The inner symbol is
-    /// matched greedily the quantifier's number of times.
+    /// A quantified symbol: `<x>*`, `<x>+`, or `<x>?`.
     Repeat(Box<Sym>, Quant),
-    /// A parenthesized group `( a b | c )`: its own ordered alternatives,
-    /// matched as a committed choice. Logical only -- no input bracket is
-    /// consumed -- so it groups symbols for a quantifier or localizes an
-    /// alternation without naming a rule.
+    /// A parenthesized group `( a b | c )`: its own alternatives. Logical
+    /// only -- no input bracket is consumed -- so it groups symbols for a
+    /// quantifier or localizes an alternation without naming a rule.
     Group(Vec<Vec<Sym>>),
 }
 
@@ -158,50 +182,44 @@ struct Rule {
 /// A parsed grammar.
 #[derive(Clone, Debug)]
 pub struct Grammar {
-    rules: Vec<Rule>,
+    /// The rules' names, in the order the grammar declares them.
+    names: Vec<String>,
     start: String,
+    compiled: Compiled,
 }
 
 /// A grammar parse failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrammarError {
-    /// 1-based line number in the grammar text.
+    /// 1-based line number in the grammar text; 0 for a text with no rules.
     pub line: usize,
     /// Human-readable reason.
     pub msg: String,
 }
 
-/// A node in the parse tree of an input against a grammar.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Node {
-    /// A matched terminal: the token's text.
-    Terminal(String),
-    /// A rule match with its children, in order.
-    Branch(String, Vec<Node>),
+impl std::fmt::Display for GrammarError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.line {
+            0 => write!(f, "grammar error: {}", self.msg),
+            line => write!(f, "grammar error at line {line}: {}", self.msg),
+        }
+    }
 }
 
-/// A rule's result at a position: the node and the position after it, or
-/// `None` for no match.
-type Memo = HashMap<(String, usize), Option<(Node, usize)>>;
+impl std::error::Error for GrammarError {}
 
-/// The state one `parse_input` call threads through the descent.
-///
-/// The two memos answer different questions and must not be merged. `seed`
-/// holds the in-progress result of a left-recursive rule so recursive
-/// references at that position return the seed instead of recursing forever;
-/// its entries are transient and removed when growth ends. `packrat` holds
-/// completed results and is what makes the descent polynomial.
-///
-/// A rule is cached only when `dep` says its derivation cannot reach a
-/// left-recursive rule. That condition is what makes caching sound: a
-/// derivation that touches a rule currently being grown depends on the seed
-/// installed at that moment, so its result is not a function of the grammar
-/// and the token stream alone.
-struct ParseCtx<'a> {
-    lr: &'a HashSet<String>,
-    dep: &'a HashSet<String>,
-    seed: Memo,
-    packrat: Memo,
+/// An input as the parsers read it: its tokens other than whitespace.
+struct Text<'i> {
+    input: &'i [u8],
+    toks: Vec<Token>,
+    steps: Steps,
+}
+
+impl Text<'_> {
+    /// The text of the token at `at`.
+    fn token(&self, at: usize) -> String {
+        String::from_utf8_lossy(text(self.input, &self.toks[at])).into_owned()
+    }
 }
 
 impl Grammar {
@@ -210,35 +228,28 @@ impl Grammar {
     /// # Errors
     ///
     /// Returns a [`GrammarError`] for a malformed rule, an unknown
-    /// terminal keyword, or an empty grammar.
+    /// terminal keyword, a rule declared twice, a reference to a rule that is
+    /// not declared, or an empty grammar.
     pub fn parse(src: &str) -> Result<Grammar, GrammarError> {
-        let mut rules: Vec<Rule> = Vec::new();
-        for (idx, raw) in src.lines().enumerate() {
-            let line_no = idx + 1;
-            let line = strip_comment(raw).trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Some((name, rhs)) = line.split_once(":=") else {
-                return Err(GrammarError { line: line_no, msg: "expected `name := ...`".into() });
+        let (rules, lines) = rules_of(src)?;
+        let compiled = Compiled::new(&rules).map_err(|(rule, name)| {
+            let near = rules.iter().map(|rule| &rule.name).find(|known| crate::parser::one_slip(name.as_bytes(), known.as_bytes()));
+            let msg = match near {
+                Some(near) => format!("<{name}> names no rule; did you mean <{near}>?"),
+                None => format!("<{name}> names no rule of this grammar"),
             };
-            let name = name.trim().to_string();
-            if name.is_empty() {
-                return Err(GrammarError { line: line_no, msg: "empty rule name".into() });
-            }
-            let (alts, weights) = parse_rhs(rhs, line_no)?;
-            rules.push(Rule { name, alts, weights });
-        }
-        if rules.is_empty() {
-            return Err(GrammarError { line: 0, msg: "grammar has no rules".into() });
-        }
-        let start = rules[0].name.clone();
-        Ok(Grammar { rules, start })
+            GrammarError { line: lines[rule], msg }
+        })?;
+        let names: Vec<String> = rules.into_iter().map(|rule| rule.name).collect();
+        Ok(Grammar { start: names[0].clone(), names, compiled })
     }
 
-    /// Set the start rule by name.
+    /// Set the start rule by name. With a name that is not in
+    /// [`Self::rule_names`] the grammar parses no text.
     #[must_use]
     pub fn with_start(mut self, start: &str) -> Self {
+        let rule = self.names.iter().position(|name| name == start);
+        self.compiled.start_from(rule.map(|rule| rule as u32));
         self.start = start.to_string();
         self
     }
@@ -253,371 +264,95 @@ impl Grammar {
     /// Every rule's name, in the order the grammar declares them.
     #[must_use]
     pub fn rule_names(&self) -> Vec<&str> {
-        self.rules.iter().map(|r| r.name.as_str()).collect()
+        self.names.iter().map(String::as_str).collect()
     }
 
-    fn rule(&self, name: &str) -> Option<&Rule> {
-        self.rules.iter().find(|r| r.name == name)
+    fn read<'i>(&self, input: &'i [u8]) -> Text<'i> {
+        let mut toks = crate::parallel_lex::lex_parallel(input);
+        toks.retain(|t| t.kind != TokenKind::Whitespace);
+        let positions = toks.iter().zip(1..).map(|(t, next)| std::iter::once((t.kind, text(input, t), next)));
+        let steps = Steps::new(&self.compiled, positions);
+        Text { input, toks, steps }
     }
 
     /// Parse `input` against the grammar's start rule, returning the
-    /// parse tree, or `None` when the input does not parse in full.
+    /// parse tree, or `None` when the grammar has no derivation of the
+    /// whole input.
+    ///
+    /// Each rule takes its first alternative that matches. Where the parse
+    /// then ends before the input does, the tree is the first one, in the
+    /// order of the alternatives, that has the whole input.
+    ///
+    /// ```
+    /// let pair = trex::Grammar::parse("pair := number | number \",\" number").unwrap();
+    /// assert_eq!(pair.parse_input(b"1, 2").unwrap().sexpr(), "(pair 1 , 2)");
+    /// assert!(pair.parse_input(b"1,").is_none());
+    /// ```
     #[must_use]
     pub fn parse_input(&self, input: &[u8]) -> Option<Node> {
-        let toks: Vec<Term> = crate::parallel_lex::lex_parallel(input)
-            .iter()
-            .filter(|t| t.kind != TokenKind::Whitespace)
-            .map(|t| Term {
-                kind: t.kind,
-                text: String::from_utf8_lossy(text(input, t)).into_owned(),
-            })
-            .collect();
-        let lr = self.left_recursive_rules();
-        let dep = self.lr_dependent(&lr);
-        let mut ctx =
-            ParseCtx { lr: &lr, dep: &dep, seed: HashMap::new(), packrat: HashMap::new() };
-        let (node, pos) = self.parse_rule(&self.start, &toks, 0, &mut ctx)?;
-        // The whole input must be consumed for a successful parse.
-        (pos == toks.len()).then_some(node)
+        let text = self.read(input);
+        self.ordered_tree(&text).or_else(|| self.first_tree(&text))
     }
 
-    /// Rule names whose derivation can reach a left-recursive rule, through any
-    /// reference at any position. A rule outside this set derives independently
-    /// of every in-progress seed, so its result at a position is a function of
-    /// the grammar and the token stream alone and is safe to memoize for the
-    /// whole parse.
-    fn lr_dependent(&self, lr: &HashSet<String>) -> HashSet<String> {
-        let mut out = lr.clone();
-        loop {
-            let mut changed = false;
-            for rule in &self.rules {
-                if out.contains(&rule.name) {
-                    continue;
-                }
-                let mut refs: Vec<String> = Vec::new();
-                for alt in &rule.alts {
-                    for s in alt {
-                        sym_all_refs(s, &mut refs);
-                    }
-                }
-                if refs.iter().any(|r| out.contains(r.as_str())) {
-                    out.insert(rule.name.clone());
-                    changed = true;
-                }
-            }
-            if !changed {
-                return out;
-            }
-        }
+    /// The tree of the ordered parse, where it takes the whole text.
+    fn ordered_tree(&self, text: &Text<'_>) -> Option<Node> {
+        let mut trees = Trees::new(&self.compiled);
+        let (node, end) = descent::parse(&self.compiled, &text.steps, &mut trees, self.compiled.start()?)?;
+        (end == text.steps.end()).then(|| trees.tree(node, &self.names, |at| text.token(at)))
     }
 
-    /// The rule names that are left-recursive, directly (an alternative
-    /// begins with the rule itself) or indirectly (the left-corner chain
-    /// returns to the rule through other rules). Left-recursive rules take
-    /// the seed-growing parse; the rest take a plain ordered choice.
-    fn left_recursive_rules(&self) -> HashSet<String> {
-        let nullable = self.nullable_rules();
-        self.rules
-            .iter()
-            .filter(|r| self.reaches_self_leftmost(&r.name, &nullable))
-            .map(|r| r.name.clone())
-            .collect()
-    }
-
-    /// The rule names that can match the empty token sequence, by fixpoint:
-    /// a rule is nullable if some alternative is all-nullable, which can
-    /// newly make a referencing rule nullable, so iterate to convergence.
-    fn nullable_rules(&self) -> HashSet<String> {
-        let mut nullable: HashSet<String> = HashSet::new();
-        loop {
-            let mut changed = false;
-            for rule in &self.rules {
-                if !nullable.contains(&rule.name)
-                    && rule.alts.iter().any(|alt| self.seq_nullable(alt, &nullable))
-                {
-                    nullable.insert(rule.name.clone());
-                    changed = true;
-                }
-            }
-            if !changed {
-                return nullable;
-            }
-        }
-    }
-
-    /// Whether a sequence can match empty: every symbol in it is nullable.
-    fn seq_nullable(&self, seq: &[Sym], nullable: &HashSet<String>) -> bool {
-        seq.iter().all(|s| self.sym_nullable(s, nullable))
-    }
-
-    /// Whether one symbol can match empty.
-    fn sym_nullable(&self, sym: &Sym, nullable: &HashSet<String>) -> bool {
-        match sym {
-            Sym::Ref(r) => nullable.contains(r.as_str()),
-            Sym::Lit(_) | Sym::Kind(_) => false,
-            Sym::Repeat(inner, q) => {
-                matches!(q, Quant::Star | Quant::Opt) || self.sym_nullable(inner, nullable)
-            }
-            Sym::Group(alts) => alts.iter().any(|alt| self.seq_nullable(alt, nullable)),
-        }
-    }
-
-    /// Whether `name` returns to itself through the left-corner relation:
-    /// any rule it can begin with, transitively. A nullable leading symbol
-    /// exposes the next as a left corner, so `<x>? <name>` and a nullable
-    /// group prefix still count -- which routes a left recursion behind a
-    /// nullable prefix onto the seed-growing path instead of recursing
-    /// forever.
-    fn reaches_self_leftmost(&self, name: &str, nullable: &HashSet<String>) -> bool {
-        let mut stack: Vec<String> = vec![name.to_string()];
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut refs: Vec<String> = Vec::new();
-        while let Some(cur) = stack.pop() {
-            let Some(rule) = self.rule(&cur) else { continue };
-            refs.clear();
-            for alt in &rule.alts {
-                self.seq_leftmost_refs(alt, nullable, &mut refs);
-            }
-            for r in refs.drain(..) {
-                if r.as_str() == name {
-                    return true;
-                }
-                if seen.insert(r.clone()) {
-                    stack.push(r);
-                }
-            }
-        }
-        false
-    }
-
-    /// Collect the rule names that can be a left corner of a sequence: the
-    /// leftmost symbol's, plus -- through each nullable leading symbol --
-    /// the next symbol's.
-    fn seq_leftmost_refs(&self, seq: &[Sym], nullable: &HashSet<String>, out: &mut Vec<String>) {
-        for s in seq {
-            self.sym_leftmost_refs(s, nullable, out);
-            if !self.sym_nullable(s, nullable) {
-                break;
-            }
-        }
-    }
-
-    /// Collect the rule names a single symbol can begin with.
-    fn sym_leftmost_refs(&self, sym: &Sym, nullable: &HashSet<String>, out: &mut Vec<String>) {
-        match sym {
-            Sym::Ref(r) => out.push(r.clone()),
-            Sym::Lit(_) | Sym::Kind(_) => {}
-            Sym::Repeat(inner, _) => self.sym_leftmost_refs(inner, nullable, out),
-            Sym::Group(alts) => {
-                for alt in alts {
-                    self.seq_leftmost_refs(alt, nullable, out);
-                }
-            }
-        }
-    }
-
-    /// Parse one rule at significant-token position `pos`, returning the
-    /// node and the position after it. A left-recursive rule grows a seed:
-    /// a base alternative seeds the parse, then the rule is re-parsed with
-    /// the recursive references at this position returning the current seed,
-    /// growing it until it stops consuming more tokens. That builds the
-    /// left-associative structure and terminates both direct and indirect
-    /// left recursion (the recursion bottoms out on the installed seed).
-    fn parse_rule(
-        &self,
-        name: &str,
-        toks: &[Term],
-        pos: usize,
-        ctx: &mut ParseCtx<'_>,
-    ) -> Option<(Node, usize)> {
-        let key = (name.to_string(), pos);
-        if let Some(seed) = ctx.seed.get(&key) {
-            return seed.clone();
-        }
-        if !ctx.lr.contains(name) {
-            let cacheable = !ctx.dep.contains(name);
-            if cacheable && let Some(hit) = ctx.packrat.get(&key) {
-                return hit.clone();
-            }
-            let out = self.parse_alts(name, toks, pos, ctx);
-            if cacheable {
-                ctx.packrat.insert(key, out.clone());
-            }
-            return out;
-        }
-        // Install a failing seed so the recursive references at this
-        // position fail until a base alternative seeds the growth.
-        ctx.seed.insert(key.clone(), None);
-        let mut seed = self.parse_alts(name, toks, pos, ctx);
-        while let Some((_, end)) = seed.clone() {
-            ctx.seed.insert(key.clone(), seed.clone());
-            match self.parse_alts(name, toks, pos, ctx) {
-                Some((node, np)) if np > end => seed = Some((node, np)),
-                _ => break,
-            }
-        }
-        ctx.seed.remove(&key);
-        seed
-    }
-
-    /// Try each alternative of `name` in order at `pos`, returning the first
-    /// that matches.
-    fn parse_alts(
-        &self,
-        name: &str,
-        toks: &[Term],
-        pos: usize,
-        ctx: &mut ParseCtx<'_>,
-    ) -> Option<(Node, usize)> {
-        let rule = self.rule(name)?;
-        for alt in &rule.alts {
-            if let Some((children, np)) = self.match_seq(alt, toks, pos, ctx) {
-                return Some((Node::Branch(name.to_string(), children), np));
-            }
-        }
-        None
-    }
-
-    /// Match a sequence of symbols starting at `pos`, returning the child
-    /// nodes and the position after the sequence, or `None`.
-    fn match_seq(
-        &self,
-        syms: &[Sym],
-        toks: &[Term],
-        pos: usize,
-        ctx: &mut ParseCtx<'_>,
-    ) -> Option<(Vec<Node>, usize)> {
-        let mut children: Vec<Node> = Vec::new();
-        let mut p = pos;
-        for sym in syms {
-            p = self.match_sym(sym, toks, p, ctx, &mut children)?;
-        }
-        Some((children, p))
-    }
-
-    /// Match one symbol at `pos`, pushing its node(s) into `children` and
-    /// returning the position after it, or `None` if it does not match.
-    fn match_sym(
-        &self,
-        sym: &Sym,
-        toks: &[Term],
-        pos: usize,
-        ctx: &mut ParseCtx<'_>,
-        children: &mut Vec<Node>,
-    ) -> Option<usize> {
-        match sym {
-            Sym::Ref(name) => {
-                let (node, np) = self.parse_rule(name, toks, pos, ctx)?;
-                children.push(node);
-                Some(np)
-            }
-            Sym::Lit(lit) => {
-                let t = toks.get(pos)?;
-                if &t.text != lit {
-                    return None;
-                }
-                children.push(Node::Terminal(t.text.clone()));
-                Some(pos + 1)
-            }
-            Sym::Kind(k) => {
-                let t = toks.get(pos)?;
-                if t.kind != *k {
-                    return None;
-                }
-                children.push(Node::Terminal(t.text.clone()));
-                Some(pos + 1)
-            }
-            Sym::Repeat(inner, quant) => {
-                // Greedy, committed repetition (PEG semantics): match the
-                // inner symbol as many times as it will, bounded by the
-                // quantifier. Progress is required each round so a nullable
-                // inner cannot loop forever. The matched nodes are collected
-                // locally and only committed if the minimum count is met, so
-                // a failed `+` leaves `children` untouched.
-                let (min, max) = quant.bounds();
-                let mut local: Vec<Node> = Vec::new();
-                let mut p = pos;
-                let mut count = 0;
-                while count < max {
-                    let mut round: Vec<Node> = Vec::new();
-                    match self.match_sym(inner, toks, p, ctx, &mut round) {
-                        Some(np) if np > p => {
-                            local.append(&mut round);
-                            p = np;
-                            count += 1;
-                        }
-                        _ => break,
-                    }
-                }
-                if count < min {
-                    return None;
-                }
-                children.append(&mut local);
-                Some(p)
-            }
-            Sym::Group(alts) => {
-                // Ordered (committed) choice over the group's alternatives,
-                // the same PEG semantics as a rule's alternatives: the first
-                // alternative that matches at `pos` wins, and its nodes are
-                // flattened into the parent, the group being logical only.
-                for alt in alts {
-                    if let Some((mut kids, np)) = self.match_seq(alt, toks, pos, ctx) {
-                        children.append(&mut kids);
-                        return Some(np);
-                    }
-                }
-                None
-            }
-        }
+    /// The first tree of the whole text in the order of the alternatives.
+    fn first_tree(&self, text: &Text<'_>) -> Option<Node> {
+        let mut chart = Chart::new(&self.compiled, FirstTree::new(&self.compiled));
+        let node = chart.run(&text.steps)?;
+        Some(chart.algebra.trees.tree(node, &self.names, |at| text.token(at)))
     }
 }
 
-/// A significant token reduced to what the grammar engine needs.
-struct Term {
-    kind: TokenKind,
-    text: String,
-}
-
-impl Node {
-    /// Render the parse tree as a compact S-expression: a terminal is
-    /// its text, a branch is `(rule child ...)`, with single-child
-    /// branches collapsed so the operator structure is the visible
-    /// shape.
-    #[must_use]
-    pub fn sexpr(&self) -> String {
-        match self {
-            Node::Terminal(t) => t.clone(),
-            Node::Branch(_, kids) if kids.len() == 1 => kids[0].sexpr(),
-            Node::Branch(name, kids) => {
-                let parts: Vec<String> = kids.iter().map(Node::sexpr).collect();
-                format!("({name} {})", parts.join(" "))
-            }
-        }
-    }
-}
-
+/// `line` up to its comment, which begins at the first `#` outside a literal.
 fn strip_comment(line: &str) -> &str {
-    line.split_once('#').map_or(line, |(before, _)| before)
-}
-
-/// Every rule name a symbol references, at any position and any depth.
-/// Distinct from the left-corner walk, which stops at the first symbol that
-/// cannot match empty.
-fn sym_all_refs(sym: &Sym, out: &mut Vec<String>) {
-    match sym {
-        Sym::Ref(r) => out.push(r.clone()),
-        Sym::Lit(_) | Sym::Kind(_) => {}
-        Sym::Repeat(inner, _) => sym_all_refs(inner, out),
-        Sym::Group(alts) => {
-            for alt in alts {
-                for s in alt {
-                    sym_all_refs(s, out);
-                }
-            }
+    let mut in_literal = false;
+    for (at, c) in line.char_indices() {
+        match c {
+            '"' => in_literal = !in_literal,
+            '#' if !in_literal => return &line[..at],
+            _ => {}
         }
     }
+    line
 }
 
+/// The rules of a grammar's text, and the line of each.
+fn rules_of(src: &str) -> Result<(Vec<Rule>, Vec<usize>), GrammarError> {
+    let mut rules: Vec<Rule> = Vec::new();
+    let mut lines: Vec<usize> = Vec::new();
+    let mut declared: HashMap<&str, usize> = HashMap::new();
+    for (idx, raw) in src.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, rhs)) = line.split_once(":=") else {
+            return Err(GrammarError { line: line_no, msg: "expected `name := ...`".into() });
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(GrammarError { line: line_no, msg: "empty rule name".into() });
+        }
+        if let Some(first) = declared.insert(name, line_no) {
+            let msg = format!("the rule {name} is already declared at line {first}; write all of its alternatives on one line, separated by |");
+            return Err(GrammarError { line: line_no, msg });
+        }
+        let (alts, weights) = parse_rhs(rhs, line_no)?;
+        rules.push(Rule { name: name.to_string(), alts, weights });
+        lines.push(line_no);
+    }
+    if rules.is_empty() {
+        return Err(GrammarError { line: 0, msg: "grammar has no rules".into() });
+    }
+    Ok((rules, lines))
+}
 
 /// A lexical token of a rule body: the building blocks the recursive
 /// descent in [`parse_rhs`] assembles into symbols and alternatives.
@@ -669,6 +404,10 @@ fn tokenize_rhs(rhs: &str, line: usize) -> Result<Vec<RhsTok>, GrammarError> {
                 .find('"')
                 .map(|o| start + o)
                 .ok_or_else(|| GrammarError { line, msg: "unterminated `\"literal\"`".into() })?;
+            if start == end {
+                let msg = "empty `\"literal\"`; an alternative that matches no tokens has no symbols, as in `sign := \"-\" |`";
+                return Err(GrammarError { line, msg: msg.into() });
+            }
             out.push(RhsTok::Lit(rhs[start..end].to_string()));
             i = end + 1;
         } else if c == b'(' {
@@ -693,7 +432,7 @@ fn tokenize_rhs(rhs: &str, line: usize) -> Result<Vec<RhsTok>, GrammarError> {
             let num = &rhs[start..j];
             let w: f64 = num
                 .parse()
-                .map_err(|_| GrammarError { line, msg: format!("`@{num}` is not a weight") })?;
+                .map_err(|why: std::num::ParseFloatError| GrammarError { line, msg: format!("`@{num}` is not a weight: {why}") })?;
             out.push(RhsTok::Weight(w));
             i = j;
         } else {
@@ -844,11 +583,6 @@ fn kind_from_word(word: &str, line: usize) -> Result<Sym, GrammarError> {
     Ok(Sym::Kind(kind))
 }
 
-// Semiring parsing (Goodman 1999): one Earley chart computes a different
-// quantity over all derivations by swapping the semiring. `parse_input`
-// returns one ordered-choice (PEG) parse; this returns a value over every
-// derivation, which is what ambiguity in natural language needs.
-
 /// A semiring `(A, add, mul, zero, one)`: `add` is associative and
 /// commutative with identity `zero`; `mul` is associative, distributes over
 /// `add`, has identity `one`, and annihilates (`x.mul(zero) == zero`).
@@ -884,9 +618,8 @@ impl Semiring for Recognize {
     }
 }
 
-/// The counting semiring: the number of distinct derivations. Saturating,
-/// so an unboundedly ambiguous input reports the ceiling rather than
-/// overflowing.
+/// The counting semiring: the number of distinct derivations. Saturating: a
+/// text with more derivations than a `u64` can count has the greatest `u64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Count(pub u64);
 
@@ -948,76 +681,6 @@ impl Semiring for Prob {
     }
 }
 
-/// A symbol in the desugared BNF the Earley chart runs over: a literal or
-/// kind terminal, or a nonterminal by index.
-#[derive(Clone, Debug)]
-enum BSym {
-    Lit(String),
-    Kind(TokenKind),
-    Nt(usize),
-}
-
-/// The grammar as plain BNF: `alts[nt]` is nonterminal `nt`'s ordered
-/// alternatives, each a sequence of [`BSym`]; `weights[nt][ai]` is that
-/// alternative's rule weight (the probability semirings use it; recognition
-/// and counting ignore it). EBNF quantifiers and groups are desugared into
-/// synthetic nonterminals weighted 1.0, so the chart sees only plain rules.
-struct Bnf {
-    alts: Vec<Vec<Vec<BSym>>>,
-    weights: Vec<Vec<f64>>,
-    start: usize,
-}
-
-/// Lower one EBNF symbol to a BNF symbol, minting synthetic nonterminals
-/// (weighted 1.0) for quantifiers and groups. Returns `None` for a
-/// reference to an undefined rule.
-fn desugar_sym(
-    sym: &Sym,
-    names: &HashMap<&str, usize>,
-    weights: &mut Vec<Vec<f64>>,
-    alts: &mut Vec<Vec<Vec<BSym>>>,
-) -> Option<BSym> {
-    match sym {
-        Sym::Lit(l) => Some(BSym::Lit(l.clone())),
-        Sym::Kind(k) => Some(BSym::Kind(*k)),
-        Sym::Ref(r) => names.get(r.as_str()).map(|&i| BSym::Nt(i)),
-        Sym::Repeat(inner, quant) => {
-            let inner_sym = desugar_sym(inner, names, weights, alts)?;
-            let nt = alts.len();
-            alts.push(Vec::new());
-            weights.push(Vec::new());
-            // `N := inner N | <empty>` for `*`, `inner N | inner` for `+`,
-            // `inner | <empty>` for `?` -- a right-recursive list whose empty
-            // alternative is the epsilon Earley handles.
-            alts[nt] = match quant {
-                Quant::Star => vec![vec![inner_sym, BSym::Nt(nt)], vec![]],
-                Quant::Plus => vec![vec![inner_sym.clone(), BSym::Nt(nt)], vec![inner_sym]],
-                Quant::Opt => vec![vec![inner_sym], vec![]],
-            };
-            weights[nt] = vec![1.0; alts[nt].len()];
-            Some(BSym::Nt(nt))
-        }
-        Sym::Group(galts) => {
-            let nt = alts.len();
-            alts.push(Vec::new());
-            weights.push(Vec::new());
-            let mut bnf_alts = Vec::with_capacity(galts.len());
-            for ga in galts {
-                let mut seq = Vec::with_capacity(ga.len());
-                for s in ga {
-                    seq.push(desugar_sym(s, names, weights, alts)?);
-                }
-                bnf_alts.push(seq);
-            }
-            let count = bnf_alts.len();
-            alts[nt] = bnf_alts;
-            weights[nt] = vec![1.0; count];
-            Some(BSym::Nt(nt))
-        }
-    }
-}
-
-/// Whether a BNF terminal matches a token.
 /// An edge in a [`Lattice`]: a candidate token spanning to a later
 /// position, with its text and kind.
 struct LatEdge {
@@ -1030,24 +693,15 @@ struct LatEdge {
 /// candidate tokens, so several edges leaving one position are competing
 /// segmentations of the same span. The linear token stream is the trivial
 /// lattice (one edge `i -> i+1` per token); an ambiguous tokenization has
-/// several, and the inside chart sums or maximizes over every path through
+/// several, and the chart sums or maximizes over every path through
 /// it (Mohri et al. 2002) -- the grammar disambiguates the segmentation
 /// rather than the lexer committing to one.
 pub struct Lattice {
-    n: usize,
+    /// The edges that leave each position before the end.
     edges: Vec<Vec<LatEdge>>,
 }
 
 impl Lattice {
-    /// The trivial lattice of a token stream: one edge `i -> i+1` per token.
-    fn linear(toks: &[Term]) -> Lattice {
-        let mut edges: Vec<Vec<LatEdge>> = (0..toks.len()).map(|_| Vec::new()).collect();
-        for (i, t) in toks.iter().enumerate() {
-            edges[i].push(LatEdge { to: i + 1, text: t.text.clone(), kind: t.kind });
-        }
-        Lattice { n: toks.len(), edges }
-    }
-
     /// The segmentation lattice of a run-together string under a dictionary:
     /// from each character position, an edge for every dictionary word that
     /// matches there, so every path from 0 to the end is one way to tile the
@@ -1067,112 +721,12 @@ impl Lattice {
                 }
             }
         }
-        Lattice { n, edges }
+        Lattice { edges }
     }
 
-    /// Whether some edge `i -> m` matches the BNF terminal `term`.
-    fn edge_matches(&self, i: usize, m: usize, term: &BSym) -> bool {
-        self.edges.get(i).is_some_and(|es| {
-            es.iter().any(|e| {
-                e.to == m
-                    && match term {
-                        BSym::Lit(l) => e.text == *l,
-                        BSym::Kind(k) => e.kind == *k,
-                        BSym::Nt(_) => false,
-                    }
-            })
-        })
+    fn steps(&self, g: &Compiled) -> Steps {
+        Steps::new(g, self.edges.iter().map(|edges| edges.iter().map(|e| (e.kind, e.text.as_bytes(), e.to))))
     }
-}
-
-/// The inside computation (Goodman's recognition/inside recursion): the
-/// semiring value of each nonterminal over each token span. A rule
-/// alternative's value is the `mul` of its symbols, summed by `add` over
-/// the ways to split the span; a nonterminal's value is the `add` over its
-/// alternatives. Spans are memoized and reached innermost-first, so each
-/// derivation contributes exactly once -- which is what a non-idempotent
-/// semiring (counting, probability) needs and a flat chart fixpoint gets
-/// wrong. Left recursion recurses on a strictly smaller span (the operator
-/// and operand consume), so it terminates; a same-span re-entry is a
-/// nullable cycle, returned as `zero` and absorbed by the annihilating
-/// `mul`. Cost is cubic in the token count, so a long natural-language
-/// input is parsed a sentence at a time.
-struct Inside<'a, S: Semiring, W: Fn(f64) -> S> {
-    bnf: &'a Bnf,
-    lattice: &'a Lattice,
-    /// Maps a rule alternative's weight to its value in the semiring.
-    weight_of: &'a W,
-    /// `(nt, i, j)` to value; `None` marks an in-progress span (a cycle).
-    nt_memo: HashMap<(usize, usize, usize), Option<S>>,
-    /// `(nt, alt, dot, i, j)` to the value of that alternative's tail.
-    seq_memo: HashMap<(usize, usize, usize, usize, usize), S>,
-}
-
-impl<S: Semiring, W: Fn(f64) -> S> Inside<'_, S, W> {
-    /// The value of nonterminal `nt` deriving tokens `[i, j)`.
-    fn nt(&mut self, nt: usize, i: usize, j: usize) -> S {
-        if let Some(entry) = self.nt_memo.get(&(nt, i, j)) {
-            return entry.clone().unwrap_or_else(S::zero);
-        }
-        self.nt_memo.insert((nt, i, j), None);
-        let mut val = S::zero();
-        for ai in 0..self.bnf.alts[nt].len() {
-            let tail = self.seq(nt, ai, 0, i, j);
-            let weighted = (self.weight_of)(self.bnf.weights[nt][ai]).mul(&tail);
-            val = val.add(&weighted);
-        }
-        self.nt_memo.insert((nt, i, j), Some(val.clone()));
-        val
-    }
-
-    /// The value of alternative `ai` of `nt` from symbol `dot` onward
-    /// deriving `[i, j)`, summed over the split points.
-    fn seq(&mut self, nt: usize, ai: usize, dot: usize, i: usize, j: usize) -> S {
-        if dot == self.bnf.alts[nt][ai].len() {
-            return if i == j { S::one() } else { S::zero() };
-        }
-        if let Some(v) = self.seq_memo.get(&(nt, ai, dot, i, j)) {
-            return v.clone();
-        }
-        let mut val = S::zero();
-        for m in i..=j {
-            let head = self.sym(nt, ai, dot, i, m);
-            if head == S::zero() {
-                continue;
-            }
-            let tail = self.seq(nt, ai, dot + 1, m, j);
-            val = val.add(&head.mul(&tail));
-        }
-        self.seq_memo.insert((nt, ai, dot, i, j), val.clone());
-        val
-    }
-
-    /// The value of the `dot`-th symbol of `nt`/`ai` deriving `[i, m)`.
-    fn sym(&mut self, nt: usize, ai: usize, dot: usize, i: usize, m: usize) -> S {
-        match self.bnf.alts[nt][ai][dot].clone() {
-            BSym::Nt(b) => self.nt(b, i, m),
-            ref term => {
-                if self.lattice.edge_matches(i, m, term) {
-                    S::one()
-                } else {
-                    S::zero()
-                }
-            }
-        }
-    }
-}
-
-/// The semiring value of `bnf`'s start rule over every path through
-/// `lattice` and every derivation, `weight_of` mapping a rule alternative's
-/// weight into the semiring.
-fn inside_value<S, W>(bnf: &Bnf, lattice: &Lattice, weight_of: W) -> S
-where
-    S: Semiring,
-    W: Fn(f64) -> S,
-{
-    let mut inside =
-        Inside { bnf, lattice, weight_of: &weight_of, nt_memo: HashMap::new(), seq_memo: HashMap::new() };
-    inside.nt(bnf.start, 0, lattice.n)
 }
 
 /// One way a run-together string tiles into dictionary words that a grammar
@@ -1189,52 +743,20 @@ pub struct Tiling {
 }
 
 impl Grammar {
-    /// Desugar the EBNF rules to plain BNF for the Earley chart. `None` when
-    /// the start rule or a referenced rule is undefined.
-    fn to_bnf(&self) -> Option<Bnf> {
-        let mut names: HashMap<&str, usize> = HashMap::new();
-        for (i, r) in self.rules.iter().enumerate() {
-            names.entry(r.name.as_str()).or_insert(i);
-        }
-        let start = *names.get(self.start.as_str())?;
-        let mut alts: Vec<Vec<Vec<BSym>>> = vec![Vec::new(); self.rules.len()];
-        let mut weights: Vec<Vec<f64>> = vec![Vec::new(); self.rules.len()];
-        for (i, rule) in self.rules.iter().enumerate() {
-            let mut rule_alts = Vec::with_capacity(rule.alts.len());
-            for alt in &rule.alts {
-                let mut seq = Vec::with_capacity(alt.len());
-                for sym in alt {
-                    seq.push(desugar_sym(sym, &names, &mut weights, &mut alts)?);
-                }
-                rule_alts.push(seq);
-            }
-            alts[i] = rule_alts;
-            weights[i] = rule.weights.clone();
-        }
-        Some(Bnf { alts, weights, start })
-    }
-
     /// The semiring value of `input` against the start rule, over every
-    /// derivation, computed by one inside chart. `weight_of` maps a rule
+    /// derivation, computed by one chart. `weight_of` maps a rule
     /// alternative's weight to its value in the semiring -- ignoring it
     /// (returning `one`) recovers recognition or a derivation count, and
-    /// passing the weight through gives a probability. `None` only when the
-    /// grammar references an undefined rule.
+    /// passing the weight through gives a probability. A group and a
+    /// repetition have no weight. `None` only when [`Self::with_start`] named
+    /// a rule that the grammar does not declare.
     #[must_use]
     pub fn value<S, W>(&self, input: &[u8], weight_of: W) -> Option<S>
     where
         S: Semiring,
         W: Fn(f64) -> S,
     {
-        let toks: Vec<Term> = crate::parallel_lex::lex_parallel(input)
-            .iter()
-            .filter(|t| t.kind != TokenKind::Whitespace)
-            .map(|t| Term {
-                kind: t.kind,
-                text: String::from_utf8_lossy(text(input, t)).into_owned(),
-            })
-            .collect();
-        self.value_over_lattice(&Lattice::linear(&toks), weight_of)
+        self.value_of(&self.read(input).steps, weight_of)
     }
 
     /// The semiring value of an input lattice against the start rule, over
@@ -1248,16 +770,20 @@ impl Grammar {
         S: Semiring,
         W: Fn(f64) -> S,
     {
-        let bnf = self.to_bnf()?;
-        Some(inside_value(&bnf, lattice, weight_of))
+        self.value_of(&lattice.steps(&self.compiled), weight_of)
     }
 
-    /// Whether `input` has any derivation against the start rule. Unlike
-    /// `parse_input` (one ordered-choice parse), this is recognition over
-    /// every derivation -- the boolean-semiring value.
+    fn value_of<S: Semiring>(&self, steps: &Steps, weight_of: impl Fn(f64) -> S) -> Option<S> {
+        self.compiled.start()?;
+        let mut chart = Chart::new(&self.compiled, Values::new(&self.compiled, weight_of));
+        Some(chart.run(steps).unwrap_or_else(S::zero))
+    }
+
+    /// Whether `input` has any derivation against the start rule, and so a
+    /// tree from [`Self::parse_input`].
     #[must_use]
     pub fn recognizes(&self, input: &[u8]) -> bool {
-        self.value::<Recognize, _>(input, |w| Recognize(w > 0.0)).is_some_and(|r| r.0)
+        Chart::new(&self.compiled, Accept).run(&self.read(input).steps).is_some()
     }
 
     /// The number of distinct derivations of `input` against the start rule,
@@ -1314,10 +840,9 @@ impl Grammar {
     /// the string's length.
     #[must_use]
     pub fn segment(&self, input: &str, dict: &[String]) -> Vec<Tiling> {
-        let Some(bnf) = self.to_bnf() else {
-            return Vec::new();
-        };
         let lattice = Lattice::segment(input, dict);
+        let mut counts = Chart::new(&self.compiled, Values::new(&self.compiled, |_| Count::one()));
+        let mut best = Chart::new(&self.compiled, Values::new(&self.compiled, Viterbi));
         let mut out = Vec::new();
         let mut path: Vec<&LatEdge> = Vec::new();
         // Each place a tiling has reached, with the next of its edges to try;
@@ -1325,19 +850,17 @@ impl Grammar {
         let mut places: Vec<(usize, usize)> = vec![(0, 0)];
         while let Some(place) = places.last_mut() {
             let (at, next) = *place;
-            if at == lattice.n {
-                let toks: Vec<Term> = path.iter().map(|e| Term { kind: e.kind, text: e.text.clone() }).collect();
-                let linear = Lattice::linear(&toks);
-                let parses = inside_value(&bnf, &linear, |_| Count::one()).0;
-                if parses > 0 {
-                    let probability = inside_value(&bnf, &linear, Viterbi).0;
-                    out.push(Tiling { words: toks.into_iter().map(|t| t.text).collect(), probability, parses });
+            let Some(edges) = lattice.edges.get(at) else {
+                let words = path.iter().zip(1..).map(|(e, to)| std::iter::once((e.kind, e.text.as_bytes(), to)));
+                let steps = Steps::new(&self.compiled, words);
+                if let Some(Count(parses)) = counts.run(&steps) {
+                    let probability = best.run(&steps).map_or(0.0, |v| v.0);
+                    out.push(Tiling { words: path.iter().map(|e| e.text.clone()).collect(), probability, parses });
                 }
                 places.pop();
                 path.pop();
                 continue;
-            }
-            let edges = &lattice.edges[at];
+            };
             let Some(edge) = edges.get(next) else {
                 places.pop();
                 path.pop();
@@ -1365,7 +888,7 @@ mod tests {
     fn deep_non_left_recursive_grammar_parses_in_bounded_time() {
         // Each level is re-derived once per alternative on failure, so an
         // unmemoized descent costs 2^depth. None of these rules is
-        // left-recursive, so every one is cacheable.
+        // left-recursive.
         let depth = 22;
         let mut src = String::new();
         for i in 0..depth {
@@ -1381,7 +904,7 @@ mod tests {
 
     #[test]
     fn left_recursion_still_grows_under_the_packrat_memo() {
-        // The seed memo and the packrat memo answer different questions; a
+        // The seed and the packrat memo answer different questions; a
         // left-recursive rule must keep growing left-associatively and must
         // not be served a stale cached result.
         let g = Grammar::parse(
@@ -1422,6 +945,21 @@ mod tests {
     }
 
     #[test]
+    fn nested_parentheses_parse_in_bounded_time() {
+        // `factor` begins with no other rule, so what it matches inside the
+        // parentheses is kept while `expr` and `term` grow around it.
+        let g = Grammar::parse(ARITH).unwrap();
+        let depth = 5000;
+        let text = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+        let start = std::time::Instant::now();
+        let tree = g.parse_input(text.as_bytes()).expect("parses");
+        assert_eq!(tree.fold(|_| 1, |_, parts: Vec<usize>| parts.iter().sum()), 2 * depth + 1);
+        assert_eq!(g.count_parses(text.as_bytes()), 1);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(ms < 5000.0, "{depth} parentheses took {ms:.1} ms");
+    }
+
+    #[test]
     fn the_same_grammar_parses_identifiers_any_language() {
         // The token grammar does not care which language the identifiers
         // come from; `width * 2 + height` parses the same everywhere.
@@ -1445,10 +983,84 @@ mod tests {
     }
 
     #[test]
+    fn a_text_the_grammar_accepts_has_a_tree_in_any_order_of_the_alternatives() {
+        let pair = r#"pair := number | number "," number"#;
+        assert_eq!(parse(pair, "1 , 2").unwrap(), "(pair 1 , 2)");
+        assert_eq!(parse(pair, "1").unwrap(), "1");
+        assert!(parse(pair, "1 ,").is_none());
+
+        // The shorter alternative first in a left-recursive rule.
+        let sum = "sum := <item> | <sum> \"+\" <item>\nitem := number";
+        assert_eq!(parse(sum, "1 + 2").unwrap(), "(sum 1 + 2)");
+        assert_eq!(parse(sum, "1 + 2 + 3").unwrap(), "(sum (sum 1 + 2) + 3)");
+
+        // `a` keeps its first alternative, with which the rest can match.
+        let two = "s := <a> <b> \"end\"\na := \"x\" | \"x\" \"x\"\nb := \"x\" | \"x\" \"x\"";
+        assert_eq!(parse(two, "x x x end").unwrap(), "(s x (b x x) end)");
+        assert_eq!(parse(two, "x x x x end").unwrap(), "(s (a x x) (b x x) end)");
+
+        // A repetition gives back a round that the symbol after it needs.
+        assert_eq!(parse("s := number* number", "1 2 3").unwrap(), "(s 1 2 3)");
+        // One round that takes no tokens is enough for `+`.
+        assert_eq!(parse("s := ( \"x\"? )+", "").unwrap(), "(s )");
+    }
+
+    #[test]
+    fn a_list_of_any_length_has_a_tree_and_one_derivation() {
+        const ELEMENTS: usize = 50_000;
+        let text = vec!["7"; ELEMENTS].join(", ");
+        for (grammar, depth) in [
+            ("list := number \",\" <list> | number", ELEMENTS),
+            ("list := <list> \",\" number | number", ELEMENTS),
+            ("list := number ( \",\" number )*", 1),
+            // The ordered parse of these ends after the first element.
+            ("list := number | number \",\" <list>", ELEMENTS),
+            ("list := number | <list> \",\" number", ELEMENTS),
+        ] {
+            let g = Grammar::parse(grammar).unwrap();
+            let tree = g.parse_input(text.as_bytes()).expect(grammar);
+            let (tokens, levels) = tree.fold(
+                |_| (1, 0),
+                |_, parts: Vec<(usize, usize)>| {
+                    (parts.iter().map(|part| part.0).sum(), 1 + parts.iter().map(|part| part.1).max().unwrap_or(0))
+                },
+            );
+            assert_eq!((tokens, levels), (2 * ELEMENTS - 1, depth), "{grammar}");
+            assert!(tree.clone() == tree, "{grammar}");
+            assert_eq!(tree.sexpr().matches('7').count(), ELEMENTS, "{grammar}");
+            assert_eq!(format!("{tree:?}").matches("Terminal(\"7\")").count(), ELEMENTS, "{grammar}");
+            assert_eq!(g.count_parses(text.as_bytes()), 1, "{grammar}");
+            assert!(!g.recognizes(format!("{text},").as_bytes()), "{grammar}");
+        }
+    }
+
+    #[test]
+    fn a_tree_prints_and_compares_by_its_nodes() {
+        let g = Grammar::parse(ARITH).unwrap();
+        let tree = g.parse_input(b"1 + 2").unwrap();
+        let token = |text: &str| Node::Terminal(text.to_string());
+        let rule = |name: &str, children: Vec<Node>| Node::Branch(name.to_string(), children);
+        let factor = |text: &str| rule("term", vec![rule("factor", vec![token(text)])]);
+        let expected = rule("expr", vec![rule("expr", vec![factor("1")]), token("+"), factor("2")]);
+        assert_eq!(tree, expected);
+        assert_eq!(
+            format!("{tree:?}"),
+            "Branch(\"expr\", [Branch(\"expr\", [Branch(\"term\", [Branch(\"factor\", [Terminal(\"1\")])])]), \
+             Terminal(\"+\"), Branch(\"term\", [Branch(\"factor\", [Terminal(\"2\")])])])"
+        );
+        assert_ne!(tree, g.parse_input(b"1 + 3").unwrap());
+        assert_ne!(rule("s", vec![]), rule("s", vec![token("x")]));
+        assert_eq!(rule("s", vec![]).sexpr(), "(s )");
+        // From left to right, the children before their rule.
+        let seen = std::cell::RefCell::new(Vec::new());
+        tree.fold(|text| seen.borrow_mut().push(text.to_string()), |name, _| seen.borrow_mut().push(name.to_string()));
+        assert_eq!(seen.into_inner().join(" "), "1 factor term expr + 2 factor term expr");
+    }
+
+    #[test]
     fn indirect_left_recursion_left_associates() {
-        // `expr` is left-recursive only through `sum` (expr -> sum -> expr),
-        // the indirect form the direct-LR check misses. Seed-growing must
-        // terminate without a stack overflow and build a left-associative
+        // `expr` is left-recursive only through `sum` (expr -> sum -> expr).
+        // Seed-growing must terminate and build a left-associative
         // tree, the same shape direct left recursion produces.
         let g = r#"
             expr := <sum>
@@ -1506,7 +1118,7 @@ mod tests {
         assert_eq!(parse("x := ( \"a\" | \"b\" )", "b").unwrap(), "b");
         assert!(parse("x := ( \"a\" | \"b\" )", "c").is_none());
 
-        // Quantified group: a run of arguments that are numbers OR idents.
+        // Quantified group: a run of arguments that are numbers or idents.
         let call = "call := ident \"(\" ( number | ident )* \")\"";
         assert_eq!(parse(call, "f(1 x 2)").unwrap(), "(call f ( 1 x 2 ))");
         assert_eq!(parse(call, "g()").unwrap(), "(call g ( ))");
@@ -1520,9 +1132,9 @@ mod tests {
     #[test]
     fn left_recursion_behind_a_nullable_prefix_terminates() {
         // `expr` is left-recursive only through a nullable prefix `<pre>`
-        // (pre := "neg"? matches empty), which a first-symbol-only check
-        // misses and recurses on forever. Nullability-aware detection routes
-        // it to seed-growing, so it terminates and parses in full.
+        // (pre := "neg"? matches empty), which a check of the first symbol
+        // alone misses. Nullability-aware detection routes it to
+        // seed-growing, so it terminates and parses in full.
         let g = "expr := <pre> <expr> \"+\" number | number\npre := \"neg\"?";
         let tree = parse(g, "1 + 2 + 3").expect("must parse without stack overflow");
         assert!(tree.contains('+'), "got {tree}");
@@ -1530,8 +1142,43 @@ mod tests {
 
     #[test]
     fn unterminated_or_stray_group_is_a_grammar_error() {
-        assert!(Grammar::parse("r := ( <a>").is_err());
-        assert!(Grammar::parse("r := <a> )").is_err());
+        assert!(Grammar::parse("r := ( <r>").is_err());
+        assert!(Grammar::parse("r := <r> )").is_err());
+    }
+
+    #[test]
+    fn a_rule_that_is_missing_or_declared_twice_is_a_grammar_error() {
+        let refused = |src: &str| Grammar::parse(src).unwrap_err().to_string();
+        assert_eq!(
+            refused("s := <itme>+\nitem := number"),
+            "grammar error at line 1: <itme> names no rule; did you mean <item>?"
+        );
+        assert_eq!(
+            refused("s := number\n\nt := ident ( <u> | <s> )?"),
+            "grammar error at line 3: <u> names no rule of this grammar"
+        );
+        assert_eq!(
+            refused("s := number\ns := ident"),
+            "grammar error at line 2: the rule s is already declared at line 1; write all of its alternatives on one line, separated by |"
+        );
+        assert_eq!(refused("# no rule"), "grammar error: grammar has no rules");
+        assert!(refused("s := \"\" | number").starts_with("grammar error at line 1: empty `\"literal\"`"));
+    }
+
+    #[test]
+    fn a_number_sign_in_a_literal_starts_no_comment() {
+        let g = "tag := \"#\" ident # the name after a number sign";
+        assert_eq!(parse(g, "# trex").unwrap(), "(tag # trex)");
+    }
+
+    #[test]
+    fn a_start_that_no_rule_has_parses_nothing() {
+        let g = Grammar::parse("s := number\nt := ident").unwrap();
+        assert_eq!(g.clone().with_start("t").parse_input(b"x").unwrap().sexpr(), "x");
+        let none = g.with_start("u");
+        assert!(none.parse_input(b"1").is_none());
+        assert!(!none.recognizes(b"1"));
+        assert_eq!(none.value(b"1", |_| Count::one()), None);
     }
 
     #[test]
@@ -1549,8 +1196,8 @@ mod tests {
     #[test]
     fn semiring_recognition_matches_the_parser() {
         // The boolean semiring (recognition over all derivations) agrees
-        // with parse_input (one ordered-choice parse) on whether the input
-        // parses, across the precedence-layered arithmetic grammar.
+        // with parse_input on whether the input parses, across the
+        // precedence-layered arithmetic grammar.
         let g = Grammar::parse(ARITH).unwrap();
         for input in ["2 + 3 * 4", "(2 + 3) * 4", "width * 2 + height"] {
             assert!(g.recognizes(input.as_bytes()), "{input} should recognize");
@@ -1576,16 +1223,55 @@ mod tests {
         // Recognition is exactly "count is nonzero".
         assert_eq!(g.recognizes(b"1 + 2 + 3"), g.count_parses(b"1 + 2 + 3") > 0);
         assert_eq!(g.recognizes(b"1 +"), g.count_parses(b"1 +") > 0);
+        // The count stops at the greatest number it can be.
+        let long = vec!["1"; 40].join(" + ");
+        assert_eq!(g.count_parses(long.as_bytes()), u64::MAX);
     }
 
     #[test]
     fn semiring_counts_through_quantifiers_and_groups() {
-        // A quantified group desugars to BNF; the chart counts its
-        // derivations. `( ident )*` over k idents has exactly one derivation.
+        // `( ident )*` over k idents has exactly one derivation.
         let g = Grammar::parse("seq := ( ident )*").unwrap();
         assert_eq!(g.count_parses(b"a b c"), 1);
         assert_eq!(g.count_parses(b""), 1); // the empty derivation
         assert_eq!(g.count_parses(b"1"), 0); // a number is not an ident
+    }
+
+    #[test]
+    fn a_rule_is_not_inside_itself_over_the_same_tokens() {
+        let count = |grammar: &str, input: &str| Grammar::parse(grammar).unwrap().count_parses(input.as_bytes());
+        assert_eq!(count("a := <a> | \"x\"", "x"), 1);
+        // `a` is read with `b` around it in the second alternative of `s`,
+        // and without it in the first.
+        let two = "s := <a> \"!\" | <b> \"?\"\na := <b> | \"x\"\nb := <a> | \"y\"";
+        for input in ["x !", "x ?", "y !", "y ?"] {
+            assert_eq!(count(two, input), 1, "{input}");
+        }
+        assert_eq!(parse(two, "x ?").unwrap(), "(s x ?)");
+    }
+
+    #[test]
+    fn a_group_and_a_repetition_have_no_weight() {
+        /// The number of rules in the smallest tree.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        struct Rules(Option<u32>);
+        impl Semiring for Rules {
+            fn zero() -> Self {
+                Rules(None)
+            }
+            fn one() -> Self {
+                Rules(Some(0))
+            }
+            fn add(&self, other: &Self) -> Self {
+                Rules(self.0.into_iter().chain(other.0).min())
+            }
+            fn mul(&self, other: &Self) -> Self {
+                Rules(self.0.zip(other.0).map(|(a, b)| a + b))
+            }
+        }
+        let g = Grammar::parse("s := <w>+\nw := ( ident | number )").unwrap();
+        assert_eq!(g.value(b"a 1 b", |_| Rules(Some(1))), Some(Rules(Some(4))));
+        assert_eq!(g.value(b"a + b", |_| Rules(Some(1))), Some(Rules(None)));
     }
 
     #[test]
@@ -1623,7 +1309,8 @@ mod tests {
 
     #[test]
     fn bare_weight_with_no_number_is_a_grammar_error() {
-        assert!(Grammar::parse("r := number @x").is_err());
+        let e = Grammar::parse("r := number @x").unwrap_err();
+        assert!(e.msg.starts_with("`@` is not a weight: "), "got {}", e.msg);
     }
 
     #[test]

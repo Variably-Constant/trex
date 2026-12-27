@@ -95,20 +95,28 @@ fn json_on_a_stream_is_one_object_per_line() {
     assert!(child.wait().expect("wait for the scan").success());
 }
 
+/// A pattern that needs the whole input prints at its end, and a message names
+/// the part that waits: a condition that reads on without a limit, or a unit,
+/// which later lines can change.
 #[test]
-fn a_pattern_that_cannot_commit_early_reports_what_it_retained() {
-    let (child, mut stdin, rx) = start(&["scan", "\\W ~\"end\""]);
-    write(&mut stdin, b"alpha end\n");
-    // The guard reads forward without bound, so the match waits for the
-    // end of the stream.
-    nothing_yet(&rx);
-    write(&mut stdin, b"beta\n");
-    drop(stdin);
-    assert_eq!(next_line(&rx), "[0..5] \"alpha\"");
-    let out = child.wait_with_output().expect("wait for the scan");
-    assert!(out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("15 bytes retained until the stream ended"), "{err}");
+fn a_pattern_that_needs_the_whole_input_says_so() {
+    for (pattern, first, then, found, part) in [
+        ("\\W ~\"end\"", "alpha end\n", "beta\n", "[0..5] \"alpha\"", "a condition such as ~\"text\""),
+        ("\\{assign}", "z = [1,\n", " 2]\n", "[0..3] \"z =\"", "a unit such as \\{assign}"),
+    ] {
+        let (child, mut stdin, rx) = start(&["scan", pattern]);
+        write(&mut stdin, first.as_bytes());
+        nothing_yet(&rx);
+        write(&mut stdin, then.as_bytes());
+        drop(stdin);
+        assert_eq!(next_line(&rx), found, "{pattern}");
+        let out = child.wait_with_output().expect("wait for the scan");
+        assert!(out.status.success());
+        let bytes = first.len() + then.len();
+        let said = format!("trex: {part} needs the whole input, so the matches were printed only at its end, after {bytes} bytes");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err.trim_end(), said, "{pattern}");
+    }
 }
 
 #[test]
@@ -126,7 +134,7 @@ fn a_leaf_pattern_on_a_stream_reports_each_match_before_the_stream_ends() {
     let out = child.wait_with_output().expect("wait for the scan");
     assert!(out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!err.contains("retained until the stream ended"), "{err}");
+    assert!(!err.contains("needs the whole input"), "{err}");
 }
 
 #[test]

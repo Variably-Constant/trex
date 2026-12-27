@@ -1243,42 +1243,26 @@ pub fn split_at_depth<'h>(pattern: &Pattern, input: &'h [u8], depth: u16) -> Spl
 
 /// `text` as a pattern matching exactly that text and nothing else.
 ///
-/// The counterpart of the regex crate's `escape`, and not the same operation,
-/// because the thing being escaped into is not the same. A regular expression
-/// matches bytes, so making text inert there is a matter of putting a
-/// backslash in front of the characters that would otherwise be syntax. A TREX
-/// literal matches one token, so text that is several tokens cannot be one
-/// literal at all, however it is quoted: `a+b` is a word, a punctuation mark
-/// and a word, and a single literal atom asking for the three of them together
-/// would never match anything.
+/// The text goes in double quotes, with a backslash before each `"` and `\` in it.
+/// A quoted text matches the tokens that are that text together, with its spaces as
+/// they are, so `a b` in a file is found and `a  b` is not. As for every pattern,
+/// a match has whole tokens: `cat` is not found in `category`.
 ///
-/// So the text is lexed, and each significant token becomes its own quoted
-/// literal in sequence. Escaping inside each is then the small part: within
-/// `"..."` a backslash takes the next byte literally and an unescaped `"` ends
-/// the literal, so those two are the only characters that need one.
-///
-/// Text that is empty or all whitespace escapes to the empty pattern, which
-/// matches the empty token sequence.
+/// The empty text gives the empty pattern, which matches the empty token sequence.
 #[must_use]
 pub fn escape(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len() + 2);
-    for t in crate::lexer::lex(bytes).iter().filter(|t| t.is_significant()) {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push('"');
-        // Read through the bytes rather than slicing the string by the
-        // lexer's offsets: the lexer works in bytes, and indexing a `str`
-        // anywhere but a character boundary is a panic rather than an error.
-        for c in String::from_utf8_lossy(&bytes[t.start()..t.end()]).chars() {
-            if c == '\\' || c == '"' {
-                out.push('\\');
-            }
-            out.push(c);
-        }
-        out.push('"');
+    if text.is_empty() {
+        return String::new();
     }
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        if c == '\\' || c == '"' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
     out
 }
 
@@ -1727,46 +1711,24 @@ mod tests {
 
     #[test]
     fn escaped_text_matches_exactly_itself() {
-        // Each of these holds something the pattern language reads as syntax,
-        // and each is more than one token, which is the case a byte-level
-        // escape does not have to think about. Matched against the text
-        // itself, so the surrounding bytes cannot change how it lexes.
-        for text in ["alpha", "a+b", "x(y)", "let x = 1", "a\\b", "one|two", "p.q", "\\W"] {
+        let find = |text: &str, input: &str| {
             let pat = escape(text);
-            let p = crate::parse(&pat).unwrap_or_else(|e| panic!("`{pat}` should parse: {e:?}"));
-            let got = crate::find(&p, text.as_bytes());
-            assert_eq!(
-                got.map(|s| &text.as_bytes()[s.range()]),
-                Some(text.as_bytes()),
-                "`{pat}` over `{text}`"
-            );
-        }
-    }
-
-    #[test]
-    fn escaped_text_parses_even_where_it_cannot_match() {
-        // A lone quote opens a string the lexer never sees closed, and an
-        // empty text has no token at all. Neither is a match question: the
-        // contract here is that escaping never builds a pattern that fails
-        // to parse, because a caller splices the result into a larger one.
-        for text in ["\"", "\\", "", "   ", "'", "`"] {
-            let pat = escape(text);
-            crate::parse(&pat).unwrap_or_else(|e| panic!("`{pat}` from `{text}`: {e:?}"));
-        }
-    }
-
-    #[test]
-    fn escaping_text_that_is_not_ascii_does_not_panic() {
-        // The lexer works in bytes and a `str` may only be indexed at a
-        // character boundary, so reading a token out of the source by the
-        // lexer's own offsets is a panic waiting for the first multi-byte
-        // character. These carry two-, three- and four-byte ones.
-        let texts =
-            ["caf\u{e9}", "\u{3b8} = 1", "\u{4f60}\u{597d} world", "a \u{1f600} b", "na\u{ef}ve(x)"];
+            let p = crate::parse(&pat).unwrap_or_else(|e| panic!("`{pat}` from `{text}`: {e:?}"));
+            crate::find(&p, input.as_bytes()).map(|s| input[s.range()].to_string())
+        };
+        // Syntax of the pattern language, several tokens, spaces of its own, a
+        // quote without its end, and characters past ASCII.
+        let texts = [
+            "alpha", "a+b", "x(y)", "let x = 1", "a\\b", "one|two", "p.q", "\\W", "a  b", " a", "a ", "   ", "\"", "\\", "'", "`", "say \"hi\"", "it's",
+            "{{ user }}", "$HOME", "caf\u{e9}", "\u{3b8} = 1", "\u{4f60}\u{597d} world", "a \u{1f600} b", "na\u{ef}ve(x)",
+        ];
         for text in texts {
-            let pat = escape(text);
-            crate::parse(&pat).unwrap_or_else(|e| panic!("`{pat}` from `{text}`: {e:?}"));
+            assert_eq!(find(text, text).as_deref(), Some(text), "{} over `{text}`", escape(text));
         }
+        for (text, other) in [("a b", "a  b"), ("a  b", "a b"), ("x.y", "x. y"), ("cat", "category"), ("cat", "Cat"), (" a", "a")] {
+            assert_eq!(find(text, other), None, "{} over `{other}`", escape(text));
+        }
+        assert_eq!(escape(""), "");
     }
 
     #[test]

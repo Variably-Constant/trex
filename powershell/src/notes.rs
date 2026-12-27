@@ -55,14 +55,11 @@ pub(crate) fn write(out: &impl Streams) -> PsResult<()> {
     Ok(())
 }
 
-/// Once the module is imported in any runspace of the process, the scheduler's
-/// notes are kept for the verbose stream rather than printed to the console.
-/// The sink is the process's, so it follows the module's first import and not
-/// each runspace's.
-#[on_load]
-pub(crate) fn keep_notes() -> PsResult<()> {
+/// Keep the scheduler's notes for the verbose stream rather than print them to
+/// the console. The sink is the process's, so the module's load hook calls
+/// this, which runs at its first import and not at each runspace's.
+pub(crate) fn keep_notes() {
     trex::notice::set_sink(Some(keep));
-    Ok(())
 }
 
 /// Once no runspace of the process has the module, no cmdlet is left to write

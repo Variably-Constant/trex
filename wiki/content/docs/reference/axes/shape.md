@@ -403,15 +403,14 @@ assert_eq!(lines, ["2026-03-02 09:00:05 disk almost full"]);
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> rare = trex.Pattern(r"^ @shape:rare .*? $ .", tokens=True)
+>>> rare = trex.Pattern(r"^ @shape:rare .*? $ .")
 >>> [m.text for m in rare.scan(trex.read("app.log"))]
 ['2026-03-02 09:00:05 disk almost full']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> $rare = New-TrexPattern '^ @shape:rare .*? $ .' -Tokens
-PS> Select-TrexMatch $rare -Path ./app.log -Raw
+PS> Select-TrexMatch '^ @shape:rare .*? $ .' -Path ./app.log -Raw
 2026-03-02 09:00:05 disk almost full
 ```
 {{< /tab >}}
@@ -479,7 +478,7 @@ counts the others:
 $ trex shape stock.csv --grain super
 trex shape (super grain): 89 bytes, 30 tokens, 6 supertokens, 1 template region(s), 4 change-point(s)
   dominant shape-period: 5 tokens  (strength 0.80)
-  each supertoken over its tile (tokens, their shape classes in order), every 1 of 6:
+  each supertoken over its tile (tokens, their shape classes in order), all 6:
     @     0  item,count,pri n=5    00010005 0008002c 00010000 0008002c (+1)
     @    17  apples,12,1.25 n=5    00010000 0008002c 00000000 0008002c (+1)
     @    32  pears,1200,0.7 n=5    00010000 0008002c 00000000 0008002c (+1)
@@ -526,8 +525,7 @@ Count First
 {{< /tabs >}}
 
 The form of the row of `figs` is different from the row of `apples`, because `figs` is a short word.
-[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units, and explains
-`every 1 of 6`.
+[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units.
 
 ## Options
 

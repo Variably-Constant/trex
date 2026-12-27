@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use crate::custom::{Rule, Severity, ShapeSet};
-use crate::encoding::OffsetUnit;
+use crate::encoding::{OffsetUnit, complete_prefix};
 use crate::files::{Edit, LineIndex};
 use crate::records::{Quantifier, Query};
 use crate::typed::json_string;
@@ -678,12 +678,37 @@ impl SharedRuleStream {
 /// The streams of one input: its name, each group reading it that holds
 /// rules firing on matches, by its place among the scan's groups, with its
 /// stream, and where the surface reading it counts in a unit other than
-/// bytes, that unit and how many of it the input holds through the bytes
-/// pushed. Each call takes the scan the streams were begun over.
+/// bytes, the count of that unit through the bytes pushed. Each call takes the
+/// scan the streams were begun over.
 struct Streams {
     name: Option<String>,
     groups: Vec<(usize, crate::HeldStream)>,
-    units: Option<(OffsetUnit, usize)>,
+    units: Option<UnitsThrough>,
+}
+
+/// How many units of an input there are through the bytes pushed, which can be
+/// cut anywhere: a character is counted once all its bytes are here.
+struct UnitsThrough {
+    unit: OffsetUnit,
+    /// The units of the whole characters.
+    whole: usize,
+    /// The first bytes of a character whose others have not arrived.
+    cut: Vec<u8>,
+}
+
+impl UnitsThrough {
+    /// Counts `bytes`, the next of the input.
+    fn push(&mut self, bytes: &[u8]) {
+        self.cut.extend_from_slice(bytes);
+        let whole = complete_prefix(&self.cut);
+        self.whole += self.unit.count_lossy(&self.cut[..whole]);
+        self.cut.drain(..whole);
+    }
+
+    /// How many units come before `held`, the last of the bytes pushed.
+    fn before(&self, held: &[u8]) -> usize {
+        self.whole - self.unit.count_lossy(&held[..held.len() - self.cut.len()])
+    }
 }
 
 impl Streams {
@@ -706,7 +731,8 @@ impl Streams {
                 })
             })
             .collect();
-        Streams { name: name.map(str::to_string), groups, units: units_before }
+        let units = units_before.map(|(unit, whole)| UnitsThrough { unit, whole, cut: Vec::new() });
+        Streams { name: name.map(str::to_string), groups, units }
     }
 
     fn commits_early(&self) -> bool {
@@ -715,33 +741,31 @@ impl Streams {
 
     /// The index the findings over `held`, the bytes a stream holds from
     /// `base` after `lines_before` lines and through the last bytes pushed,
-    /// are placed by: counting in the surface's unit where `units` names one,
-    /// with how many of it the input holds through those bytes.
-    fn index_of(units: Option<(OffsetUnit, usize)>, held: &[u8], base: usize, lines_before: Option<usize>) -> LineIndex {
+    /// are placed by: counting in the surface's unit where `units` counts one.
+    fn index_of(units: Option<&UnitsThrough>, held: &[u8], base: usize, lines_before: Option<usize>) -> LineIndex {
         let index = LineIndex::new(held).within(Some(base), lines_before);
         match units {
-            Some((unit, through)) => index.counting(held, unit, Some(through - unit.count(held))),
+            Some(units) => index.counting(held, units.unit, Some(units.before(held))),
             None => index,
         }
     }
 
     fn push(&mut self, scan: &RuleScan, bytes: &[u8]) -> Vec<Found> {
-        if let Some((unit, through)) = self.units.as_mut() {
-            *through += unit.count(bytes);
+        let Streams { name, groups, units } = self;
+        if let Some(units) = units {
+            units.push(bytes);
         }
-        let units = self.units;
-        let name = self.name.as_deref();
         let mut out = Vec::new();
-        for (group, stream) in &mut self.groups {
+        for (group, stream) in groups {
             let committed = stream.push(bytes);
             if committed.is_empty() {
                 continue;
             }
             let held = stream.held();
-            let index = Streams::index_of(units, held, stream.base(), stream.lines_before());
-            let findings = scan.findings_at(*group, held, &index, &committed, name);
+            let index = Streams::index_of(units.as_ref(), held, stream.base(), stream.lines_before());
+            let findings = scan.findings_at(*group, held, &index, &committed, name.as_deref());
             out.push(Found {
-                name: name.map(str::to_string),
+                name: name.clone(),
                 input: stream.held().to_vec(),
                 byte_base: Some(stream.base()),
                 line_base: stream.lines_before(),
@@ -759,7 +783,7 @@ impl Streams {
             if ended.matches.is_empty() {
                 continue;
             }
-            let index = Streams::index_of(units, &ended.held, ended.base, ended.lines_before);
+            let index = Streams::index_of(units.as_ref(), &ended.held, ended.base, ended.lines_before);
             let findings = scan.findings_at(group, &ended.held, &index, &ended.matches, name.as_deref());
             out.push(Found {
                 name: name.clone(),
@@ -1020,6 +1044,24 @@ mod tests {
         let at = whole.find("abc").expect("abc");
         let messages: Vec<String> = found.iter().flat_map(|f| &f.findings).map(|f| f.message.clone()).collect();
         assert_eq!(messages, [format!("abc at {at}..{}", at + 3)]);
+    }
+
+    /// An input can arrive cut anywhere, inside a character and inside bytes
+    /// that are none, and a message counts the units of the text as it is shown.
+    #[test]
+    fn a_streamed_message_places_its_match_alike_however_the_input_is_cut() {
+        let scan = placing_scan();
+        let input = b"\xF0\x9F\x98\x80 \xE2\x82 \xFF\xC3\xA9 x\n\xC3\xA9 abc \xC3\xA9\n";
+        let shown = String::from_utf8_lossy(input);
+        let ahead = shown[..shown.find("abc").expect("abc")].encode_utf16().count();
+        for cut in 0..=input.len() {
+            let mut stream = scan.stream(None, 0, Some(0), Some((OffsetUnit::Utf16, 0)));
+            let mut found = stream.push(&input[..cut]);
+            found.extend(stream.push(&input[cut..]));
+            found.extend(stream.finish());
+            let messages: Vec<&str> = found.iter().flat_map(|f| &f.findings).map(|f| f.message.as_str()).collect();
+            assert_eq!(messages, [format!("abc at {ahead}..{}", ahead + 3)], "cut at {cut}");
+        }
     }
 
     #[test]

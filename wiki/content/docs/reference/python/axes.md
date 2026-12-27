@@ -58,8 +58,7 @@ Each function returns a report. The page of the axis explains the measurement an
 
 ## Choose the units
 
-With `grain="super"`, `layer=` chooses the unit. `context` and `units` always use such a unit and have no `grain=`. `memory` has no
-`layer=`, and always uses `"role"`:
+With `grain="super"`, `layer=` chooses the unit. `context` and `units` always use such a unit and have no `grain=`:
 
 | Value | One unit is |
 |---|---|

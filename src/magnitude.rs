@@ -7,8 +7,10 @@
 //! `spectral` (both made of digits), and to `orbit` (each its own orbit).
 //! The magnitude axis reads the one thing they all drop: how big a value is.
 //!
-//! Each token's magnitude `m(t)` is `log10` of a Number's value, and `log2`
-//! of any other token's length in bytes. Two readings are computed from it:
+//! Each token's magnitude `m(t)` is `log10` of the value of a number and of a
+//! value with a unit (a duration, a size, a percentage, an amount of money or
+//! a quantity), and `log2` of any other token's length in bytes. Two readings
+//! are computed from it:
 //!
 //! - **energy**, the sum of `m^2` over a trailing window, which is high where
 //!   large values cluster (and `total_energy`, the sum over the whole stream);
@@ -48,8 +50,7 @@ impl Default for MagnitudeConfig {
 /// One token's magnitude, gradient and energy.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MagnitudeFrame {
-    /// `m(t)`: a Number's `log10(|value|)`, any other token's
-    /// `log2(byte_len)`.
+    /// `m(t)`, as [`token_magnitude`] gives it.
     pub magnitude: f32,
     /// `dm/dt`: the change from the previous token's magnitude.
     pub gradient: f32,
@@ -183,8 +184,11 @@ fn log2_of_length() -> &'static [f32; 257] {
     TABLE.get_or_build(|| std::array::from_fn(|n| (n.max(1) as f32).log2()))
 }
 
-/// `m(t)` for one token: a Number's decimal order of magnitude, any other
-/// token's binary order of magnitude (its byte-size on a log2 scale).
+/// `m(t)` for one token: the decimal order of magnitude of a number, and of a
+/// value with a unit in one unit for each kind (a duration in milliseconds, a
+/// size in bytes, a percentage and an amount of money as the number, a quantity
+/// in one unit of its family). Any other token has its binary order of
+/// magnitude, which is `log2` of its length in bytes.
 #[must_use]
 pub fn token_magnitude(kind: TokenKind, tok_bytes: &[u8]) -> f32 {
     match kind {
@@ -194,6 +198,10 @@ pub fn token_magnitude(kind: TokenKind, tok_bytes: &[u8]) -> f32 {
                 Some(order) => order as f32,
                 None => 0.0,
             }
+        }
+        // One unit for each kind, so 1900ms and 1.9s have the same size.
+        TokenKind::Duration | TokenKind::ByteSize | TokenKind::Percent | TokenKind::Money | TokenKind::Quantity => {
+            crate::typed::unit_order(kind, &String::from_utf8_lossy(tok_bytes)).map_or(0.0, |order| order as f32)
         }
         // A sample's order of magnitude is its amplitude's, the value
         // centered on zero, so a silent sample reads as zero like a zero.
@@ -574,6 +582,41 @@ mod tests {
             f.frames[1].magnitude > f.frames[0].magnitude + 4.0,
             "1e6 should be ~6 orders, 9 ~0.95"
         );
+    }
+
+    /// A value with a unit has the order of its value in one unit for each
+    /// kind, whatever unit it is written in. A level is ten times its order.
+    #[test]
+    fn a_value_with_a_unit_has_the_order_of_its_value() {
+        let order = |text: &str| -> f64 {
+            let toks = crate::tokutil::lex_sig(text.as_bytes());
+            assert_eq!(toks.len(), 1, "{text:?} is one token");
+            f64::from(token_magnitude(toks[0].kind, text.as_bytes()))
+        };
+        for (value, spelled) in [
+            (1900.0_f64, &["1900ms", "1.9s", "1900 ms", "1900000us"][..]),
+            (0.25, &["250us", "0.25ms"]),
+            (12_000_000.0, &["3h20m", "200 min"]),
+            (5000.0, &["5KB", "5 KB", "5000B", "5 kg", "5000g"]),
+            (1_572_864.0, &["1.5MiB", "1536KiB"]),
+            (50.0, &["50%", "50 %"]),
+            (1234.56, &["$1,234.56"]),
+            (3e9, &["3 GHz", "3000 MHz"]),
+            (10.0, &["10 m/s", "36 km/h"]),
+            (10_000.0, &["10 kPa", "100 mbar"]),
+            (20.0, &["20 \u{b0}C", "68 \u{b0}F"]),
+            (40.0, &["-40 \u{b0}C"]),
+        ] {
+            for text in spelled {
+                assert!((order(text) - value.log10()).abs() < 1e-5, "{text:?}: {} against {}", order(text), value.log10());
+            }
+        }
+        assert_eq!((order("20 dB"), order("-30 dBm")), (2.0, -3.0));
+        for zero in ["0ms", "0B", "0%", "0 kg", "0 \u{b0}C", "$0.00", "0 dB"] {
+            assert_eq!(order(zero), 0.0, "{zero:?}");
+        }
+        // A kind with no number in it is as large as its text is long.
+        assert_eq!(order("10.0.0.7"), 3.0);
     }
 
     #[test]

@@ -39,6 +39,7 @@ $ trex grep -n 'time' app.toml
 | `--no-ignore-case` | Uses the case of letters. This is the default. |
 | `-w`, `--word-regexp` | Finds whole words only. |
 | `-x`, `--line-regexp` | The match must be the whole line. |
+| `--lib`, `--kind`, `--shape`, `--shape-after`, `--let`, `--declare` | With `-t`, give names of your own. See [declarations](../scan/#declarations). |
 
 ## Selection
 

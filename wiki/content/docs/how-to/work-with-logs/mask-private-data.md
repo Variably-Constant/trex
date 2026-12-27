@@ -126,10 +126,6 @@ Each character becomes one `*`, so the columns of the log stay in place.
 TREX also checks the last digit of a card number, which is calculated from the other digits. Another
 number with 16 digits, such as the number of an order, is usually not masked.
 
-> [!WARNING]
-> `\E` does not find an email address with letters such as `ü`, so the address stays readable. Declare
-> [a token of your own](#an-email-address-with-other-letters-is-still-in-the-result) for such addresses.
-
 ## Keep a part of each value
 
 Sometimes the reader needs a part of the value, for example to find the right card. Save each kind under a
@@ -192,9 +188,8 @@ PS> Protect-TrexText '(\{card}:card | \I:ip | \E:email)' -Keep card:last4, ip:oc
 | `ip:octet1-2` | The first two numbers of the address. |
 | `email:domain` | The part after the `@`. |
 
-> [!WARNING]
-> Use only a part that fits the kind of value. With another part, such as `email:host`, the whole value stays
-> readable, and TREX prints no error.
+Each part belongs to a kind of value. Another part, such as `email:host`, is an error, and the message lists the parts
+that the kind has.
 
 [Redaction](../../../reference/redaction/#keep-a-part) links to all parts.
 
@@ -260,8 +255,8 @@ PS> Protect-TrexText '(\{card} | \I | \E)' -Mask pseudonym -Path ./app.log
 | `--mask '[removed]'` | `[removed]` | You want a text of your own. |
 
 > [!WARNING]
-> `--mask shape` replaces only the letters from A to Z and the digits. Letters such as `ü` and `Я` stay readable, so
-> use another mask for the names of people.
+> The result of `--mask shape` still shows the length of a value, its spaces and its punctuation. A rare name can be
+> recognized from them, so use another mask for the names of people.
 
 ## Choose the files and lines
 
@@ -313,6 +308,9 @@ PS> Protect-TrexText '(\{card} | \I | \E)' -Path ./app.log -Tail 1 -Follow | Sel
 
 In Rust, a `Follower` returns the new bytes of the log, as in the example of
 [Search a live stream](../../search-files/search-a-live-stream/#follow-the-file).
+
+A log in JSON has most values inside quotes, such as `{"user":"ann@example.com"}`. The same pattern masks them, too. See
+[Text inside quotes](../../../reference/redaction/#text-inside-quotes).
 
 ## A second example: passwords in a settings file
 
@@ -424,55 +422,54 @@ Order 4712 for ***************, card *******************
 
 Read a part of the result yourself before you send it.
 
-### An email address with other letters is still in the result
+### A customer number is still in the result
 
-`\E` finds only addresses with the letters from A to Z, digits and a few signs. For an address such as
-`jürgen@müller.de`, declare a token of your own that describes its characters:
+TREX has no kind for the numbers that your company makes, such as `KD-204817`. Declare a token of your own that
+describes their characters:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex redact '\{address}' --shape 'address = `[^\s@=]{1,64}@[^\s@]{1,255}`' --text 'mail jürgen@müller.de or ann@example.com'
-mail **************** or ***************
+$ trex redact '\{customer}' --shape 'customer = `KD-\d{6}`' --text 'KD-204817 pays the order of KD-990023'
+********* pays the order of *********
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 use trex::{Precedence, ShapeSet, parser::parse_with_shapes, scan_with_shapes};
 
-let text = "mail jürgen@müller.de or ann@example.com";
+let text = "KD-204817 pays the order of KD-990023";
 let mut names = ShapeSet::new();
-names.declare(r"address = `[^\s@=]{1,64}@[^\s@]{1,255}`", Precedence::Before).expect("a declaration");
-let address = parse_with_shapes(r"\{address}", &names).expect("valid pattern");
-let found: Vec<&str> = scan_with_shapes(&address, text.as_bytes(), &names).iter().map(|s| &text[s.range()]).collect();
-assert_eq!(found, ["jürgen@müller.de", "ann@example.com"]); // the values to mask
+names.declare(r"customer = `KD-\d{6}`", Precedence::Before).expect("a declaration");
+let customer = parse_with_shapes(r"\{customer}", &names).expect("valid pattern");
+let found: Vec<&str> = scan_with_shapes(&customer, text.as_bytes(), &names).iter().map(|s| &text[s.range()]).collect();
+assert_eq!(found, ["KD-204817", "KD-990023"]); // the values to mask
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
 >>> names = trex.Library()
->>> names.shape("address", r"[^\s@=]{1,64}@[^\s@]{1,255}")
->>> trex.Pattern(r"\{address}", lib=names).redact("mail jürgen@müller.de or ann@example.com")
-'mail **************** or ***************'
+>>> names.shape("customer", r"KD-\d{6}")
+>>> trex.Pattern(r"\{customer}", lib=names).redact("KD-204817 pays the order of KD-990023")
+'********* pays the order of *********'
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
 PS> $names = New-TrexLibrary
-PS> Register-TrexAtom address -Shape '[^\s@=]{1,64}@[^\s@]{1,255}' -Library $names
-PS> 'mail jürgen@müller.de or ann@example.com' | Protect-TrexText '\{address}' -Library $names
-mail **************** or ***************
+PS> Register-TrexAtom customer -Shape 'KD-\d{6}' -Library $names
+PS> 'KD-204817 pays the order of KD-990023' | Protect-TrexText '\{customer}' -Library $names
+********* pays the order of *********
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
 | Part | What it does here |
 |---|---|
-| `[^\s@=]{1,64}` | Is the part before the `@`: up to 64 characters without a space, `@` or `=`. |
-| `[^\s@]{1,255}` | Is the part after the `@`: up to 255 characters without a space. |
+| `KD-` | Is the text at the start of every customer number. |
+| `\d{6}` | Is six digits. |
 
-A comma or a period directly after the address is masked too. In a longer pattern, write `\{address}` in place of
-`\E`.
+To mask it together with the other kinds, write it beside them: `(\{card} | \I | \E | \{customer})`.
 
 ### `2 inputs need --in-place or --dry-run`
 

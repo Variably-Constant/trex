@@ -52,13 +52,10 @@ pub struct TrexStreamScanner {
     /// What the stream's offsets count, which the first chunk decides.
     #[psfield(skip)]
     offsets: Option<OffsetUnit>,
-    /// What a token scanner decodes a byte[] chunk with.
+    /// What a token scanner decodes a byte[] chunk with, which keeps the first
+    /// bytes of a character the chunk ended inside until the rest arrives.
     #[psfield(skip)]
     decoder: trex::encoding::Incremental,
-    /// The opening bytes of a character a byte[] chunk ended inside, held
-    /// until the rest arrives.
-    #[psfield(skip)]
-    carry: Vec<u8>,
 }
 
 impl TrexStreamScanner {
@@ -86,7 +83,6 @@ impl TrexStreamScanner {
             raw,
             offsets: None,
             decoder: trex::encoding::Incremental::from_start(),
-            carry: Vec::new(),
         })
     }
 
@@ -163,7 +159,7 @@ impl TrexStreamScanner {
             }
             Given::Array(bytes) => {
                 self.counting(OffsetUnit::Utf16)?;
-                Ok(crate::follow::gained(&bytes, None, &mut self.decoder, &mut self.carry))
+                Ok(crate::follow::gained(&bytes, None, &mut self.decoder))
             }
         }
     }
@@ -204,13 +200,11 @@ impl TrexStreamScanner {
         let Some(mut scanner) = self.scanner.take() else {
             return Err(TrexStreamScanner::finished());
         };
-        // A character a byte[] chunk ended inside and no chunk finished is
-        // what a file cut there would contain.
-        if !self.carry.is_empty() {
-            let cut_short = String::from_utf8_lossy(&std::mem::take(&mut self.carry)).into_owned();
-            self.held.extend_from_slice(cut_short.as_bytes());
-            scanner.push(cut_short.as_bytes());
-        }
+        // A character that a byte[] chunk ended inside and no chunk finished is
+        // read as a file cut there is.
+        let cut_short = self.decoder.finish();
+        self.held.extend_from_slice(&cut_short);
+        scanner.push(&cut_short);
         let found = scanner.finish_with_members();
         self.committed(found, usize::MAX)
     }
@@ -228,9 +222,9 @@ impl TrexStreamScanner {
 /// stream is lexed as it arrives, with no declarations in force.
 ///
 /// A chunk is a string, or a byte[] decoded as a file is. -Bytes makes a
-/// scanner of raw searches: a byte[] chunk is read as it is, at byte offsets,
-/// each match's Bytes with its bytes, and one scanner takes strings or
-/// byte[] chunks, not both.
+/// scanner of regular expressions: a byte[] chunk is read as it is, at byte
+/// offsets, each match's Bytes with its bytes, and one scanner takes strings
+/// or byte[] chunks, not both.
 ///
 /// # Examples
 /// $s = New-TrexStreamScanner '\E'
@@ -241,12 +235,11 @@ impl TrexStreamScanner {
 #[cmdlet(verb = "New", noun = "TrexStreamScanner", alias = "New-TxStreamScanner", help_uri = "https://wiki.variablyconstant.com/trex/reference/powershell/streams/#new-trexstreamscanner", output = ["Trex.StreamScanner"])]
 #[derive(Default)]
 pub struct NewTrexStreamScanner {
-    /// The patterns to scan for, as TREX source text; several scan as one
-    /// set.
+    /// The patterns to scan for, as text; several scan as one set.
     #[param(mandatory, position = 0)]
     pub pattern: Vec<String>,
-    /// Reads each pattern as a raw search: a byte-pattern matched anywhere in
-    /// the stream, with no token kinds.
+    /// Reads each pattern as a regular expression, which matches anywhere in
+    /// the stream and has no token kinds.
     #[param]
     pub bytes: bool,
 }

@@ -74,6 +74,22 @@ impl Drop for Sets {
     }
 }
 
+/// `::ffff:10.0.0.7` is how a server on an IPv6 socket writes the IPv4 client
+/// 10.0.0.7: a condition, a set and a comparison read the two as one address.
+#[test]
+fn an_ipv4_client_in_its_ipv6_form_is_the_same_address() {
+    let log = "from ::ffff:10.4.5.6 and 10.4.5.7 and ::ffff:192.168.1.9 and ::ffff:8.8.8.8 and 2001:db8::1";
+    assert_eq!(found("\\I{in:10.0.0.0/8}", log), vec!["::ffff:10.4.5.6", "10.4.5.7"]);
+    assert_eq!(found("\\I{=8.8.8.8}", log), vec!["::ffff:8.8.8.8"]);
+    assert_eq!(found("\\I{v6}", log), vec!["::ffff:10.4.5.6", "::ffff:192.168.1.9", "::ffff:8.8.8.8", "2001:db8::1"]);
+    let sets = Sets::new("mapped");
+    let clients = sets.write("clients.txt", "::ffff:10.0.0.0/104\n192.168.1.9\n");
+    assert_eq!(found(&format!("\\I{{in:@{clients}}}"), log), vec!["::ffff:10.4.5.6", "10.4.5.7", "::ffff:192.168.1.9"]);
+    let logins = "10.0.0.7 then ::ffff:10.0.0.7 or 10.0.0.7 then ::ffff:10.0.0.9";
+    assert_eq!(found("\\I:a \"then\" =ip a", logins), vec!["10.0.0.7 then ::ffff:10.0.0.7"]);
+    assert_eq!(found("\\I:a \"then\" =subnet a", logins).len(), 2);
+}
+
 #[test]
 fn a_set_read_from_a_file_is_typed_membership() {
     let sets = Sets::new("typed");
@@ -130,6 +146,90 @@ fn a_set_beside_a_pattern_file_is_read_from_there() {
     set.declare_file(std::path::Path::new(&lib)).expect("declares");
     let pat = trex::parser::parse_with_shapes("\\{bad}", &set).expect("parses");
     assert_eq!(texts(&pat, b"INFO ok ERROR down FATAL"), vec!["ERROR", "FATAL"]);
+}
+
+#[test]
+fn a_text_in_quotes_can_have_a_comma_a_brace_and_a_quote() {
+    // The base64 texts are `Doe, Jane {admin}` and `user "root", all`.
+    let (jane, root) = ("RG9lLCBKYW5lIHthZG1pbn0=", "dXNlciAicm9vdCIsIGFsbA==");
+    let text = format!("a {jane} b {root} c");
+    assert_eq!(found(r#"\{base64}{text:"Doe, Jane*"}"#, &text), [jane]);
+    assert_eq!(found(r#"\{base64}{text = "Doe, Jane {admin}"}"#, &text), [jane]);
+    assert_eq!(found(r#"\{base64}{text:"*{*}"}"#, &text), [jane]);
+    assert_eq!(found(r#"\{base64}{text:"*\"root\", *"}"#, &text), [root]);
+    assert_eq!(found(r#"\{base64}{text:"*, *",bits>1}+"#, &text), [jane, root]);
+    assert_eq!(found(r#"\{base64}{text:*"root"*}"#, &text), [root], "a quote inside the value is a character of it");
+    for (src, why) in [
+        (r#"\{base64}{text:"Doe, Jane*}"#, "expected '\"' to close the text in the condition; for a text of one quote, write \"\\\"\""),
+        (r#"\{base64}{text:"Doe" Jane}"#, "\"Doe\" Jane has more after the closing quote; for a quote in the text, write \\\""),
+        (r"\{base64}{text:Doe, Jane*}", "; for a text with a comma in it, write the text in quotes"),
+    ] {
+        let refused = parse(src).expect_err(src);
+        assert!(refused.msg.ends_with(why), "{src}: {}", refused.msg);
+    }
+}
+
+#[test]
+fn a_pattern_that_ignores_case_ignores_it_in_its_conditions() {
+    // The base64 text is `---BEGIN PRIVATE KEY---`.
+    let key = "LS0tQkVHSU4gUFJJVkFURSBLRVktLS0=";
+    let text = format!("alpha {key} in /srv/Keys/Main.PEM for GAMMA");
+    let any_case = |pattern: &str| {
+        let built = trex::PatternBuilder::new(pattern).case_insensitive(true).build();
+        texts(&built.unwrap_or_else(|e| panic!("{pattern}: {e}")), text.as_bytes())
+    };
+    assert!(found(r"\{base64}{text:*private key*}", &text).is_empty());
+    assert_eq!(any_case(r"\{base64}{text:*private key*}"), [key]);
+    assert_eq!(found(r"(?orbit:case \{base64}{text:*private key*})", &text), [key]);
+    assert_eq!(any_case(r"\L{ext:pem,name=main.pem}"), ["/srv/Keys/Main.PEM"]);
+    assert!(any_case(r"\L{ext!=pem}").is_empty());
+
+    let sets = Sets::new("any-case");
+    let words = sets.write("words.txt", "ALPHA\nGamma\n");
+    assert!(found(&format!("\\W{{in:@{words}}}"), &text).is_empty());
+    assert_eq!(any_case(&format!("\\W{{in:@{words}}}")), ["alpha", "GAMMA"]);
+
+    let mut shapes = trex::ShapeSet::new();
+    shapes.declare_let(r#"secret = "private" "key""#).expect("declares");
+    let decoded = |pattern: &str| {
+        let pattern = trex::parser::parse_with_shapes(pattern, &shapes).unwrap_or_else(|e| panic!("{pattern}: {e}"));
+        texts(&pattern, text.as_bytes())
+    };
+    assert!(decoded(r"\{base64}{match:secret}").is_empty());
+    assert_eq!(decoded(r"(?orbit:case \{base64}{match:secret})"), [key]);
+    shapes.declare_let("again = \\W =who").expect("declares");
+    let refused = trex::parser::parse_with_shapes(r"\W:who \{base64}{match:again}", &shapes).expect_err("no part saves who");
+    assert_eq!(refused.msg, "`match:again` finds nothing: again reads the name who, and no part of again saves it");
+}
+
+#[test]
+fn a_condition_takes_spaces_clock_ranges_and_only_fields_of_its_kind() {
+    set_clock();
+    let text = "at 12:45 and 14:00 from 2001:db8::5 to 7 stations";
+    assert_eq!(found(r"\T{12:30..13:30}", text), ["12:45"]);
+    assert_eq!(found(r"\I{2001:db8::1..2001:db8::9}", text), ["2001:db8::5"]);
+    assert_eq!(found(r"\W{len > 4}", text), ["stations"]);
+    assert_eq!(found(r"\T{hour >= 13, minute < 30}", text), ["14:00"]);
+    for src in [r"\N{foo>5}", r"\N{foo:5}", r"\N{foo = 5}"] {
+        let refused = parse(src).expect_err(src);
+        assert!(refused.msg.starts_with("no field `foo` on this kind; its fields are value"), "{src}: {}", refused.msg);
+    }
+    for src in [r"\{member}{>8000}", r"\{member}{=8080}", r"\{member}{:8*}"] {
+        let refused = parse(src).expect_err(src);
+        assert!(refused.msg.contains(r"as in \{name}{=port} \{number}{>8000}"), "{src}: {}", refused.msg);
+    }
+}
+
+#[test]
+fn an_exact_age_is_an_error_that_names_the_two_orders() {
+    for src in [r"\T{age:24h}", r"\T{age=24h}", r"\T{age: <24h}"] {
+        let refused = parse(src).expect_err(src);
+        assert_eq!(
+            refused.msg,
+            "no time is exactly 24h old, so an age needs < or >: age<24h for the last 24h, age>24h for earlier times",
+            "{src}"
+        );
+    }
 }
 
 #[test]

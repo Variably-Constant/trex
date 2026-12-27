@@ -1701,6 +1701,81 @@ pub fn shown(value: &Value) -> String {
     }
 }
 
+/// The rows of a stream as texts for a search. A row is one line, with a tab
+/// between two cells.
+pub(crate) struct RowTexts {
+    /// Whether the stream is of an index, whose entries are rows of its table: the
+    /// number of the row, or the cells of its key.
+    pub(crate) of_index: bool,
+    /// Each text with the ending that it adds to the stream's own name. The one with
+    /// no ending has the rows of the table, `/deleted` those that were deleted from
+    /// it, and `/orphans` those of which only an index still has an entry; the last
+    /// two are there where they have a row. The rows recovered from free space that
+    /// fit no table are one text.
+    pub(crate) texts: Vec<(&'static str, Vec<u8>)>,
+}
+
+/// The rows of the stream `bytes` as texts for a search.
+///
+/// # Errors
+///
+/// What [`Reader::new`] and [`Reader::next_row`] refuse.
+pub(crate) fn texts(bytes: &[u8]) -> Result<RowTexts, ReadError> {
+    let mut reader = Reader::new(bytes)?;
+    let kind = reader.header().kind;
+    let (mut own, mut deleted, mut orphans) = (Vec::new(), Vec::new(), Vec::new());
+    while let Some(RowAt { row, .. }) = reader.next_row()? {
+        let text = match row.origin {
+            Origin::Deleted if kind == StreamKind::Table => &mut deleted,
+            Origin::Orphan => &mut orphans,
+            Origin::Live | Origin::Deleted => &mut own,
+        };
+        if let (Some(number), []) = (row.rowid, row.cells.as_slice()) {
+            push_cell_text(text, &Value::Int(number));
+        }
+        for (k, cell) in row.cells.iter().enumerate() {
+            if k > 0 {
+                text.push(b'\t');
+            }
+            push_cell_text(text, cell);
+        }
+        text.push(b'\n');
+    }
+    let others = [("/deleted", deleted), ("/orphans", orphans)].into_iter().filter(|(_ending, text)| !text.is_empty());
+    Ok(RowTexts { of_index: kind == StreamKind::Index, texts: std::iter::once(("", own)).chain(others).collect() })
+}
+
+/// Appends a cell as a search reads it: nothing for `NULL`, a number, and a text
+/// with each tab, line end and NUL in it written as `\t`, `\n`, `\r` and `\0`. A
+/// blob that is text is read as one, and any other as [`shown`] writes it.
+fn push_cell_text(out: &mut Vec<u8>, value: &Value) {
+    let escaped = |out: &mut Vec<u8>, text: &[u8]| {
+        for &b in text {
+            match b {
+                b'\t' => out.extend_from_slice(b"\\t"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                0 => out.extend_from_slice(b"\\0"),
+                _ => out.push(b),
+            }
+        }
+    };
+    match value {
+        Value::Null => {}
+        Value::Int(i) => out.extend_from_slice(i.to_string().as_bytes()),
+        Value::Real(r) => out.extend_from_slice(format!("{r:?}").as_bytes()),
+        Value::Text(text) => escaped(out, text.as_bytes()),
+        Value::Blob(blob) if is_text(blob) => escaped(out, blob),
+        Value::Blob(_) => out.extend_from_slice(shown(value).as_bytes()),
+    }
+}
+
+/// Whether `blob` is text: UTF-8 with no control character but tabs and line ends.
+fn is_text(blob: &[u8]) -> bool {
+    let is_binary = |c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r');
+    blob.utf8_chunks().all(|part| part.invalid().is_empty() && !part.valid().chars().any(is_binary))
+}
+
 /// The cell whose serial type is at `at` in a stream: its value and where
 /// its body ends; none where no cell reads there.
 #[must_use]
@@ -1735,6 +1810,32 @@ mod tests {
             assert_eq!(read_varint(&out, 0), Some((v, out.len())), "{v}");
         }
         assert_eq!(read_varint(&[0x80], 0), None, "a varint cut short reads as none");
+    }
+
+    #[test]
+    fn the_rows_of_a_stream_are_lines_of_text_the_deleted_ones_in_a_text_of_their_own() {
+        let stream = |kind: StreamKind, rows: &[(Origin, Vec<Value>)]| {
+            let header = Header { kind, table: "t".to_string(), rowids: true, columns: Vec::new(), indexes: Vec::new(), pages: Vec::new().into(), rows: 0 };
+            let mut writer = Writer::new(&header);
+            for (origin, cells) in rows {
+                writer.row(*origin, true, 2, &[], Some(1), cells);
+            }
+            let read = super::texts(&writer.finish()).expect("a stream");
+            assert_eq!(read.of_index, kind == StreamKind::Index);
+            read.texts.into_iter().map(|(ending, text)| (ending, String::from_utf8(text).expect("text"))).collect::<Vec<_>>()
+        };
+        let text = |s: &str| Value::Text(s.to_string());
+        let rows = [
+            (Origin::Live, vec![Value::Int(-1), text("Berg"), text("a\tb\nc\r\0\\n"), Value::Null, Value::Real(1.0)]),
+            (Origin::Deleted, vec![text("gone")]),
+            (Origin::Live, vec![Value::Real(1e300), Value::Blob(b"note".to_vec()), Value::Blob(vec![0, 1, 2]), text("")]),
+            (Origin::Orphan, vec![Value::Null, text("key")]),
+        ];
+        let own = "-1\tBerg\ta\\tb\\nc\\r\\0\\n\t\t1.0\n1e300\tnote\t3 bytes 000102\t\n".to_string();
+        assert_eq!(stream(StreamKind::Table, &rows), [("", own), ("/deleted", "gone\n".to_string()), ("/orphans", "\tkey\n".to_string())]);
+        assert_eq!(stream(StreamKind::Table, &[]), [("", String::new())]);
+        assert_eq!(stream(StreamKind::Index, &[(Origin::Live, Vec::new())]), [("", "1\n".to_string())], "the number of the row");
+        assert_eq!(stream(StreamKind::Free, &rows[1..2]), [("", "gone\n".to_string())]);
     }
 
     #[test]
@@ -1825,7 +1926,7 @@ mod tests {
         std::fs::create_dir_all(&folder).expect("a folder of its own");
         let spilled = places_with(cutting.flat_tokens(), &cutting.supertokens, &cutting.folds, &cutting.layers, &bytes.as_slice().into(), &header, &Placement::Spill(folder.clone()))
             .expect("places spilled");
-        assert!(std::fs::read_dir(&folder).expect("the folder reads").next().is_some(), "the places are spilled");
+        assert!(spilled.records.is_spilled(), "the places are spilled");
         assert!((0..placed.len()).all(|i| spilled.get(i) == placed.get(i)));
         drop(spilled);
         let left: Vec<_> = std::fs::read_dir(&folder).expect("the folder reads").collect();
@@ -1937,10 +2038,10 @@ mod tests {
         assert_eq!(spans("@super:cell{len>5} \\{word}").len(), 2, "both words of the one text cell longer than five bytes");
         // Two cells in a row, as two steps.
         assert_eq!(spans("\\{rowid} \\{cell}{column=id} \\{cell}{column=name,text=f(x)}"), [(rows[2].0, cells[7].1)]);
-        // Over text, a cell atom is refused naming the reading.
+        // Over text, a cell atom is refused, naming the file it is for.
         let text = crate::lens::read(b"alice smith", &crate::lens::parse("standard").expect("a lens")).expect("reads");
         let refused = crate::engine::scan_reading(&crate::parse("\\{cell}").expect("parses"), &text).expect_err("no layout");
-        assert!(refused.contains("database member"), "{refused}");
+        assert_eq!(refused, "the pattern is for a database, and the input was read as text; to read such a file, use the lens rows");
         // A rank clause on a role that has none, and a unit atom on the
         // patch, are refused at parse.
         assert!(crate::parse("\\{page}{rank.x>1}").expect_err("no rank on a page").msg.contains("no field `rank`"));

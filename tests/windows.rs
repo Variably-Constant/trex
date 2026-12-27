@@ -32,9 +32,9 @@ impl Dir {
         self
     }
 
-    fn append(&self, name: &str, text: &str) {
+    fn append(&self, name: &str, text: impl AsRef<[u8]>) {
         let mut f = std::fs::OpenOptions::new().append(true).open(self.0.join(name)).expect("open to append");
-        f.write_all(text.as_bytes()).expect("append");
+        f.write_all(text.as_ref()).expect("append");
     }
 
     fn read(&self, name: &str) -> String {
@@ -671,6 +671,31 @@ fn a_followed_scan_prints_each_match_at_the_file_s_own_place() {
     assert_eq!(g.line(), "{\"start\":6,\"end\":8,\"text\":\"22\",\"captures\":{}}");
 }
 
+/// The mark a file opens with says how its text is read, also where the file
+/// was still empty when the follow began, and a code unit that the end of the
+/// file cuts is read whole once the rest of it arrives.
+#[test]
+fn a_followed_file_is_read_in_the_encoding_its_mark_declares() {
+    let marked = |text: &str| -> Vec<u8> { std::iter::once(0xFEFF).chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect() };
+    let at = |start: usize, text: &str| format!("{{\"start\":{start},\"end\":{},\"text\":\"{text}\",\"captures\":{{}}}}", start + text.len());
+    let dir = Dir::new("utf16-f");
+    dir.write("new.log", "");
+    let f = dir.follow(&["scan", "\\N", "new.log", "--follow", "--json"]);
+    let g = dir.follow(&["tail", "5", "-n", "-f", "new.log", "--color", "never"]);
+    f.quiet();
+    dir.append("new.log", marked("code 41 \u{1F600}\r\n"));
+    assert_eq!(f.line(), at(5, "41"));
+    assert_eq!(g.line(), "1:code 41 \u{1F600}");
+
+    let text = marked("code 41\ncode 42\n");
+    let (first, rest) = text.split_at(text.len() - 3);
+    dir.write("cut.log", first);
+    let f = dir.follow(&["scan", "\\N", "cut.log", "--follow", "--json"]);
+    assert_eq!(f.line(), at(5, "41"));
+    dir.append("cut.log", rest);
+    assert_eq!(f.line(), at(13, "42"));
+}
+
 #[test]
 fn a_followed_raw_search_reads_the_file_s_own_bytes() {
     let at = |start: usize| format!("{{\"start\":{start},\"end\":{},\"text\":\"rror\",\"captures\":{{}}}}", start + 4);
@@ -739,7 +764,8 @@ fn a_span_beside_a_token_assertion_refuses_to_follow() {
     let dir = Dir::new("span-refused");
     dir.write("app.log", "a 1\n");
     let out = dir.trex(&["scan", "\\{bytes:a} ~>2(\\N)", "app.log", "--follow"]);
-    assert!(stderr(&out).contains("a token assertion"), "{}", stderr(&out));
+    let said = "trex scan: a condition on the text around a match needs the whole input, and a followed file has no end; run it without --follow";
+    assert!(stderr(&out).contains(said), "{}", stderr(&out));
 }
 
 #[test]

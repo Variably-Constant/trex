@@ -445,18 +445,18 @@ pub fn placed_texts(pattern: &Pattern) -> Vec<Vec<&str>> {
     clauses_of(pattern, &placed_text_of)
 }
 
-/// The text a sketch places for the one token `atom` matches, as
-/// [`placed_texts`] reads it.
+/// The text a sketch places for the token `atom` matches, or for the tokens of a
+/// text of several, as [`placed_texts`] reads it.
 fn placed_text_of(atom: &Atom) -> Option<&str> {
-    match atom {
-        Atom::Literal(text, OrbitGroup::Identity | OrbitGroup::Case(CaseFold::Ascii)) if text.len() >= 3 => Some(text.as_str()),
-        Atom::Literal(text, OrbitGroup::Case(CaseFold::Simple))
-            if text.len() >= 3 && text.is_ascii() && !text.bytes().any(|b| matches!(b.to_ascii_lowercase(), b'k' | b's')) =>
-        {
-            Some(text.as_str())
+    let (Atom::Literal(text, group) | Atom::Text(text, group)) = atom else { return None };
+    let placed = match group {
+        OrbitGroup::Identity | OrbitGroup::Case(CaseFold::Ascii) => true,
+        OrbitGroup::Case(CaseFold::Simple) => {
+            text.is_ascii() && !text.bytes().any(|b| matches!(b.to_ascii_lowercase(), b'k' | b's'))
         }
-        _no_text_a_sketch_places => None,
-    }
+        _of_other_letters => false,
+    };
+    (placed && text.len() >= 3).then_some(text.as_str())
 }
 
 #[cfg(test)]

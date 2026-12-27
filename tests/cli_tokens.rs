@@ -185,9 +185,10 @@ fn escape_writes_the_pattern_that_matches_the_text_literally() {
     let out = trex(&["escape", "x.y"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let pattern = stdout(&out).trim().to_string();
-    assert_eq!(pattern, "\"x\" \".\" \"y\"");
-    let found = trex(&["scan", &pattern, "--text", "say x.y now xay"]);
+    assert_eq!(pattern, "\"x.y\"");
+    let found = trex(&["scan", &pattern, "--text", "say x.y now xay x. y"]);
     assert_eq!(stdout(&found), "[4..7] \"x.y\"\n");
+    assert_eq!(stdout(&trex(&["escape", "a \"b\" \\c"])), "\"a \\\"b\\\" \\\\c\"\n");
     // One text, given whole.
     assert!(!trex(&["escape"]).status.success());
     let two = trex(&["escape", "a", "b"]);
@@ -213,8 +214,8 @@ fn a_lens_reads_the_input_before_the_listing() {
         stderr(&out)
     );
     // Declarations are read under a lens as under the standard cut.
-    let out = trex(&["tokens", "--lens", "compress", "--shape", "tag = `#\\h{6}`", "--text", "fill #6e2b0f"]);
-    assert_eq!(stdout(&out), "[0..4] word \"fill\"\n[5..12] tag \"#6e2b0f\"\n", "{}", stderr(&out));
+    let out = trex(&["tokens", "--lens", "compress", "--shape", "code = `#\\h{6}`", "--text", "fill #6e2b0f"]);
+    assert_eq!(stdout(&out), "[0..4] word \"fill\"\n[5..12] code \"#6e2b0f\"\n", "{}", stderr(&out));
     let unknown = trex(&["tokens", "--lens", "gzipped", "--text", "x"]);
     assert!(!unknown.status.success());
     assert!(stderr(&unknown).contains("there is no lens named gzipped"), "{}", stderr(&unknown));
@@ -1009,7 +1010,7 @@ fn media_containers_walk_to_their_streams() {
     let ts = stdout(&trex(&["detect", &fixture("fixture-raw.mts")]));
     assert!(ts.contains("fixture-raw.mts/video: [0..1873946] video/h264 (structure) encoding=h264 kind=video pid=256 stream_type=27: the container's header names the stream h264\n"), "{ts}");
     assert!(ts.contains("fixture-raw.mts/audio: [0..24576] audio/ac3 (structure) encoding=ac3 kind=audio pid=257 stream_type=129: the container's header names the stream ac3\n"), "{ts}");
-    assert!(ts.contains("fixture-raw.mts/audio: [0..24576] audio/ac3 (confirmed) encoding=ac3 sample_rate=48000 frame_size_code=20 bitstream_id=4 puid=fmt/735 "), "{ts}");
+    assert!(ts.contains("fixture-raw.mts/audio: [0..24576] audio/ac3 (confirmed) encoding=ac3 sample_rate=48000 bitrate=192 channels=2 frame_size_code=20 bitstream_id=4 puid=fmt/735 "), "{ts}");
     let m4v = stdout(&trex(&["detect", &fixture("fixture.m4v")]));
     assert!(m4v.contains("fixture.m4v/video: [0..56571] video/h264 (structure) encoding=h264 kind=video track=1 width=640 height=356 frame_rate=23.81 duration=0.042 samples=1: the container's header names the stream h264\n"), "{m4v}");
     assert!(m4v.contains("fixture.m4v/audio: [0..498] audio/aac (structure) encoding=aac kind=audio track=2 sample_rate=44100 channels=2 bits_per_sample=16 duration=0.07 samples=3: the container's header names the stream aac\n"), "{m4v}");

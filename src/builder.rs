@@ -224,11 +224,11 @@ impl<'s> PatternBuilder<'s> {
             None | Some(OrbitGroup::Identity) => None,
             Some(OrbitGroup::Case(width)) => match crate::bytepat::ByteFold::of(width) {
                 Ok(fold) => Some(fold),
-                Err(why) => return Err(refuse(format!("a raw search is a byte-pattern, and {why}"))),
+                Err(why) => return Err(refuse(why)),
             },
             Some(group) => {
                 return Err(refuse(format!(
-                    "the orbit group {} compares tokens, which a raw search does not read; case_insensitive folds a raw search's letters, as (?i) does",
+                    "the orbit group {} compares tokens, and a regular expression reads bytes; case_insensitive folds its letters, as (?i) does",
                     group.label()
                 )));
             }
@@ -361,7 +361,7 @@ mod tests {
         assert_eq!(crate::scan(&turned_off, input).len(), 1, "the source's own flag turns the fold off");
         for (fold, reason) in [
             (CaseFold::Full, "full case folding changes a text's length"),
-            (CaseFold::Lower, "lowercase reads where a letter is in its text"),
+            (CaseFold::Lower, "lowercase depends on a letter's place in its text"),
         ] {
             let refused = built(fold).expect_err("a fold of no one character");
             assert!(refused.msg.contains(reason) && refused.msg.contains("(?ia)"), "{fold:?}: {}", refused.msg);
@@ -452,7 +452,7 @@ mod tests {
         parse("(`(a)`)").expect("two token levels and two byte-pattern levels");
         parse("((`a`))").expect("three token levels and one byte-pattern level");
         let e = parse("((`(a)`))").expect_err("five levels");
-        assert!(e.msg.contains("nests deeper than 4 groups, a byte-pattern's groups counting with the token pattern's"), "{}", e.msg);
+        assert!(e.msg.contains("nests deeper than 4 groups, with the groups of the regular expression in it"), "{}", e.msg);
         let deep = format!("`{}a{}`", "(".repeat(10_000), ")".repeat(10_000));
         let e = PatternBuilder::new(&deep).build().expect_err("ten thousand groups between backticks");
         assert!(e.msg.contains("nests deeper"), "{}", e.msg);

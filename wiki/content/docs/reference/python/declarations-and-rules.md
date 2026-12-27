@@ -42,7 +42,7 @@ it.
 
 | Method | Same line in a pattern file |
 |---|---|
-| `shape(name, regex)` | [`` shape NAME = `REGEX` ``](../../pattern-files/shapes/). With `after=True` it is `shape-after`. |
+| `shape(name, regex)` | [`` shape NAME = `REGEX` ``](../../pattern-files/shapes/). With `after=True` it is `shape-after`. With `prefix=True` the line has the word `prefix`. |
 | `kind(name, pattern)` | [`kind NAME = PATTERN`](../../pattern-files/kinds/) |
 | `let(name, pattern)` | [`let NAME = PATTERN`](../../pattern-files/sub-patterns/) |
 | `lens(name, expression)` | [`lens NAME = EXPRESSION`](../../pattern-files/lenses/) |

@@ -403,7 +403,7 @@ fn every_declaration_flag_is_refused_beside_bytes_by_name() {
 fn decode_takes_bytes_and_a_raw_scan_takes_no_fields_or_index() {
     for command in COMMANDS {
         let why = refused(&trex(&[command, &["--decode", "--text", "x"]].concat()));
-        assert!(why.contains("--decode") && why.contains("takes --bytes"), "{command:?}: {why}");
+        assert!(why.contains("--decode goes with --bytes"), "{command:?}: {why}");
     }
     let why = refused(&trex(&["scan", "--bytes", "x", "--fields", "--text", "x"]));
     assert!(why.contains("--bytes takes no --fields"), "{why}");
@@ -438,10 +438,10 @@ fn a_file_s_token_declarations_are_refused_naming_the_line() {
     ] {
         let why = refused(&dir.trex(&["scan", "--bytes", "--patterns", file, "--text", "x"]));
         assert!(why.contains(&format!("line {line}:")), "{file}: {why}");
-        assert!(why.contains(&format!("{what} names nothing it reads")), "{file}: {why}");
+        assert!(why.contains(&format!("it cannot use {what}")), "{file}: {why}");
     }
     let why = refused(&dir.trex(&["scan", "--bytes", "--rules", "rule.trex", "--text", "x"]));
-    assert!(why.contains("line 1:") && why.contains("a kind names nothing it reads"), "{why}");
+    assert!(why.contains("line 1:") && why.contains("it cannot use a kind"), "{why}");
 }
 
 #[test]
@@ -495,7 +495,7 @@ fn e_patterns_join_with_no_group_of_their_own() {
     assert_eq!(printed(&out), "[0..2] \"AB\"\n[6..8] \"cd\"\n");
     // Brackets closing only in the join are refused.
     let why = refused(&trex(&["scan", "--bytes", "-e", "a)", "-e", "(b", "--text", "ab"]));
-    assert!(why.contains("\"a)\""), "{why}");
+    assert!(why.contains("the ')' here closes nothing") && why.contains("\n  a)\n   ^"), "{why}");
     let dir = Dir::new("e");
     dir.write("pats.txt", b"ab\n(c)d\n");
     let out = dir.trex(&["scan", "--bytes", "-f", "pats.txt", "--format", "${0}=${1}", "--text", "ab cd"]);

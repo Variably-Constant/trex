@@ -208,7 +208,8 @@ pub fn tier() -> Tier {
 /// stored for the calls after.
 #[cold]
 fn resolve_tier() -> Tier {
-    let resolved = capped(probe(), cap_from_env());
+    let cap = cap_from_env().unwrap_or_else(|why| panic!("{why}"));
+    let resolved = capped(probe(), cap);
     let place = RUNGS.iter().position(|&r| r == resolved).expect("every rung is in RUNGS");
     TIER.store(u8::try_from(place + 1).expect("six rungs"), Ordering::Relaxed);
     resolved
@@ -233,7 +234,8 @@ pub fn extras() -> Extras {
 /// rung and under `TREX_CPU_EXTRAS`, stored for the calls after.
 #[cold]
 fn resolve_extras() -> Extras {
-    let resolved = if extras_from_env() { within(probe_extras(), tier()) } else { Extras::default() };
+    let on = extras_from_env().unwrap_or_else(|why| panic!("{why}"));
+    let resolved = if on { within(probe_extras(), tier()) } else { Extras::default() };
     EXTRAS.store(resolved.bits() | RESOLVED, Ordering::Relaxed);
     resolved
 }
@@ -264,21 +266,27 @@ impl Extras {
 }
 
 /// The cap `TREX_CPU_MAX` names, `None` where it is unset.
-fn cap_from_env() -> Option<Tier> {
-    match std::env::var("TREX_CPU_MAX") {
-        Err(std::env::VarError::NotPresent) => None,
-        Err(e) => panic!("TREX_CPU_MAX is set but unreadable: {e}"),
-        Ok(v) => parse_cap(&v).unwrap_or_else(|e| panic!("{e}")),
+///
+/// # Errors
+///
+/// A value that names no rung of this architecture.
+pub(crate) fn cap_from_env() -> Result<Option<Tier>, String> {
+    match crate::environment::text_of("TREX_CPU_MAX")? {
+        Some(value) => parse_cap(&value),
+        None => Ok(None),
     }
 }
 
 /// Whether `TREX_CPU_EXTRAS` keeps the host's extras, as it does where it is
 /// unset.
-fn extras_from_env() -> bool {
-    match std::env::var("TREX_CPU_EXTRAS") {
-        Err(std::env::VarError::NotPresent) => true,
-        Err(e) => panic!("TREX_CPU_EXTRAS is set but unreadable: {e}"),
-        Ok(v) => parse_extras(&v).unwrap_or_else(|e| panic!("{e}")),
+///
+/// # Errors
+///
+/// A value other than `none` and `native`.
+pub(crate) fn extras_from_env() -> Result<bool, String> {
+    match crate::environment::text_of("TREX_CPU_EXTRAS")? {
+        Some(value) => parse_extras(&value),
+        None => Ok(true),
     }
 }
 
@@ -294,10 +302,7 @@ fn parse_cap(value: &str) -> Result<Option<Tier>, String> {
         Some(t) => Ok(Some(*t)),
         None => {
             let names: Vec<&str> = Tier::of_this_arch().iter().map(|t| t.name()).collect();
-            Err(format!(
-                "TREX_CPU_MAX is {value:?}, which names no rung here; it takes {} or native",
-                names.join(", ")
-            ))
+            Err(format!("TREX_CPU_MAX is {value:?}; it takes {} or native", names.join(", ")))
         }
     }
 }
@@ -550,7 +555,7 @@ mod tests {
         // As on x86-64: the cached rung is the one the feature test gives,
         // lowered to the cap this process runs under.
         let host = if std::arch::is_aarch64_feature_detected!("neon") { Tier::Neon } else { Tier::Scalar };
-        let want = match cap_from_env() {
+        let want = match cap_from_env().expect("TREX_CPU_MAX names a rung") {
             Some(c) if c < host => c,
             _ => host,
         };
@@ -561,7 +566,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn the_extras_agree_with_a_direct_probe_on_arm64() {
-        let on = extras_from_env();
+        let on = extras_from_env().expect("TREX_CPU_EXTRAS is none or native");
         let rung = tier();
         let want = |has: bool| on && has && rung == Tier::Neon;
         let got = extras();
@@ -619,7 +624,7 @@ mod tests {
             (true, _, _, _) => Tier::V1,
             _ => Tier::Scalar,
         };
-        let want = match cap_from_env() {
+        let want = match cap_from_env().expect("TREX_CPU_MAX names a rung") {
             Some(c) if c < host => c,
             _ => host,
         };
@@ -630,7 +635,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_extras_agree_with_a_direct_probe() {
-        let on = extras_from_env();
+        let on = extras_from_env().expect("TREX_CPU_EXTRAS is none or native");
         let rung = tier();
         let want = |has: bool, floor: Tier| on && has && rung >= floor;
         let got = extras();

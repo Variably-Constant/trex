@@ -139,13 +139,52 @@ Key          Count
 | `--let 'NAME = PATTERN'` | A pattern with a name. It keeps the names saved inside it. |
 | `--declare 'LINE'` | A line in the form of a declaration file, such as `kind server = ...`. |
 
+The default command, `trex scan` and the tables all accept these options. The default command prints the lines of the
+refused connections:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex '"refuse" \{server}' --kind 'server = \I ":" \N' firewall.log
+09:14:05 refuse 10.0.0.7:51031 -> 10.0.0.9:22
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let log = "09:14:02 accept 10.0.0.7:51022 -> 10.0.0.9:443
+09:14:03 accept 10.0.0.8:51023 -> 10.0.0.9:443
+09:14:05 refuse 10.0.0.7:51031 -> 10.0.0.9:22
+09:14:09 accept 10.0.0.7:51044 -> 10.0.0.9:443
+";
+let mut names = trex::ShapeSet::new();
+names.declare_kind(r#"server = \I ":" \N"#).expect("valid declaration");
+let refused = trex::parser::parse_with_shapes(r#""refuse" \{server}"#, &names).expect("valid pattern");
+let lines: Vec<&str> = log.lines().filter(|line| !trex::scan_with_shapes(&refused, line.as_bytes(), &names).is_empty()).collect();
+assert_eq!(lines, ["09:14:05 refuse 10.0.0.7:51031 -> 10.0.0.9:22"]);
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> for line in trex.Pattern(r'"refuse" \{server}', lib=names).grep(log):
+...     print(line.text)
+09:14:05 refuse 10.0.0.7:51031 -> 10.0.0.9:22
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> Get-Content ./firewall.log | Where-Object { Test-TrexMatch '"refuse" \{server}' $_ -Library $names }
+09:14:05 refuse 10.0.0.7:51031 -> 10.0.0.9:22
+```
+{{< /tab >}}
+{{< /tabs >}}
+
 You can use each option several times. TREX reads them from left to right, and a declaration can use the names before
 it. This search builds on `server` to make a table of the refused connections:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '\{refused}' --kind 'server = \I ":" \N' --let 'refused = "refuse" \{server}:from "-" ">" \{server}:to' firewall.log --fields
+$ trex scan '\{refused}' --kind 'server = \I ":" \N' --let 'refused = "refuse" \{server}:from "->" \{server}:to' firewall.log --fields
 record  lines  from            to
 1       3      10.0.0.7:51031  10.0.0.9:22
 ```
@@ -159,7 +198,7 @@ let log = b"09:14:02 accept 10.0.0.7:51022 -> 10.0.0.9:443
 ";
 let mut names = trex::ShapeSet::new();
 names.declare_kind(r#"server = \I ":" \N"#).expect("valid declaration");
-names.declare_let(r#"refused = "refuse" \{server}:from "-" ">" \{server}:to"#).expect("valid declaration");
+names.declare_let(r#"refused = "refuse" \{server}:from "->" \{server}:to"#).expect("valid declaration");
 let refused = trex::parser::parse_with_shapes(r"\{refused}", &names).expect("valid pattern");
 let found = trex::captures_with_shapes(&refused, log, &names, &trex::scan_with_shapes(&refused, log, &names));
 assert_eq!(found.len(), 1);
@@ -169,14 +208,14 @@ assert_eq!(found[0].group("to", log), Some(&b"10.0.0.9:22"[..]));
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> names.let("refused", r'"refuse" \{server}:from "-" ">" \{server}:to')
+>>> names.let("refused", r'"refuse" \{server}:from "->" \{server}:to')
 >>> [(m["from"], m["to"]) for m in trex.Pattern(r"\{refused}", lib=names).scan(log)]
 [('10.0.0.7:51031', '10.0.0.9:22')]
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Register-TrexAtom refused -Pattern '"refuse" \{server}:from "-" ">" \{server}:to' -Library $names
+PS> Register-TrexAtom refused -Pattern '"refuse" \{server}:from "->" \{server}:to' -Library $names
 PS> Get-Content ./firewall.log | ConvertFrom-TrexText '\{refused}' -Library $names
 
 from           to
@@ -204,7 +243,7 @@ test order::cancel ... FAILED (9 ms)
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '\{case} "." "." "." "FAILED"' --let 'case = \W:module ":" ":" \W:test' test.log --fields
+$ trex scan '\{case} "..." "FAILED"' --let 'case = \W:module "::" \W:test' test.log --fields
 record  lines  module  test
 1       2      cart    empty
 2       4      order   cancel
@@ -218,8 +257,8 @@ test order::pay ... ok (150 ms)
 test order::cancel ... FAILED (9 ms)
 ";
 let mut names = trex::ShapeSet::new();
-names.declare_let(r#"case = \W:module ":" ":" \W:test"#).expect("valid declaration");
-let failed = trex::parser::parse_with_shapes(r#"\{case} "." "." "." "FAILED""#, &names).expect("valid pattern");
+names.declare_let(r#"case = \W:module "::" \W:test"#).expect("valid declaration");
+let failed = trex::parser::parse_with_shapes(r#"\{case} "..." "FAILED""#, &names).expect("valid pattern");
 let row = trex::Template::parse_report("${module} ${test}", &failed.capture_names()).expect("valid template");
 let found = trex::captures_with_shapes(&failed, log, &names, &trex::scan_with_shapes(&failed, log, &names));
 let rows: Vec<String> = found.iter().map(|m| row.render(m, log)).collect();
@@ -229,8 +268,8 @@ assert_eq!(rows, ["cart empty", "order cancel"]);
 {{< tab name="Python" >}}
 ```python
 >>> cases = trex.Library()
->>> cases.let("case", r'\W:module ":" ":" \W:test')
->>> failed = trex.Pattern(r'\{case} "." "." "." "FAILED"', lib=cases)
+>>> cases.let("case", r'\W:module "::" \W:test')
+>>> failed = trex.Pattern(r'\{case} "..." "FAILED"', lib=cases)
 >>> [(m["module"], m["test"]) for m in failed.scan(open("test.log").read())]
 [('cart', 'empty'), ('order', 'cancel')]
 ```
@@ -238,8 +277,8 @@ assert_eq!(rows, ["cart empty", "order cancel"]);
 {{< tab name="PowerShell" >}}
 ```powershell
 PS> $cases = New-TrexLibrary
-PS> Register-TrexAtom case -Pattern '\W:module ":" ":" \W:test' -Library $cases
-PS> Get-Content ./test.log | ConvertFrom-TrexText '\{case} "." "." "." "FAILED"' -Library $cases
+PS> Register-TrexAtom case -Pattern '\W:module "::" \W:test' -Library $cases
+PS> Get-Content ./test.log | ConvertFrom-TrexText '\{case} "..." "FAILED"' -Library $cases
 
 module test
 ------ ----
@@ -260,14 +299,14 @@ table.
 {{< tab name="CLI" >}}
 ```console
 $ trex scan '\{refused}' --let 'refused = "refuse" \{server}' --kind 'server = \I ":" \N' firewall.log
-trex: line 1: pattern error at byte 11: unknown named atom \{server}; it is neither a built-in, a declared shape, kind or sub-pattern, a library entry, nor a supertoken role
+trex: line 1: pattern error at byte 11: unknown name \{server}; TREX has no kind or unit of this name, and nothing declares one
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 let mut names = trex::ShapeSet::new();
 let error = names.declare_let(r#"refused = "refuse" \{server}"#).unwrap_err();
-assert!(error.msg.contains(r"unknown named atom \{server}"));
+assert!(error.msg.contains(r"unknown name \{server}"));
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
@@ -276,7 +315,7 @@ assert!(error.msg.contains(r"unknown named atom \{server}"));
 ...     trex.Library().let("refused", r'"refuse" \{server}')
 ... except ValueError as error:
 ...     print(str(error).split(";")[0])
-line 1: pattern error at byte 11: unknown named atom \{server}
+line 1: pattern error at byte 11: unknown name \{server}
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
@@ -284,7 +323,7 @@ line 1: pattern error at byte 11: unknown named atom \{server}
 PS> try {
 >>     Register-TrexAtom refused -Pattern '"refuse" \{server}' -Library (New-TrexLibrary)
 >> } catch { $_.Exception.Message.Split(';')[0] }
-line 1: pattern error at byte 11: unknown named atom \{server}
+line 1: pattern error at byte 11: unknown name \{server}
 ```
 {{< /tab >}}
 {{< /tabs >}}
@@ -296,10 +335,10 @@ line 1: pattern error at byte 11: unknown named atom \{server}
 Put each declaration in single quotes. Without them, a shell such as Bash runs the text between backticks as a
 command.
 
-### The search finds nothing and prints no error
+### The name is already used
 
-The names `name`, `string`, `boolean` and `tag` belong to tokens that TREX has for JSON and YAML files. A declaration
-with one of these names has no effect. Choose another name.
+A declaration cannot have the name of a kind that TREX has, such as `email` or `tag`. TREX prints an error and does not
+search. [Declare your own tokens](../declare-your-own-tokens/#the-name-is-already-used) shows this error.
 
 ## Next steps
 

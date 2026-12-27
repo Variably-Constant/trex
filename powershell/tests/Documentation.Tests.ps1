@@ -80,3 +80,20 @@ Describe 'Help links' {
         @($wrong) | Should -BeNullOrEmpty
     }
 }
+
+Describe 'Script files' {
+    It 'have a byte order mark where they have a character past ASCII' {
+        # Windows PowerShell 5.1 reads a script without a mark in the code page
+        # of the system.
+        $files = @(Get-ChildItem -LiteralPath $PSScriptRoot, $env:PWRS_MODULE -Recurse -File |
+                Where-Object { $_.Extension -in '.ps1', '.psm1', '.psd1' })
+        $files.Count | Should -BeGreaterThan 20
+        $latin = [System.Text.Encoding]::GetEncoding(28591)
+        $wrong = foreach ($file in $files) {
+            $text = $latin.GetString([System.IO.File]::ReadAllBytes($file.FullName))
+            $marked = $text.StartsWith($latin.GetString([byte[]](0xEF, 0xBB, 0xBF)), [System.StringComparison]::Ordinal)
+            if (-not $marked -and $text -match '[\x80-\xFF]') { $file.FullName }
+        }
+        @($wrong) | Should -BeNullOrEmpty
+    }
+}

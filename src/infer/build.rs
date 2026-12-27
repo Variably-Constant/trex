@@ -12,7 +12,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::marks::{Hint, Marked};
+use super::marks::{Hint, Mark, Marked};
 use super::{atom_of, narrowing_of, range_of, Column, Narrowing, Slot};
 use crate::custom::ShapeSet;
 use crate::token::TokenKind;
@@ -283,11 +283,12 @@ pub struct Built {
     pub shapes: Vec<Shape>,
     /// The marked examples, then every line that is not one of them.
     pub rows: Vec<Row>,
-    /// The records of the marked examples, then those of the lines, each
-    /// read in order as `ConvertFrom-String` reads them: a line with a
-    /// field that begins a record begins one, the lines after it join it,
-    /// and a line before the first begins none. Where no field begins a
-    /// record, each line with a shape is one.
+    /// The records of the marked examples that are not among those of the
+    /// lines, then those of the lines, each read in order as
+    /// `ConvertFrom-String` reads them: a line with a field that begins a
+    /// record begins one, the lines after it join it, and a line before the
+    /// first begins none. Where no field begins a record, each line with a
+    /// shape is one.
     pub records: Vec<Record>,
     /// The name a pattern file gives the pattern.
     pub name: String,
@@ -419,6 +420,15 @@ pub enum BuildError {
     /// A line marks a field that begins a record more than once, and the
     /// records it cuts the line into differ.
     Records { field: String, line: usize },
+    /// A line marks one field between two values of another, which begins no
+    /// record.
+    Between { field: String, other: String, line: usize },
+    /// Two values in a line are side by side, of one field or of two, and
+    /// their tokens do not show where the first ends.
+    Adjacent { first: String, second: String, line: usize },
+    /// The words beside a value of a field in a line are also inside a value
+    /// of it, so they do not show where a value ends.
+    Inside { field: String, words: String, line: usize },
     /// A mark cuts a token where no accessor reads the part it marks.
     Split { field: String, line: usize },
     /// Two fields claim the same text in a line.
@@ -453,6 +463,9 @@ impl BuildError {
             | BuildError::Repeated { line, .. }
             | BuildError::Nested { line, .. }
             | BuildError::Records { line, .. }
+            | BuildError::Between { line, .. }
+            | BuildError::Adjacent { line, .. }
+            | BuildError::Inside { line, .. }
             | BuildError::Split { line, .. }
             | BuildError::Overlap { line, .. }
             | BuildError::Disagree { line, .. }
@@ -482,43 +495,66 @@ impl std::fmt::Display for BuildError {
             ),
             BuildError::Twice { field, value, line } => write!(
                 f,
-                "line {} contains `{value}`, a value of {field}, more than once and no line of its shape \
-                 says which is the field; mark it in one line",
+                "line {} contains `{value}`, a value of {field}, more than once; mark the right one in one line",
                 line + 1
             ),
             BuildError::Repeated { field, line } => write!(
                 f,
-                "line {} marks {field} several times; a list needs whole tokens for each value and the same \
-                 words between each two",
+                "line {} marks {field} several times; a list needs whole tokens for each value, and the same \
+                 words between its values",
                 line + 1
             ),
             BuildError::Nested { field, line } => write!(
                 f,
-                "line {} marks inside {field}, which takes part of a token or several values; a mark \
-                 containing marks takes whole tokens, once in a line",
+                "line {} has marks inside {field}; a field with marks inside it needs whole tokens, and one mark \
+                 in the line",
                 line + 1
             ),
             BuildError::Records { field, line } => write!(
                 f,
-                "line {} repeats the record {field} begins, and its records differ: each marks the same fields in \
-                 the same order, as whole tokens, with the same words between each record and the next",
+                "line {} marks {field} as the start of several records, and the records differ: each needs the \
+                 same fields in the same order, as whole tokens, with tokens of the same kinds between the \
+                 fields and the same words between the records",
+                line + 1
+            ),
+            BuildError::Between { field, other, line } => write!(
+                f,
+                "line {} marks {other} between two values of {field}; if each {field} starts a new record, write \
+                 `*` after its name, as in {{{}*:text}}",
+                line + 1,
+                field.rsplit('.').next().unwrap_or(field)
+            ),
+            BuildError::Adjacent { first, second, line } if first == second => write!(
+                f,
+                "line {} has two values of {first} side by side, and nothing shows where the first one ends",
+                line + 1
+            ),
+            BuildError::Adjacent { first, second, line } => write!(
+                f,
+                "line {} has {first} directly before {second}, and nothing shows where {first} ends; mark the \
+                 two as one field",
+                line + 1
+            ),
+            BuildError::Inside { field, words, line } => write!(
+                f,
+                "line {} has `{words}` beside a value of {field} and also inside one, so nothing shows where the \
+                 value ends",
                 line + 1
             ),
             BuildError::Split { field, line } => write!(
                 f,
-                "line {} marks {field} across part of a token no accessor reads; mark whole tokens, \
-                 or a part an accessor names",
+                "line {} marks a part of a token as {field}, and no accessor reads this part; mark the whole token",
                 line + 1
             ),
             BuildError::Overlap { first, second, line } => {
-                write!(f, "{first} and {second} claim the same text in line {}", line + 1)
+                write!(f, "line {} has the same text in {first} and in {second}", line + 1)
             }
             BuildError::Disagree { field, line } => {
-                write!(f, "line {} places {field} other than a line of its shape does", line + 1)
+                write!(f, "line {} has {field} in another place than a line of the same shape", line + 1)
             }
             BuildError::Mistyped { field, hint, value, line } => write!(
                 f,
-                "line {} types {field} as [{}], and `{value}` does not read as one",
+                "line {} gives {field} the type [{}], and `{value}` is not a value of this type",
                 line + 1,
                 hint.name()
             ),
@@ -546,6 +582,8 @@ impl std::fmt::Display for BuildError {
     }
 }
 
+impl std::error::Error for BuildError {}
+
 /// A token as the builder reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Tok {
@@ -561,9 +599,9 @@ enum At {
     Run(Range<usize>),
     /// Part of this token, read by any of these accessors.
     Part(usize, Vec<String>),
-    /// These tokens, containing several values of one field with the same
-    /// words, these texts, between each two.
-    List(Range<usize>, Vec<String>),
+    /// These tokens, containing several values of one field, each a repeat
+    /// of this body.
+    List(Range<usize>, Body),
 }
 
 impl At {
@@ -590,7 +628,7 @@ impl At {
     fn meet(&self, other: &At) -> Option<At> {
         match (self, other) {
             (At::Run(a), At::Run(b)) if a == b => Some(At::Run(a.clone())),
-            (At::List(a, x), At::List(b, y)) if a == b && x == y => Some(At::List(a.clone(), x.clone())),
+            (At::List(a, x), At::List(b, y)) if a == b => x.united(y).map(|one| At::List(a.clone(), one)),
             (At::Part(a, x), At::Part(b, y)) if a == b => {
                 let both: Vec<String> = x.iter().filter(|n| y.contains(n)).cloned().collect();
                 (!both.is_empty()).then_some(At::Part(*a, both))
@@ -624,6 +662,11 @@ struct Line {
 impl Line {
     fn tok_text(&self, i: usize) -> &str {
         &self.text[self.toks[i].start..self.toks[i].end]
+    }
+
+    /// The kinds of its tokens, in order.
+    fn kinds(&self) -> Vec<TokenKind> {
+        self.toks.iter().map(|t| t.kind).collect()
     }
 
     /// Where the bytes `span` are among the line's tokens, the space
@@ -662,60 +705,116 @@ impl Line {
         (!run.is_empty()).then(|| &self.text[self.toks[run.start].start..self.toks[run.end - 1].end])
     }
 
-    /// The tokens of each value of the list in `run`: the runs between
-    /// occurrences of the separator words `sep`, empty runs left out.
-    fn list_runs(&self, run: &Range<usize>, sep: &[String]) -> Vec<Range<usize>> {
-        let mut out = Vec::new();
-        let (mut from, mut t) = (run.start, run.start);
-        while t < run.end {
-            let at_sep = t + sep.len() <= run.end && sep.iter().enumerate().all(|(k, s)| self.tok_text(t + k) == s);
-            if at_sep && t > from {
-                out.push(from..t);
-                t += sep.len();
-                from = t;
-            } else {
-                t += 1;
-            }
-        }
-        if from < run.end {
-            out.push(from..run.end);
-        }
-        out
+    /// Whether the texts of the tokens from `t` on are `words`.
+    fn reads(&self, t: usize, words: &[String]) -> bool {
+        t + words.len() <= self.toks.len() && words.iter().enumerate().all(|(k, w)| self.tok_text(t + k) == w)
     }
 
-    /// The records of `body` in `run`: the runs between occurrences of
-    /// its separator words, each aligned with the record's elements, as the
-    /// tokens each element takes there; `None` where one does not align or
-    /// there is none.
-    fn pieces(&self, run: &Range<usize>, body: &Body) -> Option<Vec<Vec<Range<usize>>>> {
-        let mut out = Vec::new();
-        for piece in self.list_runs(run, &body.sep) {
-            let kinds: Vec<TokenKind> = self.toks[piece.clone()].iter().map(|t| t.kind).collect();
-            let lits: Vec<Option<String>> = piece.clone().map(|t| Some(self.tok_text(t).to_string())).collect();
-            let (layout, _) = place(&body.skeleton, &body.lits, &kinds, &lits)?;
-            out.push(layout.into_iter().map(|r| r.start + piece.start..r.end + piece.start).collect());
+    /// What the marks of a field's `values`, each the tokens it takes, show
+    /// of the field where the words `sep` separate two repeats.
+    fn seen(&self, values: &[Range<usize>], sep: &[String]) -> Seen {
+        let mut kinds: Vec<Vec<TokenKind>> = Vec::new();
+        for run in values {
+            let here: Vec<TokenKind> = self.toks[run.clone()].iter().map(|t| t.kind).collect();
+            if !kinds.contains(&here) {
+                kinds.push(here);
+            }
         }
-        (!out.is_empty()).then_some(out)
+        let parted = !sep.is_empty() && values.iter().any(|run| run.clone().any(|t| self.reads(t, sep)));
+        Seen { kinds, parted, inner: false }
     }
 
-    /// A field marked at `before` and marked again at `next`, later in the
-    /// line, as one list: the tokens from its first value to `next`, with
-    /// the words between the first two values as the separator every later
-    /// pair must share. `None` where a mark is part of a token, or the words
-    /// between two values differ from the separator.
-    fn listed(&self, before: At, next: At) -> Option<At> {
-        let At::Run(next) = next else { return None };
-        match before {
-            At::Run(first) if first.end <= next.start => {
-                let sep = (first.end..next.start).map(|t| self.tok_text(t).to_string()).collect();
-                Some(At::List(first.start..next.end, sep))
-            }
-            At::List(run, sep) if run.end <= next.start => {
-                let between: Vec<&str> = (run.end..next.start).map(|t| self.tok_text(t)).collect();
-                (between == sep).then_some(At::List(run.start..next.end, sep))
-            }
-            _ => None,
+    /// The repeats of `body` that the tokens `run` are; `None` where they are
+    /// no such repeats, or where two ways to cut them are equally good.
+    fn cut(&self, run: &Range<usize>, body: &Body) -> Option<Aligned> {
+        let kinds: Vec<TokenKind> = self.toks[run.clone()].iter().map(|t| t.kind).collect();
+        let texts: Vec<Option<String>> = run.clone().map(|t| Some(self.tok_text(t).to_string())).collect();
+        let mut found = align(body.track(), &kinds, &texts)?;
+        for taken in found.rows.iter_mut().flatten() {
+            *taken = taken.start + run.start..taken.end + run.start;
         }
+        Some(found)
+    }
+
+    /// Whether the bodies `a` and `b` cut the tokens `run` into the same
+    /// repeats; true where one is `None`.
+    fn cuts_alike(&self, run: &Range<usize>, a: Option<&Body>, b: Option<&Body>) -> bool {
+        match (a, b) {
+            (Some(x), Some(y)) if x != y => {
+                self.cut(run, x).map(|found| found.rows) == self.cut(run, y).map(|found| found.rows)
+            }
+            _ => true,
+        }
+    }
+
+    /// The text of element `e` in each repeat of `body` in `run` that has
+    /// one, in order; `None` where none has.
+    fn values(&self, run: &Range<usize>, body: &Body, e: usize) -> Option<Value> {
+        let found = self.cut(run, body)?;
+        let texts: Vec<String> =
+            found.rows.iter().filter_map(|row| self.run_text(&row[e]).map(str::to_string)).collect();
+        (!texts.is_empty()).then_some(Value::Many(texts))
+    }
+
+    /// The tokens `run` of marked repeats, with the words `sep` between two of
+    /// them, and also the tokens after the last where those are `sep` again:
+    /// only where no mark begins in them or right after them, and no mark
+    /// around the repeats ends before them.
+    fn with_last_separator(&self, run: Range<usize>, sep: &[String], marks: &[Mark]) -> Range<usize> {
+        let end = run.end + sep.len();
+        let clear = marks.iter().filter_map(|m| self.at_of(m.span.clone())).all(|at| {
+            let t = at.tokens();
+            let around = t.start <= run.start && t.end >= run.end;
+            !(run.end..=end).contains(&t.start) && !(around && t.end < end)
+        });
+        if clear && self.reads(run.end, sep) { run.start..end } else { run }
+    }
+
+    /// The several marks of field `f` in marked line `row`, their tokens
+    /// `ats`, as one list: the words between the first two separate every
+    /// other two. `example` is the line with its marks, and `full` their
+    /// names.
+    fn list(
+        &self,
+        f: usize,
+        name: &str,
+        ats: &[At],
+        example: &Marked,
+        full: &[String],
+        row: usize,
+    ) -> Result<At, BuildError> {
+        let mut values: Vec<Range<usize>> = Vec::with_capacity(ats.len());
+        for at in ats {
+            match at {
+                At::Run(run) if values.last().is_none_or(|before| before.end <= run.start) => values.push(run.clone()),
+                _ => return Err(BuildError::Repeated { field: name.to_string(), line: row }),
+            }
+        }
+        let run = values[0].start..values[values.len() - 1].end;
+        for (m, other) in example.marks.iter().zip(full).filter(|(_, other)| *other != name) {
+            let Some(at) = self.at_of(m.span.clone()) else { continue };
+            let start = at.tokens().start;
+            if run.contains(&start) && !values.iter().any(|v| v.contains(&start)) {
+                return Err(BuildError::Between { field: name.to_string(), other: other.clone(), line: row });
+            }
+        }
+        let words = |a: &Range<usize>, b: &Range<usize>| -> Vec<String> {
+            (a.end..b.start).map(|t| self.tok_text(t).to_string()).collect()
+        };
+        let sep = words(&values[0], &values[1]);
+        if values.windows(2).any(|pair| words(&pair[0], &pair[1]) != sep) {
+            return Err(BuildError::Repeated { field: name.to_string(), line: row });
+        }
+        let seen = vec![self.seen(&values, &sep)];
+        let body = Body { skeleton: vec![Elem::Field(f)], lits: vec![None], sep, seen };
+        let run = self.with_last_separator(run, &body.sep, &example.marks);
+        if self.cut(&run, &body).is_some_and(|found| found.rows.iter().map(|value| &value[0]).eq(&values)) {
+            return Ok(At::List(run, body));
+        }
+        Err(match self.run_text(&(values[0].end..values[1].start)) {
+            Some(words) => BuildError::Inside { field: name.to_string(), words: words.to_string(), line: row },
+            None => BuildError::Adjacent { first: name.to_string(), second: name.to_string(), line: row },
+        })
     }
 
     /// The value here of a field placed at `at`, `None` where it has no
@@ -728,14 +827,7 @@ impl Line {
                     .expect("an accessor the rewrite module named reads its own part");
                 (!v.is_empty()).then_some(Value::One(v))
             }
-            At::List(run, sep) => {
-                let values: Vec<String> = self
-                    .list_runs(run, sep)
-                    .iter()
-                    .filter_map(|r| self.run_text(r).map(str::to_string))
-                    .collect();
-                (!values.is_empty()).then_some(Value::Many(values))
-            }
+            At::List(run, body) => self.values(run, body, 0),
         }
     }
 }
@@ -755,23 +847,38 @@ enum Elem {
     Field(usize),
     /// The field at this index, as part of one token of this kind.
     Part(usize, TokenKind),
-    /// The list field at this index, as the tokens its values and the
-    /// separator words between them, these texts, take.
-    List(usize, Vec<String>),
-    /// Records repeating in the line, as the tokens they and the separator
-    /// words between them take.
+    /// The values of a list field, each a repeat of this body, whose one
+    /// element is the field.
+    List(Box<Body>),
+    /// Records repeating in the line, each a repeat of this body.
     Records(Box<Body>),
 }
 
-/// The record a line repeats: its elements once, and the words between
-/// each record and the next.
+/// What a line repeats, a value of a list or a record: its elements once, and
+/// the words between each and the next.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Body {
     skeleton: Vec<Elem>,
-    /// The text each column element has in the record a template marks.
+    /// The text each column element has in every record marked, where they
+    /// all have one.
     lits: Vec<Option<String>>,
-    /// The separator words, these texts.
+    /// The separator words, these texts; none where each begins at the
+    /// token after the one before it.
     sep: Vec<String>,
+    /// What the marks show of the values of each element that is a field.
+    seen: Vec<Seen>,
+}
+
+/// What the marks show of a field's values in the repeats of a line.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Seen {
+    /// The kinds of the tokens of each value, each sequence once.
+    kinds: Vec<Vec<TokenKind>>,
+    /// Whether a value has the separator's words inside it.
+    parted: bool,
+    /// Whether a value has the word inside it that is directly after the
+    /// values, before the next field.
+    inner: bool,
 }
 
 impl Body {
@@ -779,13 +886,83 @@ impl Body {
     fn fields(&self) -> Vec<usize> {
         self.skeleton.iter().filter_map(Elem::field).collect()
     }
+
+    /// Its elements as a row that repeats.
+    fn track(&self) -> Track<'_> {
+        Track { skeleton: &self.skeleton, lits: &self.lits, repeats: Some((&self.sep, &self.seen)) }
+    }
+
+    /// The words that can follow a value of element `e` and that no marked
+    /// value of it has inside it: the word every record has there, and the
+    /// separator, which a pattern spells as `sep`. The lines are lexed under
+    /// `shapes`.
+    fn after(&self, e: usize, sep: &str, shapes: &ShapeSet) -> Vec<Words> {
+        let seen = &self.seen[e];
+        let mut words = Vec::new();
+        if let (Some(Elem::Col(kind)), Some(Some(text))) = (self.skeleton.get(e + 1), self.lits.get(e + 1))
+            && !seen.inner
+        {
+            words.push(Words { kind: *kind, spelled: crate::templates::quote(text) });
+        }
+        if let Some(first) = self.sep.first()
+            && !seen.parted
+        {
+            words.push(Words { kind: tokens_of(first, shapes)[0].kind, spelled: sep.to_string() });
+        }
+        words
+    }
+
+    /// The body both are, with what the marks of either show of its values
+    /// and no text for a column where theirs differ; `None` where their
+    /// elements or separator words differ.
+    fn united(&self, other: &Body) -> Option<Body> {
+        if self.skeleton != other.skeleton || self.sep != other.sep {
+            return None;
+        }
+        let mut one = self.clone();
+        for (mine, theirs) in one.lits.iter_mut().zip(&other.lits) {
+            let same = matches!((&*mine, theirs), (Some(a), Some(b)) if fold_eq(a, b));
+            if !same {
+                *mine = None;
+            }
+        }
+        for (mine, theirs) in one.seen.iter_mut().zip(&other.seen) {
+            for kinds in &theirs.kinds {
+                if !mine.kinds.contains(kinds) {
+                    mine.kinds.push(kinds.clone());
+                }
+            }
+            mine.parted |= theirs.parted;
+            mine.inner |= theirs.inner;
+        }
+        Some(one)
+    }
 }
 
 impl Elem {
     fn field(&self) -> Option<usize> {
         match self {
-            Elem::Field(f) | Elem::Part(f, _) | Elem::List(f, _) => Some(*f),
+            Elem::Field(f) | Elem::Part(f, _) => Some(*f),
+            Elem::List(body) => body.skeleton[0].field(),
             Elem::Col(_) | Elem::Records(_) => None,
+        }
+    }
+
+    /// The body whose repeats this element is.
+    fn body(&self) -> Option<&Body> {
+        match self {
+            Elem::List(body) | Elem::Records(body) => Some(body),
+            Elem::Col(_) | Elem::Field(_) | Elem::Part(..) => None,
+        }
+    }
+
+    /// The element both are, with what the marks of either show of the
+    /// values it repeats; `None` where they differ.
+    fn united(&self, other: &Elem) -> Option<Elem> {
+        match (self, other) {
+            (Elem::List(a), Elem::List(b)) => a.united(b).map(|one| Elem::List(Box::new(one))),
+            (Elem::Records(a), Elem::Records(b)) => a.united(b).map(|one| Elem::Records(Box::new(one))),
+            _ => (self == other).then(|| self.clone()),
         }
     }
 
@@ -795,7 +972,7 @@ impl Elem {
             Elem::Col(_) | Elem::Records(_) => None,
             Elem::Field(_) => Some(At::Run(run.clone())),
             Elem::Part(f, _) => Some(At::Part(run.start, parts[f].clone())),
-            Elem::List(_, sep) => Some(At::List(run.clone(), sep.clone())),
+            Elem::List(body) => Some(At::List(run.clone(), (**body).clone())),
         }
     }
 }
@@ -811,11 +988,21 @@ struct Forming {
     /// token takes.
     parts: HashMap<usize, Vec<String>>,
     /// Each member line and the tokens each element takes in it.
-    members: Vec<(usize, Vec<Range<usize>>)>,
+    members: Vec<Member>,
+    /// How the shape reaches each field, [`Reach::Anchored`] with a line of the
+    /// shape whose literals place it.
     reach: Vec<Reach>,
 }
 
+/// A line of a shape: its index, and the tokens each element takes in it.
+type Member = (usize, Vec<Range<usize>>);
+
 impl Forming {
+    /// Whether the shape has no field.
+    fn is_bare(&self) -> bool {
+        self.reach.iter().all(|r| *r == Reach::Missing)
+    }
+
     /// Where field `f` is among a member's tokens `layout`: its
     /// element's position, or for a field spanning elements the tokens from
     /// the first they take to the last; `None` where it takes none.
@@ -833,21 +1020,47 @@ impl Forming {
     /// elements take as `layout` says: for a field of repeating records,
     /// its value in each record, in order.
     fn value_of(&self, line: &Line, layout: &[Range<usize>], f: usize) -> Option<Value> {
-        for (e, elem) in self.skeleton.iter().enumerate() {
-            let Elem::Records(body) = elem else { continue };
-            let Some(i) = body.skeleton.iter().position(|el| el.field() == Some(f)) else { continue };
-            let pieces = line.pieces(&layout[e], body)?;
-            let values: Vec<String> =
-                pieces.iter().filter_map(|piece| line.run_text(&piece[i]).map(str::to_string)).collect();
-            return (!values.is_empty()).then_some(Value::Many(values));
+        for (elem, run) in self.skeleton.iter().zip(layout) {
+            if let Elem::Records(body) = elem
+                && let Some(e) = body.skeleton.iter().position(|el| el.field() == Some(f))
+            {
+                return line.values(run, body, e);
+            }
         }
         self.at_of(layout, f).and_then(|at| line.value(&at))
     }
 }
 
-/// An alignment's score: the literals it matches, then the fewer fields it
-/// leaves empty.
-type Score = (u32, Reverse<u32>);
+/// How well an alignment explains a line's tokens, the greatest the best:
+/// each part decides between alignments equal in the parts before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Score {
+    /// The literals it matches.
+    literals: u32,
+    /// The tokens that are as the marks show: the words of a separator, and
+    /// each token of a field of a kind that a marked value of the field has.
+    shown: u32,
+    /// The fields it leaves empty, the fewest the best.
+    empty: Reverse<u32>,
+    /// The fields with the very kinds of a marked value.
+    exact: u32,
+    /// The fields with as many tokens as a marked value.
+    sized: u32,
+}
+
+impl std::ops::Add for Score {
+    type Output = Score;
+
+    fn add(self, more: Score) -> Score {
+        Score {
+            literals: self.literals + more.literals,
+            shown: self.shown + more.shown,
+            empty: Reverse(self.empty.0 + more.empty.0),
+            exact: self.exact + more.exact,
+            sized: self.sized + more.sized,
+        }
+    }
+}
 
 /// Build the pattern `spec` asks for.
 ///
@@ -864,26 +1077,72 @@ pub fn build(spec: &Spec<'_>) -> Result<Built, BuildError> {
     if lines.iter().all(|l| l.toks.is_empty()) {
         return Err(BuildError::NoLines);
     }
-    let groups = groups_of(&lines);
-    let mut places: Vec<Placed> = Vec::with_capacity(groups.len());
-    for group in &groups {
-        places.push(places_of(&lines, group, &names, &given)?);
+    let mut apart = Apart::new();
+    let (mut built, parts) = loop {
+        let shapes = shapes_of(spec, &lines, &names, &given, &apart)?;
+        match settled(spec, &lines, &names, &given, &shapes) {
+            Ok(done) => break done,
+            Err(failed) if set_apart(spec, &lines, &names, &given, &shapes, &failed.misread, &mut apart) => {}
+            Err(failed) => return Err(*failed.error),
+        }
+    };
+    let read = records_of(&built, &data_rows, &parts);
+    let examples: Vec<usize> = (0..spec.marked.len()).collect();
+    let mut records = records_of(&built, &examples, &parts);
+    records.retain(|example| !read.iter().any(|r| example.lines.iter().all(|line| r.lines.contains(line))));
+    records.extend(read);
+    built.records = records;
+    Ok(built)
+}
+
+/// The lines that are in no shape with a field, since the pattern would read
+/// one of the lines other than as placed: true for a line whose shape has only
+/// lines of the same text, false for one whose shape has lines with the same
+/// kinds of tokens.
+type Apart = HashMap<usize, bool>;
+
+/// The shapes of the lines: those that marks and hints place fields in, those
+/// that the literals of such a shape place them in, and one for each group of
+/// lines that has no field, the lines in `apart` in groups of their own.
+fn shapes_of(
+    spec: &Spec<'_>,
+    lines: &[Line],
+    names: &[String],
+    given: &[Given],
+    apart: &Apart,
+) -> Result<Vec<Forming>, BuildError> {
+    let mut groups: Vec<Group> = Vec::new();
+    let mut places: Vec<Placed> = Vec::new();
+    for group in groups_of(lines, |row, line| (!apart.contains_key(&row)).then(|| line.kinds())) {
+        let placed = places_of(lines, &group, names, given)?;
+        // A line whose words do not repeat as the marks show is not of the
+        // marked shape, though its tokens are of the same kinds.
+        let (rows, others): (Vec<usize>, Vec<usize>) =
+            group.rows.iter().copied().partition(|&row| repeats_as_placed(&lines[row], &placed));
+        let kinds = group.kinds;
+        if !others.is_empty() {
+            let other = Group { rows: others, kinds: kinds.clone() };
+            places.push(places_of(lines, &other, names, given)?);
+            groups.push(other);
+        }
+        places.push(placed);
+        groups.push(Group { rows, kinds });
     }
     let mut shapes: Vec<Forming> = Vec::new();
     for (group, (at, records)) in groups.iter().zip(&places) {
         if at.iter().any(Option::is_some) || records.is_some() {
-            shapes.push(forming(group, at, records.as_ref(), Reach::Marked, &given));
+            shapes.push(forming(group, at, records.as_ref(), Reach::Marked, given));
         }
     }
-    merge_equal(&mut shapes);
+    merge_equal(lines, &mut shapes);
     let marked = shapes.len();
-    carry_into_marked(&lines, &groups, &places, &given, &mut shapes[..marked]);
+    carry_into_marked(lines, &groups, &places, given, &mut shapes[..marked]);
     let open_group = |(at, records): &Placed| at.iter().all(Option::is_none) && records.is_none();
     let mut open: Vec<usize> = (0..groups.len()).filter(|&g| open_group(&places[g])).collect();
-    join(&lines, &groups, &mut open, &mut shapes);
-    let sources: Vec<Vec<Option<String>>> = shapes.iter().map(|s| literals(&lines, s)).collect();
+    join(lines, &mut groups, &mut open, &mut shapes);
+    let sources: Vec<Vec<Option<String>>> = shapes.iter().map(|s| literals(lines, s)).collect();
     for g in open {
-        let (mut at, mut reach) = carry(&lines, &groups[g], &shapes[..marked], &sources, names.len());
+        let (mut at, mut reach) = carry(lines, &groups[g], &shapes[..marked], &sources, names.len());
         // A field inside another is read only through it, so it stays out
         // of a shape that does not place the other.
         for f in 0..at.len() {
@@ -892,18 +1151,20 @@ pub fn build(spec: &Spec<'_>) -> Result<Built, BuildError> {
                 reach[f] = Reach::Missing;
             }
         }
-        let mut shape = forming(&groups[g], &at, None, Reach::Missing, &given);
+        let mut shape = forming(&groups[g], &at, None, Reach::Missing, given);
         shape.reach = reach;
         shapes.push(shape);
     }
-    merge_equal(&mut shapes);
-    let shapes = merge_near(spec, &lines, &names, &given, shapes);
-    let (mut built, parts) = finish(spec, &lines, &names, &given, &shapes)?;
-    let examples: Vec<usize> = (0..spec.marked.len()).collect();
-    let mut records = records_of(&built, &examples, &parts);
-    records.extend(records_of(&built, &data_rows, &parts));
-    built.records = records;
-    Ok(built)
+    merge_equal(lines, &mut shapes);
+    let mut shapes = merge_near(spec, lines, names, given, shapes);
+    let nowhere = vec![None; names.len()];
+    let key = |row: usize, line: &Line| {
+        apart.get(&row).map(|&alone| (line.kinds(), alone.then(|| line.text.clone())))
+    };
+    for group in groups_of(lines, key) {
+        shapes.push(forming(&group, &nowhere, None, Reach::Missing, given));
+    }
+    Ok(shapes)
 }
 
 /// Each field's value in one line or record, in order.
@@ -1177,8 +1438,9 @@ type Repeat = (Range<usize>, Body, Vec<usize>);
 /// is marked more than once at its top: the line cut at each of those marks
 /// into records of the same fields in the same order, each record reaching
 /// past its last field over the words every record has there, the words
-/// between each record and the next its separator. With the tokens the
-/// records take, the record of the first, and the marks inside them.
+/// between each record and the next its separator, which can also follow the
+/// last. With the tokens the records take, the record as the marks show it,
+/// and the marks inside them.
 fn repeated(
     line: &Line,
     example: &Marked,
@@ -1204,9 +1466,11 @@ fn repeated(
         let segment = top.get(p..p + width).ok_or_else(refuse)?;
         let follows = at_top.get(i + 1).is_none_or(|&next| next == p + width);
         let same = segment.iter().map(|&k| marks[k].name.as_str()).eq(first.iter().copied());
-        let holds = segment.iter().any(|&k| marks.iter().any(|m| m.parent == Some(k)));
-        if !follows || !same || holds {
+        if !follows || !same {
             return Err(refuse());
+        }
+        if let Some(&k) = segment.iter().find(|&&k| marks.iter().any(|m| m.parent == Some(k))) {
+            return Err(BuildError::Nested { field: full[k].clone(), line: row });
         }
         segments.push(segment);
     }
@@ -1233,39 +1497,85 @@ fn repeated(
         shared -= 1;
     }
     let sep: Vec<String> = between[0][shared..].iter().map(|s| (*s).to_string()).collect();
-    if sep.is_empty() || between.iter().any(|b| b[shared..] != between[0][shared..]) {
+    let words = |i: usize, k: usize| runs[i][k + 1].start - runs[i][k].end;
+    let uneven = (1..runs.len()).any(|i| (0..width - 1).any(|k| words(i, k) != words(0, k)));
+    if uneven || between.iter().any(|b| b[shared..] != between[0][shared..]) {
         return Err(refuse());
     }
-    let mut skeleton = Vec::new();
-    let mut lits = Vec::new();
+    let mut body = Body { skeleton: Vec::new(), lits: Vec::new(), sep, seen: Vec::new() };
     let (mut t, mut k) = (start(0), 0);
     while t < end(0) + shared {
-        if k < runs[0].len() && runs[0][k].start == t {
+        if k < width && runs[0][k].start == t {
             let name = &full[segments[0][k]];
-            skeleton.push(Elem::Field(names.iter().position(|n| n == name).expect("every mark's name is a field")));
-            lits.push(None);
+            let values: Vec<Range<usize>> = runs.iter().map(|record| record[k].clone()).collect();
+            body.skeleton.push(Elem::Field(names.iter().position(|n| n == name).expect("every mark's name is a field")));
+            body.lits.push(None);
+            body.seen.push(line.seen(&values, &body.sep));
             t = runs[0][k].end;
             k += 1;
         } else {
-            skeleton.push(Elem::Col(line.toks[t].kind));
-            lits.push(Some(line.tok_text(t).to_string()));
+            // The word in the same place of every record, counted from the
+            // field before it.
+            let after = t - runs[0][k - 1].end;
+            let here: Vec<usize> = runs.iter().map(|record| record[k - 1].end + after).collect();
+            if here.iter().any(|&w| line.toks[w].kind != line.toks[t].kind) {
+                return Err(refuse());
+            }
+            if after == 0 {
+                let is_one = |t: usize| here.iter().any(|&w| fold_eq(line.tok_text(w), line.tok_text(t)));
+                let before = body.seen.last_mut().expect("a record begins with a field");
+                before.inner = runs.iter().any(|record| record[k - 1].clone().any(is_one));
+            }
+            let same = here.iter().all(|&w| fold_eq(line.tok_text(w), line.tok_text(t)));
+            body.skeleton.push(Elem::Col(line.toks[t].kind));
+            body.lits.push(same.then(|| line.tok_text(t).to_string()));
+            body.seen.push(Seen::default());
             t += 1;
         }
     }
-    let body = Body { skeleton, lits, sep };
-    let run = start(0)..end(last) + shared;
-    let pieces = line.pieces(&run, &body).ok_or_else(refuse)?;
-    let agree = pieces.len() == runs.len()
-        && pieces.iter().zip(&runs).all(|(piece, marked)| {
-            let placed: Vec<&Range<usize>> =
-                body.skeleton.iter().zip(piece).filter(|(e, _)| e.field().is_some()).map(|(_, r)| r).collect();
-            placed.len() == marked.len() && placed.iter().zip(marked).all(|(a, b)| *a == b)
-        });
-    if !agree {
-        return Err(refuse());
+    let run = line.with_last_separator(start(0)..end(last) + shared, &body.sep, marks);
+    let as_marked = line.cut(&run, &body).is_some_and(|found| {
+        let fields = |record: &[Range<usize>]| -> Vec<Range<usize>> {
+            body.skeleton.iter().zip(record).filter(|(e, _)| e.field().is_some()).map(|(_, r)| r.clone()).collect()
+        };
+        found.rows.iter().map(|record| fields(record)).eq(runs.iter().cloned())
+    });
+    if !as_marked {
+        return Err(unclear(line, &body, &runs, names, row).unwrap_or_else(refuse));
     }
     let inside = segments.iter().flat_map(|s| s.iter().copied()).collect();
     Ok(Some((run, body, inside)))
+}
+
+/// What in marked line `row`, `line`, keeps `body` from cutting it into its
+/// marked records `runs`, each the tokens of its fields: the words beside a
+/// value that are also inside a value of the same field, or two fields side by
+/// side, those with a kind of token in common first. `None` where it has
+/// neither.
+fn unclear(line: &Line, body: &Body, runs: &[Vec<Range<usize>>], names: &[String], row: usize) -> Option<BuildError> {
+    let fields = body.fields();
+    let name = |k: usize| names[fields[k]].clone();
+    let values: Vec<(usize, &Range<usize>)> = runs.iter().flat_map(|record| record.iter().enumerate()).collect();
+    for pair in values.windows(2) {
+        let between = pair[0].1.end..pair[1].1.start;
+        let Some(text) = line.run_text(&between) else { continue };
+        let words: Vec<String> = between.map(|t| line.tok_text(t).to_string()).collect();
+        for side in [pair[0].0, pair[1].0] {
+            if runs.iter().any(|record| record[side].clone().any(|t| line.reads(t, &words))) {
+                return Some(BuildError::Inside { field: name(side), words: text.to_string(), line: row });
+            }
+        }
+    }
+    let kinds = |k: usize| runs.iter().flat_map(move |record| line.toks[record[k].clone()].iter().map(|t| t.kind));
+    let share_a_kind = |a: usize, b: usize| kinds(a).any(|x| kinds(b).any(|y| x == y));
+    let together: Vec<(usize, usize)> = values
+        .windows(2)
+        .filter(|pair| pair[0].1.end == pair[1].1.start)
+        .map(|pair| (pair[0].0, pair[1].0))
+        .collect();
+    let (first, second) =
+        together.iter().copied().find(|&(a, b)| share_a_kind(a, b)).or(together.first().copied())?;
+    Some(BuildError::Adjacent { first: name(first), second: name(second), line: row })
 }
 
 /// Place every mark of the marked examples, which are the first lines; the
@@ -1278,6 +1588,7 @@ fn mark(spec: &Spec<'_>, names: &[String], lines: &mut [Line]) -> Result<(), Bui
             lines[row].records = Some((run, body));
             inside = marks;
         }
+        let mut placed: Vec<Vec<At>> = vec![Vec::new(); names.len()];
         for (k, (m, name)) in example.marks.iter().zip(&full).enumerate() {
             let field = || name.clone();
             let f = names.iter().position(|n| n == name).expect("every mark's name is a field");
@@ -1296,15 +1607,15 @@ fn mark(spec: &Spec<'_>, names: &[String], lines: &mut [Line]) -> Result<(), Bui
                     return Err(BuildError::Mistyped { field: field(), hint, value: value.to_string(), line: row });
                 }
             }
-            if inside.contains(&k) {
-                continue;
+            if !inside.contains(&k) {
+                placed[f].push(at);
             }
-            let at = match lines[row].want[f].take() {
-                None => at,
-                Some(Want::Marked(before)) => {
-                    lines[row].listed(before, at).ok_or_else(|| BuildError::Repeated { field: field(), line: row })?
-                }
-                Some(Want::Found(..)) => unreachable!("marks are placed before any hint"),
+        }
+        for (f, mut ats) in placed.into_iter().enumerate() {
+            let at = match ats.len() {
+                0 => continue,
+                1 => ats.swap_remove(0),
+                _ => lines[row].list(f, &names[f], &ats, example, &full, row)?,
             };
             lines[row].want[f] = Some(Want::Marked(at));
         }
@@ -1356,23 +1667,19 @@ fn hint(spec: &Spec<'_>, names: &[String], lines: &mut [Line]) -> Result<(), Bui
     Ok(())
 }
 
-/// The lines with a token, grouped by the kinds of their tokens, the
-/// groups in the order of their first lines.
-fn groups_of(lines: &[Line]) -> Vec<Group> {
+/// The lines with a token, grouped by the `key` of each, which is another for
+/// lines with other kinds of tokens; a line with no key is in no group. The
+/// groups are in the order of their first lines.
+fn groups_of<K: Eq + std::hash::Hash>(lines: &[Line], key: impl Fn(usize, &Line) -> Option<K>) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
-    let mut index: HashMap<Vec<TokenKind>, usize> = HashMap::new();
-    for (row, line) in lines.iter().enumerate() {
-        if line.toks.is_empty() {
-            continue;
+    let mut index: HashMap<K, usize> = HashMap::new();
+    for (row, line) in lines.iter().enumerate().filter(|(_, line)| !line.toks.is_empty()) {
+        let Some(key) = key(row, line) else { continue };
+        let g = *index.entry(key).or_insert(groups.len());
+        if g == groups.len() {
+            groups.push(Group { rows: Vec::new(), kinds: line.kinds() });
         }
-        let kinds: Vec<TokenKind> = line.toks.iter().map(|t| t.kind).collect();
-        match index.get(&kinds) {
-            Some(&g) => groups[g].rows.push(row),
-            None => {
-                index.insert(kinds.clone(), groups.len());
-                groups.push(Group { rows: vec![row], kinds });
-            }
-        }
+        groups[g].rows.push(row);
     }
     groups
 }
@@ -1439,6 +1746,15 @@ fn places_of(lines: &[Line], group: &Group, names: &[String], given: &[Given]) -
             }
             fixed = Some(at);
         }
+        if let Some(At::List(run, one)) = &fixed {
+            for &row in &group.rows {
+                if let Some(Want::Marked(At::List(_, own))) = &lines[row].want[f]
+                    && !lines[row].cuts_alike(run, Some(own), Some(one))
+                {
+                    return Err(disagree(row));
+                }
+            }
+        }
         out.push(fixed);
     }
     for a in 0..out.len() {
@@ -1464,17 +1780,23 @@ fn places_of(lines: &[Line], group: &Group, names: &[String], given: &[Given]) -
     }
     let mut records: Option<(Range<usize>, Body)> = None;
     for &row in &group.rows {
-        let Some(here) = &lines[row].records else { continue };
-        match &records {
-            None => records = Some(here.clone()),
-            Some(seen) if seen == here => {}
-            Some((_, body)) => {
-                let field = names[body.fields()[0]].clone();
-                return Err(BuildError::Records { field, line: row });
-            }
-        }
+        let Some((run, body)) = &lines[row].records else { continue };
+        let both = match records {
+            None => Some(body.clone()),
+            Some((seen, one)) if seen == *run => one.united(body),
+            Some(_) => None,
+        };
+        let differs = || BuildError::Disagree { field: names[body.fields()[0]].clone(), line: row };
+        records = Some((run.clone(), both.ok_or_else(differs)?));
     }
     if let Some((run, body)) = &records {
+        for &row in &group.rows {
+            if let Some((_, own)) = &lines[row].records
+                && !lines[row].cuts_alike(run, Some(own), Some(body))
+            {
+                return Err(BuildError::Disagree { field: names[body.fields()[0]].clone(), line: row });
+            }
+        }
         for (f, at) in out.iter().enumerate() {
             let t = at.as_ref().map(At::tokens);
             if t.is_some_and(|t| t.start < run.end && run.start < t.end) {
@@ -1484,6 +1806,16 @@ fn places_of(lines: &[Line], group: &Group, names: &[String], given: &[Given]) -
         }
     }
     Ok((out, records))
+}
+
+/// Whether the tokens that `placed` gives to lists and to records are
+/// repeats of theirs in `line`.
+fn repeats_as_placed(line: &Line, (at, records): &Placed) -> bool {
+    let lists = at.iter().flatten().all(|at| match at {
+        At::List(run, body) => line.cut(run, body).is_some(),
+        At::Run(_) | At::Part(..) => true,
+    });
+    lists && records.as_ref().is_none_or(|(run, body)| line.cut(run, body).is_some())
 }
 
 /// The shape a group's lines make with its fields at `at` and the records
@@ -1523,8 +1855,8 @@ fn forming(
                 layout.push(run.clone());
                 i = run.end;
             }
-            Some((f, At::List(run, sep))) => {
-                skeleton.push(Elem::List(f, sep.clone()));
+            Some((_, At::List(run, body))) => {
+                skeleton.push(Elem::List(Box::new(body.clone())));
                 layout.push(run.clone());
                 i = run.end;
             }
@@ -1556,21 +1888,39 @@ fn forming(
     Forming { skeleton, spans, parts, members, reach }
 }
 
+/// A shape's elements, and the accessors its part fields are read with.
+type Elements = (Vec<Elem>, HashMap<usize, Vec<String>>);
+
+/// The elements of `a` and `b` as one shape, with the accessors both read
+/// each part field with; `None` where their elements differ, where a field
+/// shares no accessor, or where the two cut a line's repeats differently.
+fn united(lines: &[Line], a: &Forming, b: &Forming) -> Option<Elements> {
+    if a.skeleton.len() != b.skeleton.len() || a.spans != b.spans {
+        return None;
+    }
+    let skeleton: Vec<Elem> =
+        a.skeleton.iter().zip(&b.skeleton).map(|(x, y)| x.united(y)).collect::<Option<_>>()?;
+    let parts = meet_parts(&a.parts, &b.parts)?;
+    let kept = |shape: &Forming| {
+        shape.members.iter().all(|(r, layout)| {
+            let mut elements = shape.skeleton.iter().zip(&skeleton).zip(layout);
+            elements.all(|((own, one), run)| lines[*r].cuts_alike(run, own.body(), one.body()))
+        })
+    };
+    (kept(a) && kept(b)).then_some((skeleton, parts))
+}
+
 /// Merge each shape into the first before it with the same elements.
-fn merge_equal(shapes: &mut Vec<Forming>) {
+fn merge_equal(lines: &[Line], shapes: &mut Vec<Forming>) {
     let mut i = 0;
     while i < shapes.len() {
         let mut j = i + 1;
         while j < shapes.len() {
-            let parts = if shapes[j].skeleton == shapes[i].skeleton && shapes[j].spans == shapes[i].spans {
-                meet_parts(&shapes[i].parts, &shapes[j].parts)
-            } else {
-                None
-            };
-            match parts {
-                Some(parts) => {
+            match united(lines, &shapes[i], &shapes[j]) {
+                Some((skeleton, parts)) => {
                     let other = shapes.remove(j);
                     let shape = &mut shapes[i];
+                    shape.skeleton = skeleton;
                     shape.parts = parts;
                     shape.members.extend(other.members);
                     for (mine, theirs) in shape.reach.iter_mut().zip(other.reach) {
@@ -1646,7 +1996,7 @@ fn merge_near(
                 let mut trial = shapes.clone();
                 trial[i] = merged;
                 trial.remove(j);
-                finish(spec, lines, names, given, &trial).is_ok().then_some(trial)
+                settled(spec, lines, names, given, &trial).is_ok().then_some(trial)
             });
             match kept {
                 Some(trial) => shapes = trial,
@@ -1678,11 +2028,22 @@ fn merged_near(lines: &[Line], a: &Forming, b: &Forming) -> Option<Forming> {
     let skeleton: Vec<Elem> = pairs
         .iter()
         .map(|&(x, y)| match (x, y) {
-            (Some(x), _) => a.skeleton[x].clone(),
-            (None, Some(y)) => b.skeleton[y].clone(),
+            (Some(x), Some(y)) => a.skeleton[x].united(&b.skeleton[y]),
+            (Some(x), None) => Some(a.skeleton[x].clone()),
+            (None, Some(y)) => Some(b.skeleton[y].clone()),
             (None, None) => unreachable!("every merged element is in one shape at least"),
         })
-        .collect();
+        .collect::<Option<_>>()?;
+    let kept = |shape: &Forming, side: fn(&Paired) -> Option<usize>| {
+        shape.members.iter().all(|(r, layout)| {
+            pairs.iter().zip(&skeleton).all(|(pair, one)| {
+                side(pair).is_none_or(|e| lines[*r].cuts_alike(&layout[e], shape.skeleton[e].body(), one.body()))
+            })
+        })
+    };
+    if !kept(a, |p| p.0) || !kept(b, |p| p.1) {
+        return None;
+    }
     let lay = |shape: &Forming, side: fn(&Paired) -> Option<usize>| {
         shape
             .members
@@ -1735,7 +2096,7 @@ fn aligned_skipping(
                     _ => false,
                 }
         }
-        (p, q) => p == q,
+        (p, q) => p.united(q).is_some(),
     };
     let (m, n) = (long.skeleton.len(), short.skeleton.len());
     // Whether long[x..] pairs with short[y..], skipping only literal words
@@ -1785,30 +2146,42 @@ fn fold_eq(a: &str, b: &str) -> bool {
 
 /// Join each group with no field to the shape it aligns with best, until no
 /// group joins: a join can only widen a shape, so a group refused earlier is
-/// tried again. The groups still open are left in `open`.
-fn join(lines: &[Line], groups: &[Group], open: &mut Vec<usize>, shapes: &mut [Forming]) {
+/// tried again. A shape takes only the lines whose words repeat as its lists
+/// and records do, and the other lines of the group become a group of their
+/// own. The groups still open are left in `open`.
+fn join(lines: &[Line], groups: &mut Vec<Group>, open: &mut Vec<usize>, shapes: &mut [Forming]) {
     loop {
         let mut joined = false;
         let mut still: Vec<usize> = Vec::with_capacity(open.len());
         for &g in open.iter() {
             let group = &groups[g];
             let glits = group_literals(lines, group);
-            let mut best: Option<(usize, Vec<Range<usize>>, Score)> = None;
-            for (s, shape) in shapes.iter().enumerate() {
-                let lits = literals(lines, shape);
-                if let Some((layout, score)) = place(&shape.skeleton, &lits, &group.kinds, &glits)
-                    && best.as_ref().is_none_or(|(_, _, b)| score > *b)
-                    && records_align(lines, &group.rows, &shape.skeleton, &layout)
-                {
-                    best = Some((s, layout, score));
+            let mut best: Option<Joining> = None;
+            for (shape, form) in shapes.iter().enumerate() {
+                let lits = literals(lines, form);
+                let track = Track { skeleton: &form.skeleton, lits: &lits, repeats: None };
+                let Some(mut found) = align(track, &group.kinds, &glits) else { continue };
+                if best.as_ref().is_some_and(|b| found.score <= b.score) {
+                    continue;
+                }
+                let layout = found.rows.swap_remove(0);
+                let (rows, others): (Vec<usize>, Vec<usize>) =
+                    group.rows.iter().copied().partition(|&r| repeats_align(&lines[r], &form.skeleton, &layout));
+                if !rows.is_empty() {
+                    best = Some(Joining { shape, layout, score: found.score, rows, others });
                 }
             }
-            match best {
-                Some((s, layout, _)) => {
-                    shapes[s].members.extend(group.rows.iter().map(|&r| (r, layout.clone())));
-                    joined = true;
-                }
-                None => still.push(g),
+            let Some(Joining { shape, layout, rows, others, .. }) = best else {
+                still.push(g);
+                continue;
+            };
+            joined = true;
+            shapes[shape].members.extend(rows.iter().map(|&r| (r, layout.clone())));
+            groups[g].rows = rows;
+            if !others.is_empty() {
+                still.push(groups.len());
+                let kinds = groups[g].kinds.clone();
+                groups.push(Group { rows: others, kinds });
             }
         }
         *open = still;
@@ -1818,87 +2191,234 @@ fn join(lines: &[Line], groups: &[Group], open: &mut Vec<usize>, shapes: &mut [F
     }
 }
 
-/// Whether every records element of `skeleton` takes, in each line of
-/// `rows`, tokens `layout` says that cut into records of its body.
-fn records_align(lines: &[Line], rows: &[usize], skeleton: &[Elem], layout: &[Range<usize>]) -> bool {
+/// How lines of a group join a shape.
+struct Joining {
+    shape: usize,
+    /// The tokens each element of the shape takes in them.
+    layout: Vec<Range<usize>>,
+    score: Score,
+    /// The lines that join.
+    rows: Vec<usize>,
+    /// The group's other lines.
+    others: Vec<usize>,
+}
+
+/// Whether the tokens that `layout` gives to the lists and records of
+/// `skeleton` are repeats of theirs in `line`; a list can have no tokens.
+fn repeats_align(line: &Line, skeleton: &[Elem], layout: &[Range<usize>]) -> bool {
     skeleton.iter().zip(layout).all(|(elem, run)| match elem {
-        Elem::Records(body) => rows.iter().all(|&r| lines[r].pieces(run, body).is_some()),
-        _ => true,
+        Elem::List(_) if run.is_empty() => true,
+        Elem::List(body) | Elem::Records(body) => line.cut(run, body).is_some(),
+        Elem::Col(_) | Elem::Field(_) | Elem::Part(..) => true,
     })
 }
 
-/// One state of an alignment: its best score, how many alignments reach
-/// it with that score (two meaning more than one), and the column the best
-/// came from.
+/// A row of elements with which tokens are aligned.
 #[derive(Clone, Copy)]
+struct Track<'a> {
+    skeleton: &'a [Elem],
+    /// The text of each column element that has one.
+    lits: &'a [Option<String>],
+    /// Where the row repeats, the words between two repeats, and what the
+    /// marks show of the values of each element that is a field.
+    repeats: Option<(&'a [String], &'a [Seen])>,
+}
+
+impl Track<'_> {
+    /// Whether a value of element `e`, a field of a row that repeats, can also
+    /// contain what is directly after it: the word there, the separator, or the
+    /// kind of token with which the next field begins.
+    fn unclear_end(&self, e: usize) -> bool {
+        let Some((sep, seen)) = self.repeats else { return false };
+        let next = match self.skeleton.get(e + 1) {
+            Some(Elem::Field(_)) => e + 1,
+            Some(_) => return seen[e].inner,
+            None if !sep.is_empty() => return seen[e].parted,
+            None => 0,
+        };
+        seen[next].kinds.iter().any(|value| seen[e].kinds.iter().any(|kinds| kinds.contains(&value[0])))
+    }
+
+    /// Per element, whether only the kinds of the tokens show which of them are
+    /// a value of it: a field that ends unclearly, and the field after it.
+    fn by_kinds(&self) -> Vec<bool> {
+        let fields: Vec<usize> =
+            (0..self.skeleton.len()).filter(|&e| matches!(self.skeleton[e], Elem::Field(_))).collect();
+        let unclear: Vec<bool> = fields.iter().map(|&e| self.unclear_end(e)).collect();
+        let mut out = vec![false; self.skeleton.len()];
+        for (i, &e) in fields.iter().enumerate() {
+            let before = if i == 0 { fields.len() - 1 } else { i - 1 };
+            out[e] = unclear[i] || unclear[before];
+        }
+        out
+    }
+}
+
+/// Tokens aligned with a row of elements.
+struct Aligned {
+    /// The tokens each element takes, for each time the row is there.
+    rows: Vec<Vec<Range<usize>>>,
+    /// Whether the words between two repeats also follow the last one.
+    closed: bool,
+    score: Score,
+}
+
+/// One state of an alignment: its best score, how many alignments reach it
+/// with that score (none, one, or two for more), and the state before it on
+/// the best.
+#[derive(Clone, Copy, Default)]
 struct Cell {
     score: Score,
     ways: u8,
     from: usize,
 }
 
-/// Offer `slot` the state `from`, moved on by `matching` literals and
-/// `empty` empty fields, arriving from column `column`.
-fn offer(slot: &mut Option<Cell>, from: Cell, matching: u32, empty: u32, column: usize) {
-    let score = (from.score.0 + matching, Reverse((from.score.1).0 + empty));
-    match slot {
-        Some(cell) if cell.score > score => {}
-        Some(cell) if cell.score == score => cell.ways = (cell.ways + from.ways).min(2),
-        _ => *slot = Some(Cell { score, ways: from.ways, from: column }),
+impl Cell {
+    /// Take `way`, another way to this state, where it is better, and count
+    /// it where it is as good.
+    fn offer(&mut self, way: Cell) {
+        if self.ways == 0 || way.score > self.score {
+            *self = way;
+        } else if way.score == self.score {
+            self.ways = 2;
+        }
+    }
+
+    /// This state with `more` added to its score.
+    fn plus(self, more: Score) -> Cell {
+        Cell { score: self.score + more, ..self }
     }
 }
 
-/// The tokens each element of a shape takes among a group's columns: the
-/// alignment matching the most literals, then leaving the fewest fields
-/// empty, where exactly one alignment does. A column element takes one
-/// token of its kind and is refused where both sides are literals that
-/// differ under case; a part takes one token of its kind; a field takes any
-/// run, empty included.
-fn place(
-    skeleton: &[Elem],
-    shape_lits: &[Option<String>],
-    kinds: &[TokenKind],
-    group_lits: &[Option<String>],
-) -> Option<(Vec<Range<usize>>, Score)> {
-    let (m, n) = (skeleton.len(), kinds.len());
-    let mut dp: Vec<Vec<Option<Cell>>> = vec![vec![None; n + 1]; m + 1];
-    dp[0][0] = Some(Cell { score: (0, Reverse(0)), ways: 1, from: 0 });
-    for e in 0..m {
-        for c in 0..=n {
-            let Some(cell) = dp[e][c] else { continue };
-            match &skeleton[e] {
+/// The tokens each element of `track` takes among tokens of `kinds` with
+/// `texts`, every token taken: the alignment with the greatest [`Score`],
+/// where exactly one has it. A column element takes one token of its kind
+/// and is refused where both sides are literals that differ under case; a
+/// part takes one token of its kind; a field takes any run, empty included.
+///
+/// Where the row repeats, every repeat has its first element, and a field
+/// takes a token at which the separator begins only where a marked value of
+/// it does. Where only the kinds of the tokens show which of them are a value,
+/// it has the kinds of a marked one, and every such way to cut the tokens is as
+/// good.
+fn align(track: Track<'_>, kinds: &[TokenKind], texts: &[Option<String>]) -> Option<Aligned> {
+    let (m, n) = (track.skeleton.len(), kinds.len());
+    let (sep, seen) = track.repeats.unwrap_or((&[], &[]));
+    let by_kinds = track.by_kinds();
+    // With no words between two repeats, each begins in the state in which
+    // the one before it ends, `m`, and takes a token at once.
+    let adjoining = track.repeats.is_some() && sep.is_empty();
+    let begin = if adjoining { m } else { 0 };
+    let separates: Vec<bool> = (0..n)
+        .map(|c| {
+            let here = &texts[c..];
+            !sep.is_empty() && here.len() >= sep.len() && sep.iter().zip(here).all(|(s, t)| t.as_ref() == Some(s))
+        })
+        .collect();
+    let takes = |e: usize, c: usize| c < n && (!separates[c] || seen[e].parted);
+    let shown = |e: usize, c: usize| {
+        let of_its_kinds = seen.get(e).is_some_and(|s| s.kinds.iter().any(|k| k.contains(&kinds[c])));
+        Score { shown: u32::from(of_its_kinds), ..Score::default() }
+    };
+    let at = |c: usize, state: usize| c * (m + 1) + state;
+    let mut cells = vec![Cell::default(); (n + 1) * (m + 1)];
+    let start = at(0, begin);
+    cells[start].ways = 1;
+    // The run of tokens each field has open, from the state before it.
+    let mut open = vec![Cell::default(); m];
+    for c in 0..=n {
+        for (e, run) in open.iter_mut().enumerate() {
+            if run.ways == 0 {
+                continue;
+            }
+            cells[at(c, e + 1)].offer(*run);
+            *run = if takes(e, c) { run.plus(shown(e, c)) } else { Cell::default() };
+        }
+        for state in 0..m {
+            let state = if adjoining { state + 1 } else { state };
+            let e = state % m;
+            let cell = Cell { from: at(c, state), ..cells[at(c, state)] };
+            if cell.ways == 0 {
+                continue;
+            }
+            match &track.skeleton[e] {
                 Elem::Col(kind) if c < n && kinds[c] == *kind => {
-                    let matching = match (&shape_lits[e], &group_lits[c]) {
-                        (Some(a), Some(b)) if fold_eq(a, b) => Some(1),
-                        (Some(_), Some(_)) => None,
-                        _ => Some(0),
+                    let literals = match (&track.lits[e], &texts[c]) {
+                        (Some(a), Some(b)) if fold_eq(a, b) => 1,
+                        (Some(_), Some(_)) => continue,
+                        _ => 0,
                     };
-                    if let Some(matching) = matching {
-                        offer(&mut dp[e + 1][c + 1], cell, matching, 0, c);
+                    cells[at(c + 1, e + 1)].offer(cell.plus(Score { literals, ..Score::default() }));
+                }
+                Elem::Part(_, kind) if c < n && kinds[c] == *kind => cells[at(c + 1, e + 1)].offer(cell),
+                Elem::Col(_) | Elem::Part(..) => {}
+                Elem::Field(_) | Elem::List(_) | Elem::Records(_) => {
+                    if !adjoining || e > 0 {
+                        cells[at(c, e + 1)].offer(cell.plus(Score { empty: Reverse(1), ..Score::default() }));
+                    }
+                    let marked = seen.get(e).map_or(&[][..], |s| &s.kinds[..]);
+                    for (i, value) in marked.iter().enumerate() {
+                        let end = c + value.len();
+                        let counted = marked[..i].iter().any(|v| v.len() == value.len());
+                        if counted || !(c..end).all(|t| takes(e, t)) {
+                            continue;
+                        }
+                        let exact = marked.iter().any(|v| v[..] == kinds[c..end]);
+                        let run = (c..end).fold(cell, |way, t| way.plus(shown(e, t)));
+                        let more = match (by_kinds[e], exact) {
+                            (true, true) => Score::default(),
+                            (true, false) => continue,
+                            (false, _) => Score { exact: u32::from(exact), sized: 1, ..Score::default() },
+                        };
+                        cells[at(end, e + 1)].offer(run.plus(more));
+                    }
+                    if takes(e, c) && !by_kinds[e] {
+                        open[e].offer(cell.plus(shown(e, c)));
                     }
                 }
-                Elem::Part(_, kind) if c < n && kinds[c] == *kind => offer(&mut dp[e + 1][c + 1], cell, 0, 0, c),
-                Elem::Field(_) | Elem::List(..) | Elem::Records(_) => {
-                    for (to, slot) in dp[e + 1].iter_mut().enumerate().skip(c) {
-                        offer(slot, cell, 0, u32::from(to == c), c);
-                    }
-                }
-                _ => {}
             }
         }
+        if c < n && separates[c] && cells[at(c, m)].ways > 0 {
+            let words = sep.iter().fold(Score::default(), |sum, _| sum + Score { shown: 1, ..Score::default() });
+            let way = Cell { from: at(c, m), ..cells[at(c, m)] };
+            cells[at(c + sep.len(), 0)].offer(way.plus(words));
+        }
     }
-    let end = dp[m][n]?;
-    if end.ways != 1 {
+    let mut best = Cell::default();
+    let closing = (!sep.is_empty()).then(|| at(n, 0));
+    for end in [at(n, m)].into_iter().chain(closing).filter(|&end| cells[end].ways > 0) {
+        best.offer(Cell { from: end, ..cells[end] });
+    }
+    if best.ways != 1 {
         return None;
     }
-    let mut layout = vec![0..0; m];
-    let mut c = n;
-    for e in (0..m).rev() {
-        let cell = dp[e + 1][c].expect("every state on the one best alignment is reached");
-        layout[e] = cell.from..c;
-        c = cell.from;
+    let mut path = vec![best.from];
+    while path[path.len() - 1] != start {
+        path.push(cells[path[path.len() - 1]].from);
     }
-    Some((layout, end.score))
+    // Where each element of each repeat begins, and where its last ends.
+    let mut bounds: Vec<Vec<usize>> = Vec::new();
+    for state in path.into_iter().rev() {
+        let (c, state) = (state / (m + 1), state % (m + 1));
+        if let Some(row) = bounds.last_mut()
+            && (adjoining || state != begin)
+        {
+            row.push(c);
+        }
+        if state == begin {
+            bounds.push(vec![c]);
+        }
+    }
+    let begun = bounds.last().is_some_and(|row| row.len() == 1);
+    if begun {
+        bounds.pop();
+    }
+    let rows: Vec<Vec<Range<usize>>> =
+        bounds.iter().map(|row| row.windows(2).map(|w| w[0]..w[1]).collect()).collect();
+    if track.repeats.is_some() && (rows.is_empty() || rows.iter().any(|row| row[0].is_empty())) {
+        return None;
+    }
+    Some(Aligned { rows, closed: begun && !adjoining, score: best.score })
 }
 
 /// What is next to a field in a shape.
@@ -2036,12 +2556,15 @@ fn carry(
                     (!reads.is_empty()).then_some(At::Part(run.start, reads))
                 }
                 Elem::Part(..) => None,
-                Elem::List(_, sep) => Some(At::List(run, sep.clone())),
+                Elem::List(body) => {
+                    let repeats = group.rows.iter().all(|&r| lines[r].cut(&run, body).is_some());
+                    repeats.then(|| At::List(run, (**body).clone()))
+                }
                 _ => Some(At::Run(run)),
             };
             if let Some(placed) = placed {
                 at[f] = Some(placed);
-                reach[f] = Reach::Anchored(s);
+                reach[f] = Reach::Anchored(shape.members[0].0);
                 break;
             }
         }
@@ -2103,17 +2626,10 @@ fn atom(kind: TokenKind, shapes: &ShapeSet) -> String {
 /// others opening before its first element and bound after its last. A
 /// field is bound under the last part of its name, since TREX names a
 /// capture inside a capture after both.
-fn spell(
-    lines: &[Line],
-    shape: &Forming,
-    names: &[String],
-    shapes: &ShapeSet,
-    mint: Mint,
-    mints: &[Option<String>],
-) -> Vec<Spelled> {
+fn spell(lines: &[Line], shape: &Forming, names: &[String], how: Spelling<'_>) -> Vec<Spelled> {
     let bound: Vec<&str> =
         names.iter().map(|n| n.rsplit('.').next().expect("a split yields a part")).collect();
-    let mut out = spell_elements(lines, shape, &bound, shapes, mint, mints, true);
+    let mut out = spell_elements(lines, shape, &bound, how, None);
     let mut opens: Vec<String> = vec![String::new(); out.len()];
     let mut closes: Vec<String> = vec![String::new(); out.len()];
     for (f, span) in &shape.spans {
@@ -2133,19 +2649,70 @@ fn spell(
     out
 }
 
+/// What decides how elements are spelled, beside their texts.
+#[derive(Clone, Copy)]
+struct Spelling<'a> {
+    /// The declared shapes the lines are lexed under.
+    shapes: &'a ShapeSet,
+    mint: Mint,
+    /// Each field's atom as one word token, where its values share a
+    /// constant part.
+    mints: &'a [Option<String>],
+    /// Whether a match can start and end inside a longer line.
+    unanchored: bool,
+}
+
+/// What a field's place in a shape decides about how its values are spelled.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    /// How values with different numbers of tokens are spelled.
+    form: Form,
+    /// In a repeat that can end inside a line, the words that can follow a
+    /// value and that no value has inside it.
+    after: &'a [Words],
+}
+
+/// How values of a field with different numbers of tokens are spelled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// Free text up to the end of the line.
+    Free,
+    /// The tokens the values align as.
+    Aligned,
+    /// As few of those tokens as the rest of the line allows, so that a value
+    /// ends at the first separator.
+    Fewest,
+    /// One of the rows of kinds that the values have, the longest first.
+    Rows,
+}
+
+/// Words of a line as a pattern spells them, with the kind of the first.
+struct Words {
+    kind: TokenKind,
+    spelled: String,
+}
+
+impl Place<'_> {
+    /// What keeps a token of one of `kinds` from being the first of the words
+    /// after a value; `None` where those begin with a token of another kind.
+    fn guard(&self, kinds: &[TokenKind]) -> Option<String> {
+        let words: Vec<&str> =
+            self.after.iter().filter(|w| kinds.contains(&w.kind)).map(|w| w.spelled.as_str()).collect();
+        (!words.is_empty()).then(|| format!("!~({})", words.join(" | ")))
+    }
+}
+
 /// Each element of `shape` as its branch spells it, each field bound under
-/// `bound`'s name for it; the last element ends the line where `ends_line`
-/// says, as a record's does not.
+/// `names`' name for it. `places` has the place of each element where the
+/// shape is a repeat of a line, and is `None` where it is a line.
 fn spell_elements(
     lines: &[Line],
     shape: &Forming,
     names: &[&str],
-    shapes: &ShapeSet,
-    mint: Mint,
-    mints: &[Option<String>],
-    ends_line: bool,
+    how: Spelling<'_>,
+    places: Option<&[Place<'_>]>,
 ) -> Vec<Spelled> {
-    let last = if ends_line { shape.skeleton.len() - 1 } else { usize::MAX };
+    let shapes = how.shapes;
     let mut out: Vec<Spelled> = Vec::with_capacity(shape.skeleton.len());
     for (e, elem) in shape.skeleton.iter().enumerate() {
         let runs: Vec<(usize, &[Tok])> =
@@ -2189,11 +2756,25 @@ fn spell_elements(
                     .collect();
                 let several = present.iter().all(|(kinds, _)| kinds.len() > 1);
                 let library = if several { library_kind(lines, &held, shapes) } else { None };
-                let (inner, ranged, free) =
-                    field_body(&present, library, e == last, shapes, mint, mints[*f].as_deref());
-                let optional = present.len() < runs.len();
-                let wrap = |inner: &str| {
-                    if optional { format!("({inner})?:{}", names[*f]) } else { format!("({inner}):{}", names[*f]) }
+                let place = match places {
+                    Some(places) => places[e],
+                    None if e + 1 == shape.skeleton.len() => Place { form: Form::Free, after: &[] },
+                    None => Place { form: Form::Aligned, after: &[] },
+                };
+                let (inner, ranged, free) = field_body(&present, library, place, how, how.mints[*f].as_deref());
+                let absent = present.len() < runs.len();
+                let count = match place.form {
+                    _ if !absent => "",
+                    Form::Fewest => "??",
+                    Form::Free | Form::Aligned | Form::Rows => "?",
+                };
+                // Where a line has no value here, the words after it are not
+                // one.
+                let begins: Vec<TokenKind> = present.iter().map(|(kinds, _)| kinds[0]).collect();
+                let guard = if absent { place.guard(&begins) } else { None };
+                let wrap = |inner: &str| match &guard {
+                    Some(guard) => format!("({guard} ({inner})){count}:{}", names[*f]),
+                    None => format!("({inner}){count}:{}", names[*f]),
                 };
                 let classes = if present.iter().all(|(kinds, _)| kinds.len() == 1) {
                     let texts: Vec<&str> = present.iter().map(|(_, t)| t[0]).collect();
@@ -2203,49 +2784,53 @@ fn spell_elements(
                 };
                 Spelled { plain: wrap(&inner), ranged: ranged.as_deref().map(wrap), classes, literal: false, free }
             }
-            Elem::List(f, sep) => {
-                let mut present: Vec<(Vec<TokenKind>, Vec<&str>)> = Vec::new();
-                let mut held: Vec<(usize, Range<usize>)> = Vec::new();
-                let mut optional = false;
-                for (r, layout) in &shape.members {
-                    let line = &lines[*r];
-                    let values = line.list_runs(&layout[e], sep);
-                    optional |= values.is_empty();
-                    for v in values {
-                        held.push((*r, v.clone()));
-                        let run = &line.toks[v];
-                        let kinds = run.iter().map(|t| t.kind).collect();
-                        let texts = run.iter().map(|t| &line.text[t.start..t.end]).collect();
-                        present.push((kinds, texts));
-                    }
+            Elem::List(body) | Elem::Records(body) => {
+                let mut repeats: Vec<(usize, Vec<Range<usize>>)> = Vec::new();
+                let (mut present, mut closed) = (0, 0);
+                for (r, layout) in shape.members.iter().filter(|(_, layout)| !layout[e].is_empty()) {
+                    let found = lines[*r].cut(&layout[e], body).expect("a member's repeats align with the body");
+                    present += 1;
+                    closed += usize::from(found.closed);
+                    repeats.extend(found.rows.into_iter().map(|row| (*r, row)));
                 }
-                let several = present.iter().all(|(kinds, _)| kinds.len() > 1);
-                let library = if several { library_kind(lines, &held, shapes) } else { None };
-                let (value, _, free) = field_body(&present, library, false, shapes, mint, mints[*f].as_deref());
-                let between: Vec<String> = sep.iter().map(|s| crate::templates::quote(s)).collect();
-                let name = names[*f];
-                let list = format!("({value}):{name} ({} ({value}):{name})*", between.join(" "));
-                let plain = if optional { format!("({list})?") } else { list };
-                Spelled { plain, free, ..Spelled::default() }
-            }
-            Elem::Records(body) => {
-                let mut pieces: Vec<(usize, Vec<Range<usize>>)> = Vec::new();
-                for (r, layout) in &shape.members {
-                    let found = lines[*r].pieces(&layout[e], body).expect("a member's records align with the record");
-                    pieces.extend(found.into_iter().map(|piece| (*r, piece)));
-                }
-                let record = Forming {
+                let one = Forming {
                     skeleton: body.skeleton.clone(),
                     spans: Vec::new(),
                     parts: HashMap::new(),
-                    members: pieces,
+                    members: repeats,
                     reach: Vec::new(),
                 };
-                let elems = spell_elements(lines, &record, names, shapes, mint, mints, false);
+                let sep: Vec<String> = body.sep.iter().map(|s| crate::templates::quote(s)).collect();
+                let sep = sep.join(" ");
+                let after: Vec<Vec<Words>> = (0..body.skeleton.len())
+                    .map(|e| if how.unanchored { body.after(e, &sep, shapes) } else { Vec::new() })
+                    .collect();
+                let places: Vec<Place<'_>> = body
+                    .track()
+                    .by_kinds()
+                    .into_iter()
+                    .zip(&after)
+                    .map(|(rows, after)| {
+                        let form = match (rows, how.unanchored) {
+                            (true, _) => Form::Rows,
+                            (false, true) => Form::Aligned,
+                            (false, false) => Form::Fewest,
+                        };
+                        Place { form, after }
+                    })
+                    .collect();
+                let elems = spell_elements(lines, &one, names, how, Some(&places));
                 let one: Vec<&str> = elems.iter().map(|s| s.plain.as_str()).collect();
                 let one = one.join(" ");
-                let between: Vec<String> = body.sep.iter().map(|s| crate::templates::quote(s)).collect();
-                let plain = format!("{one} ({} {one})*", between.join(" "));
+                let more = if sep.is_empty() { format!("({one})*") } else { format!("({sep} {one})*") };
+                let end = match closed {
+                    0 => String::new(),
+                    _ if closed == present => format!(" {sep}"),
+                    _ if body.sep.len() == 1 => format!(" {sep}?"),
+                    _ => format!(" ({sep})?"),
+                };
+                let all = format!("{one} {more}{end}");
+                let plain = if present < runs.len() { format!("({all})?") } else { all };
                 Spelled { plain, free: elems.iter().any(|s| s.free), ..Spelled::default() }
             }
         });
@@ -2398,10 +2983,11 @@ fn field_mints(lines: &[Line], shapes: &[Forming], fields: usize) -> Vec<Option<
                 let line = &lines[*r];
                 let runs: Vec<(usize, Range<usize>)> = match elem {
                     Elem::Field(f) => vec![(*f, layout[e].clone())],
-                    Elem::List(f, sep) => line.list_runs(&layout[e], sep).into_iter().map(|run| (*f, run)).collect(),
-                    Elem::Records(body) => {
-                        let pieces = line.pieces(&layout[e], body).expect("a member's records align with the record");
-                        pieces
+                    Elem::List(_) if layout[e].is_empty() => continue,
+                    Elem::List(body) | Elem::Records(body) => {
+                        let found = line.cut(&layout[e], body).expect("a member's repeats align with the body");
+                        found
+                            .rows
                             .iter()
                             .flat_map(|piece| {
                                 body.skeleton.iter().zip(piece).filter_map(|(el, run)| el.field().map(|f| (f, run.clone())))
@@ -2520,8 +3106,8 @@ fn evidenced(entry: &crate::library::Entry, sample: &str) -> bool {
 /// A field's text as its capture binds it, from the tokens each member
 /// containing it gives: its kind, with the range its values share as a
 /// candidate; a group of kinds with constant punctuation kept; the class of
-/// the kinds; else free text to the next element, or to the line's end
-/// where the field is last, which the third value says. Never a literal,
+/// the kinds; else what [`Place`] says for a field at `place`. The third value
+/// is whether that is free text to the line's end. Never a literal,
 /// since the field is what varies. A field of one word token is `whole`,
 /// the atom its byte shape over every shape is spelled as, where it has
 /// one; unless [`Mint::Off`], a word token of a longer field is the inline
@@ -2532,54 +3118,33 @@ fn evidenced(entry: &crate::library::Entry, sample: &str) -> bool {
 fn field_body(
     present: &[(Vec<TokenKind>, Vec<&str>)],
     library: Option<&str>,
-    last: bool,
-    shapes: &ShapeSet,
-    mint: Mint,
+    place: Place<'_>,
+    how: Spelling<'_>,
     whole: Option<&str>,
 ) -> (String, Option<String>, bool) {
+    let shapes = how.shapes;
     let (first, _) = present.first().expect("a field has text in a line of its shape");
     if present.iter().all(|(kinds, _)| kinds.len() > 1)
         && let Some(name) = library
     {
         return (format!("\\{{{name}}}"), None, false);
     }
+    // Where only the kinds show which tokens are a value, none of them is the
+    // first of the words after it.
+    let guard = |kind: TokenKind| if place.form == Form::Rows { place.guard(&[kind]) } else { None };
     if present.iter().all(|(k, _)| k == first) {
-        let varies = present.iter().any(|(_, t)| *t != present[0].1);
-        let mint_at = |p: usize| -> Option<String> {
-            if mint == Mint::Off || !varies || first[p] != TokenKind::Word {
-                return None;
+        let ranged = match first[..] {
+            [TokenKind::Word] if whole.is_some() => None,
+            [kind] => {
+                let texts: Vec<&str> = present.iter().map(|(_, t)| t[0]).collect();
+                range_of(kind, &texts).map(|r| match guard(kind) {
+                    Some(guard) => format!("({guard} {}{{{r}}})", atom(kind, shapes)),
+                    None => format!("{}{{{r}}}", atom(kind, shapes)),
+                })
             }
-            let texts: Vec<&str> = present.iter().map(|(_, t)| t[p]).collect();
-            minted(&texts).map(|m| format!("`{m}`"))
+            _ => None,
         };
-        if let [kind] = first[..] {
-            if kind == TokenKind::Word
-                && let Some(atom) = whole
-            {
-                return (atom.to_string(), None, false);
-            }
-            let a = atom(kind, shapes);
-            let texts: Vec<&str> = present.iter().map(|(_, t)| t[0]).collect();
-            let ranged = range_of(kind, &texts).map(|r| format!("{a}{{{r}}}"));
-            return (a, ranged, false);
-        }
-        let parts: Vec<String> = first
-            .iter()
-            .enumerate()
-            .map(|(p, kind)| {
-                let text = present[0].1[p];
-                let constant = present.iter().all(|(_, t)| t[p] == text);
-                let punct = matches!(kind, TokenKind::Punct | TokenKind::Open(_) | TokenKind::Close(_));
-                if constant && punct {
-                    return crate::templates::quote(text);
-                }
-                match mint_at(p) {
-                    Some(m) => m,
-                    None => atom(*kind, shapes),
-                }
-            })
-            .collect();
-        return (parts.join(" "), None, false);
+        return (row_of(present, how, whole, guard), ranged, false);
     }
     if present.iter().all(|(k, _)| k.len() == 1) {
         let mut atoms: Vec<String> = Vec::new();
@@ -2594,17 +3159,73 @@ fn field_body(
         }
         return (format!("[{}]", atoms.join(" ")), None, false);
     }
-    if last {
-        return (".*? $ .".to_string(), None, true);
+    match place.form {
+        Form::Free => (".*? $ .".to_string(), None, true),
+        Form::Aligned | Form::Fewest => (aligned(present, place), None, false),
+        Form::Rows => {
+            let mut rows: Vec<&[TokenKind]> = Vec::new();
+            for (kinds, _) in present {
+                if !rows.contains(&&kinds[..]) {
+                    rows.push(kinds);
+                }
+            }
+            rows.sort_by_key(|kinds| Reverse(kinds.len()));
+            let each: Vec<String> = rows
+                .iter()
+                .map(|row| {
+                    let of_them: Vec<_> = present.iter().filter(|(kinds, _)| kinds == row).cloned().collect();
+                    row_of(&of_them, how, whole, guard)
+                })
+                .collect();
+            (each.join(" | "), None, false)
+        }
     }
-    (aligned(present), None, false)
+}
+
+/// Values whose tokens are of the same kinds, token by token: its kind, or
+/// for punctuation that is the same in all of them its text, and for a word
+/// the byte shape the words there share, unless [`Mint::Off`] or where the
+/// values are all one text. A value of one word token is `whole`, where there
+/// is one. `guard` gives what keeps a token of a kind from being another word.
+fn row_of(
+    present: &[(Vec<TokenKind>, Vec<&str>)],
+    how: Spelling<'_>,
+    whole: Option<&str>,
+    guard: impl Fn(TokenKind) -> Option<String>,
+) -> String {
+    let (kinds, first) = &present[0];
+    let varies = present.iter().any(|(_, texts)| texts != first);
+    let parts: Vec<String> = kinds
+        .iter()
+        .enumerate()
+        .map(|(p, &kind)| {
+            let word = kind == TokenKind::Word;
+            let punct = matches!(kind, TokenKind::Punct | TokenKind::Open(_) | TokenKind::Close(_));
+            let texts: Vec<&str> = present.iter().map(|(_, texts)| texts[p]).collect();
+            let special = match kinds.len() {
+                1 => whole.filter(|_| word).map(str::to_string),
+                _ if punct && texts.iter().all(|t| *t == first[p]) => return crate::templates::quote(first[p]),
+                _ if word && varies && how.mint != Mint::Off => minted(&texts).map(|m| format!("`{m}`")),
+                _ => None,
+            };
+            let one = match special {
+                Some(one) => one,
+                None => atom(kind, how.shapes),
+            };
+            match guard(kind) {
+                Some(guard) => format!("({guard} {one})"),
+                None => one,
+            }
+        })
+        .collect();
+    parts.join(" ")
 }
 
 /// Runs of differing kinds aligned as [`super::infer`] aligns examples, a
 /// position some runs lack optional and a run of one kind repeated with its
-/// bounds; a constant text is kept only where it is punctuation, since the
-/// field is what varies.
-fn aligned(present: &[(Vec<TokenKind>, Vec<&str>)]) -> String {
+/// bounds, as [`Place`] says for a field at `place`; a constant text is kept
+/// only where it is punctuation, since the field is what varies.
+fn aligned(present: &[(Vec<TokenKind>, Vec<&str>)], place: Place<'_>) -> String {
     let n = present.len();
     let seqs: Vec<Vec<super::Tok>> = present
         .iter()
@@ -2628,7 +3249,17 @@ fn aligned(present: &[(Vec<TokenKind>, Vec<&str>)]) -> String {
                 slot.text = None;
             }
             slot.narrowing = None;
-            slot.spelled()
+            let spelled = slot.spelled();
+            if place.form == Form::Fewest && slot.min != slot.max {
+                return format!("{spelled}?");
+            }
+            match place.guard(&slot.kinds) {
+                Some(guard) if slot.text.is_none() => {
+                    let one = Slot { min: 1, max: 1, ..slot }.spelled();
+                    format!("({guard} {one}){}", &spelled[one.len()..])
+                }
+                _ => spelled,
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -2685,24 +3316,48 @@ fn minted_atoms(spec: &Spec<'_>, lines: &[Line], names: &[String], shapes: &[For
     Ok(Minted { atoms, declarations, set })
 }
 
-/// Spell, order, range and verify the shapes into the built pattern and
-/// its report, with each row's values cut into the records in it.
-fn finish(
+/// The shapes as one pattern.
+struct Written {
+    pattern: String,
+    parsed: crate::ast::Pattern,
+    /// The branch of each shape.
+    branches: Vec<String>,
+    /// The shapes in the order of their branches in the pattern.
+    order: Vec<usize>,
+    fields: Vec<Field>,
+    /// The `shape` lines the pattern needs.
+    declarations: Vec<String>,
+    /// The shapes under which the pattern reads the lines, those among them.
+    set: ShapeSet,
+    suggestions: Vec<(String, Vec<String>)>,
+}
+
+/// `shapes` as one pattern that rejects every counter-example: each spelled as
+/// a branch, with the ranges and classes that need to be in it, the branches
+/// with the fewest free-text fields and then the most literals first. Of each
+/// pair in `ahead`, the first shape has its branch before that of the second.
+fn write(
     spec: &Spec<'_>,
     lines: &[Line],
     names: &[String],
     given: &[Given],
     shapes: &[Forming],
-) -> Result<(Built, Parts), BuildError> {
+    ahead: &[(usize, usize)],
+) -> Result<Written, BuildError> {
     let Minted { atoms: mints, declarations, set } = minted_atoms(spec, lines, names, shapes)?;
-    let spelled: Vec<Vec<Spelled>> =
-        shapes.iter().map(|s| spell(lines, s, names, spec.shapes, spec.mint, &mints)).collect();
-    let mut order: Vec<usize> = (0..shapes.len()).collect();
-    order.sort_by_key(|&s| {
+    let how = Spelling { shapes: spec.shapes, mint: spec.mint, mints: &mints, unanchored: spec.unanchored };
+    let spelled: Vec<Vec<Spelled>> = shapes.iter().map(|s| spell(lines, s, names, how)).collect();
+    let mut waiting: Vec<usize> = (0..shapes.len()).collect();
+    waiting.sort_by_key(|&s| {
         let free = spelled[s].iter().filter(|e| e.free).count();
         let literal = spelled[s].iter().filter(|e| e.literal).count();
         (free, Reverse(literal), Reverse(shapes[s].members.len()), s)
     });
+    let mut order: Vec<usize> = Vec::with_capacity(shapes.len());
+    while !waiting.is_empty() {
+        let next = waiting.iter().position(|s| !ahead.iter().any(|(first, then)| then == s && waiting.contains(first)));
+        order.push(waiting.remove(next.expect("no shape is ahead of itself")));
+    }
     let branch = |s: usize, enabled: &[Option<usize>]| -> String {
         let body: Vec<&str> = spelled[s]
             .iter()
@@ -2790,63 +3445,237 @@ fn finish(
     }
     let parsed = parse(&pattern)?;
     let fields = fields_built(names, given, shapes, &parsed)?;
-    let mut position = vec![0; shapes.len()];
-    for (p, &s) in order.iter().enumerate() {
-        position[s] = p;
-    }
-    let mut rows: Vec<Row> =
-        lines.iter().map(|l| Row { text: l.text.clone(), shape: None, values: vec![None; names.len()] }).collect();
-    let mut parts: Parts = vec![Vec::new(); lines.len()];
-    for (s, shape) in shapes.iter().enumerate() {
-        for (row, layout) in &shape.members {
-            let line = &lines[*row];
-            let (got, cut) = read_back(&set, line, &parsed, &fields)
-                .ok_or_else(|| BuildError::Uncovered { line: *row, pattern: pattern.clone() })?;
-            parts[*row] = cut;
-            for (f, name) in names.iter().enumerate() {
-                let want = shape
-                    .value_of(line, layout, f)
-                    .map(|v| match v {
-                        Value::One(one) if fields[f].list => Value::Many(vec![one]),
-                        v => v,
-                    });
-                if want != got[f] {
-                    let got = got[f].clone();
-                    return Err(BuildError::Wrong { line: *row, field: name.clone(), want, got, pattern });
-                }
+    let branches: Vec<String> = (0..shapes.len()).map(|s| branch(s, &enabled[s])).collect();
+    Ok(Written { pattern, parsed, branches, order, fields, declarations, set, suggestions })
+}
+
+impl Written {
+    /// What the pattern reads from a line of `shape`: its values, and those of
+    /// each record in it. An error where a value is not as placed.
+    fn read(
+        &self,
+        lines: &[Line],
+        names: &[String],
+        shape: &Forming,
+        (row, layout): &Member,
+    ) -> Result<(Values, Vec<Values>), BuildError> {
+        let line = &lines[*row];
+        let (got, parts) = read_back(&self.set, line, &self.parsed, &self.fields)
+            .ok_or_else(|| BuildError::Uncovered { line: *row, pattern: self.pattern.clone() })?;
+        for (f, name) in names.iter().enumerate() {
+            let want = shape.value_of(line, layout, f).map(|v| match v {
+                Value::One(one) if self.fields[f].list => Value::Many(vec![one]),
+                v => v,
+            });
+            if want != got[f] {
+                let (field, got, pattern) = (name.clone(), got[f].clone(), self.pattern.clone());
+                return Err(BuildError::Wrong { line: *row, field, want, got, pattern });
             }
-            rows[*row] = Row { text: line.text.clone(), shape: Some(position[s]), values: got };
+        }
+        Ok((got, parts))
+    }
+
+    /// The built pattern and its report, with what it reads from each line in
+    /// `rows`.
+    fn built(self, spec: &Spec<'_>, shapes: &[Forming], rows: Vec<Row>) -> Built {
+        let position = |s: usize| self.order.iter().position(|&o| o == s).expect("every shape has a branch");
+        let shape_of = |row: usize| {
+            shapes.iter().position(|s| s.members.iter().any(|(r, _)| *r == row)).expect("the line is in a shape")
+        };
+        let shown = self
+            .order
+            .iter()
+            .map(|&s| {
+                let mut members: Vec<usize> = shapes[s].members.iter().map(|(r, _)| *r).collect();
+                members.sort_unstable();
+                let reach = shapes[s]
+                    .reach
+                    .iter()
+                    .map(|r| match r {
+                        Reach::Anchored(row) => Reach::Anchored(position(shape_of(*row))),
+                        other => *other,
+                    })
+                    .collect();
+                Shape { pattern: self.branches[s].clone(), lines: members, reach }
+            })
+            .collect();
+        Built {
+            pattern: self.pattern,
+            fields: self.fields,
+            shapes: shown,
+            rows,
+            records: Vec::new(),
+            name: "extract".to_string(),
+            counters: spec.counters.to_vec(),
+            unanchored: spec.unanchored,
+            declarations: self.declarations,
+            suggestions: self.suggestions,
         }
     }
-    let built_shapes = order
-        .iter()
-        .map(|&s| {
-            let mut members: Vec<usize> = shapes[s].members.iter().map(|(r, _)| *r).collect();
-            members.sort_unstable();
-            let reach = shapes[s]
-                .reach
-                .iter()
-                .map(|r| match r {
-                    Reach::Anchored(from) => Reach::Anchored(position[*from]),
-                    other => *other,
-                })
-                .collect();
-            Shape { pattern: branch(s, &enabled[s]), lines: members, reach }
-        })
-        .collect();
-    let built = Built {
-        pattern,
-        fields,
-        shapes: built_shapes,
-        rows,
-        records: Vec::new(),
-        name: "extract".to_string(),
-        counters: spec.counters.to_vec(),
-        unanchored: spec.unanchored,
-        declarations,
-        suggestions,
-    };
-    Ok((built, parts))
+}
+
+/// Why no pattern of some shapes reads every line as placed.
+struct Failed {
+    error: Box<BuildError>,
+    /// The lines read otherwise, none where the pattern fails for another
+    /// reason.
+    misread: Vec<Misread>,
+}
+
+impl From<BuildError> for Failed {
+    fn from(error: BuildError) -> Failed {
+        Failed { error: Box::new(error), misread: Vec::new() }
+    }
+}
+
+/// A line that the pattern reads other than as placed.
+struct Misread {
+    row: usize,
+    /// The shape it is a line of.
+    shape: usize,
+    /// The shape whose branch reads the whole line before the branch of its own.
+    by: Option<usize>,
+}
+
+/// The pattern of `shapes` with its report, and each line's values cut into the
+/// records in it. A branch that reads a line of another shape comes after the
+/// branch of that shape; where two branches read a line of each other, and
+/// where a branch misreads a line of its own, there is no such pattern.
+fn settled(
+    spec: &Spec<'_>,
+    lines: &[Line],
+    names: &[String],
+    given: &[Given],
+    shapes: &[Forming],
+) -> Result<(Built, Parts), Failed> {
+    let mut ahead: Vec<(usize, usize)> = Vec::new();
+    loop {
+        let written = write(spec, lines, names, given, shapes, &ahead)?;
+        let mut rows: Vec<Row> =
+            lines.iter().map(|l| Row { text: l.text.clone(), shape: None, values: vec![None; names.len()] }).collect();
+        let mut parts: Parts = vec![Vec::new(); lines.len()];
+        let mut misread: Vec<Misread> = Vec::new();
+        let mut first: Option<BuildError> = None;
+        for (at, &s) in written.order.iter().enumerate() {
+            for member in &shapes[s].members {
+                match written.read(lines, names, &shapes[s], member) {
+                    Ok((values, cut)) => {
+                        let row = &mut rows[member.0];
+                        (row.shape, row.values) = (Some(at), values);
+                        parts[member.0] = cut;
+                    }
+                    Err(error) => {
+                        misread.push(Misread { row: member.0, shape: s, by: None });
+                        first.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        let Some(error) = first else {
+            return Ok((written.built(spec, shapes, rows), parts));
+        };
+        let mut reorders = false;
+        for m in &mut misread {
+            let before = written.order.iter().copied().take_while(|&s| s != m.shape);
+            for s in before {
+                let alone = crate::parser::parse_with_shapes(&written.branches[s], &written.set)
+                    .map_err(|e| BuildError::Unparsed { pattern: written.branches[s].clone(), msg: e.msg })?;
+                if whole_match(&written.set, &lines[m.row], &alone).is_some() {
+                    m.by = Some(s);
+                    break;
+                }
+            }
+            if let Some(by) = m.by
+                && !is_ahead(&ahead, by, m.shape)
+                && !is_ahead(&ahead, m.shape, by)
+            {
+                ahead.push((m.shape, by));
+                reorders = true;
+            }
+        }
+        if !reorders {
+            return Err(Failed { error: Box::new(error), misread });
+        }
+    }
+}
+
+/// Whether `ahead` puts the branch of shape `a` before that of shape `b`, the
+/// pairs taken one after another.
+fn is_ahead(ahead: &[(usize, usize)], a: usize, b: usize) -> bool {
+    let mut after: Vec<usize> = vec![a];
+    let mut next = 0;
+    while let Some(&s) = after.get(next) {
+        let more = ahead.iter().filter(|(first, then)| *first == s && !after.contains(then));
+        let more: Vec<usize> = more.map(|(_, then)| *then).collect();
+        after.extend(more);
+        next += 1;
+    }
+    a != b && after.contains(&b)
+}
+
+/// Move lines that keep the pattern of `shapes` from reading every line as
+/// placed into `apart`, those in `misread` or the ones that widen the branches
+/// that misread them; a marked example stays. Whether there is such a line that
+/// is not there yet.
+fn set_apart(
+    spec: &Spec<'_>,
+    lines: &[Line],
+    names: &[String],
+    given: &[Given],
+    shapes: &[Forming],
+    misread: &[Misread],
+    apart: &mut Apart,
+) -> bool {
+    let examples = spec.marked.len();
+    let mut out: Vec<(usize, bool)> = Vec::new();
+    for m in misread {
+        let of_shape = |s: usize| shapes[s].members.iter().map(|(row, _)| *row);
+        match m.by {
+            Some(by) if shapes[by].is_bare() => out.extend(of_shape(by).map(|row| (row, true))),
+            _ if shapes[m.shape].is_bare() => out.extend(of_shape(m.shape).map(|row| (row, true))),
+            _ if m.row >= examples => out.push((m.row, false)),
+            Some(by) => out.extend(of_shape(by).map(|row| (row, false))),
+            None => {
+                let rows = widening(spec, lines, names, given, &shapes[m.shape]);
+                out.extend(rows.into_iter().map(|row| (row, false)));
+            }
+        }
+    }
+    let mut moved = false;
+    for (row, alone) in out.into_iter().filter(|(row, _)| *row >= examples) {
+        let there = apart.get(&row).is_some_and(|&was| was || !alone);
+        if !there {
+            apart.insert(row, alone);
+            moved = true;
+        }
+    }
+    moved
+}
+
+/// The lines of `shape` that are no marked example and that widen its branch so
+/// that it misreads one: each group of them with the same kinds of tokens that
+/// does so with only the marked examples beside it, and where no group does,
+/// all of them.
+fn widening(spec: &Spec<'_>, lines: &[Line], names: &[String], given: &[Given], shape: &Forming) -> Vec<usize> {
+    let (marked, others): (Vec<Member>, Vec<Member>) =
+        shape.members.iter().cloned().partition(|(row, _)| *row < spec.marked.len());
+    let mut groups: HashMap<Vec<TokenKind>, Vec<Member>> = HashMap::new();
+    for member in &others {
+        groups.entry(lines[member.0].kinds()).or_default().push(member.clone());
+    }
+    let mut rows: Vec<usize> = Vec::new();
+    for group in groups.into_values() {
+        let beside = [Forming { members: marked.iter().chain(&group).cloned().collect(), ..shape.clone() }];
+        let reads = write(spec, lines, names, given, &beside, &[])
+            .is_ok_and(|one| beside[0].members.iter().all(|m| one.read(lines, names, &beside[0], m).is_ok()));
+        if !reads {
+            rows.extend(group.iter().map(|(row, _)| *row));
+        }
+    }
+    if rows.is_empty() {
+        rows.extend(others.iter().map(|(row, _)| *row));
+    }
+    rows
 }
 
 /// How a `--format` template writes field `name` of a pattern binding
@@ -2952,7 +3781,8 @@ fn fields_built(
         let mut accessors: Option<Vec<String>> = None;
         let mut whole: Option<usize> = None;
         let mut first_part: Option<usize> = None;
-        let list = shapes.iter().any(|s| s.skeleton.iter().any(|el| matches!(el, Elem::List(g, _) if *g == f)));
+        let list =
+            shapes.iter().any(|s| s.skeleton.iter().any(|el| matches!(el, Elem::List(_)) && el.field() == Some(f)));
         let repeats = shapes
             .iter()
             .any(|s| s.skeleton.iter().any(|el| matches!(el, Elem::Records(body) if body.fields().contains(&f))));
@@ -2997,6 +3827,13 @@ fn fields_built(
     Ok(fields)
 }
 
+/// The match of the pattern that is the whole of `line`, lexed under `shapes`.
+fn whole_match(shapes: &ShapeSet, line: &Line, parsed: &crate::ast::Pattern) -> Option<crate::engine::Span> {
+    let whole = line.toks[0].start..line.toks[line.toks.len() - 1].end;
+    let spans = crate::engine::scan_with_shapes(parsed, line.text.as_bytes(), shapes);
+    spans.into_iter().find(|s| s.range() == whole)
+}
+
 /// Each field's value as the pattern reads it from `line` lexed under
 /// `shapes`, matched whole, and the values cut into the records in the
 /// line; `None` where no match covers the whole line.
@@ -3007,10 +3844,8 @@ fn read_back(
     fields: &[Field],
 ) -> Option<(Values, Vec<Values>)> {
     let bytes = line.text.as_bytes();
-    let whole = line.toks[0].start..line.toks[line.toks.len() - 1].end;
-    let spans = crate::engine::scan_with_shapes(parsed, bytes, shapes);
-    let span = spans.iter().find(|s| s.range() == whole)?;
-    let one = std::slice::from_ref(span);
+    let span = whole_match(shapes, line, parsed)?;
+    let one = std::slice::from_ref(&span);
     let matches = if shapes.is_empty() {
         crate::engine::captures_with_lists(parsed, bytes, one)
     } else {
@@ -3286,12 +4121,126 @@ mod tests {
         .expect("a pattern is built");
         let days: Vec<Option<String>> = dated.records.iter().map(|r| r.values[0].as_ref().map(Value::joined)).collect();
         assert_eq!(days, some(&[Some("Mon"), Some("Mon"), Some("Wed"), Some("Wed"), Some("Wed")]), "{}", dated.pattern);
-        // Records that differ, and records with no word between them, are
-        // refused.
-        let uneven = build_from(&["{Name*:Phoebe Cat}, {age:6}; {Name*:Lucky Shot}"], &[], &[], &[]);
-        assert_eq!(uneven, Err(BuildError::Records { field: "Name".into(), line: 0 }));
-        let joined = build_from(&["{a*:x} {b:1} {a*:y} {b:2}"], &[], &[], &[]);
-        assert_eq!(joined, Err(BuildError::Records { field: "a".into(), line: 0 }));
+        // Records with other fields, or with another number of words between
+        // two fields, are refused.
+        for uneven in ["{Name*:Phoebe Cat}, {age:6}; {Name*:Lucky Shot}", "{Name*:Phoebe} is {age:6}; {Name*:Lucky} is now {age:7}"] {
+            let refused = build_from(&[uneven], &[], &[], &[]);
+            assert_eq!(refused, Err(BuildError::Records { field: "Name".into(), line: 0 }), "{uneven}");
+        }
+    }
+
+    /// The values of `field` in each record of `built`.
+    fn in_records(built: &Built, field: &str) -> Vec<Option<String>> {
+        let f = built.fields.iter().position(|x| x.name == field).expect("the field is built");
+        built.records.iter().map(|r| r.values[f].as_ref().map(Value::joined)).collect()
+    }
+
+    #[test]
+    fn records_with_values_side_by_side_are_cut_by_the_kinds_the_marks_show() {
+        let shifts = "{day:Mon}: {name*:Anna Berg} {hours:8}; {name*:Ben Okafor} {hours:4}";
+        let built = build_from(&[shifts], &["Tue: Carla Diaz 6"], &[], &[]).expect("a pattern is built");
+        assert_eq!(built.pattern, "^ (\\W):day \":\" (\\W \\W):name (\\N):hours (\";\" (\\W \\W):name (\\N):hours)* ~<($ .)");
+        assert_eq!(in_records(&built, "name"), some(&[Some("Anna Berg"), Some("Ben Okafor"), Some("Carla Diaz")]));
+        assert_eq!(in_records(&built, "hours"), some(&[Some("8"), Some("4"), Some("6")]));
+        // A value of more tokens than any mark, and a record with no hours.
+        let longer = build_from(&[shifts], &["Tue: Dan van Eck 7; Cher 2", "Wed: Eva Lind; Anna Berg 3"], &[], &[])
+            .expect("a pattern is built");
+        let names = [Some("Anna Berg,Ben Okafor"), Some("Dan van Eck,Cher"), Some("Eva Lind,Anna Berg")];
+        assert_eq!(column(&longer, "name"), some(&names), "{}", longer.pattern);
+        assert_eq!(column(&longer, "hours"), some(&[Some("8,4"), Some("7,2"), Some("3")]), "{}", longer.pattern);
+        // Nothing but the kinds says where a record ends.
+        let loads = build_from(&["{key*:cpu} {n:12} {key*:mem} {n:48}"], &["disk 90 net 7 cpu 3"], &[], &[])
+            .expect("a pattern is built");
+        assert_eq!(loads.pattern, "^ (\\W):key (\\N):n ((\\W):key (\\N):n)* ~<($ .)");
+        assert_eq!(column(&loads, "key"), some(&[Some("cpu,mem"), Some("disk,net,cpu")]));
+        // Values whose kinds do not say either are refused by name.
+        let words = build_from(&["{a*:x y} {b:z}; {a*:p} {b:q r}"], &[], &[], &[]);
+        assert_eq!(words, Err(BuildError::Adjacent { first: "a".into(), second: "b".into(), line: 0 }));
+    }
+
+    #[test]
+    fn records_are_cut_at_the_words_between_them_wherever_else_those_are() {
+        // The words between two fields are also those between two records.
+        let same = build_from(&["{name*:Anna}; {hours:8}; {name*:Ben}; {hours:4}"], &["Carla; 6; Dan; 5; Eck; 7"], &[], &[])
+            .expect("a pattern is built");
+        assert_eq!(same.pattern, "^ (\\W):name \";\" (\\N):hours (\";\" (\\W):name \";\" (\\N):hours)* ~<($ .)");
+        assert_eq!(column(&same, "name")[1].as_deref(), Some("Carla,Dan,Eck"));
+        // The words between two records are inside a value of each.
+        let reversed = build_from(&["{name*:Berg; Anna}, {hours:8}; {name*:Okafor; Ben}, {hours:4}"], &["Diaz; Carla, 6"], &[], &[])
+            .expect("a pattern is built");
+        assert_eq!(in_records(&reversed, "name"), some(&[Some("Berg; Anna"), Some("Okafor; Ben"), Some("Diaz; Carla")]));
+        // The words between two fields differ from record to record.
+        let varied = build_from(&["{who*:Anna} owes {n:5}, {who*:Ben} owns {n:3}"], &["Cem lends 7"], &[], &[])
+            .expect("a pattern is built");
+        assert_eq!(column(&varied, "who"), some(&[Some("Anna,Ben"), Some("Cem")]), "{}", varied.pattern);
+        // A mark inside the mark of a record that repeats.
+        let nested = build_from(&["{p*:{name:Anna} {n:8}}; {p*:{name:Ben} {n:4}}"], &[], &[], &[]);
+        assert_eq!(nested, Err(BuildError::Nested { field: "p".into(), line: 0 }));
+    }
+
+    #[test]
+    fn a_line_with_other_separators_than_the_marks_does_not_stop_the_build() {
+        let shifts = "{name*:Anna}, {hours:8}; {name*:Ben}, {hours:4}";
+        let lines = ["Carla, 6; Dan, 5", "Carla, 6;", "Carla, 6;; Dan, 5", "Carla, 6, Dan, 5", "; Carla, 6"];
+        let built = build_from(&[shifts], &lines, &[], &[]).expect("a pattern is built");
+        let names = [Some("Anna,Ben"), Some("Carla,Dan"), Some("Carla"), None, None, None];
+        assert_eq!(column(&built, "name"), some(&names), "{}", built.pattern);
+        assert!(built.pattern.contains("(\\N):hours (\";\" (\\W):name \",\" (\\N):hours)* \";\"? ~<($ .)"), "{}", built.pattern);
+        let tags = ["tags green, white end", "tags green, white, end", "tags green,, white end", "tags end"];
+        let built = build_from(&["tags {t:red}, {t:blue} end"], &tags, &[], &[]).expect("a pattern is built");
+        let read = [Some("red,blue"), Some("green,white"), Some("green,white"), None, None];
+        assert_eq!(column(&built, "t"), some(&read), "{}", built.pattern);
+        assert!(built.pattern.contains("((\\W):t (\",\" (\\W):t)* \",\"?)? \"end\""), "{}", built.pattern);
+    }
+
+    #[test]
+    fn a_list_reads_the_values_the_marks_show_or_is_refused() {
+        // Values of different lengths, the shorter ones on a line alone.
+        let colors = build_from(&["tags {t:red}, {t:dark-blue}"], &["tags green, white", "tags off-white, red, sky blue"], &[], &[])
+            .expect("a pattern is built");
+        let read = [Some("red,dark-blue"), Some("green,white"), Some("off-white,red,sky blue")];
+        assert_eq!(column(&colors, "t"), some(&read), "{}", colors.pattern);
+        // Values side by side.
+        let names = build_from(&["with {who:Anna Berg} {who:Ben Okafor} at 5"], &["with Carla Diaz Dan Eck Eva Lind at 6"], &[], &[])
+            .expect("a pattern is built");
+        assert_eq!(names.pattern, "^ \"with\" (\\W \\W):who ((\\W \\W):who)* \"at\" \\N ~<($ .)");
+        assert_eq!(column(&names, "who"), some(&[Some("Anna Berg,Ben Okafor"), Some("Carla Diaz,Dan Eck,Eva Lind")]));
+        // Each value side by side has the kinds of a marked one.
+        let mixed = build_from(&["{a:22} {a:red elm elm}"], &["303 47", "1 elm elm jay", "7 oak"], &[], &[])
+            .expect("a pattern is built");
+        assert!(mixed.pattern.contains("^ (\\W \\W \\W | \\N):a ((\\W \\W \\W | \\N):a)* ~<($ .)"), "{}", mixed.pattern);
+        assert_eq!(column(&mixed, "a"), some(&[Some("22,red elm elm"), Some("303,47"), Some("1,elm elm jay"), None]));
+        let refused = |marked: &str| build_from(&[marked], &[], &[], &[]).expect_err(marked);
+        let who = || "who".to_string();
+        assert_eq!(refused("with {who:Anna Berg} {who:Cher}"), BuildError::Adjacent { first: who(), second: who(), line: 0 });
+        assert_eq!(
+            refused("mix {w:salt and pepper} and {w:oil}"),
+            BuildError::Inside { field: "w".into(), words: "and".into(), line: 0 }
+        );
+        // A field marked between two values of another, where the first
+        // begins a record.
+        assert_eq!(
+            refused("{k:a}={v:1}, {k:b}={v:2}"),
+            BuildError::Between { field: "k".into(), other: "v".into(), line: 0 }
+        );
+        assert_eq!(
+            refused("{k:a}={v:1}, {k:b}={v:2}").to_string(),
+            "line 1 marks v between two values of k; if each k starts a new record, write `*` after its name, as in {k*:text}"
+        );
+    }
+
+    #[test]
+    fn a_marked_line_that_is_also_in_the_input_is_one_record() {
+        let hops = "GET /cart from {ip:10.0.0.1} via {ip:10.0.0.2} ok";
+        let lines = ["GET /cart from 10.0.0.1 via 10.0.0.2 ok", "GET /cart from 10.0.0.3 ok"];
+        let built = build_from(&[hops], &lines, &[], &[]).expect("a pattern is built");
+        assert_eq!(built.records.iter().map(|r| r.lines.clone()).collect::<Vec<_>>(), [vec![0], vec![1]]);
+        // A line twice in the input is two records, and a record of the marks
+        // whose lines the input has apart is one of its own.
+        let twice = build_from(&[hops], &[lines[0], lines[1], lines[0]], &[], &[]).expect("a pattern is built");
+        assert_eq!(twice.records.iter().map(|r| r.lines.clone()).collect::<Vec<_>>(), [vec![0], vec![1], vec![0]]);
+        let apart = build_template("Name: {name*:Anna}\nPhone: {phone:425}", &["Name: Anna", "Phone: 206", "Name: Ben", "Phone: 425"]);
+        assert_eq!(in_records(&apart, "phone"), some(&[Some("425"), Some("206"), Some("425")]));
     }
 
     #[test]
@@ -3357,6 +4306,16 @@ mod tests {
         let rollup_shape = built.shapes.iter().find(|s| s.lines == [1]).expect("the rollup is a shape");
         assert_eq!(rollup_shape.reach[3], Reach::Marked);
         assert!(matches!(rollup_shape.reach[0], Reach::Anchored(_)), "{:?}", rollup_shape.reach);
+    }
+
+    #[test]
+    fn a_field_names_the_shape_that_places_it_after_other_shapes_merge() {
+        let marks = ["GET {p:/a} ok", "GET {p:/b} is ok", "user {u:bob} logged in"];
+        let built = build_from(&marks, &["user amy logged off at 5"], &[], &[]).expect("a pattern is built");
+        let shape_of = |row: usize| built.rows[row].shape.expect("the line has a shape");
+        assert_eq!(shape_of(0), shape_of(1), "{}", built.pattern);
+        assert_eq!(column(&built, "u")[3].as_deref(), Some("amy"), "{}", built.pattern);
+        assert_eq!(built.shapes[shape_of(3)].reach[1], Reach::Anchored(shape_of(2)));
     }
 
     #[test]
@@ -3449,17 +4408,178 @@ mod tests {
             .map(|r| r.values.iter().map(|v| v.as_ref().map(Value::joined)).collect())
             .collect();
         let want = |name: &str, phone: Option<&str>| vec![Some(name.to_string()), phone.map(str::to_string)];
+        // Both records of the template are also among the lines.
         assert_eq!(
             records,
             [
-                want("Phoebe Cat", Some("425-123-6789")),
-                want("Lucky Shot", Some("206-987-4321")),
                 want("Phoebe Cat", Some("425-123-6789")),
                 want("Elephant Wise", None),
                 want("Lucky Shot", Some("206-987-4321")),
             ]
         );
-        assert_eq!(built.records[2].lines.len(), 3, "{:?}", built.records[2]);
+        assert_eq!(built.records[0].lines.len(), 3, "{:?}", built.records[0]);
+    }
+
+    /// A generator of numbers that look random.
+    struct Draws(u64);
+
+    impl Draws {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as usize % n
+        }
+
+        fn one_of<'t>(&mut self, all: &[&'t str]) -> &'t str {
+            all[self.below(all.len())]
+        }
+    }
+
+    /// A drawn list, or a drawn record with two or three fields: the forms the
+    /// values of each field take, `w` for a word and `n` for a number, the
+    /// words after each field but the last, the words between two repeats, and
+    /// those before the first and after the last.
+    struct Repeated {
+        forms: Vec<Vec<&'static str>>,
+        gaps: Vec<&'static str>,
+        sep: &'static str,
+        ends: (&'static str, &'static str),
+        starred: bool,
+    }
+
+    impl Repeated {
+        fn draw(d: &mut Draws) -> Repeated {
+            let width = 1 + d.below(3);
+            let mut forms = Vec::new();
+            for _ in 0..width {
+                let several = 1 + d.below(2);
+                let form = |_| d.one_of(&["w", "w", "n", "w w", "w-w", "w w w", "n; w", "n w", "w n"]);
+                forms.push((0..several).map(form).collect());
+            }
+            let gaps = (1..width).map(|_| d.one_of(&["", "", ":", ":", ",", "is", ";"])).collect();
+            let sep = d.one_of(&["", ",", ";", ";", "and", ", and"]);
+            let ends = (d.one_of(&["", "tags"]), d.one_of(&["", "end"]));
+            Repeated { forms, gaps, sep, ends, starred: width > 1 || d.below(4) == 0 }
+        }
+
+        /// Whether every value of every line ends at words that no value has.
+        fn is_clear(&self) -> bool {
+            let words = self.gaps.iter().chain([&self.sep]);
+            let in_a_value = self.forms.iter().flatten().any(|form| form.contains(';'));
+            words.clone().all(|w| !w.is_empty()) && !(in_a_value && words.clone().any(|w| w.contains(';')))
+        }
+
+        /// A line of `count` repeats, marked or not, with the values of each
+        /// field in it, and with the separator after the last repeat too where
+        /// `closed` says.
+        fn line(&self, d: &mut Draws, count: usize, marked: bool, closed: bool) -> (String, Vec<Vec<String>>) {
+            let mut text = format!("{} ", self.ends.0);
+            let mut values = vec![Vec::new(); self.forms.len()];
+            for r in 0..count {
+                for (f, forms) in self.forms.iter().enumerate() {
+                    let form = if marked { forms[r % forms.len()] } else { forms[d.below(forms.len())] };
+                    let mut value = String::new();
+                    for c in form.chars() {
+                        match c {
+                            'w' => value.push_str(d.one_of(&["red", "blue", "oak", "elm", "fox", "jay"])),
+                            'n' => value.push_str(d.one_of(&["1", "22", "303", "47"])),
+                            c => value.push(c),
+                        }
+                    }
+                    let star = if self.starred && f == 0 { "*" } else { "" };
+                    match (marked, ["a", "b", "c"][f]) {
+                        (true, name) => text.push_str(&format!("{{{name}{star}:{value}}} ")),
+                        (false, _) => text.push_str(&format!("{value} ")),
+                    }
+                    text.push_str(self.gaps.get(f).copied().unwrap_or(""));
+                    text.push(' ');
+                    values[f].push(value);
+                }
+                if r + 1 < count || closed {
+                    text.push_str(self.sep);
+                    text.push(' ');
+                }
+            }
+            text.push_str(self.ends.1);
+            (text.trim().to_string(), values)
+        }
+    }
+
+    /// The values of each field in `row`, in order.
+    fn values_in(row: &Row) -> Vec<Vec<String>> {
+        let texts = |v: &Option<Value>| match v {
+            Some(Value::Many(vs)) => vs.clone(),
+            Some(Value::One(v)) => vec![v.clone()],
+            None => Vec::new(),
+        };
+        row.values.iter().map(texts).collect()
+    }
+
+    /// Whether `e` says that the marks do not show where a value ends.
+    fn names_the_marks(e: &BuildError) -> bool {
+        matches!(
+            e,
+            BuildError::Records { .. } | BuildError::Adjacent { .. } | BuildError::Inside { .. } | BuildError::Repeated { .. }
+        )
+    }
+
+    #[test]
+    fn a_drawn_line_is_read_as_marked_whatever_lines_are_beside_it() {
+        let shapes = ShapeSet::new();
+        let build = |marked: &str, lines: &[String], unanchored: bool| {
+            let marked = [crate::infer::marks::parse(marked).expect("the drawn marks read")];
+            let mint = Mint::default();
+            build(&Spec { lines, marked: &marked, hints: &[], counters: &[], shapes: &shapes, unanchored, mint })
+        };
+        let mut d = Draws(20);
+        let (mut clear, mut unclear, mut refused, mut cut_short) = (0, 0, 0, 0);
+        for case in 0..2000 {
+            let drawn = Repeated::draw(&mut d);
+            let count = 2 + d.below(2);
+            let (marked, values) = drawn.line(&mut d, count, true, false);
+            let mut lines: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+            for _ in 0..d.below(4) {
+                let (count, closed) = (1 + d.below(4), d.below(4) == 0);
+                lines.push(drawn.line(&mut d, count, false, closed));
+            }
+            let mut texts: Vec<String> = lines.iter().map(|(text, _)| text.clone()).collect();
+            // A line with a separator twice, and one of another drawing.
+            if d.below(4) == 0 {
+                let doubled = format!("{0} {0}", drawn.sep);
+                texts.push(drawn.line(&mut d, 2, false, false).0.replacen(drawn.sep, &doubled, 1));
+            }
+            if d.below(4) == 0 {
+                texts.push(Repeated::draw(&mut d).line(&mut d, 2, false, false).0);
+            }
+            let told = format!("case {case}: {marked}\n{}", texts.join("\n"));
+            let alone = build(&marked, &[], false).err();
+            for unanchored in [false, true] {
+                let one = match build(&marked, &texts, unanchored) {
+                    Ok(one) => one,
+                    Err(e) => {
+                        // A match that can end inside a line can also end
+                        // before the last value, where nothing shows its end.
+                        let short = unanchored && matches!(e, BuildError::Uncovered { line: 0, .. });
+                        let same = names_the_marks(&e) && alone.as_ref() == Some(&e);
+                        assert!(!drawn.is_clear() && (short || same), "{told}\n{e}\nalone: {alone:?}");
+                        cut_short += usize::from(short);
+                        refused += usize::from(same && !unanchored);
+                        continue;
+                    }
+                };
+                assert_eq!(values_in(&one.rows[0]), values, "{told}\n{}", one.pattern);
+                if !drawn.is_clear() {
+                    unclear += 1;
+                    continue;
+                }
+                clear += 1;
+                for (text, values) in &lines {
+                    let row = one.rows.iter().find(|r| r.text == *text).expect("every line has a row");
+                    assert_eq!(values_in(row), *values, "{told}\n{text}\n{}", one.pattern);
+                }
+            }
+        }
+        let counts = (clear, unclear, refused, cut_short);
+        assert!(clear > 1000 && unclear > 1000 && refused > 5 && cut_short < 20, "{counts:?}");
     }
 
     #[test]

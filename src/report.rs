@@ -1112,7 +1112,26 @@ pub fn painted_line_bytes(
     painter: &Painter,
     tokens: &[Token],
 ) -> Vec<u8> {
-    let (s, e) = index.line_span(line);
+    painted_part_bytes(prefix, input, index, line, index.line_span(line), selected, matches, painter, tokens)
+}
+
+/// [`painted_line_bytes`] for a part of the line: the input from the first
+/// offset of `part` up to the second, both in the line.
+// The nine are the line of `painted_line_bytes` and the part of it.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn painted_part_bytes(
+    prefix: Option<&str>,
+    input: &[u8],
+    index: &LineIndex,
+    line: usize,
+    part: (usize, usize),
+    selected: bool,
+    matches: &[Match],
+    painter: &Painter,
+    tokens: &[Token],
+) -> Vec<u8> {
+    let (s, e) = part;
     let mut text: Vec<u8> = Vec::new();
     let mut at = s;
     for m in matches {

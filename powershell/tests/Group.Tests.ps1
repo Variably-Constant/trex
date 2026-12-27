@@ -56,6 +56,24 @@ Describe 'Group-TrexMatch' {
         $g.P100_y | Should -Be 4
     }
 
+    It 'gives quantities of two families no aggregate, and warns with the reason' {
+        $text = 'a 5 kg a 3 GHz b 2 kg'
+        $columns = @{ Sum = 'v'; Average = 'v'; Minimum = 'v'; Maximum = 'v'; Percentile = 50; PercentileOf = 'v' }
+        $both, $mass = $text | Group-TrexMatch '\W:k \{quantity}:v' -Key '${k}' -SortBy Key @columns -WarningVariable said -WarningAction SilentlyContinue
+        ($both.Key, $both.Count, $mass.Key, $mass.Sum) | Should -Be @('a', 2, 'b', 2000)
+        $properties = 'Sum', 'Average', 'Minimum', 'Maximum', 'P50'
+        foreach ($property in $properties) {
+            $both.$property | Should -BeNullOrEmpty -Because $property
+            $mass.$property | Should -Not -BeNullOrEmpty -Because $property
+        }
+        $why = 'has no value for 1 of 2 keys: ''a'' has quantities of different families, as mass and frequency; ' +
+            'add {family:mass} to the pattern to use one family'
+        $said.Message | Should -Be @($properties | ForEach-Object { "$_ of v $why" })
+        $one = $text | Group-TrexMatch '\W:k \{quantity}{family:mass}:v' -Key '${k}' -SortBy Key -Sum v -WarningVariable quiet
+        $one.Sum | Should -Be @(5000, 2000)
+        $quiet | Should -BeNullOrEmpty
+    }
+
     It 'refuses a column asked for twice' {
         { 'a 1' | Group-TrexMatch '\W:u \N:n' -Key '${u}' -Sum n, '${n}' -ErrorAction Stop } |
             Should -Throw '*Sum_n is asked for twice*'

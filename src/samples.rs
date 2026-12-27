@@ -1344,7 +1344,10 @@ mod tests {
         // one with no rate refuses seconds.
         let text = read(b"plain words here", &parse("standard").expect("parses")).expect("reads");
         let frame = crate::parse(r"@frame \{sample}").expect("parses");
-        assert!(crate::engine::scan_reading(&frame, &text).expect_err("no layout").contains("not a sample stream"));
+        assert_eq!(
+            crate::engine::scan_reading(&frame, &text).expect_err("no layout"),
+            "the pattern is for sound, and the input was read as text; to read such a file, use the lens samples"
+        );
         assert_eq!(spans(r"\{sample}", &text), [] as [(usize, usize); 0], "a sample atom matches nowhere over text");
         let headerless = read(&s16(&v), &parse("samples{bits=16,channels=2}").expect("parses")).expect("reads");
         assert_eq!(spans(r"\{sample}{t>=300f,abs>500}", &headerless).len(), 200);
@@ -1367,7 +1370,7 @@ mod tests {
             (r"@super:silence{1s}", "a field, an ordering and a value"),
             (r"@super:silence{>1px}", "takes no pixels"),
             (r"@super:silence{period>1}", "no field `period` on a silence"),
-            (r"@super:call{>1s}", "takes no body"),
+            (r"@super:call{>1s}", "takes no condition"),
             (r"@super:tone", "unknown supertoken role"),
         ] {
             let err = crate::parse(pattern).expect_err(pattern).msg;

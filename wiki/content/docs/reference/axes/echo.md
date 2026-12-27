@@ -354,7 +354,7 @@ $ trex echo queue.log --top 1 --grain super
 trex echo (super grain): 230 bytes, 76 tokens (38 keyed, 20 distinct), 9 supertokens, novelty 52.6%, echo rate 71.1%
   strongest echoes (top 1 of 9; first occurrence, count, period, gaps):
     poll                 x5      random (spread 0.570)
-  each supertoken over its tile (tokens, first occurrences, echoed), every 1 of 9:
+  each supertoken over its tile (tokens, first occurrences, echoed), all 9:
     @     0  09:00:00 poll  n=4    novel=4    echoed=3
     @    26  09:00:10 poll  n=4    novel=1    echoed=3
     @    52  09:00:20 poll  n=5    novel=3    echoed=4
@@ -420,8 +420,7 @@ Novel Text
 {{< /tabs >}}
 
 A line with many new values shows a new kind of event. Here the first line of `queue.log` and the first job have four new values.
-[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units, and explains
-`every 1 of 9`.
+[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units.
 
 ## Repeated structures
 

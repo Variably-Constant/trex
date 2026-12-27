@@ -83,6 +83,11 @@ const OUTPUT_BUFFER: usize = 64 * 1024;
 /// How many files are searched across the cores before their reports print.
 const CHUNK: usize = 256;
 
+/// How many bytes on the disk the archives and compressed files that are opened at
+/// once across the cores take at most, one larger file being opened alone. What is
+/// inside them stays in memory until it is searched.
+const OPENED_TOGETHER: u64 = 16 * 1024 * 1024;
+
 /// The size from which a buffer's lines are found across the cores where a
 /// search for bytes finds them.
 const ACROSS_CORES: usize = 16 * 1024 * 1024;
@@ -102,6 +107,12 @@ const STREAMED_PIECE_NS: u32 = 300_000;
 /// The size from which a resident, whose pool is running, finds a buffer's lines
 /// across the cores.
 const WARM_ACROSS_CORES: usize = 1024 * 1024;
+/// How many of the pieces that decide a tie are compared together at the most,
+/// which bounds what is read past the one that decides.
+const TIE_PIECES: usize = 256;
+/// About how long one of them takes one core, in ns, which only says how they
+/// are shared.
+const TIE_PIECE_NS: u32 = 100_000;
 /// How many bytes of named files make it worth asking a resident to answer a run,
 /// past what a line through it costs.
 pub(crate) const WORTH_ASKING: u64 = 1024 * 1024;
@@ -143,9 +154,10 @@ const STREAM_BUFFER_KEPT: usize = 4 * PIECE;
 static RUNS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// This thread's line search and the run it is for. The states one input
+    /// This thread's line searches, each with the run it is for: those of two
+    /// runs, since one can read an input beside another. The states one input
     /// builds serve every input of that run the thread reads after it.
-    static LINE_SEARCH: RefCell<Option<(u64, LineSearch)>> = const { RefCell::new(None) };
+    static LINE_SEARCHES: RefCell<Vec<(u64, LineSearch)>> = const { RefCell::new(Vec::new()) };
     /// This thread's end search and the run it is for.
     static END_SEARCH: RefCell<Option<(u64, EndSearch)>> = const { RefCell::new(None) };
     /// Whether this thread is answering for a resident, where a write that fails
@@ -341,6 +353,8 @@ struct Sketched {
     /// Whether the file's head marks an encoding other than UTF-8, which a search
     /// of its own bytes alone does not decode.
     marked: bool,
+    /// The file's first 512 bytes, which say whether a run opens it.
+    head: Vec<u8>,
     /// The slots of the sketch across which a line runs with two others or more, as
     /// [`GramSketch::lines_across`] gives them, which a meet of the sketch's
     /// places leaves in for every clause.
@@ -448,8 +462,6 @@ static DOORBELL: trex::set_once::SetOnce<std::sync::mpsc::Sender<DeviceAsk>> = t
 #[cfg(feature = "gpu")]
 static DEVICE_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-const USAGE: &str = "Usage: trex grep [OPTION]... PATTERN [FILE]...\nTry 'trex grep --help' for more information.";
-
 const HELP: &str = "\
 Usage: trex grep [OPTION]... PATTERN [FILE]...
 Search for PATTERN in each FILE, one line at a time.
@@ -458,14 +470,23 @@ Reading the pattern:
   -G, --basic-regexp        a basic regular expression, the default
   -E, --extended-regexp     an extended regular expression
   -F, --fixed-strings       plain text
-  -P, --perl-regexp         a raw search, with lookaround, references and the rest
-  -t, --tokens              a token pattern, each line lexed alone
+  -P, --perl-regexp         a regular expression with lookaround and references
+  -t, --tokens              a TREX pattern, with each line read alone
   -e, --regexp=PATTERN      a pattern, given again for more
   -f, --file=FILE           patterns from FILE, one per line
   -i, -y, --ignore-case     fold case, by Unicode simple case folding
       --no-ignore-case      do not
   -w, --word-regexp         a match has no word character beside it
   -x, --line-regexp         a match is the whole line
+
+Names of your own for a TREX pattern, read in the order given:
+      --lib=FILE|FOLDER     the names that a pattern file, or each one in a
+                            folder, declares
+      --shape='NAME = `REGEX`'        a token of your own
+      --shape-after='NAME = `REGEX`'  one that TREX's own tokens come before
+      --kind='NAME = PATTERN'         several tokens as one
+      --let='NAME = PATTERN'          a part of a pattern
+      --declare=LINE        any line that a pattern file can have
 
 Selecting and reporting:
   -v, --invert-match        the lines that do not match
@@ -497,7 +518,7 @@ Choosing what is read:
       --binary-files=TYPE   binary, text or without-match
   -U, --binary              read every byte as it is, a line's final \\r too
   -z, --null-data           a line ends at a NUL, and a line feed is a byte
-      --decode              decode every encoding a token pattern reads
+      --decode              decode text in every encoding that trex scan reads
   -r, --recursive           read everything: hidden and ignored files too
   -R, --dereference-recursive   and follow symbolic links
       --hidden              read hidden files
@@ -555,7 +576,10 @@ enum Listing {
 }
 
 /// The command line, read.
+#[derive(Clone)]
 struct Options {
+    /// The command as its messages name it, `trex` or `trex grep`.
+    command: &'static str,
     reading: Reading,
     tokens: bool,
     /// Whether a switch named the patterns' grammar (-G, -E, -F, -P, -t).
@@ -613,15 +637,74 @@ struct Options {
     /// The window `--lines` names in the one search: the part of each input
     /// searched, its lines and offsets numbered as in the whole input.
     window: Option<Select>,
+    /// How many of the last lines of each input's report print, where `--last`
+    /// says so in the one search.
+    last: Option<usize>,
     /// The byte searches among the one search's patterns where they read in
     /// two grammars: `patterns` then holds the token patterns, and a line holds
     /// a match where either finds one.
     byte_patterns: Vec<Vec<u8>>,
+    /// The names that `--lib`, `--shape` and the other switches of
+    /// [`DECLARING`] declare for the TREX patterns.
+    declared: trex::Declarations,
+    /// The patterns of the one search as the texts that were typed, where no
+    /// switch names their kind.
+    typed: Option<Typed>,
+    /// Whether the files in an archive, the text in a compressed file and the parts
+    /// of a program are searched, as the one search does without `--no-open`.
+    opens: bool,
+}
+
+/// The patterns of a run as the texts that were typed. The run searches for these
+/// where the patterns find nothing.
+#[derive(Clone)]
+struct Typed {
+    /// The run's patterns as regular expressions, each text in the place of the
+    /// pattern that it was read as.
+    patterns: Vec<Vec<u8>>,
+    /// Whether the run searches for just these already.
+    searched: bool,
+    /// The mistakes in each text that is no pattern of either kind.
+    refused: Vec<String>,
+    /// What a message says of patterns that find nothing: "'mirror' is not here as
+    /// a whole word".
+    nothing: String,
+}
+
+impl Typed {
+    /// The message before a search for the texts where the patterns find nothing.
+    fn message(&self) -> String {
+        searched_as_typed(&self.nothing, self.patterns.len())
+    }
+
+    /// The message after a report without a match, which no second search replaces,
+    /// where the input has the texts. `invert` says that the report printed every
+    /// line under `-v`.
+    fn message_after(&self, invert: bool) -> String {
+        let (here, their, them) = if self.patterns.len() == 1 {
+            ("the text as typed is here", "its", "it")
+        } else {
+            ("their texts as typed are here", "their", "them")
+        };
+        if invert {
+            format!("trex: {}, so every line is printed; {here}, and -F leaves out {their} lines", self.nothing)
+        } else {
+            format!("trex: {}; {here}, and -F searches for {them}", self.nothing)
+        }
+    }
+}
+
+/// The message before a search for a text as typed, `why` saying what its pattern
+/// lacks. `texts` is how many texts it is about.
+fn searched_as_typed(why: &str, texts: usize) -> String {
+    let what = if texts == 1 { "the text as typed" } else { "their texts as typed" };
+    format!("trex: {why}, so this searches for {what}; -F does so without this message")
 }
 
 impl Default for Options {
     fn default() -> Self {
         Options {
+            command: Form::Grep.command(),
             reading: Reading::Basic,
             tokens: false,
             grammar_named: false,
@@ -667,12 +750,57 @@ impl Default for Options {
             patterns_piped: false,
             given: Vec::new(),
             window: None,
+            last: None,
             byte_patterns: Vec::new(),
+            declared: trex::Declarations::new(),
+            typed: None,
+            opens: false,
         }
     }
 }
 
 impl Options {
+    /// The first switch given that declares a name, as written.
+    fn declaring(&self) -> Option<&str> {
+        self.given.iter().find(|(flag, _written)| *flag == Flag::Declares).map(|(_flag, written)| written.as_str())
+    }
+
+    /// What is wrong where a switch declares a name and every pattern is a
+    /// regular expression, which takes none.
+    fn names_for_none(&self) -> Option<String> {
+        let switch = self.declaring().filter(|_| !self.tokens)?;
+        Some(format!("{switch} is for a TREX pattern, and every pattern here is read as a regular expression; for TREX patterns, give -t"))
+    }
+
+    /// This run with the texts of `typed` in place of its patterns. The search for
+    /// the patterns has said which input cannot be read, so this one does not.
+    fn for_texts(&self, typed: &Typed) -> Options {
+        Options {
+            patterns: typed.patterns.clone(),
+            byte_patterns: Vec::new(),
+            tokens: false,
+            reading: Reading::Perl,
+            typed: None,
+            no_messages: true,
+            ..self.clone()
+        }
+    }
+
+    /// This run as a search that prints nothing and stops at the first line with a
+    /// match, whatever its switches select.
+    fn for_any_match(&self) -> Options {
+        Options {
+            quiet: true,
+            invert: false,
+            count: false,
+            listing: Listing::Neither,
+            max_count: None,
+            color: false,
+            typed: None,
+            ..self.clone()
+        }
+    }
+
     /// Lines of trailing context.
     fn after(&self) -> u64 {
         self.after.or(self.context).unwrap_or(0)
@@ -697,6 +825,23 @@ impl Options {
     /// The byte at which a line ends: a NUL under `-z`, else a line feed.
     fn line_end(&self) -> u8 {
         if self.null_data { 0 } else { b'\n' }
+    }
+
+    /// The part of an input's `report` that prints: its last lines where
+    /// `--last` says how many, and otherwise all of it.
+    fn shown<'r>(&self, report: &'r [u8]) -> &'r [u8] {
+        let end = self.line_end();
+        match self.last {
+            None => report,
+            Some(0) => &[],
+            Some(lines) => {
+                let closed = usize::from(report.last() == Some(&end));
+                match report[..report.len() - closed].iter().rev().enumerate().filter(|&(_, &b)| b == end).nth(lines - 1) {
+                    Some((after, _)) => &report[report.len() - closed - after..],
+                    None => report,
+                }
+            }
+        }
     }
 }
 
@@ -754,9 +899,17 @@ enum Flag {
     UnixOffsets,
     NullData,
     Route,
+    NoOpen,
+    /// One of [`DECLARING`].
+    Declares,
     Help,
     Version,
 }
+
+/// The switches that declare names for a TREX pattern, as every command that
+/// reads one has them. Each is read only as its whole name, so the short forms
+/// of grep's own options stay as they are in GNU grep.
+const DECLARING: [&str; 6] = ["lib", "shape", "shape-after", "kind", "let", "declare"];
 
 /// Whether an option takes a value.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -824,23 +977,32 @@ const LONG: &[(&str, Flag, Takes)] = &[
     ("version", Flag::Version, Takes::Nothing),
 ];
 
-/// The option `name` names, whole or by a prefix only one option has.
-fn long_option(name: &str) -> Result<(Flag, Takes), String> {
-    if let Some(&(_, flag, takes)) = LONG.iter().find(|(long, ..)| *long == name) {
+/// The long options that the one search has and trex grep has not.
+const LONG_OF_THE_ONE_SEARCH: &[(&str, Flag, Takes)] = &[("no-open", Flag::NoOpen, Takes::Nothing)];
+
+/// The option `name` names, whole or by a prefix only one option has, in the
+/// command line of `form`.
+fn long_option(name: &str, form: Form) -> Result<(Flag, Takes), String> {
+    let own: &[_] = if form == Form::Bare { LONG_OF_THE_ONE_SEARCH } else { &[] };
+    let options = || LONG.iter().chain(own);
+    if let Some(&(_, flag, takes)) = options().find(|(long, ..)| *long == name) {
         return Ok((flag, takes));
     }
-    let mut found = LONG.iter().filter(|(long, ..)| long.starts_with(name));
+    if DECLARING.contains(&name) {
+        return Ok((Flag::Declares, Takes::Value));
+    }
+    let mut found = options().filter(|(long, ..)| long.starts_with(name));
     let Some(&(_, flag, takes)) = found.next() else {
-        return Err(format!("unrecognized option '--{name}'\n{USAGE}"));
+        return Err(format!("unrecognized option '--{name}'\n{}", form.usage()));
     };
     if found.any(|&(_, other, _)| other != flag) {
-        return Err(format!("option '--{name}' is ambiguous\n{USAGE}"));
+        return Err(format!("option '--{name}' is ambiguous\n{}", form.usage()));
     }
     Ok((flag, takes))
 }
 
-/// The option the letter `c` names.
-fn short_option(c: char) -> Result<(Flag, Takes), String> {
+/// The option the letter `c` names in the command line of `form`.
+fn short_option(c: char, form: Form) -> Result<(Flag, Takes), String> {
     Ok(match c {
         'G' => (Flag::Basic, Takes::Nothing),
         'E' => (Flag::Extended, Takes::Nothing),
@@ -879,7 +1041,7 @@ fn short_option(c: char) -> Result<(Flag, Takes), String> {
         'u' => (Flag::UnixOffsets, Takes::Nothing),
         'z' => (Flag::NullData, Takes::Nothing),
         'V' => (Flag::Version, Takes::Nothing),
-        other => return Err(format!("invalid option -- '{other}'\n{USAGE}")),
+        other => return Err(format!("invalid option -- '{other}'\n{}", form.usage())),
     })
 }
 
@@ -889,6 +1051,24 @@ fn short_option(c: char) -> Result<(Flag, Takes), String> {
 enum Form {
     Grep,
     Bare,
+}
+
+impl Form {
+    /// The command as its messages name it.
+    fn command(self) -> &'static str {
+        match self {
+            Form::Grep => "trex grep",
+            Form::Bare => "trex",
+        }
+    }
+
+    /// The usage lines that follow a message about the command's switches.
+    fn usage(self) -> &'static str {
+        match self {
+            Form::Grep => "Usage: trex grep [OPTION]... PATTERN [FILE]...\nTry 'trex grep --help' for more information.",
+            Form::Bare => "Usage: trex [OPTION]... PATTERN [FILE]...\nTry 'trex --help' for more information.",
+        }
+    }
 }
 
 /// What reading the command line came to.
@@ -917,7 +1097,9 @@ fn add_patterns(o: &mut Options, bytes: &[u8]) {
     o.patterns.extend(bytes.split(|&b| b == b'\n').map(<[u8]>::to_vec));
 }
 
-/// The contents of `path`, the standard input for `-`.
+/// The contents of `path`, the standard input for `-`: as UTF-8 where they
+/// begin with a byte order mark, which is left out, and else the bytes that
+/// they are.
 fn read_named(o: &mut Options, path: &str) -> Result<Vec<u8>, String> {
     let read = if path == "-" {
         o.patterns_piped = true;
@@ -926,7 +1108,11 @@ fn read_named(o: &mut Options, path: &str) -> Result<Vec<u8>, String> {
     } else {
         std::fs::read(path)
     };
-    read.map_err(|e| format!("{path}: {e}"))
+    let bytes = read.map_err(|e| format!("{path}: {e}"))?;
+    Ok(match trex::encoding::Encoding::declared(&bytes) {
+        (_no_mark, 0) => bytes,
+        (encoding, mark) => trex::encoding::decode_units(&bytes[mark..], encoding),
+    })
 }
 
 /// Apply one option, answering what to print where it asks for that.
@@ -996,6 +1182,7 @@ fn apply(o: &mut Options, flag: Flag, value: Option<String>) -> Result<Option<St
         }
         Flag::Hidden => o.hidden = true,
         Flag::NoIgnore => o.no_ignore = true,
+        Flag::NoOpen => o.opens = false,
         Flag::Include => o.globs.push(value_of(value)),
         Flag::Exclude => o.globs.push(format!("!{}", value_of(value))),
         Flag::ExcludeFrom => {
@@ -1033,6 +1220,15 @@ fn apply(o: &mut Options, flag: Flag, value: Option<String>) -> Result<Option<St
                 }
             };
         }
+        Flag::Declares => {
+            let value = value_of(value);
+            let (_flag, switch) = o.given.last().cloned().expect("a switch is put in `given` before it is applied");
+            if switch == "--lib" {
+                crate::cli_files::declare_file(&mut o.declared, &value)?;
+            } else {
+                crate::cli_files::declare_flag(&mut o.declared, &switch, Some(&value))?;
+            }
+        }
         Flag::Help => return Ok(Some(HELP.to_string())),
         Flag::Version => return Ok(Some(format!("trex grep {}\n", trex::version()))),
     }
@@ -1055,7 +1251,8 @@ fn color_wanted(when: Option<&str>, by_default: bool) -> Result<bool, String> {
 struct Place {
     /// Whether the standard output is a terminal.
     terminal: bool,
-    /// Whether `TERM` says that terminal shows no colors.
+    /// Whether the terminal gets no colors by default, as [`without_colors`]
+    /// reads `TERM` and `NO_COLOR`.
     dumb: bool,
     /// `GREP_COLORS`.
     grep_colors: Option<String>,
@@ -1069,8 +1266,15 @@ impl Place {
             Err(std::env::VarError::NotPresent) => None,
             Err(std::env::VarError::NotUnicode(setting)) => Some(setting.to_string_lossy().into_owned()),
         };
-        Place { terminal: io::stdout().is_terminal(), dumb: std::env::var_os("TERM").is_some_and(|term| term == "dumb"), grep_colors }
+        let dumb = without_colors(std::env::var_os("TERM").as_deref(), std::env::var_os("NO_COLOR").as_deref());
+        Place { terminal: io::stdout().is_terminal(), dumb, grep_colors }
     }
+}
+
+/// Whether a terminal gets no colors by default: `TERM` is `dumb`, or
+/// `NO_COLOR` has a value.
+fn without_colors(term: Option<&std::ffi::OsStr>, no_color: Option<&std::ffi::OsStr>) -> bool {
+    term.is_some_and(|term| term == "dumb") || no_color.is_some_and(|value| !value.is_empty())
 }
 
 /// Read trex grep's command line, given at `place`.
@@ -1082,7 +1286,13 @@ fn parsed(args: &[String], place: &Place) -> Result<Parsed, String> {
 /// [`Options::given`] as written. The one search's `-h`, alone or in a run of
 /// letters, and its `--help` are help; its `--version` names trex.
 fn parsed_as(args: &[String], place: &Place, form: Form) -> Result<Parsed, String> {
-    let mut o = Options { colors_by_default: place.terminal && !place.dumb, ..Options::default() };
+    let usage = form.usage();
+    let mut o = Options {
+        command: form.command(),
+        colors_by_default: place.terminal && !place.dumb,
+        opens: form == Form::Bare,
+        ..Options::default()
+    };
     let mut plain: Vec<String> = Vec::new();
     let mut operands_only = false;
     let mut i = 0;
@@ -1098,7 +1308,7 @@ fn parsed_as(args: &[String], place: &Place, form: Form) -> Result<Parsed, Strin
                 Some((name, value)) => (name, Some(value.to_string())),
                 None => (long, None),
             };
-            let (flag, takes) = long_option(name)?;
+            let (flag, takes) = long_option(name, form)?;
             if form == Form::Bare {
                 match flag {
                     Flag::Help => return Ok(Parsed::Help),
@@ -1109,11 +1319,11 @@ fn parsed_as(args: &[String], place: &Place, form: Form) -> Result<Parsed, Strin
             o.given.push((flag, format!("--{name}")));
             let value = match (takes, inline) {
                 (Takes::Nothing, Some(_given)) => {
-                    return Err(format!("option '--{name}' doesn't allow an argument\n{USAGE}"));
+                    return Err(format!("option '--{name}' doesn't allow an argument\n{usage}"));
                 }
                 (Takes::Value, None) => {
                     let Some(next) = args.get(i) else {
-                        return Err(format!("option '--{name}' requires an argument\n{USAGE}"));
+                        return Err(format!("option '--{name}' requires an argument\n{usage}"));
                     };
                     i += 1;
                     Some(next.clone())
@@ -1138,7 +1348,7 @@ fn parsed_as(args: &[String], place: &Place, form: Form) -> Result<Parsed, Strin
                 if form == Form::Bare && c == 'h' {
                     return Ok(Parsed::Help);
                 }
-                let (flag, takes) = short_option(c)?;
+                let (flag, takes) = short_option(c, form)?;
                 if form == Form::Bare && flag == Flag::Version {
                     return Ok(Parsed::Said(format!("trex {}\n", trex::version())));
                 }
@@ -1150,7 +1360,7 @@ fn parsed_as(args: &[String], place: &Place, form: Form) -> Result<Parsed, Strin
                         Some(rest)
                     } else {
                         let Some(next) = args.get(i) else {
-                            return Err(format!("option requires an argument -- '{c}'\n{USAGE}"));
+                            return Err(format!("option requires an argument -- '{c}'\n{usage}"));
                         };
                         i += 1;
                         Some(next.clone())
@@ -1181,7 +1391,7 @@ fn parsed_as(args: &[String], place: &Place, form: Form) -> Result<Parsed, Strin
     let mut plain = plain.into_iter();
     if !o.pattern_given {
         let Some(pattern) = plain.next() else {
-            return Err(USAGE.to_string());
+            return Err(usage.to_string());
         };
         add_patterns(&mut o, pattern.as_bytes());
         o.pattern_operand = Some(pattern.to_string());
@@ -1189,6 +1399,13 @@ fn parsed_as(args: &[String], place: &Place, form: Form) -> Result<Parsed, Strin
     o.operands = plain.collect();
     if o.reading == Reading::Perl && !o.tokens && o.patterns.len() > 1 {
         return Err("the -P option only supports a single pattern".to_string());
+    }
+    // trex grep reads a pattern as a regular expression where no switch names a
+    // kind, and the one search reads it by its form.
+    if (form == Form::Grep || o.grammar_named)
+        && let Some(why) = o.names_for_none()
+    {
+        return Err(why);
     }
     Ok(Parsed::Run(Box::new(o)))
 }
@@ -1246,6 +1463,18 @@ struct AgainstTheCut {
     words: trex::set_once::SetOnce<Option<WordClause>>,
 }
 
+/// What a command that reads each line alone says of a pattern with `what`, a
+/// condition that depends on other lines; `whole` says how whole files are read.
+pub(crate) fn on_other_lines(what: &str, whole: &str) -> String {
+    format!("each line is read alone here, and {what} depends on other lines; to read whole files, {whole}")
+}
+
+/// What a command that reads each line alone says where it found none, and a
+/// match can cover several lines; `whole` says how whole files are read.
+pub(crate) fn on_no_line(whole: &str) -> String {
+    format!("no line has a match; to find a match that covers several lines, {whole}")
+}
+
 /// What finds a line.
 enum Searcher {
     /// No pattern at all, as `-f` over an empty file gives.
@@ -1265,10 +1494,11 @@ enum Searcher {
     /// `scout` finds the places a match can be. `cut` is the pattern from which
     /// `regex` was compiled, with what the search is against the token cut.
     Raw { regex: Arc<RawRegex>, longest: bool, opening: Option<Scout>, scout: Option<Scout>, by_table: bool, word: bool, run: u64, cut: Box<AgainstTheCut> },
-    /// A token pattern, kept to whole words or a whole line. `required` are the
+    /// A token pattern, kept to whole words or a whole line, over lines cut into
+    /// tokens under `shapes`, the names the run declares. `required` are the
     /// tokens a line must contain for a match there, which a kept file's token
     /// reading tests chunk by chunk.
-    Tokens { pattern: Pattern, word: bool, whole_line: bool, required: RequiredTokens },
+    Tokens { pattern: Pattern, shapes: trex::ShapeSet, word: bool, whole_line: bool, required: RequiredTokens },
     /// A token search and a raw search, for patterns read in two grammars: a
     /// line holds a match where either finds one.
     Both(Box<Searcher>, Box<Searcher>),
@@ -1298,7 +1528,18 @@ impl Searcher {
         for pattern in patterns {
             sources.push(match reading {
                 Reading::Fixed => posix::literal(pattern),
-                Reading::Perl => pattern.clone(),
+                Reading::Perl => {
+                    // Read alone first, so one whose brackets only close in the
+                    // join is refused, and the place of a mistake is a place in it.
+                    if let Err(why) = trex::bytepat::parse_raw(pattern) {
+                        let written = String::from_utf8_lossy(pattern);
+                        return Err(match trex::parser::parse_bytes(&written) {
+                            Err(e) => crate::out::pattern_error(&written, &e),
+                            Ok(_only_as_text) => why,
+                        });
+                    }
+                    pattern.clone()
+                }
                 Reading::Basic | Reading::Extended => {
                     let syntax = if reading == Reading::Basic { Syntax::Basic } else { Syntax::Extended };
                     let translated = posix::translate(pattern, syntax, o.fold, groups)?;
@@ -1353,9 +1594,13 @@ impl Searcher {
     }
 
     fn of_tokens(o: &Options) -> Result<Searcher, String> {
+        let shapes = o.declared.set();
         let mut texts = Vec::with_capacity(o.patterns.len());
         for pattern in &o.patterns {
-            texts.push(std::str::from_utf8(pattern).map_err(|e| format!("a token pattern is text: {e}"))?);
+            let text = std::str::from_utf8(pattern).map_err(|e| format!("a TREX pattern is UTF-8 text: {e}"))?;
+            // Read alone first, as each regular expression of a raw search is.
+            trex::parser::parse_with_shapes(text, shapes).map_err(|e| crate::out::pattern_error(text, &e))?;
+            texts.push(text);
         }
         let mut source = match texts.as_slice() {
             [one] => (*one).to_string(),
@@ -1364,14 +1609,68 @@ impl Searcher {
         if o.fold {
             source = format!("(?orbit:case {source})");
         }
-        let pattern = trex::parser::parse(&source).map_err(|e| format!("pattern error at byte {}: {}", e.pos, e.msg))?;
-        // Each line is read as text, through no cut, so a pattern reading a
-        // layout is refused as a reading with none refuses it.
-        if let Some(why) = trex::engine::refusal_over_text(&pattern) {
+        let pattern = trex::parser::parse_with_shapes(&source, shapes).map_err(|e| crate::out::pattern_error(&source, &e))?;
+        // Each line is read as text, so a pattern for another kind of file is
+        // refused.
+        if let Some(why) = crate::out::refusal_over_text(&pattern) {
             return Err(why);
         }
-        let required = RequiredTokens::of(&pattern);
-        Ok(Searcher::Tokens { pattern, word: o.word, whole_line: o.whole_line, required })
+        // A kept file's token reading is cut without the declared names, so it
+        // cannot say which lines have the tokens of the pattern.
+        let required = if shapes.is_empty() { RequiredTokens::of(&pattern) } else { RequiredTokens::default() };
+        Ok(Searcher::Tokens { pattern, shapes: shapes.clone(), word: o.word, whole_line: o.whole_line, required })
+    }
+
+    /// The TREX pattern of the search, where it has one.
+    fn token_pattern(&self) -> Option<&Pattern> {
+        match self {
+            Searcher::Tokens { pattern, .. } => Some(pattern),
+            Searcher::Both(tokens, _) => tokens.token_pattern(),
+            Searcher::Nothing | Searcher::Literal { .. } | Searcher::Raw { .. } => None,
+        }
+    }
+
+    /// Whether a match can cover several lines: a TREX pattern that does not
+    /// bound it, or a regular expression whose every match has a line feed.
+    fn can_cover_lines(&self) -> bool {
+        match self {
+            Searcher::Tokens { pattern, .. } => pattern.can_cover_lines(),
+            Searcher::Raw { regex, .. } => regex.required_bytes().contains(&b'\n'),
+            Searcher::Both(tokens, bytes) => tokens.can_cover_lines() || bytes.can_cover_lines(),
+            Searcher::Nothing | Searcher::Literal { .. } => false,
+        }
+    }
+
+    /// The note before a search under `o` whose TREX pattern is empty, or has a
+    /// condition that depends on other lines; `whole` says how whole files are
+    /// read. None under `-s`, and for the condition none under `-z`, where a
+    /// line ends at a NUL.
+    fn note_before(&self, o: &Options, whole: &str) -> Option<String> {
+        if o.no_messages {
+            return None;
+        }
+        let pattern = self.token_pattern()?;
+        if let Some(note) = crate::out::note_on_empty(pattern) {
+            return Some(format!("{}: {note}", o.command));
+        }
+        if o.null_data {
+            return None;
+        }
+        let what = pattern.reads_other_lines()?;
+        Some(format!("{}: {}", o.command, on_other_lines(what, whole)))
+    }
+
+    /// The note after a search under `o` that found no line, by its `tally`,
+    /// where a match can cover several; `whole` says how whole files are read.
+    /// None under `-s`, `-q` and `-z`, where the lines or files without a match
+    /// were searched for, and after a note of [`Self::note_before`].
+    fn note_after(&self, o: &Options, tally: &Tally, whole: &str) -> Option<String> {
+        let unwanted = o.no_messages || o.quiet || o.null_data || o.invert || o.listing == Listing::NotMatching;
+        let noted = self.token_pattern().is_some_and(|pattern| pattern.reads_other_lines().is_some());
+        if unwanted || noted || tally.selected || tally.failed || !self.can_cover_lines() {
+            return None;
+        }
+        Some(format!("{}: {}", o.command, on_no_line(whole)))
     }
 
     /// The tokens a line must contain for a match there, where this is a token
@@ -1461,8 +1760,8 @@ impl Searcher {
                 }
                 first_match(regex, opening.as_ref(), line, 0, false).is_some()
             }
-            Searcher::Tokens { pattern, word, whole_line, .. } => {
-                holds_token_match(pattern, line, line, 0, &|line: &[u8], start, end| token_span_kept(line, start, end, *word, *whole_line))
+            Searcher::Tokens { pattern, shapes, word, whole_line, .. } => {
+                holds_token_match(pattern, shapes, line, line, 0, &|line: &[u8], start, end| token_span_kept(line, start, end, *word, *whole_line))
             }
             Searcher::Both(tokens, bytes) => tokens.finds(line) || bytes.finds(line),
         }
@@ -1534,11 +1833,11 @@ impl Searcher {
     /// The token matches of `line`, sorted, the ones a whole-word or
     /// whole-line reading refuses left out.
     fn token_spans(&self, line: &[u8]) -> Vec<(usize, usize)> {
-        let Searcher::Tokens { pattern, word, whole_line, .. } = self else {
+        let Searcher::Tokens { pattern, shapes, word, whole_line, .. } = self else {
             return Vec::new();
         };
         let mut spans = Vec::new();
-        spans_of_tokens(pattern, line, 0, &mut spans);
+        spans_of_tokens(pattern, shapes, line, 0, &mut spans);
         spans.retain(|&(start, end)| token_span_kept(line, start, end, *word, *whole_line));
         spans.sort_unstable();
         spans
@@ -1623,21 +1922,41 @@ fn table_spans(regex: &Arc<RawRegex>, opening: Option<&Scout>, word: bool, run: 
     })
 }
 
+/// The matches of `pattern` in `text`, which is cut into tokens under `shapes`,
+/// the names the run declares.
+fn token_matches(pattern: &Pattern, shapes: &trex::ShapeSet, text: &[u8]) -> Vec<trex::Span> {
+    if shapes.is_empty() { trex::scan(pattern, text) } else { trex::scan_with_shapes(pattern, text, shapes) }
+}
+
 /// Add the token matches of `text`, which starts at `base` of its line, and
-/// the matches inside each of its quoted strings, whose inside lexes for
-/// itself.
-fn spans_of_tokens(pattern: &Pattern, text: &[u8], base: usize, spans: &mut Vec<(usize, usize)>) {
+/// the matches inside each of its quoted strings.
+fn spans_of_tokens(pattern: &Pattern, shapes: &trex::ShapeSet, text: &[u8], base: usize, spans: &mut Vec<(usize, usize)>) {
     // A line's scans are the search's own work, which names its route once
     // for the file, so under TREX_TRACE they print none of their own.
     let _quiet = trex::trace::Quiet::start();
-    let mut scan = |text: &[u8], base: usize| spans.extend(trex::scan(pattern, text).iter().map(|span| (base + span.start as usize, base + span.end as usize)));
-    scan(text, base);
+    each_token_text(text, base, &mut |text, base| {
+        spans.extend(token_matches(pattern, shapes, text).iter().map(|span| (base + span.start as usize, base + span.end as usize)));
+    });
+}
+
+/// `line`, a line's bytes without its line feed, without the carriage return
+/// that ends it, as GNU grep reads a text file on Windows.
+pub(crate) fn text_of_line(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// Hand `each` every text a token pattern is compared with in `text`, which
+/// starts at `base` of its line, and where that text starts: `text` itself, then
+/// the inside of each of its quoted strings, to every depth, which lexes for
+/// itself.
+pub(crate) fn each_token_text(text: &[u8], base: usize, each: &mut impl FnMut(&[u8], usize)) {
+    each(text, base);
     if !holds_quote(text) {
         return;
     }
     trex::lexer::lex_nested(text, base, &mut |lexed, at, token| {
         if let Some(inside) = trex::lexer::quoted_inside(token) {
-            scan(&lexed[inside.clone()], at + inside.start);
+            each(&lexed[inside.clone()], at + inside.start);
         }
     });
 }
@@ -1653,16 +1972,16 @@ fn holds_quote(text: &[u8]) -> bool {
 /// first, then one inside each of its quoted strings in turn, each inside lexed
 /// as an input of its own to every depth. These are the matches
 /// [`spans_of_tokens`] gives, and the reading ends at the first one kept.
-fn holds_token_match(pattern: &Pattern, line: &[u8], text: &[u8], base: usize, kept: &impl Fn(&[u8], usize, usize) -> bool) -> bool {
+fn holds_token_match(pattern: &Pattern, shapes: &trex::ShapeSet, line: &[u8], text: &[u8], base: usize, kept: &impl Fn(&[u8], usize, usize) -> bool) -> bool {
     // A line's scans are the search's own work, which names its route once
     // for the file, so under TREX_TRACE they print none of their own.
     let _quiet = trex::trace::Quiet::start();
-    if trex::scan(pattern, text).iter().any(|span| kept(line, base + span.start as usize, base + span.end as usize)) {
+    if token_matches(pattern, shapes, text).iter().any(|span| kept(line, base + span.start as usize, base + span.end as usize)) {
         return true;
     }
     holds_quote(text)
         && trex::lexer::lex(text).iter().any(|token| {
-            trex::lexer::quoted_inside(token).is_some_and(|inside| holds_token_match(pattern, line, &text[inside.clone()], base + inside.start, kept))
+            trex::lexer::quoted_inside(token).is_some_and(|inside| holds_token_match(pattern, shapes, line, &text[inside.clone()], base + inside.start, kept))
         })
 }
 
@@ -1681,10 +2000,15 @@ fn token_span_kept(line: &[u8], start: usize, end: usize, word: bool, whole_line
 /// other orbit, a part a match may leave out and a branch of an alternation give
 /// none. A line without the text holds no match, nor do its quoted strings'
 /// insides, which are parts of it.
-fn required_text(pattern: &Pattern) -> Option<(&str, bool)> {
+pub(crate) fn required_text(pattern: &Pattern) -> Option<(&str, bool)> {
     match pattern {
-        Pattern::Atom(Atom::Literal(text, OrbitGroup::Identity)) if !text.is_empty() => Some((text.as_str(), false)),
-        Pattern::Atom(Atom::Literal(text, OrbitGroup::Case(CaseFold::Ascii | CaseFold::Simple))) if !text.is_empty() => Some((text.as_str(), true)),
+        Pattern::Atom(Atom::Literal(text, OrbitGroup::Identity) | Atom::Text(text, OrbitGroup::Identity)) if !text.is_empty() => {
+            Some((text.as_str(), false))
+        }
+        Pattern::Atom(
+            Atom::Literal(text, OrbitGroup::Case(CaseFold::Ascii | CaseFold::Simple))
+            | Atom::Text(text, OrbitGroup::Case(CaseFold::Ascii | CaseFold::Simple)),
+        ) if !text.is_empty() => Some((text.as_str(), true)),
         Pattern::Assert(inner, false, look) if !look.satisfied_by_absence() => required_text(inner),
         Pattern::Plus(inner, _) | Pattern::Bind(_, _, inner) | Pattern::Balanced(_, inner) | Pattern::Field(_, inner) | Pattern::Atomic(inner) => {
             required_text(inner)
@@ -1722,6 +2046,7 @@ fn folded_lead(text: &str) -> Option<Lead> {
 }
 
 /// The colors of a report, each an SGR sequence, as `GREP_COLORS` names them.
+#[derive(Clone)]
 struct Colors {
     selected_match: String,
     context_match: String,
@@ -1788,6 +2113,8 @@ impl Colors {
 struct Run<'o> {
     opts: &'o Options,
     search: &'o Searcher,
+    /// Whether the run opens containers, as [`Run::opens_file`] says which.
+    opens: bool,
     /// What [`Searcher::lead`] answers, made ready once for every input.
     lead: Option<Lead>,
     /// What [`Searcher::has_line_search`] answers, where lines end at a line
@@ -1827,6 +2154,35 @@ impl Run<'_> {
         }
     }
 
+    /// Whether the run opens the file at `path`, which begins with `head`, its first
+    /// 512 bytes or all of a shorter one: an archive or a compressed file, and any
+    /// other container that was given by name. In a folder a program or a database is
+    /// one binary file.
+    fn opens_file(&self, path: &Path, head: &[u8]) -> bool {
+        let head = &head[..head.len().min(512)];
+        self.opens && (trex::archive::may_be_archive(head) || (trex::archive::may_be_container(head) && self.is_given(path)))
+    }
+
+    /// Whether the file at `path` was given by name, and not only found in a folder.
+    fn is_given(&self, path: &Path) -> bool {
+        self.opts.operands.iter().any(|operand| Path::new(operand) == path)
+    }
+
+    /// The inputs inside the file at `path`, which this run opens and its report calls
+    /// `name`, and the errors met.
+    fn opened(&self, path: &Path, name: &[u8]) -> (Vec<Source>, Vec<String>) {
+        let contents = trex::files::Contents::for_search(self.opts.binary == Binary::Text);
+        let options = WalkOptions { archives_only: !self.is_given(path), contents, ..WalkOptions::default() };
+        let (inputs, errors) = trex::files::open_file(path, &options);
+        // Each error begins with the path of the file.
+        let (path, name) = (path.to_string_lossy(), String::from_utf8_lossy(name));
+        let as_named = |why: String| match why.strip_prefix(&*path) {
+            Some(rest) => format!("{name}{rest}"),
+            None => why,
+        };
+        (inputs, errors.into_iter().map(as_named).collect())
+    }
+
     /// Whether the lines holding a match can be found across a buffer, without
     /// reading each line alone.
     fn finds_lines(&self) -> bool {
@@ -1848,31 +2204,55 @@ impl Run<'_> {
     }
 
     /// The text of `line`, a line's bytes without its line feed, as the search
-    /// reads it: a carriage return that ends it is left out, as GNU grep reads a
-    /// text file on Windows. `-U` keeps every byte, and so does `-z`, whose lines
-    /// end at a NUL, not at a carriage return and a line feed.
+    /// reads it, [`text_of_line`]. `-U` keeps every byte, and so does `-z`, whose
+    /// lines end at a NUL, not at a carriage return and a line feed.
     fn text_of<'b>(&self, line: &'b [u8]) -> &'b [u8] {
-        if !self.opts.own_bytes
-            && !self.opts.null_data
-            && let Some(text) = line.strip_suffix(b"\r")
-        {
-            text
-        } else {
-            line
-        }
+        if self.opts.own_bytes || self.opts.null_data { line } else { text_of_line(line) }
     }
 
     /// Hand `work` this thread's line search, where the run has one.
     fn with_search<R>(&self, work: impl FnOnce(Option<&mut LineSearch>) -> R) -> R {
         match self.search {
-            Searcher::Raw { regex, run, .. } if self.line_search => LINE_SEARCH.with_borrow_mut(|held| {
-                if !held.as_ref().is_some_and(|(its_run, _search)| its_run == run) {
-                    let made = if self.opts.own_bytes { LineSearch::new(Arc::clone(regex)) } else { LineSearch::text(Arc::clone(regex)) };
-                    *held = Some((*run, made.expect("the run saw it has one")));
-                }
-                work(held.as_mut().map(|(_its_run, search)| search))
+            Searcher::Raw { regex, run, .. } if self.line_search => LINE_SEARCHES.with_borrow_mut(|held| {
+                let at = match held.iter().position(|(its_run, _search)| its_run == run) {
+                    Some(at) => at,
+                    None => {
+                        let made = if self.opts.own_bytes { LineSearch::new(Arc::clone(regex)) } else { LineSearch::text(Arc::clone(regex)) };
+                        if held.len() == 2 {
+                            held.remove(0);
+                        }
+                        held.push((*run, made.expect("the run saw it has one")));
+                        held.len() - 1
+                    }
+                };
+                work(Some(&mut held[at].1))
             }),
             _no_line_search => work(None),
+        }
+    }
+
+    /// This run with every file searched as it is.
+    fn opening_none(&self) -> Run<'_> {
+        Run { flush_each: self.flush_each, ..self.beside(self.opts, self.search) }
+    }
+
+    /// The run of `search` under `opts`, which reads the same input beside this
+    /// one and prints as this one does.
+    fn beside<'t>(&self, opts: &'t Options, search: &'t Searcher) -> Run<'t> {
+        Run {
+            opts,
+            search,
+            opens: false,
+            lead: search.lead(),
+            line_search: search.has_line_search() && !opts.null_data,
+            colors: self.colors.clone(),
+            show_name: self.show_name,
+            flush_each: false,
+            warm: self.warm,
+            read: AtomicU64::new(0),
+            leaves_a_resident: false,
+            starting: trex::set_once::SetOnce::new(),
+            sketches: Arc::default(),
         }
     }
 }
@@ -1886,7 +2266,7 @@ fn write_failed(e: &io::Error) -> ! {
     if e.kind() == io::ErrorKind::BrokenPipe {
         std::process::exit(0);
     }
-    eprintln!("trex grep: write error: {e}");
+    eprintln!("trex: write error: {e}");
     std::process::exit(2);
 }
 
@@ -2061,13 +2441,13 @@ struct Piece {
     lines: Vec<(usize, usize)>,
 }
 
-/// `bytes` cut into pieces of about [`PIECE`] bytes at the line ends after each,
+/// `bytes` cut into pieces of about `size` bytes at the line ends after each,
 /// a line ending at `eol`.
-fn pieces_of(bytes: &[u8], eol: u8) -> Vec<Piece> {
-    let mut pieces = Vec::with_capacity(bytes.len() / PIECE + 1);
+fn pieces_of(bytes: &[u8], size: usize, eol: u8) -> Vec<Piece> {
+    let mut pieces = Vec::with_capacity(bytes.len() / size + 1);
     let mut from = 0;
     while from < bytes.len() {
-        let wanted = (from + PIECE).min(bytes.len());
+        let wanted = (from + size).min(bytes.len());
         let to = trex::byte_simd::find(&bytes[wanted..], &[eol]).map_or(bytes.len(), |k| wanted + k + 1);
         pieces.push(Piece { from, to, lines: Vec::new() });
         from = to;
@@ -2124,6 +2504,12 @@ struct Held {
 struct Report<'r, W: Write> {
     run: &'r Run<'r>,
     name: &'r [u8],
+    /// Whether the name goes before each line.
+    show_name: bool,
+    /// The input is a part of a program or of another binary file that was given by
+    /// name. A line of it prints with each control character and each byte of no
+    /// character as its escape.
+    escapes: bool,
     out: &'r mut W,
     /// The number of the line last read, where the report numbers its lines:
     /// the lines passed over between two groups are counted only then.
@@ -2131,6 +2517,8 @@ struct Report<'r, W: Write> {
     /// Where the next line starts.
     offset: u64,
     selected: u64,
+    /// A line read has a match, which `-v` does not select.
+    matched: bool,
     /// Where the line after the last line printed starts.
     printed_to: Option<u64>,
     /// Lines of trailing context still to print.
@@ -2183,12 +2571,15 @@ impl<'r, W: Write> Report<'r, W> {
         Report {
             run,
             name,
+            show_name: run.show_name,
+            escapes: false,
             out,
             used,
             width: if o.initial_tab { widest.to_string().len() } else { 0 },
             number: 0,
             offset: 0,
             selected: 0,
+            matched: false,
             printed_to: None,
             pending: 0,
             leading: VecDeque::new(),
@@ -2214,9 +2605,14 @@ impl<'r, W: Write> Report<'r, W> {
     }
 
     fn end_of_print(&mut self) {
-        if self.run.flush_each
-            && let Err(e) = self.out.flush()
-        {
+        if self.run.flush_each {
+            self.flush();
+        }
+    }
+
+    /// Hand the output what the report has so far.
+    fn flush(&mut self) {
+        if let Err(e) = self.out.flush() {
             write_failed(&e);
         }
     }
@@ -2259,7 +2655,7 @@ impl<'r, W: Write> Report<'r, W> {
     /// separator `sep`.
     fn head(&mut self, number: u64, offset: u64, sep: u8, takes_bytes: bool) {
         let o = self.run.opts;
-        if self.run.show_name {
+        if self.show_name {
             self.file_name();
             if o.null_after_name {
                 self.put(&[0]);
@@ -2278,15 +2674,24 @@ impl<'r, W: Write> Report<'r, W> {
             self.painted(|c| c.byte.as_str(), text.as_bytes());
             self.separator(sep);
         }
-        if o.initial_tab && (self.run.show_name || o.line_number || o.byte_offset) && takes_bytes {
+        if o.initial_tab && (self.show_name || o.line_number || o.byte_offset) && takes_bytes {
             self.put(b"\t");
+        }
+    }
+
+    /// Write a piece of the input's text.
+    fn text(&mut self, text: &[u8]) {
+        if self.escapes {
+            self.put(crate::out::token_text(text).as_bytes());
+        } else {
+            self.put(text);
         }
     }
 
     /// Whether `printed` can print. A line with bytes that make no character is
     /// left out, and the report ends by saying the file is binary.
     fn printable(&mut self, printed: &[u8]) -> bool {
-        if self.run.opts.binary == Binary::Text {
+        if self.escapes || self.run.opts.binary == Binary::Text {
             return true;
         }
         match std::str::from_utf8(printed) {
@@ -2329,12 +2734,12 @@ impl<'r, W: Write> Report<'r, W> {
                 let tail = text.strip_suffix(b"\r").map_or(text.len(), <[u8]>::len);
                 if from < tail {
                     self.sgr_start(line_color);
-                    self.put(&text[from..tail]);
+                    self.text(&text[from..tail]);
                     self.sgr_end(line_color);
                     from = tail;
                 }
             }
-            self.put(&text[from..]);
+            self.text(&text[from..]);
             self.put(&[o.line_end()]);
         }
         self.end_of_print();
@@ -2359,10 +2764,10 @@ impl<'r, W: Write> Report<'r, W> {
                 self.head(number, offset + start as u64, if o.invert { b'-' } else { b':' }, true);
             } else {
                 self.sgr_start(line_color);
-                self.put(&text[reached..start]);
+                self.text(&text[reached..start]);
             }
             self.sgr_start(match_color);
-            self.put(&text[start..end]);
+            self.text(&text[start..end]);
             self.sgr_end(match_color);
             if o.only_matching {
                 self.put(&[o.line_end()]);
@@ -2468,6 +2873,7 @@ impl<'r, W: Write> Report<'r, W> {
         self.number += 1;
         let offset = self.offset;
         self.offset += text.len() as u64 + 1;
+        self.matched |= matched;
         let selected = matched != self.run.opts.invert;
         if self.past_max {
             // The trailing context ends at a line that would have been selected.
@@ -2541,7 +2947,7 @@ impl<'r, W: Write> Report<'r, W> {
     fn lines_across_cores(&mut self, bytes: &[u8], places: Option<&PlaceMap>) -> bool {
         let run = self.run;
         let whole_lines = self.whole_lines;
-        let mut pieces = pieces_of(bytes, run.opts.line_end());
+        let mut pieces = pieces_of(bytes, PIECE, run.opts.line_end());
         crate::cli_files::across_cores(&mut pieces, LINES_PIECE_NS, |_piece, piece| {
             let placed = places.map(|places| Placed { places, base: piece.from, whole_lines });
             piece.lines = run.with_search(|search| lines_holding(run, search, &bytes[piece.from..piece.to], placed));
@@ -2587,7 +2993,7 @@ impl<'r, W: Write> Report<'r, W> {
         let run = self.run;
         let eol = run.opts.line_end();
         let found = if bytes.len() >= run.across_cores_from() {
-            let mut pieces: Vec<(usize, usize, u64)> = pieces_of(bytes, eol).into_iter().map(|piece| (piece.from, piece.to, 0)).collect();
+            let mut pieces: Vec<(usize, usize, u64)> = pieces_of(bytes, PIECE, eol).into_iter().map(|piece| (piece.from, piece.to, 0)).collect();
             crate::cli_files::across_cores(&mut pieces, COUNTED_PIECE_NS, |_piece, (from, to, found)| {
                 *found = lines_led(lead, &bytes[*from..*to], eol);
             });
@@ -2686,6 +3092,7 @@ impl<'r, W: Write> Report<'r, W> {
         let o = self.run.opts;
         if o.binary == Binary::WithoutMatch {
             self.selected = 0;
+            self.matched = false;
             return false;
         }
         self.nul_ends_lines = true;
@@ -2695,6 +3102,17 @@ impl<'r, W: Write> Report<'r, W> {
             self.stop_at_selected = o.max_count.is_none();
         }
         true
+    }
+
+    /// Read `bytes`, the whole of `source`. The name of an input inside a container
+    /// goes before its lines, unless it is the one input that was given.
+    fn read(&mut self, source: &Source, bytes: &[u8]) {
+        let o = self.run.opts;
+        if let Source::Member { path, .. } = source {
+            let is_the_one = matches!(o.operands.as_slice(), [one] if source.is_at(Path::new(one)));
+            self.show_name |= o.with_name.is_none() && !path.is_empty() && !is_the_one;
+        }
+        self.whole(bytes);
     }
 
     /// Read a whole input. The lines that end before the read in which a NUL
@@ -2730,7 +3148,7 @@ impl<'r, W: Write> Report<'r, W> {
             && !(o.stops_at_first() || o.count)
             && (self.encoding_error || self.selected_before_nul.is_some_and(|before| before < self.selected));
         if o.count && !o.stops_at_first() {
-            if self.run.show_name {
+            if self.show_name {
                 self.file_name();
                 if o.null_after_name {
                     self.put(&[0]);
@@ -2747,7 +3165,12 @@ impl<'r, W: Write> Report<'r, W> {
             self.put(if o.null_after_name { &[0] } else { b"\n" });
         }
         self.end_of_print();
-        Searched { selected: self.selected > 0, grouped: self.used, binary }
+        Searched { selected: self.selected > 0, matched: self.has_match(), grouped: self.used, binary, container: None }
+    }
+
+    /// Whether a line read so far has a match, selected or not.
+    fn has_match(&self) -> bool {
+        if self.run.opts.invert { self.matched } else { self.selected > 0 }
     }
 }
 
@@ -2755,12 +3178,32 @@ impl<'r, W: Write> Report<'r, W> {
 struct Searched {
     /// A line was selected.
     selected: bool,
+    /// A line has a match, which `-v` does not select.
+    matched: bool,
     /// A group was printed, here or in an input before this one.
     grouped: bool,
     /// The input is a binary file that matches, as GNU grep 3.12 says on its
     /// standard error: a line past its first NUL, or one holding a byte its
     /// encoding does not take, was selected and not printed.
     binary: bool,
+    /// The input is a file that the run opens. Nothing of it was searched: the inputs
+    /// inside it are.
+    container: Option<Container>,
+}
+
+/// A file that a run opens, to search the inputs inside it.
+struct Container {
+    path: std::path::PathBuf,
+    /// How many bytes it takes on the disk.
+    size: u64,
+}
+
+impl Searched {
+    /// What the file at `path`, of `size` bytes, comes to where the run opens it.
+    fn a_container(path: &Path, size: u64) -> Searched {
+        let container = Some(Container { path: path.to_path_buf(), size });
+        Searched { selected: false, matched: false, grouped: false, binary: false, container }
+    }
 }
 
 /// The text of `raw` as the options read it: its own bytes, unless a UTF-16 or
@@ -2807,7 +3250,7 @@ fn search_on_device(run: &Run<'_>, source: &Source, name: &[u8], out: &mut impl 
         }
     };
     let (encoding, mark) = Encoding::declared(&found.bytes);
-    if found.places.share_set() > MOST_PLACES || (!run.opts.own_bytes && mark > 0 && encoding != Encoding::Utf8) {
+    if found.places.share_set() > MOST_PLACES || (!run.opts.own_bytes && mark > 0 && encoding != Encoding::Utf8) || run.opens_file(path, &found.bytes) {
         return None;
     }
     trex::trace::rung("grep", "the device", found.bytes.len());
@@ -2949,14 +3392,23 @@ fn read_whole(input: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 /// Whether the standard input is a regular file, which GNU grep reads a whole
+/// read at a time; anything else, a pipe among them, answers no. A pipe's
+/// metadata on Windows is that of a file, so the type of its handle answers
+/// there.
+#[cfg(windows)]
+fn standard_input_is_a_file() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    handle_type(io::stdin().as_raw_handle()) == Some(FILE_TYPE_DISK)
+}
+
+/// Whether the standard input is a regular file, which GNU grep reads a whole
 /// read at a time; anything else, a pipe among them, answers no, and one whose
 /// kind cannot be read is taken for a pipe, the trace naming why.
+#[cfg(not(windows))]
 fn standard_input_is_a_file() -> bool {
-    #[cfg(windows)]
-    let owned = std::os::windows::io::AsHandle::as_handle(&io::stdin()).try_clone_to_owned();
     #[cfg(unix)]
     let owned = std::os::fd::AsFd::as_fd(&io::stdin()).try_clone_to_owned();
-    #[cfg(not(any(windows, unix)))]
+    #[cfg(not(unix))]
     let owned: io::Result<std::fs::File> = Err(io::Error::new(io::ErrorKind::Unsupported, "no handle to the standard input on this target"));
     match owned.and_then(|owned| std::fs::File::from(owned).metadata()) {
         Ok(about) => about.is_file(),
@@ -3330,6 +3782,9 @@ fn search_streamed(
         Err(e) => return Some(Err(failed(e))),
     }
     let head = &head[..came];
+    if run.opens_file(path, head) {
+        return Some(Ok(Searched::a_container(path, len)));
+    }
     if (!o.own_bytes && Encoding::declared(head).1 > 0) || (o.binary != Binary::Text && trex::byte_simd::find(head, &[0]).is_some()) {
         return None;
     }
@@ -3560,8 +4015,28 @@ fn search_beside_the_device(_run: &Run<'_>, _slots: &mut [Slot], _search: &(impl
 /// routes, or by the route `--route` names, which the trace names where it takes
 /// the file. Where that route declines, the cores search the file.
 fn search_file(run: &Run<'_>, source: &Source, name: &[u8], out: &mut impl Write, screen: Option<&Screen>) -> Result<Searched, String> {
+    // Unless a switch says how binary input is read, each text in a part of a program
+    // that was given by name is a line.
+    if run.opts.binary == Binary::Reported
+        && !run.opts.null_data
+        && let Some(texts) = source.by_texts()
+    {
+        return search_texts(run, &texts, name, out);
+    }
     if let Some(select) = run.opts.window {
-        return search_window(run, source, name, GROUPED_BEFORE.get(), out, select);
+        // A window is of the text inside a compressed file, and of each input in an
+        // archive.
+        if run.opens
+            && let Source::File(path) = source
+        {
+            let mut head = [0; 512];
+            let read = std::fs::File::open(path).and_then(|mut file| Ok((file.metadata()?.len(), read_whole(&mut file, &mut head)?)));
+            let (size, came) = read.map_err(|e| format!("{}: {e}", String::from_utf8_lossy(name)))?;
+            if run.opens_file(path, &head[..came]) {
+                return Ok(Searched::a_container(path, size));
+            }
+        }
+        return search_window(run, source, name, GROUPED_BEFORE.get(), out, select, None).map(|(searched, _nothing_beside)| searched);
     }
     // A kept file's sketch, its kept line feeds and the device's places all
     // read lines that end at line feeds, so under -z the cores read the file.
@@ -3873,7 +4348,8 @@ fn sketched_whole(run: &Run<'_>, path: &Path, name: &[u8], out: &mut impl Write,
 }
 
 /// The sketch `run` reads of the file at `path`, where it was taken of the file
-/// as it is now.
+/// as it is now. `None` for a file that the run opens, whose own bytes it does not
+/// search.
 fn sketched_now(run: &Run<'_>, path: &Path) -> Option<Arc<Sketched>> {
     if run.sketches.is_empty() {
         return None;
@@ -3884,7 +4360,8 @@ fn sketched_now(run: &Run<'_>, path: &Path) -> Option<Arc<Sketched>> {
         Err(_said_by_the_search) => return None,
     };
     let (len, modified) = stamp(&about);
-    (sketched.len == len && sketched.modified == modified).then(|| Arc::clone(sketched))
+    let is_current = sketched.len == len && sketched.modified == modified;
+    (is_current && !run.opens_file(path, &sketched.head)).then(|| Arc::clone(sketched))
 }
 
 /// The places the resident's sketch of the file at `path` gives a search, with
@@ -4022,21 +4499,51 @@ fn search_on_cores(run: &Run<'_>, source: &Source, name: &[u8], out: &mut impl W
         return search_whole_file(run, file, path, name, out);
     }
     let raw = trex::files::read_bytes(source).map_err(failed)?;
-    search_read(run, &raw, name, out)
+    search_read(run, Some(source), &raw, name, out)
 }
 
 /// Search the file at `path`, open as `file`, read whole.
 fn search_whole_file(run: &Run<'_>, file: std::fs::File, path: &Path, name: &[u8], out: &mut impl Write) -> Result<Searched, String> {
     let raw = trex::files::read_file(file).map_err(|e| format!("{}: {e}", String::from_utf8_lossy(name)))?;
+    if run.opens_file(path, &raw) {
+        return Ok(Searched::a_container(path, raw.len() as u64));
+    }
     note_for_the_device(run, path, raw.len() as u64);
     note_for_the_sketches(run, path, raw.len() as u64);
-    search_read(run, &raw, name, out)
+    search_read(run, None, &raw, name, out)
 }
 
 /// Search the window `select` names of `source`, its lines and offsets
 /// numbered as in the whole input; `used` says an input before it printed a
-/// group.
-fn search_window(run: &Run<'_>, source: &Source, name: &[u8], used: bool, out: &mut impl Write, select: Select) -> Result<Searched, String> {
+/// group. Where that finds nothing, `beside` searches the same window.
+fn search_window(
+    run: &Run<'_>,
+    source: &Source,
+    name: &[u8],
+    used: bool,
+    out: &mut impl Write,
+    select: Select,
+    beside: Option<&Run<'_>>,
+) -> Result<(Searched, Option<KeptInput>), String> {
+    let (part, before) = read_window(run, source, name, select)?;
+    let size = Some(part.input_len as u64);
+    let mut report = Report::new(run, name, size, used, out);
+    (report.number, report.offset) = before;
+    report.read(source, &part.text);
+    let kept = beside.filter(|_texts| !report.has_match()).map(|texts| {
+        let mut lines = Vec::new();
+        let mut report = Report::new(texts, name, size, false, &mut lines);
+        (report.number, report.offset) = before;
+        report.read(source, &part.text);
+        let searched = report.finish();
+        KeptInput { lines, searched }
+    });
+    Ok((report.finish(), kept))
+}
+
+/// The window `select` of `source`, and how many lines and bytes of the input come
+/// before it.
+fn read_window(run: &Run<'_>, source: &Source, name: &[u8], select: Select) -> Result<(crate::cli_window::Part, (u64, u64)), String> {
     let asked = trex::window::Asked { numbers: true, offsets: true, binary: true, undecoded: run.opts.own_bytes, ..trex::window::Asked::default() };
     let shown = String::from_utf8_lossy(name);
     let part = crate::cli_window::read_part(source, Some(select), &trex::records::RecordUnit::Line, asked).map_err(|why| format!("{shown}: {why}"))?;
@@ -4044,19 +4551,30 @@ fn search_window(run: &Run<'_>, source: &Source, name: &[u8], used: bool, out: &
         return Err(format!("{shown}: the window's position in the input was not counted"));
     };
     run.read_more(part.text.len() as u64);
-    let mut report = Report::new(run, name, Some(part.input_len as u64), used, out);
-    report.number = lines_before as u64;
-    report.offset = bytes_before as u64;
-    report.whole(&part.text);
+    Ok((part, (lines_before as u64, bytes_before as u64)))
+}
+
+/// Search `texts`, a binary part of a program with each of its texts on a line, as
+/// [`Source::by_texts`] gives it, or the window of it that the run names. A text prints
+/// with its control characters as escapes.
+fn search_texts(run: &Run<'_>, texts: &Source, name: &[u8], out: &mut impl Write) -> Result<Searched, String> {
+    let (part, before) = read_window(run, texts, name, run.opts.window.unwrap_or(Select::WHOLE))?;
+    let mut report = Report::new(run, name, Some(part.input_len as u64), GROUPED_BEFORE.get(), out);
+    (report.number, report.offset) = before;
+    report.escapes = true;
+    report.read(texts, &part.text);
     Ok(report.finish())
 }
 
-/// Search `raw`, an input read whole.
-fn search_read(run: &Run<'_>, raw: &[u8], name: &[u8], out: &mut impl Write) -> Result<Searched, String> {
+/// Search `raw`, an input read whole, which is `member` where a container has it.
+fn search_read(run: &Run<'_>, member: Option<&Source>, raw: &[u8], name: &[u8], out: &mut impl Write) -> Result<Searched, String> {
     run.read_more(raw.len() as u64);
     let text = text_of(run.opts, raw);
     let mut report = Report::new(run, name, Some(raw.len() as u64), GROUPED_BEFORE.get(), out);
-    report.whole(&text);
+    match member {
+        Some(member) => report.read(member, &text),
+        None => report.whole(&text),
+    }
     Ok(report.finish())
 }
 
@@ -4148,11 +4666,24 @@ fn search_device_ahead(_run: &Run<'_>, _source: &Source, _name: &[u8], _out: &mu
 /// line as it comes. A regular file redirected in is read a whole read at a
 /// time, as GNU grep's reads of one come back whole, so its reads start where a
 /// named file's do whatever an earlier look at the input took in; a pipe's
-/// reads are taken as they come. `used` says an input before it printed a
-/// group.
-fn search_stream(run: &Run<'_>, input: &mut impl Read, name: &[u8], used: bool, out: &mut impl Write) -> Result<Searched, String> {
+/// reads are taken as they come, and the lines each read gives reach the output
+/// before the next one waits. `used` says an input before it printed a group. As
+/// long as the search finds nothing, `beside` searches the same bytes, and where
+/// the input ends without a match, what that found is given too.
+fn search_stream(
+    run: &Run<'_>,
+    input: &mut impl Read,
+    name: &[u8],
+    used: bool,
+    out: &mut impl Write,
+    beside: Option<&Run<'_>>,
+) -> Result<(Searched, Option<KeptInput>), String> {
     let o = run.opts;
     let mut report = Report::new(run, name, None, used, out);
+    let mut lines = Vec::new();
+    // The search for the texts as typed goes on until the patterns have a match,
+    // and reads no further than it needs to.
+    let mut texts = beside.map(|texts| (Report::new(texts, name, None, false, &mut lines), false));
     let mut chunk = vec![0u8; read_size()];
     let mut held: Vec<u8> = Vec::new();
     let mut decoder: Option<Incremental> = None;
@@ -4176,17 +4707,26 @@ fn search_stream(run: &Run<'_>, input: &mut impl Read, name: &[u8], used: bool, 
             Some(decoder) => held.extend(decoder.decode(&chunk[..n])),
             None => held.extend_from_slice(&chunk[..n]),
         }
-        if !report.nul_ends_lines && !o.null_data && o.binary != Binary::Text && held.contains(&0) && !report.turn_binary() {
-            finished = true;
-            break;
-        }
-        let (eol, nul_too) = (o.line_end(), report.nul_ends_lines);
-        if let Some(cut) = held.iter().rposition(|&b| b == eol || (nul_too && b == 0)) {
-            if report.lines(&held[..=cut]) {
+        if !report.nul_ends_lines && !o.null_data && o.binary != Binary::Text && held.contains(&0) {
+            if let Some((texts, _done)) = &mut texts {
+                texts.turn_binary();
+            }
+            if !report.turn_binary() {
                 finished = true;
                 break;
             }
+        }
+        let (eol, nul_too) = (o.line_end(), report.nul_ends_lines);
+        if let Some(cut) = held.iter().rposition(|&b| b == eol || (nul_too && b == 0)) {
+            finished = report.lines(&held[..=cut]);
+            texts = read_beside(&report, texts, &held[..=cut]);
+            if finished {
+                break;
+            }
             held.drain(..=cut);
+            if !whole_reads {
+                report.flush();
+            }
         }
     }
     if !finished {
@@ -4194,14 +4734,34 @@ fn search_stream(run: &Run<'_>, input: &mut impl Read, name: &[u8], used: bool, 
             held.extend(decoder.finish());
         }
         report.lines(&held);
+        texts = read_beside(&report, texts, &held);
     }
-    Ok(report.finish())
+    // A search that ends before the input does cannot say that the patterns have
+    // no match in it.
+    let of_texts = texts.filter(|_texts| !finished).map(|(texts, _done)| texts.finish());
+    let kept = of_texts.map(|searched| KeptInput { lines, searched });
+    Ok((report.finish(), kept))
+}
+
+/// The search `texts` beside `report`, with whether it reads no more, once both
+/// have read `bytes`. `None` where the patterns have a match.
+fn read_beside<'r, W: Write>(report: &Report<'_, W>, texts: Option<(Report<'r, Vec<u8>>, bool)>, bytes: &[u8]) -> Option<(Report<'r, Vec<u8>>, bool)> {
+    let (mut texts, done) = texts.filter(|_texts| !report.has_match())?;
+    let done = done || texts.lines(bytes);
+    Some((texts, done))
+}
+
+/// The standard input as an earlier search read it for the texts as typed, since
+/// it can be read only once: the lines printed, and what the search came to.
+struct KeptInput {
+    lines: Vec<u8>,
+    searched: Searched,
 }
 
 /// The name a report gives `path`: as named on the command line, or under the
 /// directory from which it was walked, with grep's slashes. A walk of the current
 /// folder with no path named gives names with no folder at all.
-fn shown_name(path: &Path, operands: &[String]) -> String {
+pub(crate) fn shown_name(path: &Path, operands: &[String]) -> String {
     let shown = path.to_string_lossy().into_owned();
     if operands.is_empty() {
         return match path.strip_prefix(".") {
@@ -4217,6 +4777,31 @@ fn shown_name(path: &Path, operands: &[String]) -> String {
         }
     }
     shown
+}
+
+/// The name a report gives `source`: that of a file is [`shown_name`]'s, and an input
+/// inside a container has its path there after the name of the container.
+pub(crate) fn shown_source(source: &Source, operands: &[String]) -> String {
+    match source {
+        Source::Stdin => source.name(),
+        Source::File(path) => shown_name(path, operands),
+        Source::Member { container, path, .. } if path.is_empty() => shown_name(container, operands),
+        Source::Member { container, path, .. } => format!("{}/{path}", shown_name(container, operands)),
+    }
+}
+
+/// The walks of a table of the one search over `paths`, in their order: the files
+/// given by name open as containers of every kind, and of the files in a folder only
+/// archives and compressed files do, as in a search that prints lines.
+pub(crate) fn walks_of(paths: &[String], options: &WalkOptions) -> Vec<Walk> {
+    let is_folder = |path: &String| Path::new(path).is_dir();
+    let groups = paths.chunk_by(|one, next| is_folder(one) == is_folder(next));
+    groups
+        .map(|group| {
+            let archives_only = options.archives_only || group.first().is_some_and(is_folder);
+            Walk::new(group, &WalkOptions { archives_only, ..options.clone() })
+        })
+        .collect()
 }
 
 /// `path` with `/` between its parts.
@@ -4256,16 +4841,32 @@ struct Slot {
     name: Vec<u8>,
     output: Vec<u8>,
     result: Option<Result<Searched, String>>,
+    /// The inputs inside the file and the errors met, once the run has opened it.
+    opened: Option<(Vec<Source>, Vec<String>)>,
+}
+
+impl Slot {
+    /// The file, where the run opens it. A file whose search failed is not opened, and
+    /// its error is reported in its place.
+    fn container(&self) -> Option<&Container> {
+        if let Some(Ok(searched)) = &self.result { searched.container.as_ref() } else { None }
+    }
 }
 
 /// What searching came to.
 #[derive(Default)]
 struct Tally {
     selected: bool,
+    /// A line has a match, which `-v` does not select.
+    matched: bool,
+    /// What the search beside this one, or before it, found in the standard input
+    /// for the texts as typed.
+    kept: Option<KeptInput>,
     grouped: bool,
     failed: bool,
-    /// Whether what there is to say waits here for a resident's asker, and is
-    /// not said at once.
+    /// Whether what there is to say waits in `told` and is not said at once. A
+    /// resident hands it to its asker; the searches that settle a tie leave it,
+    /// since the run says the same.
     holds_messages: bool,
     /// What there is to say, under `holds_messages`.
     told: Vec<String>,
@@ -4281,12 +4882,13 @@ impl Tally {
         match result {
             Ok(searched) => {
                 self.selected |= searched.selected;
+                self.matched |= searched.matched;
                 self.grouped |= searched.grouped;
                 if searched.binary {
                     if let Err(e) = out.flush() {
                         write_failed(&e);
                     }
-                    self.say(format!("trex grep: {}: binary file matches", String::from_utf8_lossy(name)));
+                    self.say(format!("{}: {}: binary file matches", o.command, String::from_utf8_lossy(name)));
                 }
             }
             Err(why) => self.fail(&why, o),
@@ -4296,7 +4898,7 @@ impl Tally {
     fn fail(&mut self, why: &str, o: &Options) {
         self.failed = true;
         if !o.no_messages {
-            self.say(format!("trex grep: {why}"));
+            self.say(format!("{}: {why}", o.command));
         }
     }
 
@@ -4331,19 +4933,58 @@ fn parting(run: &Run<'_>) -> Vec<u8> {
     text
 }
 
+/// Open the first of `slots`, a file that the run opens, and across the cores with it
+/// the next ones that it opens too, as many as take [`OPENED_TOGETHER`] bytes on the
+/// disk with it.
+fn open_containers(run: &Run<'_>, slots: &mut [Slot]) {
+    let mut bytes = 0;
+    let mut together: Vec<&mut Slot> = Vec::new();
+    for slot in slots {
+        let Some(container) = slot.container() else { continue };
+        bytes += container.size;
+        if !together.is_empty() && bytes > OPENED_TOGETHER {
+            break;
+        }
+        together.push(slot);
+    }
+    crate::cli_files::across_cores(&mut together, crate::cli_files::FILE_NS, |_at, slot| {
+        let opened = slot.container().map(|container| run.opened(&container.path, &slot.name));
+        slot.opened = opened;
+    });
+}
+
+/// Search `inputs`, what a file that the run opened has inside it. `errors` says what
+/// could not be read there.
+fn search_opened(run: &Run<'_>, inputs: Vec<Source>, errors: &[String], operands: &[String], out: &mut Output<'_>, tally: &mut Tally) {
+    for why in errors {
+        tally.fail(why, run.opts);
+    }
+    // A file that is no container after all is searched as it is.
+    let as_it_is = matches!(inputs.as_slice(), [Source::File(_)]).then(|| run.opening_none());
+    let run = as_it_is.as_ref().unwrap_or(run);
+    let mut inputs = inputs.into_iter().map(Ok);
+    loop {
+        let batch: Vec<_> = inputs.by_ref().take(CHUNK).collect();
+        if batch.is_empty() || (run.opts.quiet && tally.selected) {
+            return;
+        }
+        search_chunk(run, batch, operands, out, tally);
+    }
+}
+
 /// Search one chunk of a walk across the cores and print its reports in order.
 /// A chunk of more than one file is a walk's, each file searched beside the others.
+/// The inputs inside a file that the run opens are searched in the file's place.
 fn search_chunk(run: &Run<'_>, found: Vec<Result<Source, String>>, operands: &[String], out: &mut Output<'_>, tally: &mut Tally) {
     let mut slots: Vec<Slot> = found
         .into_iter()
         .map(|found| {
             let name = match &found {
-                Ok(Source::File(path)) => shown_name(path, operands).into_bytes(),
                 Ok(Source::Stdin) => run.opts.label.clone().into_bytes(),
-                Ok(member @ Source::Member { .. }) => member.name().into_bytes(),
+                Ok(source) => shown_source(source, operands).into_bytes(),
                 Err(_reported_in_order) => Vec::new(),
             };
-            Slot { found, name, output: Vec::new(), result: None }
+            Slot { found, name, output: Vec::new(), result: None, opened: None }
         })
         .collect();
     let search = |slot: &mut Slot, screen: Option<&Screen>| match &slot.found {
@@ -4356,8 +4997,9 @@ fn search_chunk(run: &Run<'_>, found: Vec<Result<Source, String>>, operands: &[S
     // No other file's report waits on the report of a file searched alone, so a
     // run with no resident writes the lines it prints to the output as it makes
     // them. A report that prints no line is a line long and is kept like any
-    // other. A resident keeps every report until its file is done.
-    let prints_lines = !(run.opts.count || run.opts.stops_at_first());
+    // other, and one of which `--last` prints a part is kept until it is whole. A
+    // resident keeps every report until its file is done.
+    let prints_lines = !(run.opts.count || run.opts.stops_at_first() || run.opts.last.is_some());
     let written_as_made = match slots.as_slice() {
         [only] if !run.warm && prints_lines => match &only.found {
             Ok(source @ (Source::File(_) | Source::Member { .. })) => Some((source, only)),
@@ -4382,22 +5024,37 @@ fn search_chunk(run: &Run<'_>, found: Vec<Result<Source, String>>, operands: &[S
         {
             write_failed(&e);
         }
-        tally.add(searched, &only.name, out, run.opts);
-        return;
-    }
-    // One file has nothing to share out, and starting the pool costs more than
-    // most files take to search. In a resident whose device has some of the
-    // chunk's files, the device works beside the cores.
-    if let [only] = slots.as_mut_slice() {
+        if !searched.as_ref().is_ok_and(|searched| searched.container.is_some()) {
+            tally.add(searched, &only.name, out, run.opts);
+            return;
+        }
+        slots[0].result = Some(searched);
+    } else if let [only] = slots.as_mut_slice() {
+        // One file has nothing to share out, and starting the pool costs more than
+        // most files take to search.
         search(only, None);
     } else if !search_beside_the_device(run, &mut slots, &search) {
+        // In a resident whose device has some of the chunk's files, the device works
+        // beside the cores.
         crate::cli_files::across_cores(&mut slots, crate::cli_files::FILE_NS, |_at, slot| search(slot, None));
     }
-    for slot in slots {
+    let mut slots = slots.into_iter();
+    loop {
+        if slots.as_slice().first().is_some_and(|slot| slot.container().is_some() && slot.opened.is_none()) {
+            if run.opts.quiet && tally.selected {
+                return;
+            }
+            open_containers(run, slots.as_mut_slice());
+        }
+        let Some(slot) = slots.next() else { return };
+        if let Some((inputs, errors)) = slot.opened {
+            search_opened(run, inputs, &errors, operands, out, tally);
+            continue;
+        }
         // Only this loop knows a file before this one printed a group.
         let groups = matches!(&slot.result, Some(Ok(searched)) if searched.grouped);
         let parted = if groups && tally.grouped && run.opts.context_asked() { parting(run) } else { Vec::new() };
-        if let Err(e) = out.write_all(&parted).and_then(|()| out.write_all(&slot.output)) {
+        if let Err(e) = out.write_all(&parted).and_then(|()| out.write_all(run.opts.shown(&slot.output))) {
             write_failed(&e);
         }
         if run.flush_each
@@ -4408,16 +5065,51 @@ fn search_chunk(run: &Run<'_>, found: Vec<Result<Source, String>>, operands: &[S
         match (slot.found, slot.result) {
             (Err(why), _) => tally.fail(&why, run.opts),
             (Ok(Source::Stdin), _) => {
-                let searched = match run.opts.window {
-                    Some(select) => search_window(run, &Source::Stdin, &slot.name, tally.grouped, out, select),
-                    None => search_stream(run, &mut io::stdin().lock(), &slot.name, tally.grouped, out),
-                };
+                let searched = search_standard_input(run, &slot.name, tally.grouped, out, &mut tally.kept);
                 tally.add(searched, &slot.name, out, run.opts);
             }
             (Ok(_searched), Some(result)) => tally.add(result, &slot.name, out, run.opts),
             (Ok(_searched), None) => unreachable!("every file in a chunk is searched"),
         }
     }
+}
+
+/// Search the standard input, `name` in the report, which goes to `out` as it is
+/// made, or once it is whole where `--last` prints a part of it. `used` says that
+/// an input before this one printed a group. The input can be read only once, so a
+/// run whose patterns can give way to their texts as typed searches for those too:
+/// `kept` takes what that finds, and the search for the texts prints it from there.
+/// Under `-v` it takes only whether the input has the texts.
+fn search_standard_input(run: &Run<'_>, name: &[u8], used: bool, out: &mut Output<'_>, kept: &mut Option<KeptInput>) -> Result<Searched, String> {
+    if let Some(KeptInput { lines, searched }) = kept.take() {
+        let parted = if used && searched.grouped && run.opts.context_asked() { parting(run) } else { Vec::new() };
+        if let Err(e) = out.write_all(&parted).and_then(|()| out.write_all(run.opts.shown(&lines))) {
+            write_failed(&e);
+        }
+        return Ok(searched);
+    }
+    let texts = run.opts.typed.as_ref().filter(|typed| !typed.searched).map(|typed| {
+        let texts = run.opts.for_texts(typed);
+        if run.opts.invert { texts.for_any_match() } else { texts }
+    });
+    let by_text = texts.as_ref().map(Searcher::of).transpose()?;
+    let beside = texts.as_ref().zip(by_text.as_ref()).map(|(texts, search)| run.beside(texts, search));
+    let search = |out: &mut Output<'_>| match run.opts.window {
+        Some(select) => search_window(run, &Source::Stdin, name, used, out, select, beside.as_ref()),
+        None => search_stream(run, &mut io::stdin().lock(), name, used, out, beside.as_ref()),
+    };
+    if run.opts.last.is_none() {
+        let (searched, found) = search(out)?;
+        *kept = found;
+        return Ok(searched);
+    }
+    let mut report = Vec::new();
+    let (searched, found) = search(&mut Output { out: Box::new(&mut report), console: false })?;
+    *kept = found;
+    if let Err(e) = out.write_all(run.opts.shown(&report)) {
+        write_failed(&e);
+    }
+    Ok(searched)
 }
 
 /// The standard output of a run, or a resident's asker's. A Windows console takes
@@ -4458,24 +5150,34 @@ fn input_is_waiting(input: &mut io::StdinLock<'_>) -> Result<bool, String> {
     is_a_pipe_or_a_file(input)
 }
 
-/// Whether `input` is a pipe or a file on disk, by the handle's type.
+/// The type GetFileType gives a file on disk.
 #[cfg(windows)]
-fn is_a_pipe_or_a_file(input: &io::StdinLock<'_>) -> Result<bool, String> {
-    use std::os::windows::io::AsRawHandle;
+const FILE_TYPE_DISK: u32 = 1;
+
+/// The type GetFileType gives a pipe.
+#[cfg(windows)]
+const FILE_TYPE_PIPE: u32 = 3;
+
+/// The type GetFileType gives `handle`, and none where it is null.
+#[cfg(windows)]
+fn handle_type(handle: std::os::windows::io::RawHandle) -> Option<u32> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetFileType(file: *mut std::ffi::c_void) -> u32;
     }
-    const FILE_TYPE_DISK: u32 = 1;
-    const FILE_TYPE_PIPE: u32 = 3;
-    let handle = input.as_raw_handle();
     if handle.is_null() {
-        return Ok(false);
+        return None;
     }
     // SAFETY: GetFileType reads only the type of the handle it is given, and
     // answers FILE_TYPE_UNKNOWN for a handle that is invalid or closed.
-    let kind = unsafe { GetFileType(handle) };
-    Ok(kind == FILE_TYPE_DISK || kind == FILE_TYPE_PIPE)
+    Some(unsafe { GetFileType(handle) })
+}
+
+/// Whether `input` is a pipe or a file on disk, by the handle's type.
+#[cfg(windows)]
+fn is_a_pipe_or_a_file(input: &io::StdinLock<'_>) -> Result<bool, String> {
+    use std::os::windows::io::AsRawHandle;
+    Ok(matches!(handle_type(input.as_raw_handle()), Some(FILE_TYPE_DISK | FILE_TYPE_PIPE)))
 }
 
 /// Whether `input` is a FIFO, a regular file or a socket, by the mode its
@@ -4535,6 +5237,9 @@ pub(crate) fn run_grep(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(note) = search.note_before(&o, scan_reads_whole_files(&o)) {
+        eprintln!("{note}");
+    }
     let mut tally = match search_inputs(&o, &search, &place, Output::standard(place.terminal), Tally::default(), false) {
         Ok(tally) => tally,
         Err(why) => {
@@ -4543,8 +5248,19 @@ pub(crate) fn run_grep(args: &[String]) -> ExitCode {
         }
     };
     leave_a_resident(tally.starting.take());
+    if let Some(note) = search.note_after(&o, &tally, scan_reads_whole_files(&o)) {
+        eprintln!("{note}");
+    }
     ExitCode::from(tally.status(&o))
 }
+
+/// How whole files are read for the pattern of a trex grep run, as a note says it.
+fn scan_reads_whole_files(o: &Options) -> &'static str {
+    if o.tokens { "use trex scan" } else { "use trex scan --bytes" }
+}
+
+/// How the one search reads whole files, as a note says it.
+const SPANS_READS_WHOLE_FILES: &str = "give --spans";
 
 /// `trex PATTERN [FILE...]`, the one search: trex grep's switches and report,
 /// each pattern read by trex's inference where no switch names a grammar (a
@@ -4585,6 +5301,7 @@ pub(crate) fn run_one_search(args: &[String]) -> ExitCode {
     if let Some(code) = one_search_through_a_resident(words, &own, &o, &place) {
         return code;
     }
+    o.window = own.window.as_ref().map(|(_range, select)| *select);
     if own.spans {
         return run_spans(&own, o);
     }
@@ -4593,103 +5310,210 @@ pub(crate) fn run_one_search(args: &[String]) -> ExitCode {
     }
     if (own.selection.is_some() || own.window.is_some())
         && let Some(operand) = &o.pattern_operand
-        && Path::new(operand).exists()
-        && o.operands.iter().all(|path| Path::new(path).exists())
+        && std::iter::once(operand).chain(&o.operands).all(|path| trex::files::names_an_input(Path::new(path)))
     {
         return list_lines(&own, &o, operand);
     }
-    o.window = own.window.as_ref().map(|(_range, select)| *select);
-    let mut last_lines = None;
-    if let Some(Selection { last, count }) = &own.selection {
-        match count.parse::<u64>() {
-            Ok(n) if *last => last_lines = Some(n),
-            Ok(n) => o.max_count = Some(n),
-            Err(why) => {
-                eprintln!("trex: --{} {count}: {why}", if *last { "last" } else { "first" });
-                return ExitCode::from(2);
-            }
-        }
+    if let Err(why) = select_lines(&own, &mut o) {
+        eprintln!("trex: {why}");
+        return ExitCode::from(2);
     }
     if o.grammar_named {
         if own.explain {
             eprintln!("{}", named_grammar(&o));
         }
-    } else if let Err(why) = read_by_inference(&mut o, own.explain, &trex::ShapeSet::new(), trex::pattern_reading::SwitchSigns::default(), true) {
+    } else if let Err(why) = read_for_lines(&mut o, own.explain, &mut |note| eprintln!("{note}")) {
         eprintln!("trex: {why}");
         return ExitCode::from(2);
     }
     if o.max_count == Some(0) {
         return ExitCode::from(1);
     }
-    let search = match Searcher::of(&o) {
-        Ok(search) => search,
+    match run_lines(&o, &place, &mut io::stdout(), false, &mut |note| eprintln!("{note}")) {
+        Ok(status) => ExitCode::from(status),
         Err(why) => {
             eprintln!("trex: {why}");
-            return ExitCode::from(2);
+            ExitCode::from(2)
         }
-    };
-    if let Some(n) = last_lines {
-        return print_last_lines(&mut o, &search, &place, n);
     }
-    let mut tally = match search_inputs(&o, &search, &place, Output::standard(place.terminal), Tally::default(), false) {
-        Ok(tally) => tally,
-        Err(why) => {
-            eprintln!("trex: {why}");
-            return ExitCode::from(2);
-        }
-    };
-    leave_a_resident(tally.starting.take());
-    ExitCode::from(tally.status(&o))
 }
 
-/// The last `n` lines of each operand's report, the operands in order, for
-/// `--last N` with a pattern: each operand searched alone into a buffer, its
-/// name kept before its lines where several are given. A context, count or
-/// file listing switch beside it is refused.
-fn print_last_lines(o: &mut Options, search: &Searcher, place: &Place, n: u64) -> ExitCode {
-    if o.after.is_some() || o.before.is_some() || o.context.is_some() || o.count || o.listing != Listing::Neither {
-        eprintln!("trex: --last N with a pattern takes no context, count or file listing switch");
-        return ExitCode::from(2);
+/// Write the lines that the one search `o` finds to `out`. Where the patterns
+/// find nothing in the input and their texts as typed are in it, the lines are
+/// those with the texts, after a message that says so. `say` takes the messages. A
+/// resident, `warm`, hands them to its asker after the lines. Gives the exit
+/// status, and an error where the patterns cannot be searched for.
+fn run_lines(o: &Options, place: &Place, out: &mut dyn Write, warm: bool, say: &mut dyn FnMut(String)) -> Result<u8, String> {
+    let search = Searcher::of(o)?;
+    if let Some(note) = search.note_before(o, SPANS_READS_WHOLE_FILES) {
+        say(note);
     }
-    let keep = match usize::try_from(n) {
-        Ok(keep) => keep,
-        Err(why) => {
-            eprintln!("trex: --last {n}: {why}");
-            return ExitCode::from(2);
+    let refused = o.typed.as_ref().map_or(&[][..], |typed| &typed.refused);
+    let typed = o.typed.as_ref().filter(|typed| !typed.searched);
+    let texts = typed.map(|typed| o.for_texts(typed));
+    // -v prints the lines without a match as they come, so whether there is a match
+    // is found out before, where the input can be read again.
+    if o.invert && (typed.is_some() || !refused.is_empty()) && !reads_piped_input(o)? && !finds_a_match(o)? {
+        if let (Some(typed), Some(texts)) = (typed, &texts)
+            && finds_a_match(texts)?
+        {
+            say(typed.message());
+            let texts = Options { no_messages: o.no_messages, ..texts.clone() };
+            let search = Searcher::of(&texts)?;
+            let tally = one_pass(&texts, &search, place, out, warm, Tally { holds_messages: warm, ..Tally::default() })?;
+            let status = tally.status(o);
+            tally.told.into_iter().for_each(say);
+            return Ok(status);
         }
-    };
-    let operands = std::mem::take(&mut o.operands);
-    if o.with_name.is_none() && operands.len() > 1 {
-        o.with_name = Some(true);
+        if !refused.is_empty() {
+            return Ok(say_refused(refused, say));
+        }
     }
-    let (mut matched, mut failed) = (false, false);
-    let mut out = io::stdout().lock();
-    for operand in operands {
-        o.operands = vec![operand];
-        let mut report = Vec::new();
-        let tally = search_inputs(o, search, place, Output { out: Box::new(&mut report), console: false }, Tally::default(), false);
-        let mut tally = match tally {
-            Ok(tally) => tally,
-            Err(why) => {
-                eprintln!("trex: {why}");
-                return ExitCode::from(2);
-            }
+    // A count, and a list of the files without a match, print for an input without
+    // one too, so they wait until there is a match.
+    let waits = !o.invert && (typed.is_some() || !refused.is_empty()) && (o.count || o.listing == Listing::NotMatching);
+    let mut waiting = Vec::new();
+    let first: &mut dyn Write = if waits { &mut waiting } else { &mut *out };
+    let mut tally = one_pass(o, &search, place, first, warm, Tally { holds_messages: warm, ..Tally::default() })?;
+    tally.told.drain(..).for_each(&mut *say);
+    if !tally.matched
+        && !o.invert
+        && let (Some(typed), Some(texts)) = (typed, &texts)
+    {
+        let search = Searcher::of(texts)?;
+        let asked = Tally { holds_messages: true, kept: tally.kept.take(), ..Tally::default() };
+        let mut message = Some(typed.message());
+        let mut lines = Vec::new();
+        let mut by_text = if waits {
+            one_pass(texts, &search, place, &mut lines, warm, asked)?
+        } else if warm {
+            one_pass(texts, &search, place, &mut *out, warm, asked)?
+        } else {
+            let mut after = MessageFirst { out: &mut *out, message };
+            let by_text = one_pass(texts, &search, place, &mut after, warm, asked)?;
+            message = after.message;
+            by_text
         };
-        leave_a_resident(tally.starting.take());
-        match tally.status(o) {
-            0 => matched = true,
-            1 => {}
-            _ => failed = true,
-        }
-        let lines: Vec<&[u8]> = report.split_inclusive(|&b| b == b'\n').collect();
-        for line in &lines[lines.len().saturating_sub(keep)..] {
-            if let Err(why) = out.write_all(line) {
-                eprintln!("trex: {why}");
-                return ExitCode::from(2);
-            }
+        if by_text.matched {
+            message.into_iter().for_each(&mut *say);
+            write_lines(out, &lines);
+            by_text.told.drain(..).for_each(say);
+            by_text.failed |= tally.failed;
+            return Ok(by_text.status(o));
         }
     }
-    ExitCode::from(if failed { 2 } else if matched { 0 } else { 1 })
+    if !tally.matched && !refused.is_empty() {
+        return Ok(say_refused(refused, say));
+    }
+    write_lines(out, &waiting);
+    if o.invert
+        && !tally.matched
+        && let (Some(typed), Some(texts)) = (typed, &texts)
+        && texts_are_here(texts, &tally)?
+    {
+        say(typed.message_after(true));
+    }
+    if let Some(note) = search.note_after(o, &tally, SPANS_READS_WHOLE_FILES) {
+        say(note);
+    }
+    Ok(tally.status(o))
+}
+
+/// One search of the inputs of `o` by `search`, whose report goes to `out`. `tally`
+/// says how it begins, and what it comes to is given back.
+fn one_pass(o: &Options, search: &Searcher, place: &Place, out: &mut dyn Write, warm: bool, tally: Tally) -> Result<Tally, String> {
+    let output = Output { out: Box::new(io::BufWriter::with_capacity(OUTPUT_BUFFER, out)), console: cfg!(windows) && place.terminal && !warm };
+    let mut tally = search_inputs(o, search, place, output, tally, warm)?;
+    leave_a_resident(tally.starting.take());
+    Ok(tally)
+}
+
+/// Write `lines`, a report that was kept, to `out`.
+fn write_lines(out: &mut dyn Write, lines: &[u8]) {
+    if let Err(e) = out.write_all(lines).and_then(|()| out.flush()) {
+        write_failed(&e);
+    }
+}
+
+/// An output with a message on the standard error before its first byte. The
+/// message is still there where nothing was written.
+struct MessageFirst<'w> {
+    out: &'w mut dyn Write,
+    message: Option<String>,
+}
+
+impl Write for MessageFirst<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if !bytes.is_empty()
+            && let Some(message) = self.message.take()
+        {
+            eprintln!("{message}");
+        }
+        self.out.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// Say of the texts that are no patterns, `refused` with the mistakes in each,
+/// that the input does not have them either. Gives the exit status.
+fn say_refused(refused: &[String], say: &mut dyn FnMut(String)) -> u8 {
+    let not_here = if refused.len() == 1 { "the text is not here either" } else { "the texts are not here either" };
+    for (k, mistakes) in refused.iter().enumerate() {
+        say(if k == 0 { format!("trex: {not_here}; {mistakes}") } else { format!("trex: {mistakes}") });
+    }
+    2
+}
+
+/// Whether the run `o` reads the standard input, which can be read only once.
+fn reads_piped_input(o: &Options) -> Result<bool, String> {
+    if o.operands.iter().any(|operand| operand == "-") {
+        return Ok(true);
+    }
+    Ok(o.operands.is_empty() && !o.everything && input_is_waiting(&mut io::stdin().lock())?)
+}
+
+/// Whether the patterns of `o` have a match in its inputs, which are read as far as
+/// the first one. An input that cannot be read is passed over, since the run says
+/// so itself.
+fn finds_a_match(o: &Options) -> Result<bool, String> {
+    let any = o.for_any_match();
+    let search = Searcher::of(&any)?;
+    let place = Place { terminal: false, dumb: true, grep_colors: None };
+    let unsaid = Tally { holds_messages: true, ..Tally::default() };
+    let tally = one_pass(&any, &search, &place, &mut io::sink(), trex::resident::serving(), unsaid)?;
+    Ok(tally.selected)
+}
+
+/// Whether the inputs of a run have the texts that `texts` searches for: the
+/// standard input as `tally` kept what its search found, and any file by a search of
+/// its own.
+fn texts_are_here(texts: &Options, tally: &Tally) -> Result<bool, String> {
+    if tally.kept.as_ref().is_some_and(|kept| kept.searched.matched) {
+        return Ok(true);
+    }
+    let files: Vec<String> = texts.operands.iter().filter(|operand| *operand != "-").cloned().collect();
+    Ok(!files.is_empty() && finds_a_match(&Options { operands: files, ..texts.clone() })?)
+}
+
+/// Set in `o` which lines `--first N` or `--last N` of a run with a pattern print:
+/// the first or the last N of each input. `--last` is refused beside a context,
+/// count or file listing switch.
+fn select_lines(own: &OwnFlags, o: &mut Options) -> Result<(), String> {
+    let Some(Selection { last, count }) = &own.selection else {
+        return Ok(());
+    };
+    if !*last {
+        o.max_count = Some(count.parse().map_err(|why| format!("--first {count}: {why}"))?);
+        return Ok(());
+    }
+    if o.context_asked() || o.count || o.listing != Listing::Neither {
+        return Err("--last N with a pattern takes no context, count or file listing switch".to_string());
+    }
+    o.last = Some(count.parse().map_err(|why| format!("--last {count}: {why}"))?);
+    Ok(())
 }
 
 /// The switch trex head and trex tail read as trex grep reads `flag`, given
@@ -4701,6 +5525,7 @@ fn listing_switch(flag: Flag, o: &Options) -> Option<String> {
         Flag::NoName => "--no-filename".to_string(),
         Flag::Hidden => "--hidden".to_string(),
         Flag::NoIgnore => "--no-ignore".to_string(),
+        Flag::NoOpen => "--no-open".to_string(),
         Flag::Color => format!("--color={}", if o.color { "always" } else { "never" }),
         _ => return None,
     })
@@ -4717,7 +5542,7 @@ fn takes_the_next_word(arg: &str) -> bool {
         if long.contains('=') {
             return false;
         }
-        return match long_option(long) {
+        return match long_option(long, Form::Bare) {
             Ok((_, takes)) => takes == Takes::Value,
             Err(_the_parse_says_it) => false,
         };
@@ -4726,7 +5551,7 @@ fn takes_the_next_word(arg: &str) -> bool {
         if c.is_ascii_digit() {
             continue;
         }
-        match short_option(c) {
+        match short_option(c, Form::Bare) {
             Ok((_, Takes::Value)) => return at + c.len_utf8() == arg.len(),
             Ok(_) => {}
             Err(_the_parse_says_it) => return false,
@@ -4757,12 +5582,21 @@ struct OwnFlags {
     explain: bool,
     /// `--spans`: the matches print as trex scan's report.
     spans: bool,
-    /// Under `--spans` or a table flag, that verb's own long options as given,
-    /// each followed by its value where it takes one; they go to it as written.
+    /// Under `--spans` or a table flag, that verb's own long options in the
+    /// order given. The value of one that takes a value is the next word, also
+    /// where it was given after `=`.
     scan_args: Vec<String>,
     /// `--top KEY`, `--count-by KEY` or `--uniq KEY`: the table verb's name
     /// and the key template.
     table: Option<(String, String)>,
+}
+
+impl OwnFlags {
+    /// The text that `--text` gives a report or a table in place of files.
+    fn text(&self) -> Option<&str> {
+        let at = self.scan_args.iter().position(|arg| arg == "--text")?;
+        self.scan_args.get(at + 1).map(String::as_str)
+    }
 }
 
 /// The one search's own flags taken out of `args` before any `--`, beside the
@@ -4791,16 +5625,23 @@ fn take_own(args: &[String]) -> Result<(OwnFlags, Vec<String>), String> {
             break;
         }
         if let Some(option) = verb_option {
-            let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _value)| flag);
-            if let Some(takes) = option(flag) {
-                own.scan_args.push(arg.clone());
-                if takes && !arg.contains('=') {
-                    match words.next() {
-                        Some(value) => own.scan_args.push(value.clone()),
-                        None => return Err(format!("{flag} needs a value")),
-                    }
+            let (flag, attached) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (arg.as_str(), None),
+            };
+            match option(flag) {
+                Some(true) => {
+                    let Some(value) = attached.or_else(|| words.next().map(String::as_str)) else {
+                        return Err(format!("{flag} needs a value"));
+                    };
+                    own.scan_args.extend([flag.to_string(), value.to_string()]);
+                    continue;
                 }
-                continue;
+                Some(false) => {
+                    own.scan_args.push(arg.clone());
+                    continue;
+                }
+                None => {}
             }
         }
         if takes_the_next_word(arg) {
@@ -4922,13 +5763,118 @@ fn run_spans(own: &OwnFlags, mut o: Box<Options>) -> ExitCode {
         eprintln!("trex: {why}");
         return ExitCode::from(2);
     }
-    match scan_arguments(own, &o, declared.bytes_named) {
-        Ok(args) => crate::cli_files::run_scan(&args),
+    let report = |o: &Options| {
+        let mut args = scan_arguments(own, o, declared.bytes_named)?;
+        args.extend(searches_here(own, o)?.then(|| ".".to_string()));
+        Ok(crate::cli_files::run_scan(&args))
+    };
+    match run_report(own, &o, &report) {
+        Ok(status) => status,
         Err(why) => {
             eprintln!("trex: {why}");
             ExitCode::from(2)
         }
     }
+}
+
+/// Run `report`, the matches of `--spans` or a table, for the patterns of `o`.
+/// Where they find nothing and the input has their texts as typed, the report is of
+/// those, after a message that says so. Piped input can be read only once, and `-v`
+/// and `--passthru` print each line as it comes, so there a message names `-F` in
+/// place of a second report. A file under `--follow` has no end at which nothing is
+/// found.
+fn run_report(own: &OwnFlags, o: &Options, report: &dyn Fn(&Options) -> Result<ExitCode, String>) -> Result<ExitCode, String> {
+    let given = |switch: &str| own.scan_args.iter().any(|arg| arg == switch);
+    let Some(typed) = o.typed.as_ref().filter(|_typed| !given("--follow")) else {
+        return report(o);
+    };
+    let texts = o.for_texts(typed);
+    let piped = own.text().is_none() && reads_piped_input(o)?;
+    if piped && !typed.searched {
+        WATCH.set(Some(Watch { search: Searcher::of(&texts)?, rest: Vec::new(), seen: false }));
+    }
+    let prints_every_line = o.invert || given("--passthru");
+    if !prints_every_line {
+        crate::out::wait_for_a_match(None);
+    }
+    let status = report(o);
+    let printed = crate::out::without_a_match();
+    let status = status?;
+    if crate::out::had_a_match() {
+        return Ok(status);
+    }
+    if !typed.searched && !piped && !prints_every_line {
+        crate::out::wait_for_a_match(Some(typed.message()));
+        let by_text = report(&texts);
+        if crate::out::without_a_match().is_none() {
+            return by_text;
+        }
+    }
+    if !typed.refused.is_empty() {
+        return Ok(ExitCode::from(say_refused(&typed.refused, &mut |note| crate::out::say_text(&note))));
+    }
+    if let Some(printed) = printed {
+        crate::out::print_kept(&printed);
+    }
+    let here = !typed.searched
+        && match own.text() {
+            _ if piped => WATCH.take().is_some_and(Watch::ended),
+            Some(text) => prints_every_line && Searcher::of(&texts)?.finds(text.as_bytes()),
+            None => prints_every_line && finds_a_match(&texts)?,
+        };
+    if here {
+        crate::out::say_text(&typed.message_after(o.invert));
+    }
+    Ok(status)
+}
+
+/// A search for the texts as typed in piped input that a report reads, which cannot
+/// be read again after it.
+struct Watch {
+    search: Searcher,
+    /// The start of a line whose end has not come.
+    rest: Vec<u8>,
+    /// A line has one of the texts.
+    seen: bool,
+}
+
+thread_local! {
+    /// The search beside this thread's report of piped input, where there is one.
+    static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+}
+
+impl Watch {
+    /// Look at the lines that end in `bytes`, the next of the input.
+    fn look(&mut self, bytes: &[u8]) {
+        if self.seen {
+            return;
+        }
+        self.rest.extend_from_slice(bytes);
+        let end = self.rest.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
+        self.seen = self.has_text(end);
+        self.rest.drain(..end);
+    }
+
+    /// Whether a line of the first `end` bytes of what is left has one of the texts.
+    fn has_text(&self, end: usize) -> bool {
+        self.rest[..end].split(|&b| b == b'\n').any(|line| self.search.finds(line))
+    }
+
+    /// Whether a line of the whole input has one of the texts, the input being at
+    /// its end.
+    fn ended(self) -> bool {
+        self.seen || self.has_text(self.rest.len())
+    }
+}
+
+/// Look for the texts as typed in `bytes`, the next of piped input that a report
+/// reads, where the report has a search for them beside it.
+pub(crate) fn watch(bytes: &[u8]) {
+    WATCH.with_borrow_mut(|watch| {
+        if let Some(watch) = watch {
+            watch.look(bytes);
+        }
+    });
 }
 
 /// trex scan's arguments for the one search under `--spans`: scan's own
@@ -4950,10 +5896,10 @@ fn scan_arguments(own: &OwnFlags, o: &Options, bytes_named: bool) -> Result<Vec<
     }
     let bytes = bytes_named || (!o.tokens && o.reading == Reading::Perl);
     if bytes && !bytes_named {
-        args.push("--bytes".to_string());
+        args.extend(["--bytes".to_string(), "--decode".to_string()]);
     }
     for (flag, written) in &o.given {
-        let number = |n: Option<u64>| n.map(|n| n.to_string()).ok_or_else(|| format!("{written} names no count"));
+        let number =|n: Option<u64>| n.map(|n| n.to_string()).ok_or_else(|| format!("{written} names no count"));
         match flag {
             Flag::After => args.extend(["-A".to_string(), number(o.after)?]),
             Flag::Before => args.extend(["-B".to_string(), number(o.before)?]),
@@ -4969,11 +5915,11 @@ fn scan_arguments(own: &OwnFlags, o: &Options, bytes_named: bool) -> Result<Vec<
             Flag::Count => args.push("--count".to_string()),
             Flag::Hidden => args.push("--hidden".to_string()),
             Flag::NoIgnore => args.push("--no-ignore".to_string()),
-            Flag::Include | Flag::Exclude | Flag::ExcludeDir | Flag::Regexp | Flag::File | Flag::Tokens | Flag::Perl | Flag::IgnoreCase | Flag::Recursive | Flag::Dereference => {}
-            Flag::Basic | Flag::Extended | Flag::Fixed => {
-                return Err(format!("{written} names one of grep's POSIX syntaxes, which trex scan does not read; give -P or write /PATTERN/ for a byte search"));
+            Flag::Include | Flag::Exclude | Flag::ExcludeDir | Flag::Regexp | Flag::File | Flag::Tokens | Flag::Perl | Flag::Fixed | Flag::IgnoreCase | Flag::Recursive | Flag::Dereference => {}
+            Flag::Basic | Flag::Extended => {
+                return Err(format!("--spans takes no {written}, which names a pattern syntax of grep; for a regular expression, give -P or write it /PATTERN/"));
             }
-            _ => return Err(format!("trex scan's report takes no {written}")),
+            _ => return Err(format!("--spans takes no {written}")),
         }
     }
     for glob in &o.globs {
@@ -5013,10 +5959,10 @@ impl Declared {
     /// whether they read as byte searches: a switch no pattern takes is named.
     fn refusal(&self, bytes: bool) -> Option<String> {
         if bytes && let Some(switch) = self.token_only.first() {
-            return Some(format!("{switch} is for a token pattern, and every pattern reads as a byte search; give -t to read them as token patterns"));
+            return Some(format!("{switch} is for a TREX pattern, and every pattern here is read as a regular expression; for TREX patterns, give -t"));
         }
         if !bytes && let Some(switch) = self.byte_only.first() {
-            return Some(format!("{switch} is for a byte search, and every pattern reads as a token pattern; give -P or write /PATTERN/ to read them as byte searches"));
+            return Some(format!("{switch} is for a regular expression, and every pattern here is read as a TREX pattern; for regular expressions, give -P or write /PATTERN/"));
         }
         None
     }
@@ -5024,15 +5970,32 @@ impl Declared {
 
 /// The patterns of `o` read for a verb under `--spans` or a table flag: by
 /// inference against what `declared` declares, with its switch signs, unless a
-/// switch names the grammar; then a switch no pattern's reading takes is
-/// refused by name.
+/// switch names the grammar. Two switches that name two grammars are refused, and
+/// so is a switch that no pattern's reading takes.
 fn read_for_a_verb(own: &OwnFlags, o: &mut Options, declared: &Declared) -> Result<(), String> {
+    if o.tokens && declared.bytes_named {
+        return Err("-t and --bytes name two kinds of pattern; give one of them".to_string());
+    }
+    o.opens &= !own.scan_args.iter().any(|arg| arg == "--no-open");
     if o.grammar_named || declared.bytes_named {
         if own.explain {
             eprintln!("{}", named_grammar(o));
         }
+        // A plain text goes to the verb as the regular expression for just it.
+        if o.reading == Reading::Fixed && !o.tokens {
+            o.patterns.iter_mut().for_each(|text| *text = posix::literal(text));
+            o.reading = Reading::Perl;
+        }
     } else {
-        read_by_inference(o, own.explain, declared.decls.set(), declared.signs, false)?;
+        let how = Inference {
+            explain: own.explain,
+            shapes: declared.decls.set(),
+            switches: declared.signs,
+            both_kinds: false,
+            by_line: !own.spans,
+            text: own.text(),
+        };
+        read_by_inference(o, &how, &mut |note| eprintln!("{note}"))?;
     }
     let bytes = declared.bytes_named || (!o.tokens && o.reading == Reading::Perl);
     match declared.refusal(bytes) {
@@ -5114,13 +6077,29 @@ fn run_table(own: &OwnFlags, verb: &str, key: &str, mut o: Box<Options>) -> Exit
         eprintln!("trex: {why}");
         return ExitCode::from(2);
     }
-    match table_arguments(own, &o, verb, key, declared.bytes_named) {
-        Ok(args) => crate::cli_files::run_aggregate(which, &args),
+    let table = |o: &Options| {
+        let mut args = table_arguments(own, o, verb, key, declared.bytes_named)?;
+        let here = searches_here(own, o)?;
+        args.extend(here.then(|| ".".to_string()));
+        Ok(crate::cli_files::run_table(which, &args, crate::cli_files::Compared::Lines { here }))
+    };
+    match run_report(own, &o, &table) {
+        Ok(status) => status,
         Err(why) => {
             eprintln!("trex: {why}");
             ExitCode::from(2)
         }
     }
+}
+
+/// Whether a run under `--spans` or a table flag searches the working folder, as
+/// the one search does without them: it names no path, gives no `--text`, and no
+/// standard input waits.
+fn searches_here(own: &OwnFlags, o: &Options) -> Result<bool, String> {
+    if !o.operands.is_empty() || own.text().is_some() {
+        return Ok(false);
+    }
+    Ok(!input_is_waiting(&mut io::stdin().lock())?)
 }
 
 /// The table verb `verb`'s arguments for the one search: its own options, the
@@ -5142,17 +6121,17 @@ fn table_arguments(own: &OwnFlags, o: &Options, verb: &str, key: &str, bytes_nam
     }
     let bytes = bytes_named || (!o.tokens && o.reading == Reading::Perl);
     if bytes && !bytes_named {
-        args.push("--bytes".to_string());
+        args.extend(["--bytes".to_string(), "--decode".to_string()]);
     }
     for (flag, written) in &o.given {
         match flag {
             Flag::Hidden => args.push("--hidden".to_string()),
             Flag::NoIgnore => args.push("--no-ignore".to_string()),
-            Flag::Regexp | Flag::File | Flag::Tokens | Flag::Perl | Flag::IgnoreCase | Flag::Recursive | Flag::Dereference => {}
-            Flag::Basic | Flag::Extended | Flag::Fixed => {
-                return Err(format!("{written} names one of grep's POSIX syntaxes, which trex {verb} does not read; give -P or write /PATTERN/ for a byte search"));
+            Flag::Regexp | Flag::File | Flag::Tokens | Flag::Perl | Flag::Fixed | Flag::IgnoreCase | Flag::Recursive | Flag::Dereference => {}
+            Flag::Basic | Flag::Extended => {
+                return Err(format!("--{verb} takes no {written}, which names a pattern syntax of grep; for a regular expression, give -P or write it /PATTERN/"));
             }
-            _ => return Err(format!("trex {verb}'s table takes no {written}")),
+            _ => return Err(format!("--{verb} takes no {written}")),
         }
     }
     let [pattern] = o.patterns.as_slice() else {
@@ -5222,86 +6201,330 @@ fn list_lines(own: &OwnFlags, o: &Options, first: &str) -> ExitCode {
     crate::cli_lines::run_listing_cut(which, &listing, cut)
 }
 
-/// Each pattern of `o` read by trex's inference, the run set to the grammar
-/// they share: -t's token reading, or the raw search's, each pattern rewritten as
-/// the text its reading runs (a bare word as the quoted token equal to it, a byte
-/// sigil's pattern as its raw search). A tie reads the first operand naming a
-/// file, in pieces; a tie or close call is named on the error output with the
-/// switch for the other reading, and every reading is where `explain` says so.
-/// The token reading parses against `shapes`, and `switches` are the command's
-/// switch signs. Patterns read in two grammars run together where `two_grammars`
-/// says so, the byte searches kept in [`Options::byte_patterns`], and are refused
-/// otherwise.
-fn read_by_inference(o: &mut Options, explain: bool, shapes: &trex::ShapeSet, switches: trex::pattern_reading::SwitchSigns, two_grammars: bool) -> Result<(), String> {
-    read_by_inference_saying(o, explain, shapes, switches, two_grammars, &mut |note| eprintln!("{note}"))
+/// How the patterns of a run are read where no switch says what kind each is.
+struct Inference<'a> {
+    /// Every reading is named, and not only one that the pattern leaves open.
+    explain: bool,
+    /// The declarations a TREX pattern can name.
+    shapes: &'a trex::ShapeSet,
+    /// The signs the command's switches give.
+    switches: trex::pattern_reading::SwitchSigns,
+    /// Patterns of both kinds run together; they are refused otherwise.
+    both_kinds: bool,
+    /// The run reads each line of an input alone, and not the whole input, so
+    /// lines decide a tie.
+    by_line: bool,
+    /// The text of `--text`, which is then the one input.
+    text: Option<&'a str>,
 }
 
-/// [`read_by_inference`], each note on a tie, a close call or a reading `explain`
-/// asks for handed to `say`, as a resident hands it to its asker.
-fn read_by_inference_saying(o: &mut Options, explain: bool, shapes: &trex::ShapeSet, switches: trex::pattern_reading::SwitchSigns, two_grammars: bool, say: &mut dyn FnMut(String)) -> Result<(), String> {
-    use trex::pattern_reading::{Grammar, TIE_PIECE, TieOver, Why, read_against, source_of};
-    let mut input: Option<(String, Vec<u8>)> = None;
-    let mut key: Option<String> = None;
+/// Read the patterns of `o`, a search that prints lines, by inference, naming
+/// every reading where `explain` says so. A TREX pattern can name what the run
+/// declares, and each switch that declares a name is a sign of one. Names for
+/// regular expressions alone are refused.
+fn read_for_lines(o: &mut Options, explain: bool, say: &mut dyn FnMut(String)) -> Result<(), String> {
+    let declared = o.declared.clone();
+    let declaring = o.given.iter().filter(|(flag, _written)| *flag == Flag::Declares).count();
+    let how = Inference {
+        explain,
+        shapes: declared.set(),
+        switches: trex::pattern_reading::SwitchSigns { tokens: declaring, bytes: 0 },
+        both_kinds: true,
+        by_line: true,
+        text: None,
+    };
+    read_by_inference(o, &how, say)?;
+    o.names_for_none().map_or(Ok(()), Err)
+}
+
+/// The input that decides how a tie is read, a pattern that both kinds read and
+/// whose form names neither.
+enum TieInput {
+    /// The one file named, with the content key of its bytes in text.
+    File { name: String, bytes: Vec<u8>, key: String },
+    /// The text of `--text`.
+    Text(String),
+    /// A folder, a file with inputs inside it, or several inputs, by the words that
+    /// name them in a message.
+    Inputs(String),
+    /// The standard input, which can be read only once, or a file that cannot be
+    /// read.
+    Unread,
+}
+
+impl TieInput {
+    /// The input of the run `o`: `text` where `--text` gives one.
+    fn of(o: &Options, text: Option<&str>) -> TieInput {
+        let here = || TieInput::Inputs("this folder".to_string());
+        if let Some(text) = text {
+            return TieInput::Text(text.to_string());
+        }
+        match o.operands.as_slice() {
+            [] if o.everything => here(),
+            [] => match input_is_waiting(&mut io::stdin().lock()) {
+                Ok(false) => here(),
+                Ok(true) => TieInput::Unread,
+                Err(_the_run_reports_it) => TieInput::Unread,
+            },
+            operands if operands.iter().any(|operand| operand == "-") => TieInput::Unread,
+            [one] if Path::new(one).is_dir() || Path::new(one).ancestors().skip(1).any(Path::is_file) => TieInput::Inputs(one.clone()),
+            [one] => match std::fs::read(one) {
+                Ok(bytes) if o.opens && trex::archive::may_be_container(&bytes[..bytes.len().min(512)]) => TieInput::Inputs(one.clone()),
+                Ok(bytes) => {
+                    let key = trex::lattice::key::ContentKey::of(&bytes).to_text();
+                    TieInput::File { name: one.clone(), bytes, key }
+                }
+                Err(_the_run_reports_it) => TieInput::Unread,
+            },
+            _several => TieInput::Inputs("these inputs".to_string()),
+        }
+    }
+
+    /// What a message calls the input, where it decides.
+    fn name(&self) -> Option<&str> {
+        match self {
+            TieInput::File { name, .. } | TieInput::Inputs(name) => Some(name),
+            TieInput::Text(_) => Some("the text"),
+            TieInput::Unread => None,
+        }
+    }
+
+    /// `open`, the reading of the tie `src`, as this input of the run `o` decides
+    /// it, and whether a resident had kept that from an earlier search.
+    fn decided(&self, src: &str, open: trex::pattern_reading::Reading, o: &Options, how: &Inference<'_>) -> Result<(trex::pattern_reading::Reading, bool), String> {
+        use trex::pattern_reading::{TIE_PIECE, TieOver, read_against};
+        // A table's own options declare its names, and the lines that decide a tie
+        // are compared without them. So a pattern that has one of those names
+        // stays the TREX pattern it is.
+        if !how.shapes.is_empty() && trex::parser::parse_with_shapes(src, o.declared.set()).is_err() {
+            return Ok((open, false));
+        }
+        let over = |raw: &[u8]| -> Result<trex::pattern_reading::Reading, String> {
+            let text = if how.by_line { text_of(o, raw) } else { trex::encoding::text_of(raw) };
+            let text = match o.window {
+                Some(select) => &text[trex::window::range_of(&text, select, &trex::records::RecordUnit::Line)?],
+                None => &text[..],
+            };
+            if how.by_line {
+                let tie = tie_over_lines(src, o, text)?;
+                return Ok(held_reading(src, &open, tie).unwrap_or_else(|| open.clone()));
+            }
+            read_against(src, None, how.shapes, how.switches, Some((text, TieOver::Pieces(TIE_PIECE)))).map_err(|why| refusal(src, &why))
+        };
+        match self {
+            TieInput::Unread => Ok((open, false)),
+            TieInput::Text(text) => Ok((over(text.as_bytes())?, false)),
+            TieInput::Inputs(_) => {
+                let tie = tie_over_inputs(src, o)?;
+                Ok((held_reading(src, &open, tie).unwrap_or(open), false))
+            }
+            // The key of a kept reading does not have the names declared.
+            TieInput::File { bytes, .. } if !how.shapes.is_empty() => Ok((over(bytes)?, false)),
+            TieInput::File { bytes, key, .. } => {
+                let key = &kept_under(key, o, how.by_line);
+                let look = look_for_tie(key, src);
+                if let TieLook::Held(tie) = look
+                    && let Some(kept) = held_reading(src, &open, tie)
+                {
+                    return Ok((kept, true));
+                }
+                let read = over(bytes)?;
+                if matches!(look, TieLook::Missing) {
+                    keep_tie(key, src, &read);
+                }
+                Ok((read, false))
+            }
+        }
+    }
+}
+
+/// What the inputs of `o` say of the tie `src`, by two searches of their lines
+/// that stop at the first match: one for `src` as a TREX pattern, and one for it
+/// as a regular expression.
+fn tie_over_inputs(src: &str, o: &Options) -> Result<Tie, String> {
+    use trex::pattern_reading::Grammar;
+    let finds = |grammar: Grammar| finds_a_match(&quiet_search(src, grammar, o));
+    Ok(tie_by_finds(finds(Grammar::Tokens)?, finds(Grammar::Bytes)?))
+}
+
+/// What the lines of `text` say of the tie `src`. They are compared with `src` as
+/// a TREX pattern and as a regular expression, as the run `o` compares lines, and
+/// the first piece of about [`trex::pattern_reading::TIE_PIECE`] bytes where the
+/// two find different matches decides.
+fn tie_over_lines(src: &str, o: &Options, text: &[u8]) -> Result<Tie, String> {
+    use trex::pattern_reading::{Grammar, TIE_PIECE, Why};
+    let tokens = Searcher::of(&quiet_search(src, Grammar::Tokens, o))?;
+    let bytes = Searcher::of(&quiet_search(src, Grammar::Bytes, o))?;
+    let (to_tokens, to_bytes) = (tokens.lead(), bytes.lead());
+    let line_end = [o.line_end()];
+    // In a binary file a NUL ends a line too.
+    let is_binary = !o.null_data && o.binary != Binary::Text && trex::byte_simd::find(text, &[0]).is_some();
+    let ends: &[u8] = if is_binary { b"\n\0" } else { &line_end };
+    let compare = |_piece: usize, (from, to, differ): &mut (usize, usize, Option<(bool, bool)>)| {
+        let piece = &text[*from..*to];
+        let by_tokens = matches_by_line(&tokens, to_tokens.as_ref(), o, piece, ends);
+        let by_bytes = matches_by_line(&bytes, to_bytes.as_ref(), o, piece, ends);
+        *differ = (by_tokens != by_bytes).then_some((!by_tokens.is_empty(), !by_bytes.is_empty()));
+    };
+    let mut pieces: Vec<_> = pieces_of(text, TIE_PIECE, o.line_end()).into_iter().map(|piece| (piece.from, piece.to, None)).collect();
+    let mut rest = pieces.as_mut_slice();
+    let mut together = 1;
+    while !rest.is_empty() {
+        let (now, later) = rest.split_at_mut(together.min(rest.len()));
+        if now.len() * TIE_PIECE < STATES_ACROSS_CORES {
+            now.iter_mut().enumerate().for_each(|(at, piece)| compare(at, piece));
+        } else {
+            crate::cli_files::across_cores(now, TIE_PIECE_NS, compare);
+        }
+        if let Some((by_tokens, by_bytes)) = now.iter().find_map(|&(_from, _to, differ)| differ) {
+            return Ok(tie_by_finds(by_tokens, by_bytes));
+        }
+        rest = later;
+        together = (together * 2).min(TIE_PIECES);
+    }
+    Ok((Grammar::Tokens, Why::SameSpans))
+}
+
+/// The matches of `search` in each line of `text`, their bounds counted from the
+/// text's start: those that take a byte, or one of no bytes at the line's start
+/// where a regular expression has only such matches in the line. A line ends at
+/// each byte of `ends`, and `lead` goes from one line that can have a match to the
+/// next.
+fn matches_by_line(search: &Searcher, lead: Option<&Lead>, o: &Options, text: &[u8], ends: &[u8]) -> Vec<(usize, usize)> {
+    let (mut found, mut of_line) = (Vec::new(), Vec::new());
+    let mut at = 0;
+    while at < text.len() {
+        let place = match lead {
+            Some(lead) => match lead.next(text, at) {
+                Some(place) => place,
+                None => break,
+            },
+            None => at,
+        };
+        let start = ends.iter().filter_map(|&end| trex::byte_simd::nth_byte_back(&text[at..place], end, 1)).max().map_or(at, |k| at + k + 1);
+        let end = ends.iter().filter_map(|&end| trex::byte_simd::find(&text[place..], &[end])).min().map_or(text.len(), |k| place + k);
+        let line = if o.own_bytes || o.null_data { &text[start..end] } else { text_of_line(&text[start..end]) };
+        search.spans(line, &mut of_line);
+        if of_line.is_empty() && matches!(search, Searcher::Raw { .. }) && search.finds(line) {
+            of_line.push((0, 0));
+        }
+        found.extend(of_line.iter().map(|&(from, to)| (start + from, start + to)));
+        at = end + 1;
+    }
+    found
+}
+
+/// The options of a search for the tie `src` read as `grammar`, under the
+/// switches of `o`: it prints nothing and stops at the first match.
+fn quiet_search(src: &str, grammar: trex::pattern_reading::Grammar, o: &Options) -> Options {
+    Options {
+        patterns: vec![src.as_bytes().to_vec()],
+        byte_patterns: Vec::new(),
+        tokens: grammar == trex::pattern_reading::Grammar::Tokens,
+        reading: Reading::Perl,
+        ..o.for_any_match()
+    }
+}
+
+/// How a tie is read where `by_tokens` says whether the TREX pattern finds a
+/// match, and `by_bytes` whether the regular expression does.
+fn tie_by_finds(by_tokens: bool, by_bytes: bool) -> Tie {
+    use trex::pattern_reading::{Grammar, Why};
+    match (by_tokens, by_bytes) {
+        (true, true) => (Grammar::Tokens, Why::Even),
+        (true, false) => (Grammar::Tokens, Why::OnlyOneFinds),
+        (false, true) => (Grammar::Bytes, Why::OnlyOneFinds),
+        (false, false) => (Grammar::Tokens, Why::SameSpans),
+    }
+}
+
+/// The key under which a resident keeps how an input decides a tie in the run
+/// `o`: `key`, the input's content key in text, then whether lines decide, the
+/// switches that change which lines a pattern finds, and the window.
+fn kept_under(key: &str, o: &Options, by_line: bool) -> String {
+    let switches = [
+        (o.fold, 'i'),
+        (o.word, 'w'),
+        (o.whole_line, 'x'),
+        (o.null_data, 'z'),
+        (o.binary == Binary::Text, 'a'),
+        (o.own_bytes, 'U'),
+        (o.decode, 'd'),
+    ];
+    let given: String = switches.iter().filter(|(on, _letter)| *on).map(|(_on, letter)| letter).collect();
+    format!("{key} {} -{given} {:?}", if by_line { "lines" } else { "whole" }, o.window)
+}
+
+/// Read each pattern of `o` by inference, as `how` says, and set the run to the
+/// kinds they are: a pattern is rewritten as the text its reading runs, and where
+/// both kinds are there the regular expressions go to
+/// [`Options::byte_patterns`]. A tie is decided by the input. A line that names
+/// the reading goes to `say` for a tie that both kinds find or only one does, and
+/// for every pattern where `how` says to explain.
+///
+/// A text that neither kind takes, or whose regular expression can never match, is
+/// searched for as typed, and `say` gets the reason. [`Options::typed`] is set to
+/// the texts of all patterns, for the search after one that finds nothing. Where a
+/// switch that only one kind of pattern takes says the kind, there is no such
+/// search, and a text that is no pattern is an error.
+fn read_by_inference(o: &mut Options, how: &Inference<'_>, say: &mut dyn FnMut(String)) -> Result<(), String> {
+    use trex::pattern_reading::{Grammar, SwitchSigns, Why, read_against};
+    let takes_texts = how.switches == SwitchSigns::default();
+    let mut input: Option<TieInput> = None;
     let mut readings = Vec::with_capacity(o.patterns.len());
-    let mut held = Vec::with_capacity(o.patterns.len());
     for pattern in &o.patterns {
         let src = std::str::from_utf8(pattern)
-            .map_err(|why| format!("a pattern that is not UTF-8 ({why}) is read by no inference; give -t or -P"))?;
-        let refused = |why: trex::pattern_reading::ReadError| match why {
-            trex::pattern_reading::ReadError::Signed(grammar, e) => {
-                let other = match grammar {
-                    Grammar::Tokens => "for a byte search, give -P or write it /PATTERN/",
-                    Grammar::Bytes => "for a token pattern, give -t",
-                };
-                format!("{src:?} is written as {}, which refuses it at byte {}: {}; {other}", grammar.described(), e.pos, e.msg)
+            .map_err(|why| format!("a pattern that is not UTF-8 text has no form to tell its kind by ({why}); for a regular expression, give -P"))?;
+        let read = match read_against(src, None, how.shapes, how.switches, None) {
+            Ok(open) if open.why == Why::Even => {
+                let input = input.get_or_insert_with(|| TieInput::of(o, how.text));
+                let (reading, from_resident) = input.decided(src, open, o, how)?;
+                ReadAs::Pattern(Box::new(reading), from_resident)
             }
-            other => format!("{src:?} reads in neither grammar: {other:?}"),
+            Ok(reading) => match never_matches(src, &reading)? {
+                Some(why) if takes_texts => ReadAs::NeverMatches(why),
+                Some(_) | None => ReadAs::Pattern(Box::new(reading), false),
+            },
+            Err(why) if takes_texts && why.refused_by_both(src) => ReadAs::Invalid(refusal(src, &why)),
+            Err(why) => return Err(refusal(src, &why)),
         };
-        let mut reading = read_against(src, None, shapes, switches, None).map_err(refused)?;
-        let mut from_resident = false;
-        if reading.why == Why::Even {
-            let (_name, bytes) = input.get_or_insert_with(|| first_input(o));
-            if !bytes.is_empty() {
-                let content = key.get_or_insert_with(|| trex::lattice::key::ContentKey::of(bytes).to_text());
-                match look_for_tie(content, src) {
-                    TieLook::Held(tie) => match held_reading(src, &reading, tie) {
-                        Some(kept) => {
-                            reading = kept;
-                            from_resident = true;
-                        }
-                        None => reading = read_against(src, None, shapes, switches, Some((bytes, TieOver::Pieces(TIE_PIECE)))).map_err(refused)?,
-                    },
-                    TieLook::Missing => {
-                        reading = read_against(src, None, shapes, switches, Some((bytes, TieOver::Pieces(TIE_PIECE)))).map_err(refused)?;
-                        keep_tie(content, src, &reading);
-                    }
-                    TieLook::NoResident => reading = read_against(src, None, shapes, switches, Some((bytes, TieOver::Pieces(TIE_PIECE)))).map_err(refused)?,
-                }
-            }
-        }
-        readings.push((src.to_string(), reading));
-        held.push(from_resident);
+        readings.push((src.to_string(), read));
     }
-    let tokens = readings.iter().filter(|(_, reading)| reading.grammar == Grammar::Tokens).count();
+    let is_tokens = |read: &ReadAs| read.grammar() == Grammar::Tokens;
+    let tokens = readings.iter().filter(|(_src, read)| is_tokens(read)).count();
     let mixed = tokens > 0 && tokens < readings.len();
-    if mixed && !two_grammars {
-        let each: Vec<String> = readings
-            .iter()
-            .map(|(src, reading)| format!("{src:?} as {}", if reading.grammar == Grammar::Tokens { "tokens" } else { "bytes" }))
-            .collect();
-        return Err(format!("the patterns read in two grammars ({}); give -t or -P for all of them", each.join(", ")));
+    let first = |tokens: bool| readings.iter().find(|(_src, read)| is_tokens(read) == tokens);
+    if !how.both_kinds && let (Some((of_tokens, _)), Some((of_bytes, read))) = (first(true), first(false)) {
+        return Err(format!(
+            "'{of_tokens}' is {} and '{of_bytes}' is {}, and --spans and the tables take one kind of pattern in a run; give -t or -P for all of them",
+            Grammar::Tokens.described(),
+            read.described()
+        ));
     }
-    let over = input.as_ref().filter(|(_name, bytes)| !bytes.is_empty()).map(|(name, _bytes)| name.as_str());
-    for ((src, reading), from_resident) in readings.iter().zip(&held) {
-        if explain || reading.close {
-            say(explanation(src, reading, over, explain && *from_resident));
+    let over = input.as_ref().and_then(TieInput::name);
+    for (src, read) in &readings {
+        if let ReadAs::Pattern(reading, from_resident) = read
+            && (how.explain || reading.close)
+        {
+            say(explanation(src, reading, over, how.explain && *from_resident));
         }
     }
-    for (pattern, (src, reading)) in o.patterns.iter_mut().zip(&readings) {
-        *pattern = source_of(src, reading).into_bytes();
+    texts_searched(&readings).into_iter().for_each(say);
+    let as_typed = readings.iter().map(|(src, read)| read.text(src)).collect::<Vec<_>>();
+    for (pattern, (src, read)) in o.patterns.iter_mut().zip(&readings) {
+        *pattern = read.source(src);
+    }
+    if takes_texts {
+        let nothing = match readings.as_slice() {
+            [(src, ReadAs::Pattern(reading, _))] if reading.why == Why::BareWord => format!("'{src}' is not here as a whole word"),
+            [(src, read)] => format!("'{src}' as {} finds nothing here", read.described()),
+            _several => "the patterns find nothing here".to_string(),
+        };
+        let refused = readings.iter().filter_map(|(_src, read)| read.mistakes()).map(str::to_string).collect();
+        o.typed = Some(Typed { searched: tokens == 0 && as_typed == o.patterns, patterns: as_typed, refused, nothing });
     }
     if mixed {
-        let (as_tokens, as_bytes): (Vec<_>, Vec<_>) = o.patterns.drain(..).zip(&readings).partition(|(_, (_, reading))| reading.grammar == Grammar::Tokens);
+        let (as_tokens, as_bytes): (Vec<_>, Vec<_>) = o.patterns.drain(..).zip(&readings).partition(|(_, (_src, read))| is_tokens(read));
         o.patterns = as_tokens.into_iter().map(|(pattern, _)| pattern).collect();
         o.byte_patterns = as_bytes.into_iter().map(|(pattern, _)| pattern).collect();
     }
@@ -5313,29 +6536,113 @@ fn read_by_inference_saying(o: &mut Options, explain: bool, shapes: &trex::Shape
     Ok(())
 }
 
-/// The name and bytes of the first operand naming a file, which settle a tie;
-/// no bytes where every input is the standard input or a directory, or the
-/// file cannot be read.
-fn first_input(o: &Options) -> (String, Vec<u8>) {
-    let Some(path) = o.operands.iter().find(|operand| Path::new(operand.as_str()).is_file()) else {
-        return (String::new(), Vec::new());
-    };
-    match std::fs::read(path) {
-        Ok(bytes) => (path.clone(), bytes),
-        Err(why) => {
-            eprintln!("trex: {path}: {why}; a tie in the pattern reads as a token pattern");
-            (path.clone(), Vec::new())
+/// What a pattern whose kind no switch names is read as.
+enum ReadAs {
+    /// A pattern of one kind, and whether a resident had kept that from an earlier
+    /// search.
+    Pattern(Box<trex::pattern_reading::Reading>, bool),
+    /// The text as typed, which is no pattern of either kind, with its mistakes.
+    Invalid(String),
+    /// The text as typed, whose regular expression can never match, with the
+    /// reason.
+    NeverMatches(&'static str),
+}
+
+impl ReadAs {
+    /// The grammar of the pattern that runs. A text runs as a regular expression.
+    fn grammar(&self) -> trex::pattern_reading::Grammar {
+        match self {
+            ReadAs::Pattern(reading, _) => reading.grammar,
+            ReadAs::Invalid(_) | ReadAs::NeverMatches(_) => trex::pattern_reading::Grammar::Bytes,
+        }
+    }
+
+    /// What a message calls it.
+    fn described(&self) -> &'static str {
+        match self {
+            ReadAs::Pattern(reading, _) => reading.grammar.described(),
+            ReadAs::Invalid(_) | ReadAs::NeverMatches(_) => "a text",
+        }
+    }
+
+    /// The mistakes in a text that is no pattern.
+    fn mistakes(&self) -> Option<&str> {
+        match self {
+            ReadAs::Invalid(mistakes) => Some(mistakes),
+            ReadAs::Pattern(..) | ReadAs::NeverMatches(_) => None,
+        }
+    }
+
+    /// Why a text that is a regular expression can never match as one.
+    fn never(&self) -> Option<&'static str> {
+        match self {
+            ReadAs::NeverMatches(why) => Some(why),
+            ReadAs::Pattern(..) | ReadAs::Invalid(_) => None,
+        }
+    }
+
+    /// What runs for `src`, in the syntax of [`Self::grammar`].
+    fn source(&self, src: &str) -> Vec<u8> {
+        match self {
+            ReadAs::Pattern(reading, _) => trex::pattern_reading::source_of(src, reading).into_bytes(),
+            ReadAs::Invalid(_) | ReadAs::NeverMatches(_) => posix::literal(src.as_bytes()),
+        }
+    }
+
+    /// The regular expression for `src` as typed. Text between slashes is a regular
+    /// expression by its form, so it stays one.
+    fn text(&self, src: &str) -> Vec<u8> {
+        match self {
+            ReadAs::Pattern(reading, _) if reading.why == trex::pattern_reading::Why::Sigil => self.source(src),
+            ReadAs::Pattern(..) | ReadAs::Invalid(_) | ReadAs::NeverMatches(_) => posix::literal(src.as_bytes()),
         }
     }
 }
 
-/// The command of a run's ask for the reading a resident keeps of a tie: the
-/// input's content key in text, then the pattern's source.
+/// Why `reading` of `src` finds nothing in any text, where it is a regular
+/// expression that its form does not name.
+fn never_matches(src: &str, reading: &trex::pattern_reading::Reading) -> Result<Option<&'static str>, String> {
+    use trex::pattern_reading::{Grammar, Why};
+    if reading.grammar != Grammar::Bytes || reading.why == Why::Sigil {
+        return Ok(None);
+    }
+    Ok(trex::bytepat::parse_raw(src.as_bytes())?.never_matches())
+}
+
+/// The messages before a search for the patterns of `readings` that are searched
+/// for as typed at once: one for the texts that are no patterns, and one for those
+/// that can never match.
+fn texts_searched(readings: &[(String, ReadAs)]) -> Vec<String> {
+    let all = readings.len();
+    let invalid: Vec<&str> = readings.iter().filter(|(_src, read)| read.mistakes().is_some()).map(|(src, _read)| src.as_str()).collect();
+    let never: Vec<(&str, &str)> = readings.iter().filter_map(|(src, read)| read.never().map(|why| (src.as_str(), why))).collect();
+    let mut said = Vec::new();
+    match invalid.as_slice() {
+        [] => {}
+        [text] => said.push(searched_as_typed(&format!("'{text}' is not a valid pattern of either kind"), 1)),
+        [text, ..] => {
+            let count = invalid.len();
+            said.push(searched_as_typed(&format!("{count} of the {all} patterns, such as '{text}', are not valid patterns of either kind"), count));
+        }
+    }
+    match never.as_slice() {
+        [] => {}
+        [(text, why)] => said.push(searched_as_typed(&format!("'{text}' as a regular expression never matches, since {why}"), 1)),
+        [(text, _why), ..] => {
+            let count = never.len();
+            said.push(searched_as_typed(&format!("{count} of the {all} patterns, such as '{text}', never match as regular expressions"), count));
+        }
+    }
+    said
+}
+
+/// The command of a run's ask for the reading a resident keeps of a tie: its key
+/// from [`kept_under`], then the pattern's source.
 pub(crate) const TIE_READING: &str = "tie-reading";
 
 /// The command of a run's ask that a resident keep the reading a tie read
-/// settled: the input's content key in text, the pattern's source, then the
-/// grammar and why in [`tie_words`].
+/// settled: its key from [`kept_under`], the pattern's source, then the grammar
+/// and why in [`tie_words`].
 pub(crate) const TIE_KEEP: &str = "tie-keep";
 
 /// The command of a one search's ask that a resident run it, every word of the
@@ -5376,7 +6683,7 @@ pub(crate) fn answer_one_search(ask: Ask, out: &mut Answering<'_>) -> (u8, Vec<S
         }
         Ok(())
     } else {
-        read_by_inference_saying(&mut o, own.explain, &trex::ShapeSet::new(), trex::pattern_reading::SwitchSigns::default(), true, &mut |note| said.push(note))
+        read_for_lines(&mut o, own.explain, &mut |note| said.push(note))
     };
     if let Err(why) = read {
         return failed(said, why);
@@ -5384,24 +6691,14 @@ pub(crate) fn answer_one_search(ask: Ask, out: &mut Answering<'_>) -> (u8, Vec<S
     if o.max_count == Some(0) {
         return (1, said);
     }
-    let search = match Searcher::of(&o) {
-        Ok(search) => search,
-        Err(why) => return failed(said, why),
-    };
     take_choices();
     #[cfg(feature = "gpu")]
     take_shares();
-    let tally = Tally { holds_messages: true, ..Tally::default() };
-    let output = Output { out: Box::new(io::BufWriter::with_capacity(OUTPUT_BUFFER, out)), console: false };
     ANSWERING.set(true);
-    let answered = search_inputs(&o, &search, &place, output, tally, true);
+    let answered = run_lines(&o, &place, out, true, &mut |note| said.push(note));
     ANSWERING.set(false);
     match answered {
-        Ok(tally) => {
-            let status = tally.status(&o);
-            said.extend(tally.told);
-            (status, said)
-        }
+        Ok(status) => (status, said),
         Err(why) => failed(said, why),
     }
 }
@@ -5413,8 +6710,8 @@ const HELD_TIES_MOST: usize = 1 << 16;
 /// The grammar and why a tie read settled.
 type Tie = (trex::pattern_reading::Grammar, trex::pattern_reading::Why);
 
-/// The readings ties settled, kept in a resident: by the input's content key
-/// in text and the pattern's source.
+/// The readings ties settled, kept in a resident: each by its key from
+/// [`kept_under`] and the pattern's source.
 static HELD_TIES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(String, String), Tie>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
@@ -5430,7 +6727,7 @@ fn tie_words(tie: Tie) -> Option<[&'static str; 2]> {
         Why::SameSpans => "same-spans",
         Why::OnlyOneFinds => "only-one-finds",
         Why::Even => "even",
-        Why::Hint | Why::Sigil | Why::OnlyOneParses | Why::BareWord | Why::Signs { .. } => return None,
+        Why::Hint | Why::Sigil | Why::OnlyOneParses | Why::BareWord | Why::Signs { .. } | Why::NoToken => return None,
     };
     Some([grammar, why])
 }
@@ -5510,9 +6807,9 @@ enum TieLook {
     NoResident,
 }
 
-/// The reading a resident keeps of a tie of `src` over the input whose
-/// content key in text is `key`: looked up in place inside a resident, and
-/// otherwise got by asking this build's resident.
+/// The reading a resident keeps of the tie `src` under `key`, from
+/// [`kept_under`]: looked up in place inside a resident, and otherwise got by
+/// asking this build's resident.
 fn look_for_tie(key: &str, src: &str) -> TieLook {
     if trex::resident::serving() {
         return match held_ties().get(&(key.to_string(), src.to_string())) {
@@ -5541,9 +6838,9 @@ fn look_for_tie(key: &str, src: &str) -> TieLook {
     }
 }
 
-/// Have the reading a tie read settled of `src` over the input whose content
-/// key in text is `key` kept: in place inside a resident, and otherwise by
-/// asking this build's resident to keep it.
+/// Have the reading a tie read settled of `src` kept under `key`, from
+/// [`kept_under`]: in place inside a resident, and otherwise by asking this
+/// build's resident to keep it.
 fn keep_tie(key: &str, src: &str, reading: &trex::pattern_reading::Reading) {
     let Some([grammar, why]) = tie_words((reading.grammar, reading.why)) else {
         return;
@@ -5586,36 +6883,63 @@ fn held_reading(src: &str, as_tokens: &trex::pattern_reading::Reading, tie: Tie)
     Some(Reading { grammar: tie.0, pattern, why: tie.1, close: tie.1 != Why::SameSpans, other_refused: None })
 }
 
-/// The line naming how the pattern `src` was read as `reading`: the grammar
-/// taken, why, and the switch for the other reading. `over` names the input over
+/// The switch that reads a pattern as the kind that `grammar` is not.
+fn switch_for_the_other(grammar: trex::pattern_reading::Grammar) -> &'static str {
+    match grammar {
+        trex::pattern_reading::Grammar::Tokens => "for a regular expression, give -P or write it /PATTERN/",
+        trex::pattern_reading::Grammar::Bytes => "for a TREX pattern, give -t",
+    }
+}
+
+/// Why `src` is no pattern: the mistake, with a mark under its place. A string
+/// neither kind takes gets both reasons where they differ, and a mistake in a
+/// TREX pattern that is a valid regular expression gets the switch for one.
+fn refusal(src: &str, why: &trex::pattern_reading::ReadError) -> String {
+    use crate::out::pattern_error;
+    use trex::pattern_reading::ReadError;
+    let mistake = match why {
+        ReadError::Hinted(_, e) | ReadError::Signed(_, e) => pattern_error(src, e),
+        ReadError::Neither { tokens, bytes } if tokens == bytes => pattern_error(src, tokens),
+        ReadError::Neither { tokens, bytes } => {
+            format!("as a TREX pattern: {}\ntrex: as a regular expression: {}", pattern_error(src, tokens), pattern_error(src, bytes))
+        }
+    };
+    match why.only_one_refused(src) {
+        Some(grammar) => format!("{mistake}\nThis is read as {}; {}", grammar.described(), switch_for_the_other(grammar)),
+        None => mistake,
+    }
+}
+
+/// The line naming how the pattern `src` was read as `reading`: the kind of
+/// pattern, why, and the switch for the other kind. `over` names the input over
 /// which a tie was read, where one was, and `held` says the reading is what a
 /// resident kept from a tie read over it before.
 fn explanation(src: &str, reading: &trex::pattern_reading::Reading, over: Option<&str>, held: bool) -> String {
-    use trex::pattern_reading::Grammar;
-    let other = match reading.grammar {
-        Grammar::Tokens => "for a byte search, give -P or write it /PATTERN/",
-        Grammar::Bytes => "for a token pattern, give -t",
-    };
-    let (taken, because) = (reading.grammar.described(), reading.reason(src, over));
-    let input = over.unwrap_or("the input");
-    if held {
-        return format!("trex: read {src:?} as {taken}: {because}, as the resident kept from a tie read over {input} before; {other}");
-    }
-    format!("trex: read {src:?} as {taken}: {because}; {other}")
+    let (taken, because, other) = (reading.grammar.described(), reading.reason(src, over), switch_for_the_other(reading.grammar));
+    let kept = if held { ", as a search before this one found" } else { "" };
+    format!("trex: read '{src}' as {taken}: {because}{kept}; {other}")
 }
 
-/// The line naming the switch that named the patterns' grammar, so no
-/// pattern was read by inference.
+/// The line naming the switch that says what kind of pattern each one is, so
+/// none is read by its form: one of `o`, and where it has none, the `--bytes` of
+/// a report or a table.
 fn named_grammar(o: &Options) -> String {
     let named = if o.tokens {
         o.given.iter().find(|(flag, _)| *flag == Flag::Tokens)
     } else {
         o.given.iter().rev().find(|(flag, _)| matches!(flag, Flag::Basic | Flag::Extended | Flag::Fixed | Flag::Perl))
     };
-    match named {
-        Some((_, written)) => format!("trex: {written} names the grammar, so each pattern is read as trex grep {written} reads it, with no inference"),
-        None => "trex: a switch names the grammar, so no pattern is read by inference".to_string(),
-    }
+    let Some((flag, written)) = named else {
+        return "trex: --bytes is given, so each pattern is read as a regular expression".to_string();
+    };
+    let kind = match flag {
+        Flag::Tokens => "a TREX pattern",
+        Flag::Perl => "a regular expression",
+        Flag::Extended => "an extended regular expression, as grep reads one",
+        Flag::Fixed => "plain text",
+        _ => "a basic regular expression, as grep reads one",
+    };
+    format!("trex: {written} is given, so each pattern is read as {kind}")
 }
 
 #[cfg(test)]
@@ -5630,7 +6954,7 @@ mod one_search_tests {
             Ok(Parsed::Help) => return Err("help".to_string()),
             Err(why) => return Err(why),
         };
-        read_by_inference(&mut o, false, &trex::ShapeSet::new(), trex::pattern_reading::SwitchSigns::default(), true)?;
+        read_for_lines(&mut o, false, &mut |_note| {})?;
         Ok(*o)
     }
 
@@ -5645,6 +6969,14 @@ mod one_search_tests {
         assert!(own.spans);
         assert_eq!(own.scan_args, words(&["--json", "--format", "${0}", "--text", "abc"]));
         assert_eq!(rest, words(&["-c", "P"]));
+        let attached = ["--spans", "--json", "--format=${0}=x", "--text=abc", "--shape=t = `a`", "--stats=line", "-c", "P"];
+        let (own, rest) = match take_own(&words(&attached)) {
+            Ok(taken) => taken,
+            Err(why) => panic!("{why}"),
+        };
+        let given = ["--json", "--format", "${0}=x", "--text", "abc", "--shape", "t = `a`", "--stats=line"];
+        assert_eq!((own.scan_args.clone(), rest), (words(&given), words(&["-c", "P"])));
+        assert_eq!(own.text(), Some("abc"));
         let (plain, rest) = match take_own(&words(&["--json", "P"])) {
             Ok(taken) => taken,
             Err(why) => panic!("{why}"),
@@ -5680,13 +7012,15 @@ mod one_search_tests {
             }
         };
         let cases = [
-            (said("alpha", None, None), "read \"alpha\" as a token pattern: a bare word is the token equal to it, \"alpha\"; for a byte search"),
-            (said("/ab/i", None, None), "as a byte search: the byte sigil /PATTERN/FLAGS names a byte search; for a token pattern, give -t"),
-            (said("[a-z]+x", None, None), "as a byte search: 0 of its signs mean something only to a token pattern and"),
-            (said("\\N", None, None), "as a token pattern: the other grammar refuses it at byte"),
-            (said("x", Some(Grammar::Bytes), None), "as a byte search: a switch names the grammar"),
-            (said("a b", None, None), "neither the pattern nor the input tells the two readings apart, and a token pattern is the default"),
-            (said("a b", None, Some((b"a b\n", "notes.txt"))), "both readings find the same spans in notes.txt"),
+            (said("alpha", None, None), "read 'alpha' as a TREX pattern: one word matches that whole word, \"alpha\"; for a regular expression, give -P"),
+            (said("/ab/i", None, None), "as a regular expression: text between slashes, /PATTERN/FLAGS, is a regular expression; for a TREX pattern, give -t"),
+            (said("[a-z]+x", None, None), "as a regular expression: it has 0 signs of a TREX pattern and 1 of a regular expression; for a TREX pattern"),
+            (said("\\W \\N", None, None), "read '\\W \\N' as a TREX pattern: it is not valid as a regular expression: \\N is not"),
+            (said("x", Some(Grammar::Bytes), None), "as a regular expression: an option names it"),
+            (said("a b", None, None), "it can be read as both kinds, and a TREX pattern is the default"),
+            (said("a b", None, Some((b"a b\n", "notes.txt"))), "both kinds find the same matches in notes.txt"),
+            (said("a b", None, Some((b"a b, a  b\n", "notes.txt"))), "both kinds find matches in notes.txt, and a TREX pattern is the default"),
+            (said("a b", None, Some((b"xa by\n", "notes.txt"))), "as a regular expression: this kind finds a match in notes.txt where the other finds none; for a TREX pattern, give -t"),
         ];
         for (line, expected) in cases {
             assert!(line.starts_with("trex: read "), "{line}");
@@ -5696,7 +7030,61 @@ mod one_search_tests {
             Ok(reading) => explanation("a b", &reading, Some("notes.txt"), true),
             Err(why) => panic!("a b: {why:?}"),
         };
-        assert!(held.contains("both readings find the same spans in notes.txt, as the resident kept from a tie read over notes.txt before; for a byte search"), "{held}");
+        assert!(held.contains("both kinds find the same matches in notes.txt, as a search before this one found; for a regular expression"), "{held}");
+    }
+
+    /// Each line is compared alone and under the run's switches, and the first
+    /// piece where the two kinds find different matches decides, however far into
+    /// the input it is.
+    #[test]
+    fn a_tie_is_decided_by_the_first_piece_whose_lines_differ() {
+        use trex::pattern_reading::{Grammar, TIE_PIECE, Why};
+        let under = |o: &Options, text: &str| match tie_over_lines("a b", o, text.as_bytes()) {
+            Ok(tie) => tie,
+            Err(why) => panic!("{why}"),
+        };
+        let plain = Options::default();
+        let (same, other) = ("a b\n".repeat(TIE_PIECE), "zz\n".repeat(TIE_PIECE));
+        let far = "zz\n".repeat(STATES_ACROSS_CORES);
+        for (text, tie) in [
+            (String::new(), (Grammar::Tokens, Why::SameSpans)),
+            (same.clone(), (Grammar::Tokens, Why::SameSpans)),
+            ("a\nb\n".to_string(), (Grammar::Tokens, Why::SameSpans)),
+            ("a b, a  b\n".to_string(), (Grammar::Tokens, Why::Even)),
+            (format!("{same}{other}xa by\n{other}a  b\n"), (Grammar::Bytes, Why::OnlyOneFinds)),
+            (format!("{same}{other}a  b\n{other}xa by\n"), (Grammar::Tokens, Why::OnlyOneFinds)),
+            (format!("{far}xa by\n{other}a  b\n"), (Grammar::Bytes, Why::OnlyOneFinds)),
+            (format!("{far}{far}"), (Grammar::Tokens, Why::SameSpans)),
+            ("a\0b\nxa by\0".to_string(), (Grammar::Bytes, Why::OnlyOneFinds)),
+        ] {
+            assert_eq!(under(&plain, &text), tie, "{} bytes that end in {:?}", text.len(), &text[text.len().saturating_sub(20)..]);
+        }
+        assert_eq!(under(&plain, "A  B\n"), (Grammar::Tokens, Why::SameSpans));
+        assert_eq!(under(&Options { fold: true, ..Options::default() }, "A  B\n"), (Grammar::Tokens, Why::OnlyOneFinds));
+        assert_eq!(under(&Options { word: true, ..Options::default() }, "xa by\n"), (Grammar::Tokens, Why::SameSpans));
+        assert_eq!(under(&Options { null_data: true, ..Options::default() }, "xa by\nx\0"), (Grammar::Bytes, Why::OnlyOneFinds));
+        let with_no_bytes = tie_over_lines("(|\"x\")", &plain, b"a b\n\nc\n");
+        assert_eq!(with_no_bytes, Ok((Grammar::Bytes, Why::OnlyOneFinds)), "a match of no bytes selects its line");
+    }
+
+    #[test]
+    fn a_refusal_says_what_is_wrong_once_where_both_kinds_agree() {
+        let said = |src: &str| match trex::pattern_reading::read(src, None) {
+            Ok(reading) => panic!("{src} is read as {:?}", reading.grammar),
+            Err(why) => refusal(src, &why),
+        };
+        assert_eq!(said("(a"), "pattern error at byte 2: expected ')'\n  (a\n    ^");
+        assert_eq!(
+            said("\\R{>1000}"),
+            "pattern error at byte 3: \"1000\" is not a duration; write the unit: 500ms, 2s, 3h20m\n  \\R{>1000}\n     ^",
+            "the condition is TREX's alone, so its message is"
+        );
+        let mistyped = said("@shpe:rare");
+        assert!(mistyped.contains("did you mean @shape?"), "{mistyped}");
+        assert!(mistyped.ends_with("\nThis is read as a TREX pattern; for a regular expression, give -P or write it /PATTERN/"), "{mistyped}");
+        let both = said("* @return");
+        assert!(both.starts_with("as a TREX pattern: pattern error at byte 3: @return is no name in a TREX pattern"), "{both}");
+        assert!(both.contains("\ntrex: as a regular expression: pattern error at byte 0: `*` has nothing before it to repeat"), "{both}");
     }
 
     #[test]
@@ -5967,8 +7355,8 @@ fn leave_a_resident(starting: Option<std::thread::JoinHandle<io::Result<()>>>) {
     };
     match starting.join() {
         Ok(Ok(())) => {}
-        Ok(Err(why)) => eprintln!("trex grep: starting the resident: {why}"),
-        Err(_panicked) => eprintln!("trex grep: starting the resident: the thread starting it panicked"),
+        Ok(Err(why)) => eprintln!("trex: starting the resident: {why}"),
+        Err(_panicked) => eprintln!("trex: starting the resident: the thread starting it panicked"),
     }
 }
 
@@ -6287,7 +7675,8 @@ fn sketch_file(sketches: &mut Sketches, path: &Path, put_off: &mut Option<Sketch
         return Ok(Sketching::PutOff);
     }
     let (sketch, feeds, across, first_nul) = parts.into_sketch(bytes.len());
-    let (encoding, mark) = Encoding::declared(&bytes[..bytes.len().min(4)]);
+    let head = bytes[..bytes.len().min(512)].to_vec();
+    let (encoding, mark) = Encoding::declared(&head);
     let marked = mark > 0 && encoding != Encoding::Utf8;
     drop(bytes);
     let lattice = Arc::new(trex::lattice::Lattice::new());
@@ -6295,7 +7684,7 @@ fn sketch_file(sketches: &mut Sketches, path: &Path, put_off: &mut Option<Sketch
         trex::trace::event(format_args!("{} is not kept: its sketch does not fit the memory limit", path.display()));
         return Ok(Sketching::Done { touched: Vec::new() });
     }
-    let mut touched = sketches.keep(path.to_path_buf(), Sketched { len, modified, first_nul, marked, across, lattice });
+    let mut touched = sketches.keep(path.to_path_buf(), Sketched { len, modified, first_nul, marked, head, across, lattice });
     touched.push(path.to_path_buf());
     trex::trace::event(format_args!("sketched {}", path.display()));
     Ok(Sketching::Done { touched })
@@ -6889,7 +8278,12 @@ pub(crate) fn answer(ask: Ask, out: &mut Answering<'_>) -> (u8, Vec<String>) {
     let answered = search_inputs(&o, &search, &place, output, tally, true);
     ANSWERING.set(false);
     match answered {
-        Ok(tally) => (tally.status(&o), tally.told),
+        Ok(tally) => {
+            let whole = scan_reads_whole_files(&o);
+            let (status, after) = (tally.status(&o), search.note_after(&o, &tally, whole));
+            let said = search.note_before(&o, whole).into_iter().chain(tally.told).chain(after).collect();
+            (status, said)
+        }
         Err(why) => failed(why),
     }
 }
@@ -6911,6 +8305,7 @@ fn search_inputs(o: &Options, search: &Searcher, place: &Place, mut out: Output<
         let run = Run {
             opts: o,
             search,
+            opens: false,
             lead: search.lead(),
             line_search: search.has_line_search() && !o.null_data,
             colors,
@@ -6922,11 +8317,8 @@ fn search_inputs(o: &Options, search: &Searcher, place: &Place, mut out: Output<
             starting: trex::set_once::SetOnce::new(),
             sketches: Arc::default(),
         };
-        let searched = match o.window {
-            Some(select) => search_window(&run, &Source::Stdin, o.label.as_bytes(), false, &mut out, select),
-            None => search_stream(&run, &mut io::stdin().lock(), o.label.as_bytes(), false, &mut out),
-        };
-        tally.add(Ok(searched?), o.label.as_bytes(), &mut out, o);
+        let searched = search_standard_input(&run, o.label.as_bytes(), false, &mut out, &mut tally.kept)?;
+        tally.add(Ok(searched), o.label.as_bytes(), &mut out, o);
         finish_output(&mut out);
         return Ok(tally);
     }
@@ -6936,6 +8328,7 @@ fn search_inputs(o: &Options, search: &Searcher, place: &Place, mut out: Output<
     let run = Run {
         opts: o,
         search,
+        opens: o.opens,
         lead: search.lead(),
         line_search: search.has_line_search() && !o.null_data,
         colors,
@@ -7133,6 +8526,23 @@ mod tests {
         assert_eq!(clause(&["-w", "a-b", "x"]), None, "a word with a character no word has");
         assert_eq!(clause(&["-P", r"\bwalked\b", "x"]), None, "a search between two \\b");
         assert_eq!(clause(&["walked", "x"]), None, "a search not kept to whole words");
+    }
+
+    /// `--color` prints colors on a terminal, unless `TERM` is `dumb` or
+    /// `NO_COLOR` has a value. `--color=always` prints them in every case.
+    #[test]
+    fn no_color_turns_off_the_colors_of_a_terminal() {
+        let set = |value: &'static str| Some(std::ffi::OsStr::new(value));
+        for (term, no_color, without) in [(None, None, false), (set("xterm"), set(""), false), (set("xterm"), set("1"), true), (None, set("0"), true), (set("dumb"), None, true)] {
+            let place = Place { terminal: true, dumb: without_colors(term, no_color), grep_colors: None };
+            let colors = |switch: &str| match parsed(&[switch.to_string(), "word".to_string()], &place) {
+                Ok(Parsed::Run(o)) => o.color,
+                Ok(Parsed::Said(_) | Parsed::Help) => panic!("{switch} is not a search"),
+                Err(why) => panic!("{switch}: {why}"),
+            };
+            let printed = ["--color", "--color=auto", "--color=always", "--color=never"].map(colors);
+            assert_eq!(printed, [!without, !without, true, false], "TERM {term:?}, NO_COLOR {no_color:?}");
+        }
     }
 
     /// A reading put off, half its parts read whole and the rest partway or not

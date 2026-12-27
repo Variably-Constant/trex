@@ -44,6 +44,13 @@ $ cat app.log
 
 For a binary file, use `bytes`: `address.scan(open(path, "rb").read())`.
 
+A text file can also have a few bytes that are not text, for example after a write error. `trex.read` raises a `ValueError`
+for it. A search with `path=` reads the file:
+
+- Such bytes are shown as the character `U+FFFD`.
+- `start` and `end` count the characters of the shown text, and `byte_start` and `byte_end` the bytes of the file.
+- `rewrite_file` keeps these bytes as they are.
+
 Many functions also take the file itself, with `path=`. [Files](../files/) lists them.
 
 ## Search a part of the text

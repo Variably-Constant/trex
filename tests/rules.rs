@@ -151,7 +151,7 @@ fn a_rule_that_is_not_one_names_its_line() {
     let e = refused("rule x \"m\" = \\N\nfix x = ${nope}\n");
     assert!(e.starts_with("line 2: fix error at byte 0"), "{e}");
     let e = refused("rule ip \"m\" = \\I\n");
-    assert!(e.contains("built-in atom"), "{e}");
+    assert!(e.contains("TREX has a kind with the name ip; choose another name"), "{e}");
     let e = refused("rule x \"m\"\n");
     assert!(e.contains("expected `rule NAME"), "{e}");
 }

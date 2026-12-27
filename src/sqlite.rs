@@ -7,7 +7,9 @@
 //! columns and keys, the freelist, the freeblocks and the unallocated tail
 //! of every page.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hasher};
 
 use crate::archive::{Member, Opened};
 use crate::detect::Field;
@@ -83,9 +85,19 @@ fn clamped(n: usize) -> u32 {
     n.min(u32::MAX as usize) as u32
 }
 
-/// The rowid a recovered row gets where the freeblock header overwrote its
-/// own.
+/// The rowid that a deleted row gets where its own is overwritten.
 const UNKNOWN_ROWID: i64 = 0;
+
+/// How many bytes the header of a free block has. SQLite writes it over the
+/// first bytes of the cell that was there.
+const OVERWRITTEN: usize = 4;
+
+/// The most unused bytes between two cells. SQLite makes a free block of
+/// more.
+const GAP: usize = 3;
+
+/// A record with the number of its row, none where that is overwritten.
+type Record = (Option<i64>, Vec<Value>);
 
 /// The file header of `b`.
 ///
@@ -147,6 +159,9 @@ impl PageHeader {
 struct Db<'a> {
     b: &'a [u8],
     h: FileHeader,
+    /// The leaves of the freelist: the free pages without the numbers of the
+    /// list, whose bytes are the ones from before they were free.
+    free_leaves: HashSet<u32>,
 }
 
 /// A column as the `CREATE TABLE` statement declares it.
@@ -575,7 +590,9 @@ fn affinity(declared: &str) -> Affinity {
         Affinity::Integer
     } else if d.contains("CHAR") || d.contains("CLOB") || d.contains("TEXT") {
         Affinity::Text
-    } else if d.contains("BLOB") || d.is_empty() {
+    } else if d.contains("BLOB") || d.is_empty() || d == "ANY" {
+        // `ANY` is the type of a `STRICT` table's column that stores each
+        // value as it is given.
         Affinity::Blob
     } else if d.contains("REAL") || d.contains("FLOA") || d.contains("DOUB") {
         Affinity::Real
@@ -584,12 +601,12 @@ fn affinity(declared: &str) -> Affinity {
     }
 }
 
-/// Whether a stored value can be a column of `declared`'s: a text column
-/// never holds a number, since affinity would have made it text, and an
-/// integer column never holds a real with no fraction, since affinity would
+/// Whether a stored value can be in a column of this affinity: a text column
+/// never has a number, since affinity would have made it text, and an
+/// integer column never has a real with no fraction, since affinity would
 /// have made it an integer.
-fn fits_column(declared: &str, value: &Value) -> bool {
-    match (affinity(declared), value) {
+fn fits(affinity: Affinity, value: &Value) -> bool {
+    match (affinity, value) {
         (Affinity::Text, Value::Int(_) | Value::Real(_)) => false,
         (Affinity::Integer | Affinity::Numeric, Value::Real(r)) => r.fract() != 0.0 || !r.is_finite() || r.abs() >= 9.2e18,
         _ => true,
@@ -625,29 +642,209 @@ struct IndexRead {
 
 /// A table or index b-tree walked: its cells in order with their pages.
 #[derive(Default)]
-struct Walked {
+struct Walked<'a> {
     /// Each cell: the page it is on, its rowid (table b-trees), its record.
     cells: Vec<(u32, Option<i64>, Vec<Value>)>,
     pages: Vec<Page>,
-    /// Records recovered from the pages' freeblocks and unallocated tails,
-    /// with the page they were found on and their rowid, [`UNKNOWN_ROWID`]
-    /// where the freeblock header overwrote it.
-    recovered: Vec<(u32, i64, Vec<Value>)>,
+    /// The pages of a table's b-tree: the number, the bytes and the header of
+    /// each.
+    tree: Vec<(u32, &'a [u8], PageHeader)>,
     errors: Vec<String>,
     visited: HashSet<u32>,
 }
 
+/// A column as the records of its table store it.
+#[derive(Clone, Copy, Debug)]
+struct Stored {
+    affinity: Affinity,
+    /// Whether the column is an alias of the rowid, so its stored cell is
+    /// `NULL`.
+    alias: bool,
+    /// Whether texts are usual in the column: its affinity is not that of an
+    /// integer or of a real number, or a live row has one there.
+    texts: bool,
+    /// Whether blobs are usual in the column: its affinity is that of a blob,
+    /// or a live row has one there.
+    blobs: bool,
+}
+
+impl Stored {
+    fn takes(self, value: &Value) -> bool {
+        if self.alias { *value == Value::Null } else { fits(self.affinity, value) }
+    }
+
+    /// Whether values of this type are usual in the column.
+    fn usual(self, value: &Value) -> bool {
+        match value {
+            Value::Text(_) => self.texts,
+            Value::Blob(_) => self.blobs,
+            Value::Null | Value::Int(_) | Value::Real(_) => true,
+        }
+    }
+}
+
+/// What the records of a table are like.
+struct Layout {
+    /// The columns a record holds, in record order.
+    columns: Vec<Stored>,
+    /// The fewest values a live record of the table has. A row written before
+    /// a column was added has no value for it.
+    fewest: usize,
+}
+
+impl Layout {
+    /// The layout of the table of `def` whose live records are `cells`.
+    fn new(def: &TableDef, cells: &[(u32, Option<i64>, Vec<Value>)]) -> Layout {
+        let stored = |i: usize| {
+            let affinity = affinity(&def.columns[i].declared);
+            Stored {
+                affinity,
+                alias: def.rowid_alias == Some(i),
+                texts: !matches!(affinity, Affinity::Integer | Affinity::Real),
+                blobs: affinity == Affinity::Blob,
+            }
+        };
+        let mut columns: Vec<Stored> = def.stored().into_iter().map(stored).collect();
+        let mut fewest = columns.len();
+        for (_, _, record) in cells {
+            fewest = fewest.min(record.len()).max(1);
+            for (column, value) in columns.iter_mut().zip(record) {
+                column.texts |= matches!(value, Value::Text(_));
+                column.blobs |= matches!(value, Value::Blob(_));
+            }
+        }
+        Layout { columns, fewest }
+    }
+
+    /// Whether a record of the table can have these values.
+    fn takes(&self, record: &[Value]) -> bool {
+        (self.fewest..=self.columns.len()).contains(&record.len()) && self.columns.iter().zip(record).all(|(column, value)| column.takes(value))
+    }
+
+    /// Whether each of these values is of a type that is usual in its column.
+    fn usual(&self, record: &[Value]) -> bool {
+        self.columns.iter().zip(record).all(|(column, value)| column.usual(value))
+    }
+
+    /// Whether these can be the values of a cell without its first bytes: the
+    /// types and the characters of the texts are usual ones.
+    fn takes_without_start(&self, values: &Values) -> bool {
+        values.texts == Texts::Usual && self.takes(&values.list) && self.usual(&values.list)
+    }
+}
+
+/// A cell that free space still has.
+struct Cell {
+    /// Where its payload begins on the page.
+    payload: usize,
+    /// How long the payload is, with the part on overflow pages.
+    total: usize,
+    /// How long the header of its record is.
+    header: usize,
+    /// The serial types of its values.
+    types: Vec<u64>,
+    /// The number of its row; none where that is overwritten.
+    rowid: Option<i64>,
+    /// The first byte after the cell on the page.
+    end: usize,
+}
+
+/// How the texts of a cell read, the worst of them.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Texts {
+    /// With bytes that are no character of the database's encoding, or with a
+    /// zero character, as a text has where other bytes are written over it.
+    Damaged,
+    /// With a control character that texts seldom have.
+    Unusual,
+    Usual,
+}
+
+/// The values of a cell.
+struct Values {
+    list: Vec<Value>,
+    texts: Texts,
+    /// Whether a text among them has a character.
+    letters: bool,
+    /// Whether any byte of them is not zero.
+    any: bool,
+}
+
+/// What shows that a cell was at a position. The first four bytes of a cell
+/// that is not whole are overwritten.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// All of its bytes: the length it gives is the length of its record.
+    Whole,
+    /// The header of its record. Its length can be one of the overwritten
+    /// bytes where the first type is the `NULL` of an alias of the rowid.
+    Header,
+    /// The types of its values, the one of an alias of the rowid aside.
+    Types,
+    /// Only the position of its end: the type of its first value is
+    /// overwritten, or it has fewer values than the table has columns.
+    End,
+}
+
+/// What free space has at one position.
+#[derive(Clone, Copy, Default)]
+struct Position {
+    /// Whether a cell begins there.
+    begins: bool,
+    /// The number of the row whose cell begins there, where it is known.
+    number: Option<i64>,
+    /// Whether the header of a free block is there.
+    joined: bool,
+    /// Where the whole cell begins whose record begins there.
+    whole: Option<usize>,
+}
+
+/// A cell that is read from free space.
+struct Candidate {
+    /// Whether its own bytes show where it begins: all of them are there, or
+    /// the free block that it was says how long it is.
+    begins: bool,
+    end: usize,
+    rowid: Option<i64>,
+    /// None where a part of them is on a page that is used for something else.
+    values: Option<Vec<Value>>,
+}
+
+/// Free space that can have the records of any table.
+struct FreeSpace<'a> {
+    page: u32,
+    bytes: &'a [u8],
+    /// Where the space begins and ends on its page. On a page of the freelist
+    /// it begins after the numbers of the list on a trunk page, and after the
+    /// header of the table leaf that another page was.
+    range: (usize, usize),
+}
+
+/// A record found in free space.
+struct Found {
+    /// The table it is from; none where it fits no table, or several.
+    table: Option<usize>,
+    page: u32,
+    /// The number of its row; none where that is overwritten.
+    rowid: Option<i64>,
+    /// Its values: in the declared order of the table's columns, or as the
+    /// record has them where the table is unknown.
+    cells: Vec<Value>,
+}
+
 impl<'a> Db<'a> {
+    /// The bytes of page `n`; none for page 0, for a page beyond the file and
+    /// for one whose offset does not fit a 32-bit `usize`.
+    fn page_bytes(&self, n: u32) -> Option<&'a [u8]> {
+        let start = (n.checked_sub(1)? as usize).checked_mul(self.h.page_size)?;
+        self.b.get(start..start.checked_add(self.h.page_size)?)
+    }
+
     fn page(&self, n: u32) -> Result<&'a [u8], String> {
         if n == 0 {
-            return Err("page 0, which is no page".to_string());
+            return Err("page 0, which is not a page".to_string());
         }
-        let beyond = || format!("page {n}, beyond the file's {} pages", self.h.pages);
-        // A page whose offset does not fit a 32-bit `usize` is past the file
-        // too, refused rather than read at a wrapped offset.
-        let start = (n as usize - 1).checked_mul(self.h.page_size).ok_or_else(beyond)?;
-        let end = start.checked_add(self.h.page_size).ok_or_else(beyond)?;
-        self.b.get(start..end).ok_or_else(beyond)
+        self.page_bytes(n).ok_or_else(|| format!("page {n}, beyond the file's {} pages", self.h.pages))
     }
 
     fn page_header(&self, page: &[u8], number: u32) -> Result<PageHeader, String> {
@@ -693,28 +890,34 @@ impl<'a> Db<'a> {
     /// overflow pointer take comes second.
     fn payload(&self, page: &[u8], at: usize, total: usize, table_leaf: bool) -> Result<(Vec<u8>, usize), String> {
         if total > self.b.len() {
-            return Err(format!("a payload of {total} bytes, more than the file holds"));
+            return Err(format!("a payload of {total} bytes, more than the file has"));
         }
         let local = self.local_len(total, table_leaf);
         let held = page.get(at..at + local).ok_or_else(|| format!("a cell's payload runs past the page at {at}"))?;
         if local == total {
             return Ok((held.to_vec(), local));
         }
+        let next = u32_be(page, at + local).ok_or("an overflow pointer cut short")?;
+        let out = self.with_overflow(held, next, total);
+        if out.len() < total {
+            return Err(format!("an overflow chain ends after {} of {total} payload bytes", out.len()));
+        }
+        Ok((out, local + 4))
+    }
+
+    /// `held` and the bytes of the overflow pages from page `next` on, `total`
+    /// bytes together; fewer where a page of the chain is missing.
+    fn with_overflow(&self, held: &[u8], mut next: u32, total: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(held);
-        let mut next = u32_be(page, at + local).ok_or("an overflow pointer cut short")?;
-        let mut followed = 0u32;
-        while out.len() < total {
-            if next == 0 || followed > self.h.pages {
-                return Err(format!("an overflow chain ends after {} of {total} payload bytes", out.len()));
-            }
-            let overflow = self.page(next)?;
+        while out.len() < total
+            && let Some(overflow) = self.page_bytes(next)
+        {
             let chunk = (self.h.usable - 4).min(total - out.len());
             out.extend_from_slice(&overflow[4..4 + chunk]);
             next = be32(overflow, 0);
-            followed += 1;
         }
-        Ok((out, local + 4))
+        out
     }
 
     fn text(&self, bytes: &[u8]) -> String {
@@ -734,6 +937,24 @@ impl<'a> Db<'a> {
         }
     }
 
+    /// The value that a serial type and its bytes give, a text in the
+    /// database's encoding.
+    fn value(&self, serial: u64, bytes: &[u8]) -> Value {
+        if serial >= 13 && serial % 2 == 1 { Value::Text(self.text(bytes)) } else { rows::cell_value(serial, bytes) }
+    }
+
+    /// How the bytes of a text read in the database's encoding.
+    fn texts(&self, bytes: &[u8]) -> Texts {
+        let used = |c: char| matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{1b}');
+        let half = self.h.encoding != Encoding::Utf8 && !bytes.len().is_multiple_of(2);
+        let of_character = |c: char| match c {
+            '\0' | char::REPLACEMENT_CHARACTER => Texts::Damaged,
+            c if c.is_control() && !used(c) => Texts::Unusual,
+            _ => Texts::Usual,
+        };
+        if half { Texts::Damaged } else { self.text(bytes).chars().map(of_character).min().unwrap_or(Texts::Usual) }
+    }
+
     /// The cells of a record in SQLite's format: the header's serial types,
     /// then the bodies; how many bytes the record took comes second.
     fn record(&self, payload: &[u8]) -> Result<(Vec<Value>, usize), String> {
@@ -751,7 +972,7 @@ impl<'a> Db<'a> {
             let len = rows::serial_len(serial).ok_or_else(|| format!("a cell of the reserved serial type {serial}"))?;
             let end = body.checked_add(len).ok_or_else(|| format!("a cell of {len} bytes runs past the record"))?;
             let bytes = payload.get(body..end).ok_or_else(|| format!("a cell of {len} bytes runs past the record"))?;
-            out.push(if serial >= 13 && serial % 2 == 1 { Value::Text(self.text(bytes)) } else { rows::cell_value(serial, bytes) });
+            out.push(self.value(serial, bytes));
             body += len;
         }
         Ok((out, body))
@@ -774,9 +995,8 @@ impl<'a> Db<'a> {
     }
 
     /// Walks the b-tree rooted at `root` in key order into `out`: the cells
-    /// of each page, every page's statistics, and, for a table b-tree whose
-    /// records hold `columns` cells, the records its free space still holds.
-    fn walk(&self, root: u32, parent: u32, out: &mut Walked, columns: Option<usize>) {
+    /// of each page, every page's statistics and the pages of a table's tree.
+    fn walk(&self, root: u32, parent: u32, out: &mut Walked<'a>) {
         if !out.visited.insert(root) {
             out.errors.push(format!("page {root} is reached twice; the b-tree has a cycle"));
             return;
@@ -807,6 +1027,9 @@ impl<'a> Db<'a> {
             fragmented: u32::from(header.fragmented),
             cells: u32::from(header.cells),
         });
+        if header.table() {
+            out.tree.push((root, page, header));
+        }
         for k in 0..usize::from(header.cells) {
             let Some(at) = u16_be(page, header.pointers + 2 * k).map(usize::from) else {
                 out.errors.push(format!("page {root}: cell pointer {k} is cut short"));
@@ -818,14 +1041,14 @@ impl<'a> Db<'a> {
                         out.errors.push(format!("page {root}: interior cell {k} at {at} is cut short"));
                         continue;
                     };
-                    self.walk(child, root, out, columns);
+                    self.walk(child, root, out);
                 }
                 (true, false) => {
                     let Some(child) = u32_be(page, at) else {
                         out.errors.push(format!("page {root}: interior cell {k} at {at} is cut short"));
                         continue;
                     };
-                    self.walk(child, root, out, columns);
+                    self.walk(child, root, out);
                     match self.index_cell(page, at + 4) {
                         Ok(record) => out.cells.push((root, None, record)),
                         Err(e) => out.errors.push(format!("page {root}: cell {k}: {e}")),
@@ -845,12 +1068,8 @@ impl<'a> Db<'a> {
             if header.right_child == 0 {
                 out.errors.push(format!("page {root}: an interior page with no right child"));
             } else {
-                self.walk(header.right_child, root, out, columns);
+                self.walk(header.right_child, root, out);
             }
-        } else if header.table()
-            && let Some(columns) = columns
-        {
-            self.recover_in_page(page, root, &header, pointers_end, &blocks, columns, out);
         }
     }
 
@@ -879,46 +1098,421 @@ impl<'a> Db<'a> {
         Ok(record)
     }
 
-    /// The records a leaf page's freeblocks and unallocated tail still hold,
-    /// each with `columns` cells: in a freeblock the cell's first four bytes
-    /// are the block's own header, so the record is found by trying each
-    /// start after them and its rowid is unknown; in the unallocated tail a
-    /// whole cell is taken where its payload length agrees with its record.
-    #[allow(clippy::too_many_arguments)]
-    fn recover_in_page(&self, page: &[u8], number: u32, header: &PageHeader, pointers_end: usize, blocks: &[(usize, usize)], columns: usize, out: &mut Walked) {
-        for &(at, size) in blocks {
-            let block = &page[at..at + size];
-            for start in 2..size.min(20) {
-                let (record, took) = match self.record(&block[start..]) {
-                    Ok(read) => read,
-                    Err(_no_record_at_this_start) => continue,
-                };
-                if record.len() == columns && took <= size - start {
-                    out.recovered.push((number, UNKNOWN_ROWID, record));
-                    break;
+    /// `length` with the length of a value of this serial type added; none for
+    /// a reserved type and for more bytes than the file has.
+    fn longer(&self, length: usize, serial: u64) -> Option<usize> {
+        length.checked_add(rows::serial_len(serial)?).filter(|&sum| sum <= self.b.len())
+    }
+
+    /// The `count` serial types from `at` on, how long their values are
+    /// together, and the position after the types.
+    fn types_at(&self, page: &[u8], at: usize, count: usize) -> Option<(Vec<u64>, usize, usize)> {
+        let (mut types, mut length, mut place) = (Vec::with_capacity(count), 0, at);
+        for _ in 0..count {
+            let (serial, n) = rows::read_varint(page, place)?;
+            length = self.longer(length, serial)?;
+            types.push(serial);
+            place += n;
+        }
+        Some((types, length, place))
+    }
+
+    /// A cell whose payload begins at `payload` with a record header of
+    /// `header` bytes, followed by `length` bytes of values.
+    fn cell(&self, payload: usize, header: usize, types: Vec<u64>, length: usize) -> Cell {
+        let total = header + length;
+        let local = self.local_len(total, true);
+        Cell { payload, total, header, types, rowid: None, end: payload + local + if local < total { 4 } else { 0 } }
+    }
+
+    /// The cell whose record begins at `at`, where the record's header is one
+    /// of `columns` values or fewer.
+    fn record_at(&self, page: &[u8], at: usize, columns: usize) -> Option<Cell> {
+        let (header, used) = rows::read_varint(page, at)?;
+        if header <= used as u64 || header > page.len() as u64 {
+            return None;
+        }
+        let header = header as usize;
+        let (mut types, mut length, mut place) = (Vec::new(), 0, at + used);
+        while place < at + header {
+            let (serial, n) = rows::read_varint(page, place)?;
+            if types.len() == columns {
+                return None;
+            }
+            length = self.longer(length, serial)?;
+            types.push(serial);
+            place += n;
+        }
+        (place == at + header).then(|| self.cell(at, header, types, length))
+    }
+
+    /// The cell at `at` where its own bytes show one: the length it gives for
+    /// its payload is the length of the record in it.
+    fn cell_at(&self, page: &[u8], at: usize, columns: usize) -> Option<Cell> {
+        let (total, n1) = rows::read_varint(page, at)?;
+        if total < 2 {
+            return None;
+        }
+        let (rowid, n2) = rows::read_varint(page, at + n1)?;
+        let cell = self.record_at(page, at + n1 + n2, columns)?;
+        (cell.total as u64 == total).then_some(Cell { rowid: Some(rowid as i64), ..cell })
+    }
+
+    /// The cells that can have been at `at`, where the header of a free block
+    /// has overwritten their first four bytes, each with what shows it.
+    ///
+    /// The four bytes had the length of the payload, the number of the row
+    /// and, in a short row, the length of the record's header and the type of
+    /// its first value. The number of columns gives the length of the header.
+    /// An alias of the rowid is stored as `NULL`. Another first value has the
+    /// bytes that are left over: `closes` says whether a cell can end at a
+    /// position.
+    fn overwritten_cells(&self, page: &[u8], at: usize, layout: &Layout, closes: impl Fn(usize) -> bool) -> Vec<(Cell, Shown)> {
+        let columns = layout.columns.len();
+        let types = if layout.columns.iter().any(|column| column.alias) { Shown::Header } else { Shown::Types };
+        let mut cells = Vec::new();
+        // The record's header is whole after a length of 1 to 5 bytes and a
+        // number of 1 to 9.
+        for before in OVERWRITTEN..=14 {
+            let Some(mut cell) = self.record_at(page, at + before, columns) else { continue };
+            let length = varint_len(cell.total as u64);
+            if !(length + 1..=length + 9).contains(&before) {
+                continue;
+            }
+            if length >= OVERWRITTEN {
+                let Some((rowid, n)) = rows::read_varint(page, at + length) else { continue };
+                if length + n != before {
+                    continue;
+                }
+                cell.rowid = Some(rowid as i64);
+            }
+            cells.push((cell, Shown::Header));
+        }
+        for count in (layout.fewest..=columns).rev() {
+            let all = count == columns;
+            let by = |shown: Shown| if all { shown } else { Shown::End };
+            // The length of the header is overwritten.
+            if let Some((list, length, end)) = self.types_at(page, at + 4, count) {
+                let cell = self.cell(at + 3, end - at - 3, list, length);
+                if cell.header < 128 && varint_len(cell.total as u64) <= 2 {
+                    cells.push((cell, by(types)));
+                }
+            }
+            // The type of the first value is overwritten too, or the first
+            // byte of it. The payload is shorter than 128 bytes then.
+            let mut short = |first: u64, rest: (Vec<u64>, usize, usize), shown: Shown| {
+                let (mut types, length, end) = rest;
+                types.insert(0, first);
+                if let Some(length) = self.longer(length, first) {
+                    let cell = self.cell(at + 2, end - at - 2, types, length);
+                    if cell.total < 128 {
+                        cells.push((cell, shown));
+                    }
+                }
+            };
+            let rest = self.types_at(page, at + 4, count - 1);
+            if layout.columns[0].alias {
+                if let Some(rest) = rest {
+                    short(0, rest, by(Shown::Types));
+                }
+                continue;
+            }
+            // A first type of two bytes begins with 0x81 or 0x82 here.
+            if let Some(&low) = page.get(at + 4).filter(|&&low| low < 128)
+                && let Some(rest) = self.types_at(page, at + 5, count - 1)
+            {
+                short(128 + u64::from(low), rest.clone(), Shown::End);
+                short(256 + u64::from(low), rest, Shown::End);
+            }
+            // A first type of one byte: a value of 57 bytes at most.
+            if all && let Some((types, length, end)) = rest {
+                for first in 0..=57 {
+                    if closes(end + first + length)
+                        && let Some(value) = page.get(end..end + first)
+                    {
+                        short(self.likely_type(layout.columns[0].affinity, value), (types.clone(), length, end), Shown::End);
+                    }
                 }
             }
         }
-        let end = header.content_start.min(page.len());
-        let mut at = pointers_end;
-        while at + 2 < end {
-            match self.table_cell(&page[..end], at) {
-                Ok((rowid, record, took)) if record.len() == columns && whole_cell(page, at, took) => {
-                    out.recovered.push((number, rowid, record));
-                    at += took;
-                }
-                Ok(_a_cell_of_another_shape) => at += 1,
-                Err(_no_cell_at_this_byte) => at += 1,
-            }
+        cells
+    }
+
+    /// The serial type of a value whose type is overwritten, by its bytes and
+    /// the affinity of its column. A value without bytes is taken as `NULL`,
+    /// though 0, 1 and an empty text have none either.
+    fn likely_type(&self, affinity: Affinity, value: &[u8]) -> u64 {
+        let length = value.len() as u64;
+        let integer = match length {
+            0 => return 0,
+            1..=4 => Some(length),
+            6 => Some(5),
+            8 => Some(6),
+            _ => None,
+        };
+        let decimal = || match rows::cell_value(7, value) {
+            Value::Real(number) => number.is_normal() && (1e-9..1e15).contains(&number.abs()),
+            _ => false,
+        };
+        match (affinity, integer) {
+            (Affinity::Real, Some(6)) => 7,
+            (Affinity::Numeric, Some(6)) if decimal() => 7,
+            (Affinity::Integer | Affinity::Real | Affinity::Numeric, Some(integer)) => integer,
+            _ if self.texts(value) == Texts::Usual => 13 + 2 * length,
+            _ => 12 + 2 * length,
         }
     }
 
-    /// The pages the freelist holds: every leaf page of every trunk.
-    fn freelist(&self) -> (Vec<u32>, Vec<String>) {
-        let mut pages = Vec::new();
+    /// Whether the part of a cell's payload that is not on the page is still in
+    /// the file: each overflow page is a leaf of the freelist. A page that is
+    /// used again, or that has the numbers of the list, has other bytes.
+    fn overflow_is_left(&self, page: &[u8], cell: &Cell) -> bool {
+        let local = self.local_len(cell.total, true);
+        let mut next = u32_be(page, cell.payload + local).unwrap_or(0);
+        (0..(cell.total - local).div_ceil(self.h.usable - 4)).all(|_| {
+            let left = self.free_leaves.contains(&next);
+            next = self.page_bytes(next).map_or(0, |overflow| be32(overflow, 0));
+            left
+        })
+    }
+
+    /// The values of a cell. None where its payload is not whole, or where a
+    /// number is not as SQLite stores it, which is each integer in the
+    /// shortest type that takes it, and no NaN.
+    fn values_of(&self, page: &[u8], cell: &Cell) -> Option<Values> {
+        let local = self.local_len(cell.total, true);
+        let mut payload = Cow::Borrowed(page.get(cell.payload..cell.payload + local)?);
+        if local < cell.total {
+            payload = Cow::Owned(self.with_overflow(&payload, u32_be(page, cell.payload + local)?, cell.total));
+        }
+        let mut values = Values { list: Vec::with_capacity(cell.types.len()), texts: Texts::Usual, letters: false, any: false };
+        let mut at = cell.header;
+        for &serial in &cell.types {
+            let bytes = payload.get(at..at + rows::serial_len(serial)?)?;
+            let value = self.value(serial, bytes);
+            let as_stored = match value {
+                Value::Int(n) => (2..=6).contains(&serial).then(|| [8, 16, 24, 32, 48][serial as usize - 2]).is_none_or(|bits| n >> (bits - 1) != n >> 63),
+                Value::Real(r) => !r.is_nan(),
+                Value::Text(_) | Value::Blob(_) | Value::Null => true,
+            };
+            if !as_stored {
+                return None;
+            }
+            if matches!(value, Value::Text(_)) {
+                values.texts = values.texts.min(self.texts(bytes));
+                values.letters |= !bytes.is_empty();
+            }
+            values.any |= bytes.iter().any(|&byte| byte != 0);
+            values.list.push(value);
+            at += bytes.len();
+        }
+        Some(values)
+    }
+
+    /// Where the free block at `at` ended. None where the four bytes at `at`
+    /// are not the header of a free block, which has the position of the next
+    /// block, 0 for none, and its own size. A block that SQLite has joined to
+    /// the one before it keeps its header.
+    fn former_block(&self, page: &[u8], at: usize) -> Option<usize> {
+        let next = usize::from(u16_be(page, at)?);
+        let size = usize::from(u16_be(page, at + 2)?);
+        let end = at + size;
+        let usable = self.h.usable;
+        (size >= OVERWRITTEN && end <= usable && (next == 0 || (end + GAP < next && next + OVERWRITTEN <= usable))).then_some(end)
+    }
+
+    /// The records that the bytes `from..to` of a page still have, in the
+    /// order of their positions. With `block` the bytes are a free block,
+    /// whose header has overwritten the first four bytes of the first cell.
+    /// `live` has the position and the number of each row that the page has,
+    /// in the order of the positions.
+    ///
+    /// The cells listed are the ones with the most bytes together. A cell in
+    /// which another one begins is cut: the other one was written later. A
+    /// cell without its first bytes is listed only between two known
+    /// positions: the start of the block or the end of another cell before it,
+    /// and another cell, the header of a free block or the end of the bytes
+    /// after it.
+    fn records_between(&self, page: &[u8], (from, to): (usize, usize), block: bool, layout: &Layout, live: &[(usize, i64)]) -> Vec<Record> {
+        let columns = layout.columns.len();
+        let row_from = |at: usize| live.partition_point(|&(row, _)| row < at);
+        let before = if block { row_from(from).checked_sub(1).map(|k| live[k].1) } else { None };
+        let after = live.get(row_from(to)).filter(|&&(row, _)| row <= to + GAP).map(|&(_, number)| number);
+        let mut positions = vec![Position::default(); to - from];
+        // For each position, how many bytes the cells from there on have, and
+        // the first of these cells as its index in `cells`. The first count is
+        // for the sure cells: the whole ones, and the ones with all of their
+        // types that end where another cell or a block ends or begins.
+        let mut best: Vec<(usize, usize, Option<usize>)> = vec![(0, 0, None); to - from + 1];
+        let mut cells: Vec<Candidate> = Vec::new();
+        // Where the first sure cell after the current position begins, and the
+        // first one whose own bytes show it, which alone cuts a whole cell.
+        let (mut later, mut later_own) = (to, to);
+        for at in (from..to).rev() {
+            let mut here = Position::default();
+            // Each cell with the end of the space that it is in.
+            let mut readings: Vec<(Cell, usize, Shown)> = Vec::new();
+            if !(block && at < from + OVERWRITTEN)
+                && let Some(cell) = self.cell_at(page, at, columns)
+            {
+                (here.begins, here.number) = (true, cell.rowid);
+                if let Some(record) = positions.get_mut(cell.payload - from) {
+                    record.whole.get_or_insert(at);
+                }
+                readings.push((cell, to, Shown::Whole));
+            }
+            let former = if block && at == from { Some(to) } else { self.former_block(page, at) };
+            here.joined = former.is_some();
+            let follows = |end: usize, limit: usize, is: fn(&Position) -> bool| (end..=end + GAP).any(|next| next < limit && is(&positions[next - from]));
+            // Whether a cell ends where another one begins, or at the end.
+            let closes = |end: usize, limit: usize| end == limit || follows(end, limit, |position| position.begins);
+            if let Some(limit) = former.map(|end| end.min(to)) {
+                // The record of a whole cell is not one of a cell that begins
+                // before it.
+                let of_whole = |cell: &Cell| {
+                    let whole = positions.get(cell.payload - from).and_then(|position| position.whole);
+                    whole.is_some_and(|start| start >= at + OVERWRITTEN)
+                };
+                let found = self.overwritten_cells(page, at, layout, |end| closes(end, limit));
+                readings.extend(found.into_iter().filter(|(cell, _)| !of_whole(cell)).map(|(cell, shown)| (cell, limit, shown)));
+            }
+            // Rows are written from the end of a page to its start, so a row
+            // with a higher number than the one before the block was written
+            // later than the deleted one, and can have overwritten its end.
+            let written_later = |end: usize| {
+                let number = (end..=end + GAP).find_map(|next| if next >= to { after } else { positions[next - from].number });
+                matches!((number, before), (Some(number), Some(before)) if number > before)
+            };
+            let (mut sure, mut other, _) = best[at + 1 - from];
+            let (mut first, mut one_begins, mut own_begins) = (None, false, false);
+            for (cell, limit, shown) in readings {
+                if cell.end > limit.min(if shown == Shown::Whole { later_own } else { later }) {
+                    continue;
+                }
+                let exact = closes(cell.end, limit);
+                // Up to three bytes after a cell can be all that is left of
+                // the next one.
+                let closed = exact || cell.end + GAP >= limit;
+                let (listed, values) = if self.overflow_is_left(page, &cell) {
+                    let Some(values) = self.values_of(page, &cell) else { continue };
+                    let joined = closed || follows(cell.end, limit, |position| position.joined);
+                    let listed = match shown {
+                        Shown::Whole if closed => layout.takes(&values.list) && values.texts > Texts::Damaged,
+                        Shown::Whole => layout.takes(&values.list) && values.texts == Texts::Usual && (values.letters || columns > 1),
+                        Shown::Header => layout.takes_without_start(&values) && (joined || values.letters),
+                        Shown::Types => layout.takes_without_start(&values) && joined,
+                        Shown::End => layout.takes_without_start(&values) && values.any && exact && !written_later(cell.end),
+                    };
+                    (listed, Some(values.list))
+                } else {
+                    (closed && shown == Shown::Whole, None)
+                };
+                if !listed {
+                    continue;
+                }
+                here.begins = true;
+                let is_sure = shown == Shown::Whole || (closed && shown != Shown::End);
+                let begins = shown == Shown::Whole || (shown != Shown::End && former == Some(cell.end));
+                one_begins |= is_sure;
+                own_begins |= is_sure && begins;
+                let (sure_after, other_after, _) = best[cell.end - from];
+                let bytes = cell.end - at;
+                let gain = if is_sure { (sure_after + bytes, other_after) } else { (sure_after, other_after + bytes) };
+                if gain > (sure, other) {
+                    (sure, other) = gain;
+                    first = Some(cells.len());
+                    cells.push(Candidate { begins, end: cell.end, rowid: cell.rowid, values });
+                }
+            }
+            if one_begins {
+                later = at;
+            }
+            if own_begins {
+                later_own = at;
+            }
+            positions[at - from] = here;
+            best[at - from] = (sure, other, first);
+        }
+        let mut out = Vec::new();
+        let (mut at, mut known) = (from, block.then_some(from));
+        while at < to {
+            match best[at - from].2 {
+                Some(k) if cells[k].begins || known.is_some_and(|end| at <= end + GAP) => {
+                    let cell = &mut cells[k];
+                    out.extend(cell.values.take().map(|values| (cell.rowid, values)));
+                    at = cell.end;
+                    known = Some(at);
+                }
+                Some(_) | None => at += 1,
+            }
+        }
+        out
+    }
+
+    /// The records that the free blocks of a table's page still have.
+    fn block_records(&self, page: &[u8], header: PageHeader, layout: &Layout) -> Vec<Record> {
+        if header.interior() || header.first_freeblock == 0 {
+            return Vec::new();
+        }
+        let live = row_numbers(page, header);
+        let blocks = self.freeblocks(page, header.first_freeblock).into_iter();
+        blocks.flat_map(|(at, size)| self.records_between(page, (at, at + size), true, layout, &live)).collect()
+    }
+
+    /// The bytes between the cell pointers and the cells of a page. They can
+    /// have records from before the page got its present cells: of the same
+    /// table, on an interior page from the time when it was a leaf, or of the
+    /// table that the page was part of before.
+    fn gap(&self, header: PageHeader) -> Option<(usize, usize)> {
+        let pointers_end = header.pointers + 2 * usize::from(header.cells);
+        let cells_start = header.content_start.min(self.h.usable);
+        (pointers_end < cells_start).then_some((pointers_end, cells_start))
+    }
+
+    /// The records that the bytes `from..to` of a page still have where the
+    /// table is not known, and the tables that they can be from: the ones
+    /// whose layout takes the most bytes of whole cells. Between equal ones a
+    /// table where the types of the values are usual comes first, then one
+    /// with exactly as many columns.
+    fn records_of_any(&self, page: &[u8], (from, to): (usize, usize), layouts: &[Option<Layout>]) -> (Vec<usize>, Vec<Record>) {
+        let columns = layouts.iter().flatten().map(|layout| layout.columns.len()).fold(0, usize::max);
+        let mut taken = vec![(0usize, 0usize, 0usize); layouts.len()];
+        let mut at = from;
+        while at < to {
+            let Some(cell) = self.cell_at(page, at, columns).filter(|cell| cell.end <= to) else {
+                at += 1;
+                continue;
+            };
+            let bytes = cell.end - at;
+            if let Some(Values { list, .. }) = self.values_of(page, &cell) {
+                for (layout, (all, usual, exact)) in layouts.iter().zip(&mut taken) {
+                    if let Some(layout) = layout.as_ref().filter(|layout| layout.takes(&list)) {
+                        *all += bytes;
+                        *usual += if layout.usual(&list) { bytes } else { 0 };
+                        *exact += if list.len() == layout.columns.len() { bytes } else { 0 };
+                    }
+                }
+            }
+            at = cell.end;
+        }
+        let most = taken.iter().copied().max().filter(|&(all, ..)| all > 0);
+        let tables: Vec<usize> = (0..layouts.len()).filter(|&t| Some(taken[t]) == most).collect();
+        let records = match tables.first().and_then(|&t| layouts[t].as_ref()) {
+            Some(layout) => self.records_between(page, (from, to), false, layout, &[]),
+            None => Vec::new(),
+        };
+        (tables, records)
+    }
+
+    /// The pages of the freelist that can have the records of a table, and
+    /// what did not read. Puts the leaves of the list into `free_leaves`.
+    fn freelist(&mut self) -> (Vec<FreeSpace<'a>>, Vec<String>) {
+        let usable = self.h.usable;
+        let mut spaces = Vec::new();
         let mut errors = Vec::new();
         let mut trunk = self.h.freelist_trunk;
         let mut seen = HashSet::new();
+        let mut beyond = 0usize;
         while trunk != 0 {
             if !seen.insert(trunk) {
                 errors.push(format!("freelist trunk {trunk} is reached twice"));
@@ -931,75 +1525,171 @@ impl<'a> Db<'a> {
                     break;
                 }
             };
-            let next = be32(page, 0);
             let count = (be32(page, 4) as usize).min((self.h.usable - 8) / 4);
-            for k in 0..count {
-                pages.push(be32(page, 8 + 4 * k));
+            spaces.push(FreeSpace { page: trunk, bytes: page, range: (8 + 4 * count, usable) });
+            for number in (0..count).map(|k| be32(page, 8 + 4 * k)) {
+                let Some(bytes) = self.page_bytes(number) else {
+                    beyond += 1;
+                    continue;
+                };
+                self.free_leaves.insert(number);
+                if bytes[0] == 13 {
+                    spaces.push(FreeSpace { page: number, bytes, range: (8, usable) });
+                }
             }
-            trunk = next;
+            trunk = be32(page, 0);
         }
-        (pages, errors)
-    }
-
-    /// The table-leaf records a free page still holds, where it still reads
-    /// as a table leaf.
-    fn recover_free_page(&self, number: u32) -> Vec<(u32, i64, Vec<Value>)> {
-        let mut out = Vec::new();
-        let page = match self.page(number) {
-            Ok(page) => page,
-            Err(_page_zero_or_beyond_the_file) => return out,
-        };
-        if page.first() != Some(&13) {
-            return out;
+        if beyond > 0 {
+            let numbers = if beyond == 1 { "number" } else { "numbers" };
+            errors.push(format!("the freelist has {beyond} page {numbers} beyond the file's {} pages", self.h.pages));
         }
-        let header = match self.page_header(page, number) {
-            Ok(header) => header,
-            Err(_no_leaf_header) => return out,
-        };
-        let pointers_end = header.pointers + 2 * usize::from(header.cells);
-        if pointers_end > header.content_start.min(page.len()) {
-            return out;
-        }
-        for k in 0..usize::from(header.cells) {
-            let Some(at) = u16_be(page, header.pointers + 2 * k).map(usize::from) else { break };
-            if at < pointers_end || at >= page.len() {
-                continue;
-            }
-            match self.table_cell(page, at) {
-                Ok((rowid, record, _)) => out.push((number, rowid, record)),
-                Err(_a_stale_cell_that_no_longer_reads) => {}
-            }
-        }
-        out
+        (spaces, errors)
     }
 }
 
-/// Whether the cell at `at` taking `took` bytes is whole: its payload length
-/// varint agrees with the record that follows its rowid.
-fn whole_cell(page: &[u8], at: usize, took: usize) -> bool {
-    let Some((total, n1)) = rows::read_varint(page, at) else { return false };
-    let Some((_, n2)) = rows::read_varint(page, at + n1) else { return false };
-    total >= 2 && took > n1 + n2 && total == (took - n1 - n2) as u64
+/// How many bytes the varint of `v` has.
+fn varint_len(v: u64) -> usize {
+    match v.checked_ilog2() {
+        Some(56..) => 9,
+        Some(bits) => bits as usize / 7 + 1,
+        None => 1,
+    }
+}
+
+/// Whether two rows with one number, or with a number that is overwritten,
+/// have the same values; the alias of the rowid is left out.
+fn same_values(a: &[Value], b: &[Value], alias: Option<usize>) -> bool {
+    a.len() == b.len() && a.iter().zip(b).enumerate().all(|(i, (x, y))| Some(i) == alias || x == y)
+}
+
+/// A hash of a row's values without the alias of the rowid.
+fn hash_of(cells: &[Value], alias: Option<usize>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for (i, value) in cells.iter().enumerate().filter(|&(i, _)| Some(i) != alias) {
+        hasher.write_usize(i);
+        match value {
+            Value::Null => {}
+            Value::Int(n) => hasher.write_i64(*n),
+            Value::Real(r) => hasher.write_u64(r.to_bits()),
+            Value::Text(text) => hasher.write(text.as_bytes()),
+            Value::Blob(bytes) => hasher.write(bytes),
+        }
+    }
+    hasher.finish()
+}
+
+/// The position and the number of each row on the table leaf `page`, in the
+/// order of the positions.
+fn row_numbers(page: &[u8], header: PageHeader) -> Vec<(usize, i64)> {
+    let row = |k: usize| {
+        let at = usize::from(u16_be(page, header.pointers + 2 * k)?);
+        let (_, n) = rows::read_varint(page, at)?;
+        rows::read_varint(page, at + n).map(|(number, _)| (at, number as i64))
+    };
+    let mut numbers: Vec<(usize, i64)> = (0..usize::from(header.cells)).filter_map(row).collect();
+    numbers.sort_unstable();
+    numbers
+}
+
+/// The records of `found` whose row is no longer in its table, each one once.
+/// SQLite leaves the bytes of a row on the page when it moves the row, so free
+/// space also has copies. A record is a copy where its table has a row with
+/// its number and its values. Where its number is overwritten, it is a copy
+/// where another page has a row of its table, or a record of `found` with a
+/// number, with its values. A record that is not known to be from one table
+/// can be a copy from each table.
+fn gone(found: Vec<Found>, tables: &[TableRead]) -> Vec<Found> {
+    if found.is_empty() {
+        return found;
+    }
+    let mut left_out = vec![false; found.len()];
+    let mut numbered: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut unnumbered: Vec<HashMap<u64, Vec<usize>>> = tables.iter().map(|_| HashMap::new()).collect();
+    for (i, record) in found.iter().enumerate() {
+        if let Some(rowid) = record.rowid {
+            let same = numbered.entry(rowid).or_default();
+            left_out[i] = same.iter().any(|&k: &usize| found[k].table == record.table && found[k].cells == record.cells);
+            same.push(i);
+            continue;
+        }
+        for (table, unnumbered) in tables.iter().zip(&mut unnumbered).enumerate().filter(|&(t, _)| record.table.is_none_or(|of| of == t)).map(|(_, both)| both) {
+            unnumbered.entry(hash_of(&record.cells, table.def.rowid_alias)).or_default().push(i);
+        }
+    }
+    let records = found.as_slice();
+    for (t, (table, unnumbered)) in tables.iter().zip(&unnumbered).enumerate() {
+        let alias = table.def.rowid_alias;
+        let from_table = |record: &Found| record.table.is_none_or(|of| of == t);
+        // The records without a number that have the hash of `cells` and are
+        // not on `page`.
+        let with_values = |cells: &[Value], page: u32| {
+            let same = if unnumbered.is_empty() { None } else { unnumbered.get(&hash_of(cells, alias)) };
+            same.into_iter().flatten().filter(move |&&i| records[i].page != page)
+        };
+        for row in &table.rows {
+            let with_number = row.rowid.and_then(|rowid| numbered.get(&rowid)).into_iter().flatten().filter(|&&i| from_table(&records[i]));
+            for &i in with_number.chain(with_values(&row.cells, row.page)) {
+                left_out[i] |= same_values(&records[i].cells, &row.cells, alias);
+            }
+        }
+        for record in records.iter().filter(|record| record.rowid.is_some() && from_table(record)) {
+            for &i in with_values(&record.cells, record.page) {
+                left_out[i] |= same_values(&records[i].cells, &record.cells, alias);
+            }
+        }
+    }
+    found.into_iter().zip(left_out).filter(|&(_, left_out)| !left_out).map(|(record, _)| record).collect()
+}
+
+/// Puts the rows of a walked b-tree into its table, which is the `t`-th. What
+/// comes back is the layout of the table's records and the records in the
+/// free space of its pages; no layout for a `WITHOUT ROWID` table, whose
+/// cells are the ones of an index, or where the columns are unknown. The gaps
+/// without a record of the table are added to `spaces`.
+fn take_rows<'a>(db: &Db<'a>, t: usize, table: &mut TableRead, walked: Walked<'a>, spaces: &mut Vec<FreeSpace<'a>>) -> (Option<Layout>, Vec<Found>) {
+    let stored = table.def.stored();
+    let layout = (!table.def.without_rowid && !stored.is_empty()).then(|| Layout::new(&table.def, &walked.cells));
+    let mut found = Vec::new();
+    for &(page, bytes, header) in &walked.tree {
+        let mut records = layout.as_ref().map_or_else(Vec::new, |layout| db.block_records(bytes, header, layout));
+        if let Some(range) = db.gap(header) {
+            let in_gap = layout.as_ref().map_or_else(Vec::new, |layout| db.records_between(bytes, range, false, layout, &[]));
+            if in_gap.is_empty() {
+                spaces.push(FreeSpace { page, bytes, range });
+            }
+            records.extend(in_gap);
+        }
+        found.extend(records.into_iter().map(|(rowid, record)| Found { table: Some(t), page, rowid, cells: placed(&table.def, &stored, rowid, record) }));
+    }
+    table.pages = walked.pages;
+    table.rows.extend(walked.cells.into_iter().map(|(page, rowid, record)| RowRead { origin: Origin::Live, page, rowid, cells: placed(&table.def, &stored, rowid, record) }));
+    (layout, found)
+}
+
+/// The deleted row that a record in free space is.
+fn deleted(found: Found) -> RowRead {
+    RowRead { origin: Origin::Deleted, page: found.page, rowid: found.rowid.or(Some(UNKNOWN_ROWID)), cells: found.cells }
 }
 
 /// A database's members: `sqlite_schema` first, then each table of the
 /// schema as its record stream, each index as references in index order,
-/// and `sqlite_free` where free space holds records fitting no table or
-/// several; the errors name what did not read, beside what did.
+/// and `sqlite_free` where free space has records that are not known to be
+/// from one table; the errors name what did not read, beside what did.
 ///
 /// # Errors
 ///
 /// What [`file_header`] refuses, or a schema page that does not read.
 pub fn members(b: &[u8]) -> Result<Opened, String> {
     let h = file_header(b)?;
-    let db = Db { b, h };
+    let mut db = Db { b, h, free_leaves: HashSet::new() };
+    let (mut spaces, freelist_errors) = db.freelist();
     let mut opened = Opened { kind: "sqlite", ..Opened::default() };
     let db_fields = database_fields(&h);
 
     // The schema: every row of sqlite_schema, which is the table b-tree
     // rooted at page 1.
     let mut schema = Walked::default();
-    db.walk(1, 0, &mut schema, Some(5));
+    db.walk(1, 0, &mut schema);
     if schema.cells.is_empty() && !schema.errors.is_empty() {
         return Err(format!("the schema does not read: {}", schema.errors.join("; ")));
     }
@@ -1054,7 +1744,7 @@ pub fn members(b: &[u8]) -> Result<Opened, String> {
     }
     for (k, index) in indexes.iter_mut().enumerate() {
         let Some(&t) = by_table.get(&index.def.table) else {
-            opened.errors.push(format!("{}: an index on {}, a table the schema does not hold", index.def.name, index.def.table));
+            opened.errors.push(format!("{}: an index on {}, a table that is not in the schema", index.def.name, index.def.table));
             continue;
         };
         tables[t].indexes.push(k);
@@ -1069,50 +1759,38 @@ pub fn members(b: &[u8]) -> Result<Opened, String> {
         }
     }
 
-    // Every table's rows, with the records its own pages' free space holds.
-    for table in &mut tables {
-        let stored = table.def.stored();
+    // Every table's rows, and the records in the free space of its pages.
+    let mut found: Vec<Found> = Vec::new();
+    let mut layouts: Vec<Option<Layout>> = Vec::with_capacity(tables.len());
+    for (t, table) in tables.iter_mut().enumerate() {
         let mut walked = Walked::default();
-        db.walk(table.rootpage, 0, &mut walked, Some(stored.len()));
+        db.walk(table.rootpage, 0, &mut walked);
         opened.errors.extend(walked.errors.iter().map(|e| format!("{}: {e}", table.def.name)));
-        table.pages = walked.pages;
-        for (page, rowid, record) in walked.cells {
-            table.rows.push(RowRead { origin: Origin::Live, page, rowid, cells: placed(&table.def, &stored, rowid, record) });
-        }
-        for (page, rowid, record) in walked.recovered {
-            table.rows.push(RowRead { origin: Origin::Deleted, page, rowid: Some(rowid), cells: placed(&table.def, &stored, Some(rowid), record) });
+        let (layout, records) = take_rows(&db, t, table, walked, &mut spaces);
+        layouts.push(layout);
+        found.extend(records);
+    }
+    let mut schema_table = [TableRead { def: schema_def, rootpage: 1, rows: Vec::new(), pages: Vec::new(), indexes: Vec::new() }];
+    let (_, of_schema) = take_rows(&db, 0, &mut schema_table[0], schema, &mut spaces);
+
+    // The other free space: the records of each part are from one table.
+    opened.errors.extend(freelist_errors);
+    for space in spaces {
+        let (fitting, records) = db.records_of_any(space.bytes, space.range, &layouts);
+        let table = if fitting.len() == 1 { Some(fitting[0]) } else { None };
+        for (rowid, record) in records {
+            let cells = match table {
+                Some(t) => placed(&tables[t].def, &tables[t].def.stored(), rowid, record),
+                None => record,
+            };
+            found.push(Found { table, page: space.page, rowid, cells });
         }
     }
-
-    // The freelist's pages: each record that still reads is a deleted row of
-    // the one table it fits.
-    let mut unmatched: Vec<(u32, i64, Vec<Value>)> = Vec::new();
-    let (free_pages, errors) = db.freelist();
-    opened.errors.extend(errors);
-    for number in free_pages {
-        for (page, rowid, record) in db.recover_free_page(number) {
-            let fitting: Vec<usize> = tables
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| {
-                    let stored = t.def.stored();
-                    !t.def.without_rowid
-                        && stored.len() == record.len()
-                        && stored.iter().zip(&record).all(|(&c, v)| {
-                            let column = &t.def.columns[c];
-                            if t.def.rowid_alias == Some(c) { *v == Value::Null } else { fits_column(&column.declared, v) }
-                        })
-                })
-                .map(|(i, _)| i)
-                .collect();
-            match fitting.as_slice() {
-                [one] => {
-                    let table = &mut tables[*one];
-                    let stored = table.def.stored();
-                    table.rows.push(RowRead { origin: Origin::Deleted, page, rowid: Some(rowid), cells: placed(&table.def, &stored, Some(rowid), record) });
-                }
-                _ => unmatched.push((page, rowid, record)),
-            }
+    let mut unmatched: Vec<RowRead> = Vec::new();
+    for found in gone(found, &tables) {
+        match found.table {
+            Some(t) => tables[t].rows.push(deleted(found)),
+            None => unmatched.push(deleted(found)),
         }
     }
 
@@ -1121,7 +1799,7 @@ pub fn members(b: &[u8]) -> Result<Opened, String> {
     let mut orphans: Vec<Vec<RowRead>> = tables.iter().map(|_| Vec::new()).collect();
     for (k, index) in indexes.iter_mut().enumerate() {
         let mut walked = Walked::default();
-        db.walk(index.rootpage, 0, &mut walked, None);
+        db.walk(index.rootpage, 0, &mut walked);
         opened.errors.extend(walked.errors.iter().map(|e| format!("{}: {e}", index.def.name)));
         index.pages = walked.pages;
         index.entries = walked.cells.into_iter().map(|(page, _, record)| (page, record)).collect();
@@ -1159,11 +1837,12 @@ pub fn members(b: &[u8]) -> Result<Opened, String> {
         }
     }
 
-    // The members: the schema with the rows its free space still holds, the
+    // The members: the schema with the rows that its free space still has, the
     // tables, the indexes, the unmatched records.
-    let mut schema_rows: Vec<RowRead> = schema.cells.iter().map(|(page, rowid, record)| RowRead { origin: Origin::Live, page: *page, rowid: *rowid, cells: record.clone() }).collect();
-    schema_rows.extend(schema.recovered.iter().map(|(page, rowid, record)| RowRead { origin: Origin::Deleted, page: *page, rowid: Some(*rowid), cells: record.clone() }));
-    opened.members.push(table_member(&schema_def, 1, &schema_rows, &schema.pages, &[], &[], &db_fields));
+    let of_schema = gone(of_schema, &schema_table);
+    let [mut schema] = schema_table;
+    schema.rows.extend(of_schema.into_iter().map(deleted));
+    opened.members.push(table_member(&schema.def, schema.rootpage, &schema.rows, &schema.pages, &[], &[], &db_fields));
     for (t, table) in tables.iter().enumerate() {
         let mut rows: Vec<RowRead> = table.rows.iter().map(|r| RowRead { origin: r.origin, page: r.page, rowid: r.rowid, cells: r.cells.clone() }).collect();
         let mut all_ranks: Vec<Vec<u32>> = ranks[t].clone();
@@ -1402,11 +2081,11 @@ fn index_member(index: &IndexRead, table: Option<&TableDef>, db_fields: &[Field]
     Member { path: index.def.name.clone(), bytes: writer.finish().into(), fields }
 }
 
-fn free_member(records: &[(u32, i64, Vec<Value>)], db_fields: &[Field]) -> Member {
+fn free_member(records: &[RowRead], db_fields: &[Field]) -> Member {
     let header = Header { kind: StreamKind::Free, table: "sqlite_free".to_string(), rowids: true, columns: Vec::new(), indexes: Vec::new(), pages: Vec::new().into(), rows: 0 };
     let mut writer = Writer::new(&header);
-    for (page, rowid, record) in records {
-        writer.row(Origin::Deleted, true, *page, &[], Some(*rowid), record);
+    for record in records {
+        writer.row(record.origin, true, record.page, &[], record.rowid, &record.cells);
     }
     let mut fields = db_fields.to_vec();
     fields.push(Field::int("rows", records.len() as u64));
@@ -1418,7 +2097,7 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
 
-    use super::{members, parse_create_index, parse_create_table, sql_tokens};
+    use super::{be16, members, parse_create_index, parse_create_table, sql_tokens};
     use crate::rows::{self, Origin, StreamKind, Value};
 
     #[test]
@@ -1741,5 +2420,312 @@ mod tests {
             }
         }
         assert!(compared > 31_000, "{compared} rows compared; the text has 31102 verses");
+    }
+
+    /// A generator of numbers that look random.
+    struct Draws(u64);
+
+    impl Draws {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as usize % n
+        }
+
+        /// A value of a column: `-` for the alias of the row's number, `t` for
+        /// a text, `i` for an integer, `r` for a real and `b` for a blob. A
+        /// text and a number have `n` in them, and no integer is 0 or 1, which
+        /// are stored without bytes.
+        fn value(&mut self, kind: char, n: usize) -> Value {
+            let length = [2, 5, 9, 20, 45, 70][self.below(6)];
+            match kind {
+                '-' => Value::Null,
+                't' if self.below(12) == 0 => Value::Null,
+                't' => Value::Text(format!("{}{n}", "the order of a customer in the north of the country, sent back".chars().cycle().take(length).collect::<String>())),
+                'i' => Value::Int([2, 2, 200, 70_000, -20_000_000, 5_000_000_000][self.below(6)] + n as i64),
+                'r' => Value::Real(n as f64 + 0.25),
+                _ => Value::Blob((0..length).map(|k| (k * 7 + n) as u8).collect()),
+            }
+        }
+    }
+
+    /// The size of a page in the drawn databases.
+    const PAGE: usize = 1024;
+
+    /// The bytes of a row in a table leaf: how long the record is, the row's
+    /// number and the record.
+    fn cell_of(rowid: i64, values: &[Value]) -> Vec<u8> {
+        let (mut types, mut bodies) = (Vec::new(), Vec::new());
+        for value in values {
+            let mut cell = Vec::new();
+            rows::write_cell(&mut cell, value);
+            let (serial, n) = rows::read_varint(&cell, 0).expect("a type");
+            rows::write_varint(&mut types, serial);
+            bodies.extend_from_slice(&cell[n..]);
+        }
+        let mut out = Vec::new();
+        rows::write_varint(&mut out, (1 + types.len() + bodies.len()) as u64);
+        rows::write_varint(&mut out, rowid as u64);
+        out.push(types.len() as u8 + 1);
+        out.extend(types);
+        out.extend(bodies);
+        out
+    }
+
+    /// A table leaf that is written as SQLite writes one. A new cell goes to
+    /// the end of the first free block with enough bytes, or else before the
+    /// other cells. The bytes of a deleted cell join the free blocks beside
+    /// them.
+    struct Leaf {
+        page: Vec<u8>,
+        /// The cell that each byte is from, as its index in `written`; none
+        /// for a byte of a header or a pointer.
+        from: Vec<Option<usize>>,
+        /// Each cell ever written: its position, its size and its row.
+        written: Vec<(usize, usize, i64, Vec<Value>)>,
+        /// The cells that are still in the table, in the order of their
+        /// numbers.
+        live: Vec<usize>,
+    }
+
+    impl Leaf {
+        fn new() -> Leaf {
+            let mut leaf = Leaf { page: vec![0; PAGE], from: vec![None; PAGE], written: Vec::new(), live: Vec::new() };
+            leaf.page[0] = 13;
+            leaf.put(5, PAGE);
+            leaf
+        }
+
+        fn number(&self, at: usize) -> usize {
+            usize::from(be16(&self.page, at))
+        }
+
+        /// Writes a number of a header or a pointer.
+        fn put(&mut self, at: usize, number: usize) {
+            self.page[at..at + 2].copy_from_slice(&(number as u16).to_be_bytes());
+            self.from[at..at + 2].fill(None);
+        }
+
+        /// `size` bytes at the end of the first free block that has them.
+        fn in_free_block(&mut self, size: usize) -> Option<usize> {
+            let mut pointer = 1;
+            loop {
+                let block = self.number(pointer);
+                if block == 0 {
+                    return None;
+                }
+                match self.number(block + 2).checked_sub(size) {
+                    Some(left) if left >= 4 => {
+                        self.put(block + 2, left);
+                        return Some(block + left);
+                    }
+                    Some(_) if self.page[7] > 57 => return None,
+                    Some(left) => {
+                        let next = self.number(block);
+                        self.put(pointer, next);
+                        self.page[7] += left as u8;
+                        return Some(block);
+                    }
+                    None => pointer = block,
+                }
+            }
+        }
+
+        fn write_pointers(&mut self) {
+            self.put(3, self.live.len());
+            for k in 0..self.live.len() {
+                self.put(8 + 2 * k, self.written[self.live[k]].0);
+            }
+        }
+
+        /// Writes a row, unless the page has no space for it.
+        fn insert(&mut self, rowid: i64, values: Vec<Value>) {
+            let cell = cell_of(rowid, &values);
+            let size = cell.len().max(4);
+            let pointers_end = 10 + 2 * self.live.len();
+            if pointers_end > self.number(5) {
+                return;
+            }
+            let place = match self.in_free_block(size) {
+                Some(place) => place,
+                None if pointers_end + size <= self.number(5) => {
+                    self.put(5, self.number(5) - size);
+                    self.number(5)
+                }
+                None => return,
+            };
+            let number = self.written.len();
+            self.page[place..place + cell.len()].copy_from_slice(&cell);
+            self.from[place..place + size].fill(Some(number));
+            let at = self.live.partition_point(|&k| self.written[k].2 < rowid);
+            self.written.push((place, size, rowid, values));
+            self.live.insert(at, number);
+            self.write_pointers();
+        }
+
+        /// Deletes the `k`-th row.
+        fn delete(&mut self, k: usize) {
+            let (mut start, size, ..) = self.written[self.live.remove(k)];
+            let mut end = start + size;
+            let mut pointer = 1;
+            let mut next = self.number(pointer);
+            while next != 0 && next < start {
+                pointer = next;
+                next = self.number(next);
+            }
+            let mut unused = 0;
+            if next != 0 && end + 3 >= next {
+                unused += next - end;
+                end = next + self.number(next + 2);
+                next = self.number(next);
+            }
+            if pointer > 1 && pointer + self.number(pointer + 2) + 3 >= start {
+                unused += start - pointer - self.number(pointer + 2);
+                start = pointer;
+            }
+            self.page[7] -= unused as u8;
+            if self.live.is_empty() {
+                self.put(1, 0);
+                self.put(5, PAGE);
+                self.page[7] = 0;
+            } else if start == self.number(5) {
+                self.put(1, next);
+                self.put(5, end);
+            } else {
+                if start != pointer {
+                    self.put(pointer, start);
+                }
+                self.put(start, next);
+                self.put(start + 2, end - start);
+            }
+            self.write_pointers();
+        }
+
+    }
+
+    /// The database with each of these statements as a table that has the
+    /// leaf as its only page.
+    fn written_database(tables: &[(&str, &Leaf)]) -> Vec<u8> {
+        let text = |text: &str| Value::Text(text.to_string());
+        let mut first = vec![0; PAGE];
+        let mut numbers = vec![(16, PAGE), (58, 1), (103, tables.len())];
+        let mut place = PAGE;
+        for (k, (sql, _)) in tables.iter().enumerate() {
+            let name = super::parse_create_table(sql).expect("a table").name;
+            let cell = cell_of(k as i64 + 1, &[text("table"), text(&name), text(&name), Value::Int(k as i64 + 2), text(sql)]);
+            place -= cell.len();
+            first[place..place + cell.len()].copy_from_slice(&cell);
+            numbers.push((108 + 2 * k, place));
+        }
+        numbers.push((105, place));
+        first[..16].copy_from_slice(super::MAGIC);
+        first[18..24].copy_from_slice(&[1, 1, 0, 64, 32, 32]);
+        first[100] = 13;
+        for (at, number) in numbers {
+            first[at..at + 2].copy_from_slice(&(number as u16).to_be_bytes());
+        }
+        let leaves = tables.iter().flat_map(|(_, leaf)| &leaf.page);
+        first.iter().chain(leaves).copied().collect()
+    }
+
+    /// Rows are written to a table and deleted at random. Every deleted row
+    /// is found whose bytes are still there, the first four aside, and every
+    /// row found is one that was deleted.
+    #[test]
+    fn a_deleted_row_is_found_where_its_bytes_are_still_there() {
+        // The columns, and how many of every 1000 rows without their first
+        // bytes may be missing and have another value. The type of the first
+        // value is overwritten in a short row, and only the type of an alias
+        // of the row's number is always NULL.
+        let tables = [
+            ("id INTEGER PRIMARY KEY, name TEXT, note TEXT", "-tt", (5, 10)),
+            ("id INTEGER PRIMARY KEY, amount INTEGER, price REAL, name TEXT", "-irt", (5, 5)),
+            ("name TEXT, id INTEGER PRIMARY KEY, data BLOB", "t-b", (100, 55)),
+            ("name TEXT, amount INTEGER", "ti", (100, 30)),
+            ("amount INTEGER, name TEXT, note TEXT", "itt", (100, 5)),
+        ];
+        let mut too_many = Vec::new();
+        let mut d = Draws(3);
+        for (columns, kinds, allowed) in tables {
+            let alias = kinds.find('-');
+            let (mut there, mut missed, mut whole, mut headless, mut other) = (0, 0, 0, 0, 0);
+            for case in 0..1500 {
+                let mut leaf = Leaf::new();
+                let mut rowid = [0, 0, 110, 16_300, 20_000][d.below(5)];
+                for step in 0..10 + d.below(50) {
+                    if leaf.live.is_empty() || d.below(5) < 3 {
+                        rowid += 1;
+                        leaf.insert(rowid, kinds.chars().map(|kind| d.value(kind, step)).collect());
+                    } else {
+                        leaf.delete(d.below(leaf.live.len()));
+                    }
+                }
+                let sql = format!("CREATE TABLE t({columns})");
+                let opened = members(&written_database(&[(&sql, &leaf)])).expect("a database");
+                assert!(opened.errors.is_empty(), "case {case}: {:?}", opened.errors);
+                let member = opened.members.iter().find(|m| m.path == "t").expect("the table");
+                let (_, read) = rows::parse(&member.bytes).expect("a stream of rows");
+                let (live, found): (Vec<_>, Vec<_>) = read.iter().map(|r| &r.row).partition(|row| row.origin == Origin::Live);
+                assert_eq!(live.len(), leaf.live.len(), "case {case}");
+                let is_row = |row: &rows::Row, k: usize| {
+                    let (_, _, rowid, values) = &leaf.written[k];
+                    [0, *rowid].contains(&row.rowid.expect("a number")) && super::same_values(&row.cells, values, alias)
+                };
+                let deleted: Vec<usize> = (0..leaf.written.len()).filter(|k| !leaf.live.contains(k)).collect();
+                other += found.iter().filter(|row| !deleted.iter().any(|&k| is_row(row, k))).count();
+                for &k in &deleted {
+                    let (place, size, rowid, values) = &leaf.written[k];
+                    let all = |from: usize| leaf.from[from..place + size].iter().all(|&from| from == Some(k));
+                    if !all(place + 4) || values.iter().all(|value| *value == Value::Null) {
+                        continue;
+                    }
+                    if all(*place) {
+                        whole += 1;
+                        assert!(found.iter().any(|row| is_row(row, k) && row.rowid == Some(*rowid)), "case {case}: row {rowid} {values:?} is not found among {found:?}");
+                    } else {
+                        headless += 1;
+                        missed += usize::from(!found.iter().any(|row| is_row(row, k)));
+                    }
+                    there += 1;
+                }
+            }
+            assert!(whole > 100 && headless > 1000, "{columns}: {whole} whole, {headless} without their first bytes");
+            if missed * 1000 > there * allowed.0 || other * 1000 > there * allowed.1 {
+                too_many.push(format!("{columns}: {missed} not found and {other} found with another value, of {there}"));
+            }
+        }
+        assert!(too_many.is_empty(), "{too_many:#?}");
+    }
+
+    /// The deleted rows that a database lists: the member, the number and the
+    /// values of each.
+    fn deleted_rows(bytes: &[u8]) -> Vec<(String, Option<i64>, Vec<Value>)> {
+        let opened = members(bytes).expect("a database");
+        assert!(opened.errors.is_empty(), "{:?}", opened.errors);
+        let mut out = Vec::new();
+        for member in &opened.members {
+            let (_, read) = rows::parse(&member.bytes).expect("a stream of rows");
+            out.extend(read.into_iter().filter(|r| r.row.origin == Origin::Deleted).map(|r| (member.path.clone(), r.row.rowid, r.row.cells)));
+        }
+        out
+    }
+
+    #[test]
+    fn a_page_that_another_table_used_before_gives_the_rows_of_that_table() {
+        let text = |text: &str| Value::Text(text.to_string());
+        let mut words = Leaf::new();
+        words.insert(1, vec![text("kept"), Value::Int(300)]);
+        words.insert(2, vec![text("moved"), Value::Int(301)]);
+        // The page has rows of `words`, is freed, and gets a row of `tags`.
+        let mut tags = Leaf::new();
+        tags.insert(9, vec![text("the first row of the page"), Value::Int(400)]);
+        tags.insert(2, vec![text("moved"), Value::Int(301)]);
+        tags.insert(3, vec![text("gone"), Value::Int(302)]);
+        while !tags.live.is_empty() {
+            tags.delete(0);
+        }
+        tags.insert(5, vec![Value::Null, text("north")]);
+        let bytes = written_database(&[("CREATE TABLE words(word TEXT, hits INTEGER)", &words), ("CREATE TABLE tags(id INTEGER PRIMARY KEY, tag TEXT)", &tags)]);
+        // Row 2 is still in `words`, and `north` is written over row 9.
+        assert_eq!(deleted_rows(&bytes), [("words".to_string(), Some(3), vec![text("gone"), Value::Int(302)])]);
     }
 }

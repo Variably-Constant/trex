@@ -64,6 +64,14 @@ fn a_shape_mask_keeps_every_byte_that_is_not_a_letter_or_a_digit() {
 }
 
 #[test]
+fn a_shape_mask_leaves_no_letter_and_no_digit_of_any_script() {
+    let name = "J\u{fc}rgen K\u{f6}hler \u{418}\u{432}\u{430}\u{43d} \u{674e}\u{96f7} 7";
+    let out = trex(&["redact", "(\\W | \\N)", "--mask", "shape", "--text", name]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "aaaaaa aaaaaa aaaa aa 0");
+}
+
+#[test]
 fn the_shaped_copy_still_lexes_as_the_kind_it_replaced() {
     // The property the mask exists for, asserted by re-scanning the redacted
     // copy with the same pattern: a mask that kept the shape but not the kind

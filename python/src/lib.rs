@@ -23,12 +23,16 @@ use trex::encoding::{OffsetUnit, Offsets};
 
 use input::Given;
 
-/// A str or bytes handed to a scan: the UTF-8 bytes it reads, and the type
-/// the answer is handed back in.
+/// A str or bytes handed to a scan, or a file's text: the bytes it reads, and
+/// the type the answer is handed back in.
 #[derive(Clone, Copy)]
 enum Input<'a> {
     Text(&'a str),
     Bytes(&'a [u8]),
+    /// The decoded text of a file with bytes that are no UTF-8. A search reads
+    /// the bytes as they are, and a str shows them, each run that is no
+    /// character as one U+FFFD.
+    Broken(&'a [u8]),
 }
 
 impl<'a> Input<'a> {
@@ -44,24 +48,39 @@ impl<'a> Input<'a> {
         Err(PyTypeError::new_err("the input must be a str or bytes"))
     }
 
+    /// `text`, what a file gave once decoded, reported as a str.
+    fn decoded(text: &'a [u8]) -> Self {
+        match std::str::from_utf8(text) {
+            Ok(text) => Input::Text(text),
+            Err(_some_bytes_are_no_character) => Input::Broken(text),
+        }
+    }
+
     fn bytes(&self) -> &'a [u8] {
         match self {
             Input::Text(s) => s.as_bytes(),
-            Input::Bytes(b) => b,
+            Input::Bytes(b) | Input::Broken(b) => b,
         }
+    }
+
+    /// Whether the input is reported as a str.
+    fn is_text(&self) -> bool {
+        !matches!(self, Input::Bytes(_))
     }
 
     /// The bytes at `start..end`, in the input's type. A span that cuts a
     /// character is decoded with replacement characters at the cut.
     fn slice(&self, py: Python<'_>, start: usize, end: usize) -> Py<PyAny> {
-        match self {
-            Input::Text(s) => match s.get(start..end) {
-                Some(t) => PyString::new(py, t).into_any().unbind(),
-                None => PyString::new(py, &String::from_utf8_lossy(&s.as_bytes()[start..end]))
-                    .into_any()
-                    .unbind(),
-            },
-            Input::Bytes(b) => PyBytes::new(py, &b[start..end]).into_any().unbind(),
+        if let Input::Text(s) = self
+            && let Some(t) = s.get(start..end)
+        {
+            return PyString::new(py, t).into_any().unbind();
+        }
+        let bytes = &self.bytes()[start..end];
+        if self.is_text() {
+            PyString::new(py, &String::from_utf8_lossy(bytes)).into_any().unbind()
+        } else {
+            PyBytes::new(py, bytes).into_any().unbind()
         }
     }
 
@@ -72,6 +91,7 @@ impl<'a> Input<'a> {
                 Ok(s) => Ok(PyString::new(py, s).into_any().unbind()),
                 Err(e) => Err(PyValueError::new_err(format!("the result is not UTF-8: {e}"))),
             },
+            Input::Broken(_) => Ok(PyString::new(py, &String::from_utf8_lossy(bytes)).into_any().unbind()),
             Input::Bytes(_) => Ok(PyBytes::new(py, bytes).into_any().unbind()),
         }
     }
@@ -82,6 +102,7 @@ impl<'a> Input<'a> {
         match self {
             Input::Text(s) => s.char_indices().nth(at).map_or(s.len(), |(b, _)| b),
             Input::Bytes(b) => at.min(b.len()),
+            Input::Broken(b) => (0..at).fold(0, |byte, _character| trex::encoding::char_end(b, byte)),
         }
     }
 }
@@ -90,10 +111,7 @@ impl Input<'_> {
     /// The unit this input's offsets are reported in: characters of a str,
     /// bytes of bytes.
     fn unit(&self) -> OffsetUnit {
-        match self {
-            Input::Text(_) => OffsetUnit::CodePoints,
-            Input::Bytes(_) => OffsetUnit::Bytes,
-        }
+        if self.is_text() { OffsetUnit::CodePoints } else { OffsetUnit::Bytes }
     }
 }
 
@@ -136,9 +154,10 @@ fn offsets_of(whole: &[u8], part: &[u8]) -> (usize, usize) {
     (start, start + part.len())
 }
 
-/// Whether byte offset `at` of `text`, which is UTF-8, is inside a character.
+/// Whether byte offset `at` of `text` is inside a character of the str that
+/// shows it.
 pub(crate) fn inside_character(text: &[u8], at: usize) -> bool {
-    text.get(at).is_some_and(|&b| b & 0xC0 == 0x80)
+    trex::encoding::char_start(text, at) != at
 }
 
 /// What a search over a str raises where a span starts or ends inside a
@@ -296,6 +315,8 @@ struct Placed {
     spans: Vec<(String, Option<CaptureSpan>)>,
     found: trex::Match,
     bytes_ahead: usize,
+    /// Whether the input is an [`Input::Broken`].
+    broken: bool,
 }
 
 impl Placed {
@@ -303,10 +324,8 @@ impl Placed {
     /// scan. Over a str, a match or a register that starts or ends inside a
     /// character is refused where `split` says the pattern can make one.
     fn of(input: &Input<'_>, placing: &mut Placing<'_>, m: &trex::Match, split: impl FnOnce() -> bool) -> PyResult<Self> {
-        if let Input::Text(text) = input
-            && split()
-        {
-            whole_characters(text.as_bytes(), m)?;
+        if input.is_text() && split() {
+            whole_characters(input.bytes(), m)?;
         }
         let (line, column) = placing.lines.at(m.start);
         let line = line + placing.lines_ahead;
@@ -335,6 +354,7 @@ impl Placed {
             spans,
             found: m.clone(),
             bytes_ahead,
+            broken: matches!(input, Input::Broken(_)),
         })
     }
 
@@ -342,7 +362,7 @@ impl Placed {
     /// `input`, placed as `placing` places a match. A raw search's end inside
     /// a character of a str is refused, as a match's is.
     fn reaching(mut self, input: &Input<'_>, placing: &mut Placing<'_>, end: usize) -> PyResult<Self> {
-        if matches!(input, Input::Text(_)) && inside_character(input.bytes(), end) {
+        if input.is_text() && inside_character(input.bytes(), end) {
             return Err(split_character());
         }
         self.longest_end = Some(placing.units_ahead + placing.units.at(end));
@@ -374,6 +394,7 @@ impl Placed {
             spans,
             found: m,
             bytes_ahead: 0,
+            broken: false,
         }
     }
 
@@ -444,6 +465,7 @@ impl Placed {
             kinds: Arc::clone(kinds),
             pattern: Arc::clone(pattern),
             inner: self.found.shifted(self.bytes_ahead),
+            broken: self.broken,
         })
     }
 }
@@ -535,19 +557,68 @@ fn parse_error(e: trex::ParseError) -> PyErr {
     PyValueError::new_err(format!("pattern error at byte {}: {}", e.pos, e.msg))
 }
 
-/// `pattern`, where it needs no layout, since a pattern here reads text
-/// through no cut; else a `ValueError` naming what it reads and the cuts that
-/// read it.
+/// The `ValueError` for a pattern that cannot match in text, which is how a
+/// search here reads its input: it names the file that the pattern is for and
+/// what lists such a file. `None` for a pattern of text.
+fn refusal_over_text(pattern: &trex::ast::Pattern) -> Option<PyErr> {
+    let why = trex::engine::refusal_over_text(pattern)?;
+    Some(PyValueError::new_err(format!("{why}; trex.tokens lists the contents of such a file")))
+}
+
+/// `pattern`, where it can match in text; else [`refusal_over_text`]'s error.
 fn over_text(pattern: trex::ast::Pattern) -> PyResult<trex::ast::Pattern> {
-    match trex::engine::refusal_over_text(&pattern) {
-        Some(why) => Err(PyValueError::new_err(why)),
+    match refusal_over_text(&pattern) {
+        Some(why) => Err(why),
         None => Ok(pattern),
     }
 }
 
 fn template_of(pattern: &trex::ast::Pattern, src: &str) -> PyResult<trex::Template> {
-    trex::Template::parse(src, &pattern.capture_names())
+    trex::Template::parse_of_kinds(src, &pattern.capture_kinds())
         .map_err(|e| PyValueError::new_err(format!("template error at byte {}: {}", e.pos, e.msg)))
+}
+
+/// The fields `keep` names, read against the kinds `pattern` saves, so a part
+/// that a value of the kind does not have is a `ValueError`.
+fn keeps_of(pattern: &trex::ast::Pattern, keep: Option<&str>) -> PyResult<Vec<trex::Keep>> {
+    match keep {
+        Some(list) => trex::Keep::parse_list_of_kinds(list, &pattern.capture_kinds())
+            .map_err(|e| PyValueError::new_err(format!("keep= error at byte {}: {}", e.pos, e.msg))),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// How many of `matches` over `input` each of `keeps` finds without its part.
+fn misfits_of(keeps: &[trex::Keep], matches: &[trex::Match], input: &[u8]) -> Vec<usize> {
+    keeps.iter().map(|keep| keep.misfits(matches, input)).collect()
+}
+
+/// A `TrexWarning` for each of `keeps` that found a value without its part,
+/// all of which is masked.
+fn warn_misfits(py: Python<'_>, keeps: &[trex::Keep], misfits: &[usize]) -> PyResult<()> {
+    for (keep, _values) in keeps.iter().zip(misfits).filter(|(_, count)| **count > 0) {
+        rules::warn(py, &format!("keep={}: a value does not have this part, so all of the value is masked", keep.written()))?;
+    }
+    Ok(())
+}
+
+/// What a caller is told about a redaction: how many values each part to keep
+/// was missing from, and the condition for which the text inside quotes was not
+/// searched.
+struct Told {
+    misfits: Vec<usize>,
+    unsearched: Option<&'static str>,
+}
+
+/// The `TrexWarning`s of a redaction that keeps `keeps`.
+fn warn_told(py: Python<'_>, keeps: &[trex::Keep], told: &Told) -> PyResult<()> {
+    if let Some(condition) = told.unsearched {
+        rules::warn(
+            py,
+            &format!("{condition} compares with the rest of the input, so the text inside quotes is not searched; without this condition it is"),
+        )?;
+    }
+    warn_misfits(py, keeps, &told.misfits)
 }
 
 /// The way of running a scan `backend`, `dual_grain` and `chunk_size` name,
@@ -580,21 +651,31 @@ fn engine_of(backend: &str, dual_grain: bool, chunk_size: Option<usize>) -> PyRe
 }
 
 fn no_register(name: &str) -> PyErr {
-    PyKeyError::new_err(format!("no register named {name:?}"))
+    PyKeyError::new_err(format!("the pattern saves nothing as '{name}'"))
 }
 
 fn not_a_replacement() -> PyErr {
     PyTypeError::new_err("the replacement is a template str or a callable taking a Match")
 }
 
-/// The file at `path`: its bytes, and its text as a scan reads it, decoded
-/// from the UTF encoding its byte order mark names. Text that is not UTF-8
-/// once decoded is refused, since a str cannot represent it.
-fn file_text(py: Python<'_>, path: &str) -> PyResult<(Vec<u8>, String)> {
-    let raw = py.detach(|| std::fs::read(path)).map_err(|e| PyOSError::new_err(format!("{path}: {e}")))?;
-    let text = String::from_utf8(trex::encoding::text_of(&raw).into_owned())
-        .map_err(|e| PyValueError::new_err(format!("{path}: its text is not UTF-8: {e}")))?;
-    Ok((raw, text))
+/// The one input `path` names, as [`trex::files::input_at`] finds it.
+///
+/// # Errors
+///
+/// As [`trex::files::input_at`], as `OSError`.
+pub(crate) fn source_at(py: Python<'_>, path: &std::path::Path, contents: trex::files::Contents) -> PyResult<trex::files::Source> {
+    py.detach(|| trex::files::input_at(path, contents)).map_err(PyOSError::new_err)
+}
+
+/// The bytes of the one input `path` names, as a scan reads them: those that a
+/// compressed file decodes to, and the rows of a table as lines of text.
+///
+/// # Errors
+///
+/// As [`source_at`], and where the file cannot be read, as `OSError`.
+pub(crate) fn bytes_at(py: Python<'_>, path: &std::path::Path) -> PyResult<Vec<u8>> {
+    let source = source_at(py, path, trex::files::Contents::Text)?;
+    py.detach(|| trex::files::read_source(&source)).map_err(|e| PyOSError::new_err(format!("{}: {e}", path.display())))
 }
 
 /// Why a match matched, as `Match.explain` gives it: `tokens` the
@@ -624,13 +705,8 @@ struct EditedFile {
 impl EditedFile {
     /// The file's text as a scan reports it: as a str's characters, or under
     /// a raw search as bytes.
-    fn input(&self, reading: &rules::Reading) -> PyResult<Input<'_>> {
-        if reading.raw.is_some() {
-            return Ok(Input::Bytes(&self.text));
-        }
-        std::str::from_utf8(&self.text)
-            .map(Input::Text)
-            .map_err(|e| PyValueError::new_err(format!("{}: its text is not UTF-8: {e}", self.name)))
+    fn input(&self, reading: &rules::Reading) -> Input<'_> {
+        if reading.raw.is_some() { Input::Bytes(&self.text) } else { Input::decoded(&self.text) }
     }
 }
 
@@ -667,13 +743,6 @@ fn files_edited(
             continue;
         }
         let text = reading.read().text(&raw).into_owned();
-        // A raw search reports bytes, so its text need not be a str.
-        if reading.raw.is_none()
-            && let Err(e) = std::str::from_utf8(&text)
-        {
-            errors.push(format!("{name}: its text is not UTF-8: {e}"));
-            continue;
-        }
         out.push(EditedFile { name, source, raw, text });
     }
     Ok(out)
@@ -726,7 +795,7 @@ fn write_edited(
         if edits.is_empty() {
             continue;
         }
-        let path = match rules::writable(&f.source) {
+        let path = match f.source.written_to() {
             Ok(path) => path.to_path_buf(),
             Err(e) => {
                 errors.push(e);
@@ -876,7 +945,7 @@ struct Compiled {
 type CaptureSpan = (usize, usize, usize, usize);
 
 /// One match: its position, its span in the input's units and in bytes,
-/// its text, and what the pattern's registers bound.
+/// its text, and the texts that the pattern saves.
 #[pyclass(frozen, module = "trex")]
 struct Match {
     /// The file the match is in; `None` for text.
@@ -910,10 +979,10 @@ struct Match {
     /// The matched text, in the input's type.
     #[pyo3(get)]
     text: Py<PyAny>,
-    /// Register name to the text it bound, in the input's type, and `None`
-    /// for a register that took no part in the match. Its names are sorted
-    /// by name, capitals ahead of small letters; `capture_names()` gives the
-    /// order the pattern writes them in.
+    /// A dict from each saved name to its text, in the input's type, and to
+    /// `None` where the match saved nothing as that name. The names are
+    /// sorted, capitals ahead of small letters; `capture_names()` gives the
+    /// order in the pattern.
     #[pyo3(get)]
     captures: Py<PyDict>,
     /// Each register's name, and its span in the input's units and in bytes,
@@ -932,6 +1001,8 @@ struct Match {
     pattern: Arc<Compiled>,
     /// The match as the engine reported it, which the explainer reads.
     inner: trex::Match,
+    /// Whether the match is in an [`Input::Broken`], whose bytes no str has.
+    broken: bool,
 }
 
 impl Match {
@@ -1149,9 +1220,16 @@ impl Match {
         }
     }
 
-    /// The input this match was found in, `bytes`, refused where the match
-    /// does not fit inside it.
-    fn containing<'b>(&self, bytes: &'b [u8]) -> PyResult<&'b [u8]> {
+    /// The bytes of `input`, the input this match was found in, refused where
+    /// the match does not fit inside it, and where `input` is a str and the
+    /// match is in bytes that no str has.
+    fn containing<'b>(&self, input: &Input<'b>) -> PyResult<&'b [u8]> {
+        if self.broken && input.is_text() {
+            return Err(PyValueError::new_err(
+                "the match is in a file with bytes that are no UTF-8, and a str cannot have them; give the file's bytes",
+            ));
+        }
+        let bytes = input.bytes();
         if self.byte_end > bytes.len() {
             return Err(PyValueError::new_err(format!(
                 "the match ends at byte {} and the input given has {} bytes; give the text it was found in",
@@ -1162,13 +1240,13 @@ impl Match {
         Ok(bytes)
     }
 
-    /// Why this match matched in `bytes`, the input it was found in, as
+    /// Why this match matched in `input`, the input it was found in, as
     /// `scan --explain` reads it: the route by scanning the input again with
     /// the trace recording, and the readings by the explainer. Run inside
     /// the read of the input, which lets the interpreter's lock go where the
     /// input's bytes cannot change.
-    fn explanation(&self, bytes: &[u8]) -> PyResult<trex::explain::Explanation> {
-        let bytes = self.containing(bytes)?;
+    fn explanation(&self, input: &Input<'_>) -> PyResult<trex::explain::Explanation> {
+        let bytes = self.containing(input)?;
         let read = &*self.pattern;
         trex::trace::clear();
         let route = {
@@ -1199,8 +1277,8 @@ impl Match {
         (self.byte_start, self.byte_end)
     }
 
-    /// The text the register `name` bound, or the slice a template
-    /// reference such as `e:domain` or `0:last4` names.
+    /// The text saved as `name`, or the part of it that a template reference
+    /// such as `e:domain` or `0:last4` names.
     fn group(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
         self.read(py, name)
     }
@@ -1209,8 +1287,8 @@ impl Match {
         self.read(py, name)
     }
 
-    /// `(start, end)` of what the register `name` bound, in the input's units,
-    /// or `None` where it took no part in the match.
+    /// `(start, end)` of the text saved as `name`, in the input's units, or
+    /// `None` where the match saved nothing as `name`.
     fn capture_span(&self, name: &str) -> PyResult<Option<(usize, usize)>> {
         self.spans
             .iter()
@@ -1219,8 +1297,8 @@ impl Match {
             .ok_or_else(|| no_register(name))
     }
 
-    /// `(byte_start, byte_end)` of what the register `name` bound, or `None`
-    /// where it took no part in the match.
+    /// `(byte_start, byte_end)` of the text saved as `name`, or `None` where
+    /// the match saved nothing as `name`.
     fn capture_byte_span(&self, name: &str) -> PyResult<Option<(usize, usize)>> {
         self.spans
             .iter()
@@ -1246,13 +1324,12 @@ impl Match {
     /// `ValueError`.
     fn explain(&self, py: Python<'_>, input: &Bound<'_, PyAny>) -> PyResult<Py<PyDict>> {
         let given = Given::of(input)?;
-        let why = given.read(py, |input, _| self.explanation(input.bytes()))?;
+        let why = given.read(py, |input, _| self.explanation(&input))?;
         explanation_dict(py, &why)
     }
 
-    /// The parsed value the register `name` bound, in its base unit, or
-    /// `None` where it binds no single typed kind or its text does not parse
-    /// as one.
+    /// The value saved as `name`, in its base unit, or `None` where the saved
+    /// text can be of several kinds or is not a value of its kind.
     ///
     /// A byte size is given in bytes, a duration in nanoseconds, a timestamp
     /// as a timezone-aware `datetime` in UTC, money and a percentage as `Decimal`
@@ -1265,9 +1342,9 @@ impl Match {
     /// answers; `unit="ms"` or `unit="s"` shifts it exactly for a reader,
     /// and `1500ms` in seconds is `Decimal("1.5")`, never a rounded float.
     ///
-    /// A register bound under a repetition answers a list, one value per
-    /// binding, matching what `captures` has for it. An unknown register
-    /// is a `KeyError`.
+    /// A name that a repetition saves several times gives a list of its
+    /// values, one for each text that `captures` has for it. A name that the
+    /// pattern does not save is a `KeyError`.
     #[pyo3(signature = (name, unit = "ns"))]
     fn value(&self, py: Python<'_>, name: &str, unit: &str) -> PyResult<Py<PyAny>> {
         let duration = duration_unit_of("unit", unit)?;
@@ -1315,10 +1392,9 @@ impl Match {
         self.pattern.member.clone()
     }
 
-    /// The kind of token the register `name` binds, such as `"ip"` or
-    /// `"timestamp"`, a declared shape or kind by the name its declaration
-    /// gave it; `None` where it binds more than one kind. An unknown register
-    /// is a `KeyError`.
+    /// The kind of token saved as `name`, such as `"ip"` or `"timestamp"`, or
+    /// the declared name of a shape or kind; `None` where it can be of several
+    /// kinds. A name that the pattern does not save is a `KeyError`.
     fn kind(&self, name: &str) -> PyResult<Option<String>> {
         if !self.spans.iter().any(|s| s.0 == name) {
             return Err(no_register(name));
@@ -1328,7 +1404,7 @@ impl Match {
     }
 
     /// `template`, a report template, rendered at this match, as `scan
-    /// --format` renders one: `${0}`, a register by name with its accessors
+    /// --format` renders one: `${0}`, a saved name or a part of its text
     /// (`${ip:octet1-2}`), `${line}`, `${col}`, `${path}` and `${pattern}`,
     /// `${start}` and `${end}` in the input's units, and `${@axis}`, a
     /// reading `--explain` computes. `${longest_end}` and `${0:longest}` read
@@ -1337,8 +1413,13 @@ impl Match {
     /// not parse, that writes a longest end this match does not have, or an
     /// input too short to contain the match, is a `ValueError`.
     fn format(&self, py: Python<'_>, template: &str, input: &Bound<'_, PyAny>) -> PyResult<String> {
-        let t = trex::Template::parse_report(template, &self.bound)
-            .map_err(|e| PyValueError::new_err(format!("template error at byte {}: {}", e.pos, e.msg)))?;
+        // Two members of a set can save one name with two kinds, so a set's
+        // match is read against the names alone.
+        let parsed = match self.pattern.member {
+            Some(_) => trex::Template::parse_report(template, &self.bound),
+            None => trex::Template::parse_report_of_kinds(template, &self.kinds),
+        };
+        let t = parsed.map_err(|e| PyValueError::new_err(format!("template error at byte {}: {}", e.pos, e.msg)))?;
         if t.reads_longest() && self.byte_longest_end.is_none() {
             return Err(PyValueError::new_err(
                 "a template writing ${longest_end} or ${0:longest} reads a longest end; scan with longest_end=True",
@@ -1356,8 +1437,8 @@ impl Match {
         };
         let explains = t.reads_explanation();
         let render = |input: Input<'_>, _whole: Option<trex::lattice::Input<'_>>| -> PyResult<String> {
-            let bytes = self.containing(input.bytes())?;
-            let why = if explains { Some(self.explanation(bytes)?) } else { None };
+            let bytes = self.containing(&input)?;
+            let why = if explains { Some(self.explanation(&input)?) } else { None };
             Ok(match self.byte_longest_end {
                 Some(end) => rendered(&t, &trex::Longest { m: &self.inner, end }, bytes, &at, why.as_ref()),
                 None => rendered(&t, &self.inner, bytes, &at, why.as_ref()),
@@ -1606,8 +1687,13 @@ impl Lines {
                 return Ok(None);
             };
             let reading = &self.reading;
+            // As for the command: each text in a part of a program is a line, unless
+            // the call takes binary files as they are.
             let part = py
-                .detach(|| rules::Part::of_source(&file, reading))
+                .detach(|| {
+                    let texts = if reading.binary { None } else { file.by_texts() };
+                    rules::Part::of_source(texts.as_ref().unwrap_or(&file), reading)
+                })
                 .map_err(|e| PyOSError::new_err(format!("{name}: {e}")))?;
             // As a scan does: a file named alone that holds a NUL byte is
             // refused with an error, and one among several or found by a walk
@@ -1625,16 +1711,8 @@ impl Lines {
                 return Ok(None);
             };
             // A raw search reports the bytes it read, and text is a str.
-            let lines = if self.reading.raw.is_some() {
-                grep_input(py, self.pattern.get(), &Input::Bytes(&part.text), Some(name), ahead, &self.ask, stats)?
-            } else {
-                let text = match String::from_utf8(part.text) {
-                    Ok(text) => text,
-                    Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-                };
-                grep_input(py, self.pattern.get(), &Input::Text(&text), Some(name), ahead, &self.ask, stats)?
-            };
-            self.ready.extend(lines);
+            let shown = if self.reading.raw.is_some() { Input::Bytes(&part.text) } else { Input::decoded(&part.text) };
+            self.ready.extend(grep_input(py, self.pattern.get(), &shown, Some(name), ahead, &self.ask, stats)?);
         }
     }
 }
@@ -1750,14 +1828,13 @@ fn lines_made(py: Python<'_>, pattern: &Pattern, grep: Grep, cut: Cut<'_>, path:
 }
 
 /// A file `trex.follow` follows: its name, the stream of its text, the
-/// decoder its bytes pass through, the opening of a character a piece ended
-/// inside, the characters of its text pushed so far, and how many matches it
-/// has given.
+/// decoder its bytes pass through, which keeps the first bytes of a character
+/// a piece ended inside, the characters of its text pushed so far, and how
+/// many matches it has given.
 struct FollowedText {
     name: String,
     stream: trex::HeldStream,
     decoder: trex::encoding::Incremental,
-    carry: Vec<u8>,
     chars_through: usize,
     given: usize,
 }
@@ -1796,17 +1873,11 @@ fn matches_held(
     let spans: Vec<trex::Span> = committed.iter().map(|&(_, span)| span).collect();
     let found = py.detach(|| pattern.resolved(held, &spans));
     // A raw search reports the bytes it read, and text is a str.
-    let text;
-    let shown = if pattern.raw_read.is_some() {
-        Input::Bytes(held)
-    } else {
-        text = String::from_utf8_lossy(held);
-        Input::Text(&text)
-    };
+    let shown = if pattern.raw_read.is_some() { Input::Bytes(held) } else { Input::decoded(held) };
     let mut placing = Placing::of(&shown);
     placing.path = Some(name.to_string());
     placing.bytes_ahead = base;
-    placing.units_ahead = chars_through - pattern.units().count(held);
+    placing.units_ahead = chars_through - pattern.units().count_lossy(held);
     placing.lines_ahead = lines_before.unwrap_or(0);
     let bound = pattern.bound();
     let kinds = pattern.kinds();
@@ -1858,11 +1929,7 @@ impl Following {
         if self.pattern.get().raw_read == Some(trex::files::ReadAs::Bytes) {
             return self.push_text(py, k, bytes);
         }
-        let file = &mut self.files[k];
-        let mut text = std::mem::take(&mut file.carry);
-        text.extend_from_slice(&file.decoder.decode(bytes));
-        let whole = trex::encoding::complete_prefix(&text);
-        file.carry = text.split_off(whole);
+        let text = self.files[k].decoder.decode_whole(bytes);
         self.push_text(py, k, &text)
     }
 
@@ -1870,10 +1937,9 @@ impl Following {
     /// bytes for a raw search.
     fn push_text(&mut self, py: Python<'_>, k: usize, text: &[u8]) -> PyResult<()> {
         let pattern = self.pattern.get();
-        let text = pattern.text_of(text);
         let file = &mut self.files[k];
-        file.chars_through += pattern.units().count(&text);
-        let committed = file.stream.push(&text);
+        file.chars_through += pattern.units().count_lossy(text);
+        let committed = file.stream.push(text);
         let found = matches_held(
             py,
             pattern,
@@ -1893,6 +1959,9 @@ impl Following {
     /// under its name, a new input whose count starts again unless
     /// `keep_count` carries it on.
     fn restart(&mut self, py: Python<'_>, k: usize) -> PyResult<()> {
+        let from_start = trex::encoding::Incremental::from_start();
+        let cut_short = std::mem::replace(&mut self.files[k].decoder, from_start).finish();
+        self.push_text(py, k, &cut_short)?;
         let pattern = self.pattern.get();
         let file = &mut self.files[k];
         let fresh = followed_stream(pattern, 0, Some(0));
@@ -1911,11 +1980,9 @@ impl Following {
         let keep_count = self.keep_count;
         let file = &mut self.files[k];
         file.chars_through = 0;
-        file.carry.clear();
         if !keep_count {
             file.given = 0;
         }
-        file.decoder = trex::encoding::Incremental::from_start();
         Ok(())
     }
 
@@ -2009,13 +2076,12 @@ fn follow(
         return Err(PyTypeError::new_err("follow() follows the files the paths name, and none was given"));
     }
     let compiled = pattern.get();
-    if !followed_stream(compiled, 0, None).commits_early() {
-        return Err(PyValueError::new_err(
-            "no match of this pattern is final before its input ends, since it reads a content guard, a field anchor, a token assertion or a whole-input axis, and a followed file does not end; scan it without following it",
-        ));
+    if let Some(why) = trex::streaming::waits_for_the_end([&compiled.inner]) {
+        return Err(PyValueError::new_err(format!("{why}, and a followed file has no end; scan it without following it")));
     }
-    let reading =
-        rules::Reading::of(None, from_end.then_some(0), None, "line", false, false, false, None, false)?.under(compiled.raw_read);
+    let reading = rules::Reading::of(None, from_end.then_some(0), None, "line", false, false, false, None, false)?
+        .under(compiled.raw_read)
+        .followed();
     let mut walked = rules::walked(py, PathArg::Many(roots), &reading.walk)?;
     let found = walked.errors_found();
     if !found.is_empty() {
@@ -2049,8 +2115,7 @@ fn follow(
         following.files.push(FollowedText {
             name: name.clone(),
             stream: followed_stream(compiled, part.byte_base, part.line_base),
-            decoder: trex::encoding::Incremental::after(part.encoding),
-            carry: Vec::new(),
+            decoder: trex::encoding::Incremental::resuming(part.encoding, part.input_len),
             chars_through: part.units_ahead,
             given: 0,
         });
@@ -2102,7 +2167,7 @@ fn followed_window(tail: Option<usize>, lines: Option<&str>, record: &str) -> Py
             "lines= with a last line ends before the file does, and a followed file grows past it; follow a tail= or a lines= range with no last line",
         ));
     }
-    Ok(reading)
+    Ok(reading.followed())
 }
 
 /// What a file a follow reads came to when it changed other than by
@@ -2118,18 +2183,9 @@ fn change_told(name: &str, change: &trex::follow::Followed) -> Option<String> {
     }
 }
 
-/// The text in `pending` up to its last line ending, as lines without
+/// The bytes in `pending` up to its last line ending, as lines without
 /// their endings, `pending` keeping the line whose end has not arrived.
-fn ended_lines(pending: &mut String) -> Vec<String> {
-    let Some(last) = pending.rfind('\n') else {
-        return Vec::new();
-    };
-    let done: String = pending.drain(..=last).collect();
-    done[..last].split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line).to_string()).collect()
-}
-
-/// [`ended_lines`] over bytes, which need not be text.
-fn ended_byte_lines(pending: &mut Vec<u8>) -> Vec<Vec<u8>> {
+fn ended_lines(pending: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let Some(last) = pending.iter().rposition(|&b| b == b'\n') else {
         return Vec::new();
     };
@@ -2138,34 +2194,47 @@ fn ended_byte_lines(pending: &mut Vec<u8>) -> Vec<Vec<u8>> {
 }
 
 /// A file `trex.follow_lines` follows: its name, the decoder its bytes pass
-/// through, the opening of a character a piece ended inside, the text of a
-/// line whose end has not arrived, and the number the next line takes.
+/// through, the text of a line whose end has not arrived, and the number the
+/// next line takes.
 struct FollowedLines {
     name: String,
     decoder: trex::encoding::Incremental,
-    carry: Vec<u8>,
-    pending: String,
+    pending: Vec<u8>,
     next: usize,
 }
 
 impl FollowedLines {
-    /// The lines `text`, the file's next whole characters, ends.
-    fn lines_of(&mut self, py: Python<'_>, text: &str) -> Vec<Line> {
-        self.pending.push_str(text);
-        ended_lines(&mut self.pending).into_iter().map(|line| self.line(py, &line)).collect()
+    /// The lines `text`, the next of the file's text, ends.
+    fn lines_of(&mut self, py: Python<'_>, text: &[u8]) -> Vec<Line> {
+        self.pending.extend_from_slice(text);
+        ended_lines(&mut self.pending).iter().map(|line| self.line(py, line)).collect()
     }
 
     /// `text` as this file's next line.
-    fn line(&mut self, py: Python<'_>, text: &str) -> Line {
+    fn line(&mut self, py: Python<'_>, text: &[u8]) -> Line {
         let number = self.next;
         self.next += 1;
         Line {
             path: Some(self.name.clone()),
             number,
-            text: PyString::new(py, text).into_any().unbind(),
+            text: PyString::new(py, &String::from_utf8_lossy(text)).into_any().unbind(),
             is_match: true,
             matches: Vec::new(),
         }
+    }
+
+    /// The text ends here: its last line, where that has no line ending. What
+    /// is read next begins a file at its first line.
+    fn restart(&mut self, py: Python<'_>) -> Vec<Line> {
+        let from_start = trex::encoding::Incremental::from_start();
+        let cut_short = std::mem::replace(&mut self.decoder, from_start).finish();
+        let mut lines = self.lines_of(py, &cut_short);
+        let last = std::mem::take(&mut self.pending);
+        if !last.is_empty() {
+            lines.push(self.line(py, last.strip_suffix(b"\r").unwrap_or(&last)));
+        }
+        self.next = 1;
+        lines
     }
 }
 
@@ -2206,25 +2275,14 @@ impl FollowingLines {
             };
             let file = &mut self.files[k];
             if let trex::follow::Followed::Appended { bytes, .. } = &change {
-                let mut text = std::mem::take(&mut file.carry);
-                text.extend_from_slice(&file.decoder.decode(bytes));
-                let whole = trex::encoding::complete_prefix(&text);
-                file.carry = text.split_off(whole);
-                let lines = file.lines_of(py, &String::from_utf8_lossy(&text));
-                self.ready.extend(lines);
+                let text = file.decoder.decode(bytes);
+                self.ready.extend(file.lines_of(py, &text));
                 continue;
             }
             if let Some(told) = change_told(&file.name, &change) {
                 rules::warn(py, &told)?;
             }
-            if !file.pending.is_empty() {
-                let last = std::mem::take(&mut file.pending);
-                let line = file.line(py, last.strip_suffix('\r').unwrap_or(&last));
-                self.ready.push_back(line);
-            }
-            file.next = 1;
-            file.carry.clear();
-            file.decoder = trex::encoding::Incremental::from_start();
+            self.ready.extend(file.restart(py));
         }
     }
 }
@@ -2276,7 +2334,8 @@ fn follow_lines(
         let part = py
             .detach(|| rules::Part::of_source(&src, &reading))
             .map_err(|e| PyOSError::new_err(format!("{name}: {e}")))?;
-        if part.binary {
+        // The part of a program that a search reads is binary for a listing.
+        if part.binary || (src.is_named_part() && trex::files::is_binary(&part.text)) {
             if walked.lone {
                 return Err(PyValueError::new_err(format!("{name} holds a NUL byte and is binary; a follow reads text")));
             }
@@ -2284,20 +2343,15 @@ fn follow_lines(
         }
         let mut file = FollowedLines {
             name: name.clone(),
-            decoder: trex::encoding::Incremental::after(part.encoding),
-            carry: Vec::new(),
-            pending: String::new(),
+            decoder: trex::encoding::Incremental::resuming(part.encoding, part.input_len),
+            pending: Vec::new(),
             next: part.line_base.unwrap_or(0) + 1,
         };
-        let lines = file.lines_of(py, &String::from_utf8_lossy(&part.text));
-        following.ready.extend(lines);
+        following.ready.extend(file.lines_of(py, &part.text));
         let trex::files::Source::File(path) = src else {
             // A member of an archive is listed once and not followed, its
             // last line given whether or not it ends in a newline.
-            if !file.pending.is_empty() {
-                let last = std::mem::take(&mut file.pending);
-                following.ready.push_back(file.line(py, last.strip_suffix('\r').unwrap_or(&last)));
-            }
+            following.ready.extend(file.restart(py));
             continue;
         };
         following.files.push(file);
@@ -2318,12 +2372,18 @@ fn follow_lines(
     Ok(following)
 }
 
-/// How a followed edit edits each committed match: a template rendered at
-/// it, a callable handed it, or a mask with the fields it keeps.
+/// How a followed file is edited: each committed match rewritten, or masked
+/// together with the matches inside quoted strings, with the fields to keep.
 enum FollowEdit {
+    Rewrite(Rewriting),
+    Mask { keeps: Vec<trex::Keep>, mask: trex::Mask },
+}
+
+/// What a rewrite puts in the place of a match: a template rendered at it, or
+/// what a callable that gets it returns.
+enum Rewriting {
     Template(trex::Template),
     Callable(Py<PyAny>),
-    Mask { keeps: Vec<trex::Keep>, mask: trex::Mask },
 }
 
 /// A file a followed rewrite or redaction edits as it grows, each line of the
@@ -2341,7 +2401,6 @@ struct FollowingEdit {
     name: String,
     stream: trex::EditStream,
     decoder: trex::encoding::Incremental,
-    carry: Vec<u8>,
     /// The characters and the lines of the file's text pushed so far, which
     /// position a match a callable is handed.
     chars_through: usize,
@@ -2361,7 +2420,7 @@ struct FollowingEdit {
 fn edits_held(
     py: Python<'_>,
     pattern: &Pattern,
-    edit: &mut FollowEdit,
+    edit: &Rewriting,
     name: &str,
     held: &[u8],
     base: usize,
@@ -2370,12 +2429,8 @@ fn edits_held(
     spans: &[trex::Span],
 ) -> PyResult<Vec<trex::files::Edit>> {
     match edit {
-        FollowEdit::Template(t) => Ok(trex::rewrite::edits_at(&pattern.inner, t, held, &pattern.shapes, spans)),
-        FollowEdit::Mask { keeps, mask } => {
-            let matches = pattern.resolved(held, spans);
-            Ok(trex::redactions_with_shapes(held, &matches, keeps, mask, &pattern.inner, &pattern.shapes))
-        }
-        FollowEdit::Callable(repl) => {
+        Rewriting::Template(t) => Ok(trex::rewrite::edits_at(&pattern.inner, t, held, &pattern.shapes, spans)),
+        Rewriting::Callable(repl) => {
             let committed: Vec<(usize, trex::Span)> = spans.iter().map(|&s| (0, s)).collect();
             let lines_before = lines_through - trex::byte_simd::count_byte(held, b'\n');
             let found = matches_held(py, pattern, name, held, base, Some(lines_before), chars_through, &committed)?;
@@ -2384,7 +2439,7 @@ fn edits_held(
                 let piece = repl.bind(py).call1((m,))?;
                 let replacement = if pattern.raw_read.is_some() {
                     let bytes = piece.cast::<PyBytes>().map_err(|e| {
-                        PyTypeError::new_err(format!("the replacement for a raw search's match is bytes: {e}"))
+                        PyTypeError::new_err(format!("the replacement for a match with bytes=True is bytes: {e}"))
                     })?;
                     bytes.as_bytes().to_vec()
                 } else {
@@ -2400,22 +2455,43 @@ fn edits_held(
     }
 }
 
+/// The edits that mask `found`, matches in `held`, with a warning for each of
+/// `keeps` that a value does not have.
+fn masked_held(
+    py: Python<'_>,
+    pattern: &Pattern,
+    keeps: &[trex::Keep],
+    mask: &mut trex::Mask,
+    held: &[u8],
+    found: &[trex::Match],
+) -> PyResult<Vec<trex::files::Edit>> {
+    warn_misfits(py, keeps, &misfits_of(keeps, found, held))?;
+    Ok(trex::redactions_with_shapes(held, found, keeps, mask, &pattern.inner, &pattern.shapes))
+}
+
 impl FollowingEdit {
     /// Edit `text`, the file's next whole characters, or the next of its
     /// bytes for a raw search, queueing the lines it completes.
     fn push_text(&mut self, py: Python<'_>, text: &[u8]) -> PyResult<()> {
         let pattern = self.pattern.get();
-        let text = pattern.text_of(text);
-        self.chars_through += pattern.units().count(&text);
-        self.lines_through += trex::byte_simd::count_byte(&text, b'\n');
+        self.chars_through += pattern.units().count_lossy(text);
+        self.lines_through += trex::byte_simd::count_byte(text, b'\n');
         let (chars_through, lines_through) = (self.chars_through, self.lines_through);
-        let (name, edit) = (&self.name, &mut self.edit);
-        let mut at = |held: &[u8], base: usize, spans: &[trex::Span]| {
-            edits_held(py, pattern, edit, name, held, base, chars_through, lines_through, spans)
+        let name = &self.name;
+        let out = match &mut self.edit {
+            FollowEdit::Rewrite(edit) => {
+                let mut at = |held: &[u8], base: usize, spans: &[trex::Span]| {
+                    edits_held(py, pattern, edit, name, held, base, chars_through, lines_through, spans)
+                };
+                self.stream.push(text, self.limit, &mut at)?
+            }
+            FollowEdit::Mask { keeps, mask } => {
+                let mut of = |held: &[u8], found: &[trex::Match]| masked_held(py, pattern, keeps, mask, held, found);
+                self.stream.push_with_strings(text, &mut of)?
+            }
         };
-        let out = self.stream.push(&text, self.limit, &mut at)?;
         self.pending.extend_from_slice(&out);
-        self.ready.extend(ended_byte_lines(&mut self.pending));
+        self.ready.extend(ended_lines(&mut self.pending));
         Ok(())
     }
 
@@ -2434,28 +2510,37 @@ impl FollowingEdit {
     /// the stream begun again at the start of the file now under its name,
     /// its count starting again unless `keep_count` carries it on.
     fn restart(&mut self, py: Python<'_>) -> PyResult<()> {
+        let from_start = trex::encoding::Incremental::from_start();
+        let cut_short = std::mem::replace(&mut self.decoder, from_start).finish();
+        self.push_text(py, &cut_short)?;
         let pattern = self.pattern.get();
         let scanner = edit_scanner(pattern);
         let ended = std::mem::replace(&mut self.stream, trex::EditStream::new(scanner, 0, 0));
         let (chars_through, lines_through) = (self.chars_through, self.lines_through);
-        let (name, edit) = (&self.name, &mut self.edit);
-        let mut at = |held: &[u8], base: usize, spans: &[trex::Span]| {
-            edits_held(py, pattern, edit, name, held, base, chars_through, lines_through, spans)
+        let name = &self.name;
+        let (out, edited) = match &mut self.edit {
+            FollowEdit::Rewrite(edit) => {
+                let mut at = |held: &[u8], base: usize, spans: &[trex::Span]| {
+                    edits_held(py, pattern, edit, name, held, base, chars_through, lines_through, spans)
+                };
+                ended.finish(self.limit, &mut at)?
+            }
+            FollowEdit::Mask { keeps, mask } => {
+                let mut of = |held: &[u8], found: &[trex::Match]| masked_held(py, pattern, keeps, mask, held, found);
+                (ended.finish_with_strings(&mut of)?, 0)
+            }
         };
-        let (out, edited) = ended.finish(self.limit, &mut at)?;
         if self.keep_count {
             self.stream = trex::EditStream::new(edit_scanner(pattern), 0, edited);
         }
         self.pending.extend_from_slice(&out);
-        self.ready.extend(ended_byte_lines(&mut self.pending));
+        self.ready.extend(ended_lines(&mut self.pending));
         if !self.pending.is_empty() {
             let last = std::mem::take(&mut self.pending);
             self.ready.push_back(last.strip_suffix(b"\r").unwrap_or(&last).to_vec());
         }
         self.chars_through = 0;
         self.lines_through = 0;
-        self.carry.clear();
-        self.decoder = trex::encoding::Incremental::from_start();
         Ok(())
     }
 }
@@ -2486,10 +2571,7 @@ impl FollowingEdit {
                     self.push_text(py, bytes)?;
                     continue;
                 }
-                let mut text = std::mem::take(&mut self.carry);
-                text.extend_from_slice(&self.decoder.decode(bytes));
-                let whole = trex::encoding::complete_prefix(&text);
-                self.carry = text.split_off(whole);
+                let text = self.decoder.decode_whole(bytes);
                 self.push_text(py, &text)?;
                 continue;
             }
@@ -2523,12 +2605,10 @@ fn following_edit(
 ) -> PyResult<FollowingEdit> {
     let name = path.display().to_string();
     let compiled = pattern.get();
-    let scanner = edit_scanner(compiled);
-    if !scanner.commits_early() {
-        return Err(PyValueError::new_err(
-            "no match of this pattern is final before its input ends, since it reads a content guard, a field anchor, a token assertion or a whole-input axis, and a followed file does not end; edit it without following it",
-        ));
+    if let Some(why) = trex::streaming::waits_for_the_end([&compiled.inner]) {
+        return Err(PyValueError::new_err(format!("{why}, and a followed file has no end; edit it without following it")));
     }
+    let scanner = edit_scanner(compiled);
     let part = py
         .detach(|| rules::Part::of_file(&path, reading))
         .map_err(|e| PyOSError::new_err(format!("{name}: {e}")))?;
@@ -2540,8 +2620,7 @@ fn following_edit(
         edit,
         name,
         stream: trex::EditStream::new(scanner, part.byte_base, 0),
-        decoder: trex::encoding::Incremental::after(part.encoding),
-        carry: Vec::new(),
+        decoder: trex::encoding::Incremental::resuming(part.encoding, part.input_len),
         chars_through: part.units_ahead,
         lines_through: part.line_base.unwrap_or(0),
         pending: Vec::new(),
@@ -2597,9 +2676,9 @@ fn follow_rewrite(
                 "a followed file never ends, so no match's longest end is ever known, and a template writing ${0:longest} reads one",
             ));
         }
-        FollowEdit::Template(template)
+        FollowEdit::Rewrite(Rewriting::Template(template))
     } else if repl.is_callable() {
-        FollowEdit::Callable(repl.clone().unbind())
+        FollowEdit::Rewrite(Rewriting::Callable(repl.clone().unbind()))
     } else {
         return Err(not_a_replacement());
     };
@@ -2628,11 +2707,7 @@ fn follow_redact(
     lib: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<FollowingEdit> {
     let pattern = followed_pattern(py, pattern, lib)?;
-    let keeps = match keep {
-        Some(list) => trex::Keep::parse_list(list, &pattern.get().inner.capture_names())
-            .map_err(|e| PyValueError::new_err(format!("keep= error at byte {}: {}", e.pos, e.msg)))?,
-        None => Vec::new(),
-    };
+    let keeps = keeps_of(&pattern.get().inner, keep)?;
     let mask = trex::Mask::parse(mask).map_err(|e| PyValueError::new_err(format!("mask= {e}")))?;
     let reading = followed_window(tail, lines, record)?.under(pattern.get().raw_read);
     following_edit(py, pattern, FollowEdit::Mask { keeps, mask }, path, &reading, None, false)
@@ -2810,7 +2885,7 @@ fn query(
         let index = trex::files::LineIndex::new(bytes);
         let mut units = units_of(shown);
         for hit in hits {
-            if matches!(shown, Input::Text(_)) && (inside_character(bytes, hit.start) || inside_character(bytes, hit.end)) {
+            if shown.is_text() && (inside_character(bytes, hit.start) || inside_character(bytes, hit.end)) {
                 return Err(split_character());
             }
             out.push(Record {
@@ -2845,16 +2920,14 @@ fn query(
                     Ok(part) if part.binary && !reading.binary => {
                         if walked.lone {
                             return Err(PyValueError::new_err(format!(
-                                "{name} holds a NUL byte and is binary; a query reads text"
+                                "{name} holds a NUL byte and is binary; {}",
+                                tools::MAP_READS_IT
                             )));
                         }
                     }
-                    Ok(part) if reading.raw.is_some() => {
-                        records_of(py, &Input::Bytes(&part.text), Some(&name), &mut out)?;
-                    }
                     Ok(part) => {
-                        let text = String::from_utf8_lossy(&part.text);
-                        records_of(py, &Input::Text(&text), Some(&name), &mut out)?;
+                        let shown = if reading.raw.is_some() { Input::Bytes(&part.text) } else { Input::decoded(&part.text) };
+                        records_of(py, &shown, Some(&name), &mut out)?;
                     }
                 }
             }
@@ -2881,17 +2954,20 @@ fn one_pattern(given: &Bound<'_, PyAny>, shapes: &trex::ShapeSet) -> PyResult<tr
     }
 }
 
+/// Why `decode=True` is refused with no `bytes=True`.
+const DECODE_WITHOUT_BYTES: &str = "decode=True goes with bytes=True; it reads the input as text, as a scan does";
+
 /// How `bytes=` and `decode=` say a raw search reads a file: `None` for a token
 /// pattern, as its bytes, or decoded as a scan reads it. `decode=True` with no
 /// `bytes=True` is refused, and `lib=` beside `bytes=True`, since a raw search
 /// reads no token shapes or kinds.
 pub(crate) fn raw_read_of(bytes: bool, decode: bool, lib: bool) -> PyResult<Option<trex::files::ReadAs>> {
     if decode && !bytes {
-        return Err(PyValueError::new_err("decode=True reads a raw search's input as a scan reads it, and takes bytes=True"));
+        return Err(PyValueError::new_err(DECODE_WITHOUT_BYTES));
     }
     if bytes && lib {
         return Err(PyValueError::new_err(
-            "bytes=True takes no lib=; a raw search reads bytes, not tokens, so a declaration names nothing it reads",
+            "bytes=True takes no lib=; a regular expression reads bytes, not tokens, so it cannot use a declaration",
         ));
     }
     Ok(bytes.then_some(if decode { trex::files::ReadAs::Decoded } else { trex::files::ReadAs::Bytes }))
@@ -2915,15 +2991,14 @@ struct Pattern {
 /// The hint that names the other grammar than `grammar`, as a keyword.
 fn other_hint(grammar: trex::pattern_reading::Grammar) -> &'static str {
     match grammar {
-        trex::pattern_reading::Grammar::Tokens => "for a byte search, give bytes=True or write it /PATTERN/",
-        trex::pattern_reading::Grammar::Bytes => "for a token pattern, give tokens=True",
+        trex::pattern_reading::Grammar::Tokens => "for a regular expression, give bytes=True or write it /PATTERN/",
+        trex::pattern_reading::Grammar::Bytes => "for a TREX pattern, give tokens=True",
     }
 }
 
-/// `source` read as a token pattern under `shapes`, as a pattern given no
-/// hint was read before trex read patterns by inference: with nothing
-/// declared the plain parse, which reads the `(?empty:...)` prefix, and with
-/// anything declared the parse the command line makes under `--lib`.
+/// `source` read as a token pattern under `shapes`: with nothing declared the
+/// plain parse, which reads the `(?empty:...)` prefix, and with anything
+/// declared the parse the command line makes under `--lib`.
 fn token_pattern(source: &str, shapes: &trex::ShapeSet) -> PyResult<trex::ast::Pattern> {
     // A file of `let` lines alone declares nothing the lexer sees, which is
     // what `is_empty` reports, but it declares names the parser must
@@ -2948,19 +3023,6 @@ impl Pattern {
     /// characters for a token pattern.
     fn units(&self) -> OffsetUnit {
         if self.raw_read.is_some() { OffsetUnit::Bytes } else { OffsetUnit::CodePoints }
-    }
-
-    /// What a file gave, as this pattern reads it: the bytes for a raw search,
-    /// and for a token pattern text, each ill-formed part one U+FFFD.
-    fn text_of<'t>(&self, given: &'t [u8]) -> std::borrow::Cow<'t, [u8]> {
-        use std::borrow::Cow;
-        if self.raw_read.is_some() {
-            return Cow::Borrowed(given);
-        }
-        match String::from_utf8_lossy(given) {
-            Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
-            Cow::Owned(text) => Cow::Owned(text.into_bytes()),
-        }
     }
 
     /// The longest end of each of `found`, matches of this pattern over
@@ -3130,6 +3192,15 @@ impl Pattern {
     // The scans below make no Python object, so a call runs each inside its
     // read of the input: with the interpreter's lock let go where the bytes
     // cannot change, and kept over a buffer or a map.
+
+    /// The edits that mask the matches in `bytes`, those inside quoted strings
+    /// among them, and what the caller is told about them.
+    fn masked(&self, bytes: &[u8], keeps: &[trex::Keep], mask: &mut trex::Mask) -> (Vec<trex::files::Edit>, Told) {
+        let found = trex::quoted::with_matches_in_strings(&self.inner, bytes, &self.shapes, self.all(bytes));
+        let edits = trex::redactions_with_shapes(bytes, &found, keeps, mask, &self.inner, &self.shapes);
+        let unsearched = trex::quoted::not_searched(&self.inner, bytes);
+        (edits, Told { misfits: misfits_of(keeps, &found, bytes), unsearched })
+    }
 
     /// Every match of `scan` over `bytes` with its registers resolved.
     fn all(&self, bytes: &[u8]) -> Vec<trex::Match> {
@@ -3462,7 +3533,7 @@ impl Pattern {
         for m in found {
             let piece = repl.call1((Match::of(py, input, &mut placing, m, &bound, &kinds, &shared)?,))?;
             let replacement = match input {
-                Input::Text(_) if piece.is_instance_of::<PyString>() => {
+                Input::Text(_) | Input::Broken(_) if piece.is_instance_of::<PyString>() => {
                     let s: &Bound<'_, PyString> = piece.cast()?;
                     s.to_str()?.as_bytes().to_vec()
                 }
@@ -3470,7 +3541,7 @@ impl Pattern {
                     let b: &Bound<'_, PyBytes> = piece.cast()?;
                     b.as_bytes().to_vec()
                 }
-                Input::Text(_) => {
+                Input::Text(_) | Input::Broken(_) => {
                     return Err(PyTypeError::new_err("the replacement for a str input must be a str"));
                 }
                 Input::Bytes(_) => {
@@ -3513,7 +3584,7 @@ impl Pattern {
         if !repl.is_callable() {
             return Err(not_a_replacement());
         }
-        let input = file.input(reading)?;
+        let input = file.input(reading);
         let text = input.bytes();
         let (mut found, _ran) = py.detach(|| self.within_by(text, range, engine));
         if let Some(n) = max_count {
@@ -3535,21 +3606,15 @@ impl Pattern {
         reading: &rules::Reading,
         errors: &mut Vec<String>,
     ) -> PyResult<Vec<(EditedFile, Vec<trex::files::Edit>)>> {
-        let keeps = match keep {
-            Some(list) => trex::Keep::parse_list(list, &self.inner.capture_names())
-                .map_err(|e| PyValueError::new_err(format!("keep= error at byte {}: {}", e.pos, e.msg)))?,
-            None => Vec::new(),
-        };
+        let keeps = keeps_of(&self.inner, keep)?;
         let mut mask = trex::Mask::parse(mask).map_err(|e| PyValueError::new_err(format!("mask= {e}")))?;
         let files = files_edited(py, path, reading, "redacts", errors)?;
         let mut out = Vec::with_capacity(files.len());
         for f in files {
             let range = window_of(&f.text, reading)?;
             let piece = &f.text[range.clone()];
-            let mut edits = py.detach(|| {
-                let matches = self.all(piece);
-                trex::redactions_with_shapes(piece, &matches, &keeps, &mut mask, &self.inner, &self.shapes)
-            });
+            let (mut edits, told) = py.detach(|| self.masked(piece, &keeps, &mut mask));
+            warn_told(py, &keeps, &told)?;
             for e in &mut edits {
                 e.start += range.start;
                 e.end += range.start;
@@ -3578,9 +3643,13 @@ impl Pattern {
     /// what they declare, and a declared shape or kind decides the token
     /// boundaries every scan of this pattern is made on.
     ///
-    /// `bytes=True` reads `source` as a raw search, a byte-pattern matched
-    /// anywhere in the input's bytes, across token boundaries: `rror` finds
-    /// the `rror` inside `error`. Over a str, a match that starts or ends
+    /// `tokens=True` reads `source` as a TREX pattern and `bytes=True` as a
+    /// regular expression. With neither, the form of `source` decides, as for
+    /// `trex PATTERN` on the command line; `reading` and `reason` tell which
+    /// of the two it is, and why.
+    ///
+    /// A regular expression matches anywhere in the input's bytes: `rror`
+    /// finds the `rror` inside `error`. Over a str, a match that starts or ends
     /// inside a character raises `ValueError`, since a str has no offset
     /// there; `s.encode()` scans its bytes. A file named by `path=` is read as
     /// the bytes it is, binary or not, a byte order mark among them, and comes
@@ -3590,50 +3659,47 @@ impl Pattern {
     #[new]
     #[pyo3(signature = (source, lib = None, *, bytes = false, tokens = false, decode = false))]
     fn new(source: &str, lib: Option<&Bound<'_, PyAny>>, bytes: bool, tokens: bool, decode: bool) -> PyResult<Self> {
-        use trex::pattern_reading::{Grammar, ReadError, SwitchSigns, read_against, source_of};
+        use trex::pattern_reading::{Grammar, SwitchSigns, read_against, source_of};
         if bytes && tokens {
             return Err(PyValueError::new_err(
-                "bytes=True and tokens=True name two grammars; give one, or neither for the pattern to be read by inference",
+                "bytes=True and tokens=True name two kinds of pattern; give one, or neither, and the form of the pattern decides",
             ));
         }
         if bytes {
             let raw_read = raw_read_of(true, decode, lib.is_some())?;
             let inner = trex::parse_bytes(source).map_err(parse_error)?;
-            let reason = format!("bytes=True names the grammar; {}", other_hint(Grammar::Bytes));
+            let reason = format!("bytes=True is given; {}", other_hint(Grammar::Bytes));
             return Ok(Pattern { inner, source: source.to_string(), shapes: trex::ShapeSet::new(), raw_read, reading: Grammar::Bytes, reason });
         }
         if decode {
-            return Err(PyValueError::new_err("decode=True reads a raw search's input as a scan reads it, and takes bytes=True"));
+            return Err(PyValueError::new_err(DECODE_WITHOUT_BYTES));
         }
         let shapes = shapes_of(lib)?;
         if shapes.is_raw() {
             return Err(PyValueError::new_err(
-                "this library's patterns are raw searches, and lib= reads what a token pattern declares; Pattern(source, bytes=True) reads a raw search",
+                "this library has regular expressions, which a TREX pattern cannot use; for a regular expression, give bytes=True and no lib=",
             ));
         }
         if tokens {
             let inner = token_pattern(source, &shapes)?;
-            let reason = format!("tokens=True names the grammar; {}", other_hint(Grammar::Tokens));
+            let reason = format!("tokens=True is given; {}", other_hint(Grammar::Tokens));
             return Ok(Pattern { inner, source: source.to_string(), shapes, raw_read: None, reading: Grammar::Tokens, reason });
         }
         // lib= is a switch only a token pattern takes, so it counts as a sign
         // for that grammar, as the command line counts a switch only one
         // grammar takes.
         let signs = SwitchSigns { tokens: usize::from(lib.is_some()), bytes: 0 };
-        let reading = match read_against(source, None, &shapes, signs, None) {
-            Ok(reading) => reading,
-            Err(ReadError::Neither { tokens, bytes }) => {
-                return Err(PyValueError::new_err(format!(
-                    "pattern error at byte {}: {}; read as a byte search, it is refused at byte {}: {}",
-                    tokens.pos, tokens.msg, bytes.pos, bytes.msg
-                )));
-            }
-            Err(ReadError::Hinted(_grammar, why) | ReadError::Signed(_grammar, why)) => return Err(parse_error(why)),
-        };
+        let reading = read_against(source, None, &shapes, signs, None).map_err(|why| {
+            PyValueError::new_err(match why.only_one_refused(source).filter(|_grammar| lib.is_none()) {
+                Some(grammar) => format!("{why}\nThis is read as {}; {}", grammar.described(), other_hint(grammar)),
+                None if why.refused_by_both(source) => format!("{why}\nTo find this text itself, put it in quotes: {}", trex::escape(source)),
+                None => why.to_string(),
+            })
+        })?;
         let reason = format!("{}; {}", reading.reason(source, None), other_hint(reading.grammar));
         match reading.grammar {
             Grammar::Tokens => {
-                let inner = token_pattern(source, &shapes)?;
+                let inner = token_pattern(&source_of(source, &reading), &shapes)?;
                 Ok(Pattern { inner, source: source.to_string(), shapes, raw_read: None, reading: Grammar::Tokens, reason })
             }
             // lib= says the source is meant as a token pattern, so where the
@@ -3641,7 +3707,7 @@ impl Pattern {
             Grammar::Bytes if lib.is_some() => match &reading.other_refused {
                 Some(refused) => Err(parse_error(refused.clone())),
                 None => Err(PyValueError::new_err(format!(
-                    "lib= declares what a token pattern reads, and the pattern reads as a byte search: {reason}"
+                    "lib= is for a TREX pattern, and this pattern is read as a regular expression: {reason}"
                 ))),
             },
             Grammar::Bytes => {
@@ -3652,8 +3718,8 @@ impl Pattern {
         }
     }
 
-    /// The grammar the source was read in: `"tokens"` for a token pattern,
-    /// `"bytes"` for a raw search.
+    /// What the source was read as: `"tokens"` for a TREX pattern, `"bytes"`
+    /// for a regular expression.
     #[getter]
     fn reading(&self) -> &'static str {
         match self.reading {
@@ -3662,9 +3728,9 @@ impl Pattern {
         }
     }
 
-    /// Why the source was read in that grammar: the hint that named it, or
-    /// what trex's inference read in it, as `trex --explain` says it, with
-    /// the hint for the other grammar.
+    /// Why the source was read as that: the argument that asks for it, or what
+    /// in the source decides, as `trex --explain` prints it, and the argument
+    /// for the other kind of pattern.
     #[getter]
     fn reason(&self) -> &str {
         &self.reason
@@ -3673,7 +3739,7 @@ impl Pattern {
     /// The fields `records` reads, each as a dict as `Built.fields` gives
     /// it. For `\{name}` read under a file whose `fields` line gives `name`
     /// its fields, as a pattern file `infer` writes does, they are the
-    /// fields the build read; for any other pattern, one per register.
+    /// fields the build read; for any other pattern, one per saved name.
     #[getter]
     fn fields<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         field_dicts(py, &self.read_fields())
@@ -3719,8 +3785,8 @@ impl Pattern {
     /// it, because a truncated table and a complete one read the same.
     ///
     /// `head`, `tail` or `lines` counts the matches of that part of the
-    /// input alone, as the scan does. A raw search over bytes gives each key
-    /// as bytes, as a match's text is.
+    /// input alone, as the scan does. A regular expression over bytes gives
+    /// each key as bytes, as a match's text is.
     #[pyo3(signature = (key, input, order = "key", *, head = None, tail = None, lines = None, record = "line"))]
     // The eight are the call's own arguments, the four window keywords among
     // them, each read once here.
@@ -3753,17 +3819,19 @@ impl Pattern {
     /// under other rules. A file holding a NUL byte is passed over unless
     /// `binary=True` asks for it, and one named alone raises `ValueError`.
     ///
-    /// `sum`, `avg`, `min` and `max` each take a register or a list of them,
-    /// and `percentiles` maps a register to a percent or a list of them, as
-    /// `{"t": (50, 95, 99)}`. Each group has them by register: a sum and
+    /// `sum`, `avg`, `min` and `max` each take a saved name or a list of them,
+    /// and `percentiles` maps a saved name to a percent or a list of them, as
+    /// `{"t": (50, 95, 99)}`. Each group has the results by name: a sum and
     /// an interpolated percentile as an int or a Decimal, an average as an
     /// exact `fractions.Fraction`, and a least or greatest value or a
     /// percentile that is one of the values as `Match.value` gives a value,
-    /// durations in `duration_unit`; None where the group's matches bound no
-    /// value.
-    /// `percentile_method` decides a percentile between two values:
-    /// "nearest", "linear", "lower" or "hybrid". An aggregate the register's
-    /// kind cannot carry raises `ValueError` before anything is read.
+    /// durations in `duration_unit`. A result is None where the group's
+    /// matches saved no value, and where the values have no such aggregate.
+    /// A mass and a frequency have no sum, for example, and a `TrexWarning`
+    /// gives this reason. `percentile_method` decides a percentile between
+    /// two values: "nearest", "linear", "lower" or "hybrid". An aggregate
+    /// that the kind of the saved values does not have raises `ValueError`
+    /// before anything is read.
     ///
     /// `order` is "key", or "count" for most first with the key breaking
     /// ties, and `limit` keeps the first groups. `head`, `tail` or `lines`
@@ -3832,7 +3900,7 @@ impl Pattern {
         &self.source
     }
 
-    /// The register names the pattern binds.
+    /// The names under which the pattern saves text, in its order.
     fn capture_names(&self) -> Vec<String> {
         self.inner.capture_names()
     }
@@ -4024,9 +4092,11 @@ impl Pattern {
     /// `path=` is a file, a directory walked as `trex.files` walks one, or a
     /// list of them, `hidden`, `no_ignore` and `globs` saying how; a file
     /// holding a NUL byte is passed over unless `binary=True`, and one named
-    /// alone raises `ValueError`. The files are read one at a time as their
-    /// lines are taken, and `trex.scan_stats()` reports the grep once its last
-    /// line has been taken.
+    /// alone raises `ValueError`. A program or a database that is named is
+    /// searched by its parts: each text in a program is a line, and each row
+    /// of a table. With `binary=True` a line of a program ends only at a line
+    /// feed. The files are read one at a time as their lines are taken, and
+    /// `trex.scan_stats()` reports the grep once its last line has been taken.
     #[pyo3(
         signature = (input = None, *, path = None, before = Side::Count(0), after = Side::Count(0), context = None, invert = false, whole_line = false, max_count = None, head = None, tail = None, lines = None, record = None, hidden = false, no_ignore = false, no_open = false, binary = false, globs = None, backend = "auto", longest_end = false),
         text_signature = "($self, input=None, *, path=None, before=0, after=0, context=None, invert=False, whole_line=False, max_count=None, head=None, tail=None, lines=None, record=None, hidden=False, no_ignore=False, no_open=False, binary=False, globs=None, backend='auto', longest_end=False)"
@@ -4146,7 +4216,7 @@ impl Pattern {
         Ok(Lines { ready, walked, pattern: slf.clone().unbind(), reading, ask, stats, started })
     }
 
-    /// The first match with its registers, or None.
+    /// The first match with its saved names, or None.
     #[pyo3(signature = (input, *, head = None, tail = None, lines = None, record = "line", longest_end = false))]
     // The seven are the call's own arguments, each read once here.
     #[allow(clippy::too_many_arguments)]
@@ -4163,7 +4233,7 @@ impl Pattern {
         self.find(py, input, head, tail, lines, record,longest_end)
     }
 
-    /// Every match with its registers, one at a time.
+    /// Every match with its saved names, one at a time.
     #[pyo3(signature = (input, *, head = None, tail = None, lines = None, record = "line", longest_end = false))]
     // The seven are the call's own arguments, each read once here.
     #[allow(clippy::too_many_arguments)]
@@ -4269,7 +4339,9 @@ impl Pattern {
     /// `input` with every match masked, as `trex redact` masks one: each
     /// character of a match by `mask`, a character, or a token per masked
     /// run as the command line's `--mask` takes one; the fields `keep` names
-    /// (`"card:last4, ip:octet1-2"`) left unmasked. Under `head`,
+    /// (`"card:last4, ip:octet1-2"`) left unmasked. The text inside quotes is
+    /// searched too, as in `{"email":"ann@example.com"}`, so one pattern can
+    /// mask more than `scan` finds. Under `head`,
     /// `tail` or `lines`, that part of the input alone is redacted and given
     /// back, so nothing outside it comes back unmasked.
     #[pyo3(signature = (input, *, keep = None, mask = "*", head = None, tail = None, lines = None, record = "line"))]
@@ -4288,34 +4360,30 @@ impl Pattern {
         record: &str,
     ) -> PyResult<Py<PyAny>> {
         let given = Given::of(input)?;
-        let keeps_of = || match keep {
-            Some(list) => trex::Keep::parse_list(list, &self.inner.capture_names())
-                .map_err(|e| PyValueError::new_err(format!("keep= error at byte {}: {}", e.pos, e.msg))),
-            None => Ok(Vec::new()),
-        };
         let mask_of = || trex::Mask::parse(mask).map_err(|e| PyValueError::new_err(format!("mask= {e}")));
         let redacted = |bytes: &[u8], keeps: &[trex::Keep], mask: &mut trex::Mask| {
-            let matches = self.all(bytes);
-            let edits = trex::redactions_with_shapes(bytes, &matches, keeps, mask, &self.inner, &self.shapes);
-            splice(bytes, &edits)
+            let (edits, told) = self.masked(bytes, keeps, mask);
+            (splice(bytes, &edits), told)
         };
         let Some(input) = given.fixed() else {
             // A buffer or a map is masked where its bytes are, the masked
             // copy made while they are read.
-            let keeps = keeps_of()?;
+            let keeps = keeps_of(&self.inner, keep)?;
             let mut mask = mask_of()?;
-            let out = given.read(py, |input, _| -> PyResult<Vec<u8>> {
+            let (out, told) = given.read(py, |input, _| -> PyResult<(Vec<u8>, Told)> {
                 let whole = input.bytes();
                 Ok(redacted(&whole[window_range(whole, head, tail, lines, record)?], &keeps, &mut mask))
             })?;
+            warn_told(py, &keeps, &told)?;
             return Ok(PyBytes::new(py, &out).into_any().unbind());
         };
         let range = window_range(input.bytes(), head, tail, lines, record)?;
-        let keeps = keeps_of()?;
+        let keeps = keeps_of(&self.inner, keep)?;
         let mut mask = mask_of()?;
         self.refuse_split(py, &input, range.clone())?;
         let bytes = &input.bytes()[range];
-        let out = py.detach(|| redacted(bytes, &keeps, &mut mask));
+        let (out, told) = py.detach(|| redacted(bytes, &keeps, &mut mask));
+        warn_told(py, &keeps, &told)?;
         input.wrap(py, &out)
     }
 
@@ -4354,7 +4422,9 @@ impl Pattern {
         let mut errors = Vec::new();
         let edited = self.redactions(py, path, keep, mask, &reading, &mut errors)?;
         let explain_change = |py: Python<'_>, text: &[u8], start: usize, end: usize| {
-            self.change_explained(py, text, start, end, "the redaction's own scan")
+            let found_in = trex::quoted::text_around(text, start, end);
+            let (start, end) = (start - found_in.start, end - found_in.start);
+            self.change_explained(py, &text[found_in], start, end, "the redaction's own scan")
         };
         let explaining = explain.then_some(&explain_change as &rules::ExplainChange<'_>);
         write_edited(py, edited, review, show_skipped, explaining, &reading, errors)
@@ -4392,7 +4462,8 @@ impl Pattern {
 
     /// The unified diff a rewrite of the files `path` names by `repl` would
     /// make, as `trex rewrite --dry-run` prints it: each file's in walk order,
-    /// with `context` lines around each change; empty where nothing matches.
+    /// with `context` lines around each change. A file without a match has none,
+    /// and neither has a file whose new text is the same.
     /// `repl` is a template, or a callable taking a `Match` and returning a
     /// str. `path` is a file, a directory walked as `trex.files` walks one,
     /// or a list of them; `max_count` replaces the first matches of each file
@@ -4583,10 +4654,10 @@ impl PatternSet {
 #[pymethods]
 impl PatternSet {
     /// From patterns or their sources, in the order the answers index. A
-    /// source is read as `Pattern(source)` reads it: by inference, or as a
-    /// raw search under `bytes=True` and a token pattern under
-    /// `tokens=True`, and `decode=True` reads a file as it does. A set whose
-    /// members are all raw searches reads a file as they do.
+    /// source is read as `Pattern(source)` reads it: by its form, as a regular
+    /// expression with `bytes=True`, or as a TREX pattern with `tokens=True`;
+    /// `decode=True` reads a file as it does there. A set of regular
+    /// expressions alone reads a file as each of them does.
     #[new]
     #[pyo3(signature = (patterns, *, bytes = false, tokens = false, decode = false))]
     fn new(patterns: Vec<Bound<'_, PyAny>>, bytes: bool, tokens: bool, decode: bool) -> PyResult<Self> {
@@ -4613,8 +4684,9 @@ impl PatternSet {
     /// name, a bare pattern line a member under its line number, and the
     /// file's `kind` and `shape` lines serve every member. A line that is
     /// neither is a `ValueError` naming the line. `bytes=True` reads every
-    /// member as a raw search, a `kind` or `shape` line then a `ValueError`
-    /// naming the line, and `decode=True` reads a file as `Pattern` does.
+    /// member as a regular expression, a `kind` or `shape` line then a
+    /// `ValueError` naming the line, and `decode=True` reads a file as
+    /// `Pattern` does.
     #[staticmethod]
     #[pyo3(signature = (path, *, bytes = false, decode = false))]
     fn from_file(path: &str, bytes: bool, decode: bool) -> PyResult<Self> {
@@ -4622,8 +4694,8 @@ impl PatternSet {
         let mut shapes = if raw_read.is_some() { trex::ShapeSet::raw() } else { trex::ShapeSet::new() };
         let set = trex::PatternSet::from_file(std::path::Path::new(path), &mut shapes)
             .map_err(|e| PyValueError::new_err(e.msg))?;
-        if let Some(why) = set.patterns().iter().find_map(trex::engine::refusal_over_text) {
-            return Err(PyValueError::new_err(why));
+        if let Some(why) = set.patterns().iter().find_map(refusal_over_text) {
+            return Err(why);
         }
         Ok(PatternSet::over(set, raw_read))
     }
@@ -4640,7 +4712,7 @@ impl PatternSet {
     }
 
     /// Every match of every member, each with its member's index, in
-    /// position order, the registers resolved under the member's own names.
+    /// position order, with the names that the member itself saves.
     /// `longest_end=True` fills each match's `longest_end`, as
     /// `Pattern.scan` does.
     #[pyo3(signature = (input, *, longest_end = false))]
@@ -4674,7 +4746,7 @@ impl PatternSet {
     }
 
     /// Each matching pattern's index with its first match, in member order,
-    /// the registers resolved under the member's own names. `longest_end=True`
+    /// with the names that the member itself saves. `longest_end=True`
     /// reads them as `scan` does.
     #[pyo3(signature = (input, *, longest_end = false))]
     fn matches_with_spans(
@@ -4696,8 +4768,8 @@ impl PatternSet {
 
     /// The matches of every member in `text`, or in the files `path=` names,
     /// grouped by `key`, as `Pattern.group_by` groups one pattern's, with
-    /// `${pattern}` the name of the member that made each match. A register
-    /// two members bind on different kinds takes no aggregate.
+    /// `${pattern}` the name of the member that made each match. A name
+    /// that two members save with different kinds has no aggregate.
     #[pyo3(signature = (key, text = None, *, path = None, order = "key", limit = None, sum = None, avg = None, min = None, max = None, percentiles = None, percentile_method = "nearest", duration_unit = "ns", binary = false, head = None, tail = None, lines = None, record = "line"))]
     // Each keyword is one of the table's own options, read once here.
     #[allow(clippy::too_many_arguments)]
@@ -4785,15 +4857,8 @@ enum Grouping<'a> {
 }
 
 impl Grouping<'_> {
-    /// The register names a key may write.
-    fn capture_names(&self) -> Vec<String> {
-        match self {
-            Grouping::One(p) => p.inner.capture_names(),
-            Grouping::Set(s) => s.inner.capture_names(),
-        }
-    }
-
-    /// The kind each register binds, which decides the aggregates it takes.
+    /// The registers a key may write and the kind each binds, which decides
+    /// the parts and the aggregates it takes.
     fn capture_kinds(&self) -> Vec<(String, Option<trex::token::TokenKind>)> {
         match self {
             Grouping::One(p) => p.inner.capture_kinds(),
@@ -5017,8 +5082,22 @@ fn tallied(
 /// whole file, as its bytes where `asked.undecoded` says and decoded otherwise,
 /// marked binary where it holds a NUL byte and read as text only where `asked`
 /// asks for that; and the characters ahead of the part, counted where `asked`
-/// asks for offsets.
+/// asks for offsets. A part of a program or a database that was given by name is
+/// text also where it has a NUL byte.
 fn read_for_table(
+    src: &trex::files::Source,
+    ask: &TableAsk,
+    asked: trex::window::Asked,
+) -> std::io::Result<(trex::window::Window, Option<usize>)> {
+    let named = src.is_named_part();
+    let asked = trex::window::Asked { binary: asked.binary || named, ..asked };
+    let (mut window, ahead) = window_for_table(src, ask, asked)?;
+    window.binary &= !named;
+    Ok((window, ahead))
+}
+
+/// [`read_for_table`], with every input that has a NUL byte marked binary.
+fn window_for_table(
     src: &trex::files::Source,
     ask: &TableAsk,
     asked: trex::window::Asked,
@@ -5065,7 +5144,7 @@ fn table_of(
     path: Option<PathArg>,
     ask: &TableAsk,
 ) -> PyResult<trex::aggregate::Table> {
-    let template = trex::Template::parse_report(key, &grouping.capture_names())
+    let template = trex::Template::parse_report_of_kinds(key, &grouping.capture_kinds())
         .map_err(|e| PyValueError::new_err(format!("key error at byte {}: {}", e.pos, e.msg)))?;
     // Nothing here explains a match, so every `${@axis}` would render empty
     // and put every match under one key.
@@ -5127,7 +5206,11 @@ fn table_of(
                 undecoded: raw_read == Some(trex::files::ReadAs::Bytes),
                 ..trex::window::Asked::default()
             };
-            let walk = trex::files::WalkOptions { archives_only: raw_read.is_some(), ..trex::files::WalkOptions::default() };
+            let walk = trex::files::WalkOptions {
+                archives_only: raw_read.is_some(),
+                contents: trex::files::Contents::for_search(binary),
+                ..trex::files::WalkOptions::default()
+            };
             let mut inputs = py.detach(|| trex::files::Walk::new(&roots, &walk));
             let mut errors = inputs.errors_found();
             // As a scan does: a file named alone that holds a NUL byte is
@@ -5198,32 +5281,39 @@ fn keyword(agg: trex::typed::Agg) -> &'static str {
     }
 }
 
+/// `col` as a message names it: the keyword that asked for it, with what it
+/// reads.
+fn column_named(col: &trex::aggregate::Column) -> String {
+    match col.agg {
+        trex::typed::Agg::Pct(p) => format!("percentiles= {p} of {}", col.register),
+        agg => format!("{} over {}", keyword(agg), col.register),
+    }
+}
+
 /// Why a column cannot be computed, in the keywords' terms.
 fn column_error(e: &trex::aggregate::ColumnError) -> PyErr {
     use trex::aggregate::ColumnError;
     PyValueError::new_err(match e {
         ColumnError::NotOneRegister { agg, spec } => {
-            format!("{} takes one register, as 'size' or '${{size}}', not {spec:?}", keyword(*agg))
+            format!("{} takes one saved name, as 'size' or '${{size}}', not '{spec}'", keyword(*agg))
         }
         ColumnError::NotBound { agg, register } => {
-            format!("{} names {register}, which the pattern does not bind", keyword(*agg))
+            format!("{} over {register} is not possible: the pattern saves nothing as {register}", keyword(*agg))
         }
         ColumnError::NoSingleKind { agg, register } => format!(
-            "{} needs a register binding one typed kind, and {register} binds a run, a repetition or an \
-             alternation, or two patterns of the set bind it on different kinds, so its kind differs between matches",
-            keyword(*agg)
+            "{} over {register} is not possible: {}",
+            keyword(*agg),
+            trex::aggregate::SEVERAL_KINDS
         ),
-        ColumnError::NotAdmitted { agg, register, kind } => {
-            let why = if agg.needs_arithmetic() {
-                "adding one is not defined. Numeric kinds are number, bytesize, duration, money and percent"
-            } else {
-                "it carries no value to order. Ordered kinds are the numeric ones plus timestamp, version and address"
-            };
-            format!("{} over {register}, which binds a {}, and {why}.", keyword(*agg), kind.name())
-        }
+        ColumnError::NotAdmitted { agg, register, kind } => format!(
+            "{} over {register} is not possible: its kind is {}, and {}",
+            keyword(*agg),
+            kind.name(),
+            trex::aggregate::kinds_admitted(*agg)
+        ),
         ColumnError::LinearOnOrdered { register, kind } => format!(
-            "percentile_method='linear' cannot interpolate a {}, which {register} binds. Use 'nearest', 'lower', \
-             or 'hybrid', which interpolates only where a kind allows it.",
+            "percentile_method='linear' over {register} is not possible: its kind is {}, and nothing between two of \
+             them can be computed; use 'nearest', 'lower' or 'hybrid'",
             kind.name()
         ),
     })
@@ -5280,7 +5370,7 @@ fn asked_columns(
     for (register, percents) in percentiles.iter() {
         let spec: String = register
             .extract()
-            .map_err(|e: PyErr| PyTypeError::new_err(format!("percentiles= is keyed by register names: {e}")))?;
+            .map_err(|e: PyErr| PyTypeError::new_err(format!("percentiles= takes a dict with saved names as its keys: {e}")))?;
         let percents: Percents = percents.extract().map_err(|e: PyErr| {
             PyTypeError::new_err(format!("percentiles= maps {spec} to a percent or a list of them: {e}"))
         })?;
@@ -5351,53 +5441,50 @@ fn aggregate_value(
 }
 
 /// One group of a table: the key its matches rendered, how many there are,
-/// and each aggregate asked for, by the register it read.
+/// and each aggregate asked for, by its saved name.
 #[pyclass(frozen, module = "trex")]
 struct Group {
-    /// The key the group's matches rendered: bytes for a raw search over
-    /// bytes, as a match's text is, and a str otherwise.
+    /// The key the group's matches rendered: bytes for a regular expression
+    /// over bytes, as a match's text is, and a str otherwise.
     #[pyo3(get)]
     key: Py<PyAny>,
     /// How many matches are in the group.
     #[pyo3(get)]
     count: u64,
-    /// Each register `sum=` named, to the sum of the values the group's
-    /// matches bound to it; None where they bound none.
+    /// A dict from each saved name of `sum=` to the sum of its values in the
+    /// group; None where there are no values, and where they have no sum.
     #[pyo3(get)]
     sum: Py<PyDict>,
-    /// Each register `avg=` named, to the exact average as a `Fraction`.
+    /// A dict from each saved name of `avg=` to the exact average, a
+    /// `Fraction`.
     #[pyo3(get)]
     avg: Py<PyDict>,
-    /// Each register `min=` named, to its least value.
+    /// A dict from each saved name of `min=` to its least value.
     #[pyo3(get)]
     min: Py<PyDict>,
-    /// Each register `max=` named, to its greatest value.
+    /// A dict from each saved name of `max=` to its greatest value.
     #[pyo3(get)]
     max: Py<PyDict>,
-    /// Each register `percentiles=` named, to a dict of each percent asked
-    /// to its value.
+    /// A dict from each saved name of `percentiles=` to a dict of each
+    /// percent and its value.
     #[pyo3(get)]
     percentiles: Py<PyDict>,
 }
 
 impl Group {
-    /// `row` of a table computing `columns`, its aggregates read as `ask`
-    /// says, its key as bytes under `as_bytes`.
+    /// `row` of a table computing `columns`, `values` the aggregate of each
+    /// column over the row, its key as bytes under `as_bytes`.
     fn of(
         py: Python<'_>,
         columns: &[trex::aggregate::Column],
         row: &trex::aggregate::Row<'_>,
-        ask: &TableAsk,
+        values: Vec<Py<PyAny>>,
         as_bytes: bool,
     ) -> PyResult<Group> {
         use trex::typed::Agg;
         let (sum, avg, min, max) = (PyDict::new(py), PyDict::new(py), PyDict::new(py), PyDict::new(py));
         let percentiles = PyDict::new(py);
-        for (col, held) in columns.iter().zip(&row.values) {
-            let value = match held {
-                Some(values) => aggregate_value(py, values, col, ask)?,
-                None => py.None(),
-            };
+        for (col, value) in columns.iter().zip(values) {
             let into = match col.agg {
                 Agg::Sum => &sum,
                 Agg::Avg => &avg,
@@ -5487,7 +5574,30 @@ fn grouped(
         rows.truncate(n);
     }
     let as_bytes = grouping.keys_as_bytes(text)?;
-    rows.iter().map(|row| Group::of(py, table.columns(), row, ask, as_bytes)).collect()
+    let columns = table.columns();
+    let mut groups = Vec::with_capacity(rows.len());
+    // For each column, the rows that collected values it has no value for.
+    let mut without: Vec<Vec<(&[u8], &trex::typed::Collected)>> = vec![Vec::new(); columns.len()];
+    for row in &rows {
+        let mut values = Vec::with_capacity(columns.len());
+        for ((col, held), without) in columns.iter().zip(&row.values).zip(&mut without) {
+            let value = match held {
+                Some(held) => aggregate_value(py, held, col, ask)?,
+                None => py.None(),
+            };
+            if value.is_none(py) {
+                without.extend(held.map(|held| (row.key, held)));
+            }
+            values.push(value);
+        }
+        groups.push(Group::of(py, columns, row, values, as_bytes)?);
+    }
+    for (col, without) in columns.iter().zip(&without) {
+        if let Some(why) = trex::aggregate::no_value(col.agg, without, rows.len()) {
+            rules::warn(py, &format!("{} {why}", column_named(col)))?;
+        }
+    }
+    Ok(groups)
 }
 
 /// The distinct keys of `grouping`'s matches in `text` or the files `path`
@@ -5721,16 +5831,21 @@ fn texture_filters(keep: Option<Vec<String>>, drop: Option<Vec<String>>) -> PyRe
     Ok(asked)
 }
 
-/// The files a scan of `paths` reads, as `trex scan --files` lists them: a
-/// file as itself and a directory walked with `.gitignore`, `.ignore` and
-/// `.rgignore` rules applied and hidden entries skipped, `hidden=` and
-/// `no_ignore=` widening the walk; a file holding a NUL byte left out unless
-/// `binary=` asks for it. `globs` keep a walked file by a glob (`*.log`) or
-/// drop it (`!*.min.js`), `types` and `types_not` keep or drop ripgrep's file
-/// types, and `texture` and `texture_not` keep or drop every listed file by
-/// the texture most of its text has. `sort` orders the files by `"path"`,
-/// `"modified"`, `"accessed"` or `"created"`, `reverse=` largest first. An
-/// error the walk or a read meets raises `OSError` naming every one.
+/// The files that a scan of `paths` reads, as `trex scan --files` lists them.
+/// A file is listed as itself, and an archive, a program or a database as the
+/// parts inside it, unless `no_open=True`. A directory is walked: its
+/// `.gitignore`, `.ignore` and `.rgignore` files name what to leave out, and
+/// hidden entries are skipped. `hidden=True` lists hidden entries too, and
+/// `no_ignore=True` reads no ignore file. A file with a NUL byte is binary and
+/// is left out, and one such file named alone raises `ValueError`;
+/// `binary=True` lists it. The parts of a program or a database that is named
+/// are listed without it.
+/// `globs` keeps a walked file by a glob (`*.log`) or drops it (`!*.min.js`),
+/// `types` and `types_not` keep or drop ripgrep's file types, and `texture`
+/// and `texture_not` keep or drop each listed file by the texture most of its
+/// text has. `sort` orders the files by `"path"`, `"modified"`, `"accessed"`
+/// or `"created"`, and `reverse=True` puts the largest first. Errors of the
+/// walk or of a read raise one `OSError` that names each of them.
 #[pyfunction]
 #[pyo3(
     signature = (paths = Paths::One(".".to_string()), *, hidden = false, no_ignore = false, no_open = false, binary = false, globs = None, types = None, types_not = None, texture = None, texture_not = None, sort = None, reverse = false),
@@ -5775,6 +5890,7 @@ fn files(
         follow: false,
         archives_only: false,
         whole_first: false,
+        contents: trex::files::Contents::for_search(binary),
         globs: globs.unwrap_or_default(),
         types: types.unwrap_or_default(),
         types_not: types_not.unwrap_or_default(),
@@ -5782,12 +5898,14 @@ fn files(
     };
     walk.check().map_err(PyValueError::new_err)?;
     let asked = texture_filters(texture, texture_not)?;
-    let (listed, errors) = py.detach(|| {
+    let (listed, refused, errors) = py.detach(|| {
         // Each file is listed when the walk hands it over, and a container's
         // members are dropped before the next container is opened.
         let mut inputs = trex::files::Walk::new(&roots, &walk);
         let mut errors = inputs.errors_found();
+        let lone = !inputs.several() && !roots.iter().any(|root| std::path::Path::new(root).is_dir());
         let mut listed = Vec::new();
+        let mut refused = None;
         for found in inputs {
             let src = match found {
                 Ok(src) => src,
@@ -5804,12 +5922,19 @@ fn files(
             if !binary {
                 let holds_nul = match src {
                     trex::files::Source::File(path) => trex::files::is_binary_file(path),
-                    trex::files::Source::Member { bytes, .. } => Ok(trex::files::is_binary(bytes)),
+                    trex::files::Source::Member { bytes, .. } => Ok(src.is_binary(bytes)),
                     trex::files::Source::Stdin => Ok(false),
                 };
                 match holds_nul {
                     Ok(false) => {}
-                    Ok(true) => continue,
+                    Ok(true) => {
+                        // One file named alone is refused, as a scan of it is;
+                        // among several it is left out.
+                        if lone {
+                            refused = Some(src.name());
+                        }
+                        continue;
+                    }
                     Err(e) => {
                         errors.push(format!("{}: {e}", src.name()));
                         continue;
@@ -5830,10 +5955,13 @@ fn files(
             }
             listed.push(src.name());
         }
-        (listed, errors)
+        (listed, refused, errors)
     });
     if !errors.is_empty() {
         return Err(PyOSError::new_err(errors.join("; ")));
+    }
+    if let Some(name) = refused {
+        return Err(PyValueError::new_err(format!("{name} holds a NUL byte and is binary; binary=True lists it")));
     }
     Ok(listed)
 }
@@ -5847,7 +5975,7 @@ fn files(
 fn texture(py: Python<'_>, input: Option<&Bound<'_, PyAny>>, path: Option<&str>) -> PyResult<Option<(&'static str, u16)>> {
     let raw = match (input, path) {
         (Some(obj), None) => Given::of(obj)?.held(py).into_vec(),
-        (None, Some(p)) => py.detach(|| std::fs::read(p)).map_err(|e| PyOSError::new_err(format!("{p}: {e}")))?,
+        (None, Some(p)) => bytes_at(py, p.as_ref())?,
         (Some(_), Some(_)) | (None, None) => {
             return Err(PyTypeError::new_err("give the input, a str or bytes, or path=, a file's path; one of them"));
         }
@@ -5860,11 +5988,16 @@ fn texture(py: Python<'_>, input: Option<&Bound<'_, PyAny>>, path: Option<&str>)
 }
 
 /// The text of the file at `path` as a scan reads it, decoded from the UTF
-/// encoding its byte order mark names. Text that is not UTF-8 once decoded
-/// raises `ValueError`.
+/// encoding its byte order mark names. A compressed file, such as
+/// `app.log.gz`, gives the text inside it. The path can also be one that
+/// `trex.files` lists inside an archive, a program or a database, such as
+/// `release.zip/README.txt` or `shop.db/orders`, whose rows are lines. Text
+/// that is not UTF-8 once decoded raises `ValueError`.
 #[pyfunction]
 fn read(py: Python<'_>, path: &str) -> PyResult<String> {
-    Ok(file_text(py, path)?.1)
+    let raw = bytes_at(py, path.as_ref())?;
+    String::from_utf8(trex::encoding::text_of(&raw).into_owned())
+        .map_err(|e| PyValueError::new_err(format!("{path}: its text is not UTF-8: {e}")))
 }
 
 /// The instant `now` reads in clock clauses such as `\T{age<24h}`, as
@@ -5896,7 +6029,7 @@ fn set_date_order(order: &str) -> PyResult<()> {
 /// Sets how much memory this process may use for kept readings. A reading is
 /// what TREX works out about an input, such as its lexed tokens; TREX keeps
 /// readings so a later scan of the same input can reuse them. Give a str in the
-/// form `TREX_LATTICE_MEMORY` takes (`'4GiB'`, `'512MiB'`, `'1/16'` for one
+/// form `TREX_LATTICE_MEMORY` takes (`'2GB'`, `'512MiB'`, `'1/16'` for one
 /// sixteenth of the memory the process may use, or `'0'` to keep nothing), or
 /// an int of bytes. A reading that does not fit is made for its scan and then
 /// dropped. A str in any other form raises `ValueError` saying what is wrong
@@ -5911,7 +6044,7 @@ fn set_lattice_memory(memory: &Bound<'_, PyAny>) -> PyResult<()> {
     } else {
         let text: String = memory
             .extract()
-            .map_err(|e| PyTypeError::new_err(format!("the lattice memory is a str such as '4GiB' or '1/16', or an int of bytes: {e}")))?;
+            .map_err(|e| PyTypeError::new_err(format!("the lattice memory is a str such as '2GB' or '1/16', or an int of bytes: {e}")))?;
         trex::lattice::memory::parse(&text).map_err(PyValueError::new_err)?
     };
     trex::lattice::set_memory(setting);
@@ -6128,7 +6261,8 @@ fn one_stream(
     unit: &trex::records::RecordUnit,
     binary: bool,
 ) -> PyResult<Vec<u8>> {
-    let mut walked = rules::walked(py, paths, walk)?;
+    let walk = trex::files::WalkOptions { contents: trex::files::Contents::for_search(binary), ..walk.clone() };
+    let mut walked = rules::walked(py, paths, &walk)?;
     let mut errors = walked.errors_found();
     let mut out = Vec::new();
     while let Some((name, file)) = walked.next_file(py, &mut errors) {
@@ -6175,7 +6309,9 @@ fn one_stream(
 /// A record is a line unless `record` names another record unit, `record_start`
 /// makes it the run from one match of a pattern to the next, or `record_span`
 /// each match of one, a `Pattern` or its source read under `lib`'s
-/// declarations. `against` is the other input, a str or bytes, or a path or a
+/// declarations. The inputs are divided into tokens under them too, so a
+/// declared token has its name in `readable` and in `pattern`.
+/// `against` is the other input, a str or bytes, or a path or a
 /// list of them read whole as one stream. `head`, `tail` or `lines` mines that
 /// part of each input alone, in records. A directory is walked as
 /// `trex.files` walks one, under `hidden` and `no_ignore`, and a file holding
@@ -6266,7 +6402,7 @@ fn templates(
         }
     };
     let mine = |bytes: &[u8]| -> Result<trex::templates::Mining, String> {
-        Ok(trex::templates::Mining::mine_records(&trex::lexer::lex(bytes), bytes, &record.records(bytes)?))
+        Ok(trex::templates::Mining::mine_parts(bytes, &record.records(bytes)?, &shapes))
     };
     let mining = py.detach(|| mine(&mined)).map_err(PyValueError::new_err)?;
     let theirs = match other.as_deref() {
@@ -6382,7 +6518,7 @@ fn infer(
             let pattern = if anchored { i.anchored() } else { i.pattern().to_string() };
             Ok(PyString::new(py, &pattern).into_any().unbind())
         }
-        Err(e) => Err(PyValueError::new_err(format!("{e:?}"))),
+        Err(e) => Err(PyValueError::new_err(e.to_string())),
     }
 }
 
@@ -6645,7 +6781,9 @@ impl Built {
     /// `values`, each field's name mapped to the first value in its lines
     /// or `None`. A line containing a `{name*:text}` field begins a record and
     /// the lines after it join it, as `ConvertFrom-String` reads a template;
-    /// with no such field, each line is a record.
+    /// with no such field, each line is a record. The records of the marked
+    /// examples come first; one that the input has too is listed once, among
+    /// the records of the input.
     #[getter]
     fn records<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         self.records
@@ -6706,8 +6844,18 @@ fn device_available() -> bool {
 /// carries only what the program prints and the module keeps no log.
 fn scheduler_note(_note: &str) {}
 
+/// TREX (Token Regular EXpression) searches text with patterns over tokens such
+/// as numbers, words, IP addresses, URLs and times.
+///
+/// `trex.Pattern(r"\N")` reads a pattern, and its methods, `scan` first among
+/// them, search a `str` or `bytes` with it. Every function and class is at
+/// https://wiki.variablyconstant.com/trex/reference/python/.
+///
+/// The import raises `ValueError` where a `TREX_` environment variable has a
+/// value it does not take.
 #[pymodule(name = "trex")]
 fn trex_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    trex::environment::check().map_err(PyValueError::new_err)?;
     trex::notice::set_sink(Some(scheduler_note));
     m.add_class::<Pattern>()?;
     m.add_class::<input::KeptInput>()?;

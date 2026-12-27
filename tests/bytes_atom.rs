@@ -104,6 +104,28 @@ fn a_stream_over_a_table_case_finds_what_a_whole_scan_finds() {
     assert!(early > 20_000, "{early} matches committed before a stream ended");
 }
 
+/// A stream finds what a whole scan finds where a bytes atom is in the sides of
+/// a `||` or a `|>`, whose later bytes can make another side match or reach
+/// further.
+#[test]
+fn a_stream_finds_a_whole_scan_s_matches_through_the_sides_of_an_alternation() {
+    let text = b"ab abc = 12 ab; abc=3 ab abcab x ab\nabc 4 ab = 5 ab ".repeat(3);
+    for source in [
+        r"\{bytes:ab} || \{bytes:abc?\s*=}",
+        r"(\{bytes:abc?\s*=} || \W) \N",
+        r"(\{bytes:abc?\s*=} |> \W) \N",
+        r"\{bytes:ab} |> \{bytes:ab\s+abc}",
+        r"(\{bytes:ab\w*?} || \W \W)+",
+    ] {
+        let pattern = trex::parse(source).unwrap_or_else(|e| panic!("{source}: {e:?}"));
+        let whole = trex::scan(&pattern, &text);
+        assert!(!whole.is_empty(), "{source} matches");
+        for chunk in 1..=12 {
+            assert_eq!(trex::scan_chunked(&pattern, text.chunks(chunk)), whole, "{source} in chunks of {chunk}");
+        }
+    }
+}
+
 fn texts<'a>(source: &str, input: &'a str) -> Vec<&'a str> {
     let pattern = trex::parse(source).unwrap_or_else(|e| panic!("{source}: {e:?}"));
     trex::scan(&pattern, input.as_bytes()).iter().map(|s| &input[s.start()..s.end()]).collect()
@@ -335,7 +357,7 @@ fn what_a_token_pattern_refuses() {
         (r"\{bytes:}", "names no pattern"),
         (r"\{bytes:(}", "expected ')'"),
         (r"\{bytes:\q}", "\\q"),
-        (r"[\{bytes:a} \N]", "single-token atoms"),
+        (r"[\{bytes:a} \N]", "a set takes single tokens, units and quoted texts"),
         (r"(\{bytes:a} \W)~1", "single-token atoms"),
         (r"~<(\{bytes:a})", "bounded"),
         (r"\{bytes:a} \K \W", "\\{bytes:...}"),
@@ -355,7 +377,7 @@ fn what_a_token_pattern_refuses() {
 
     let mut shapes = ShapeSet::new();
     let shape = shapes.declare("part = `(?<a>x)`", Precedence::Before).expect_err("a shape binds nothing");
-    assert!(shape.msg.contains("binds no part"), "{}", shape.msg);
+    assert!(shape.msg.contains("names a whole token and no part of it"), "{}", shape.msg);
     shapes.declare(r"plain = `(x)y\:z`", Precedence::Before).expect("a plain group and a colon");
 }
 

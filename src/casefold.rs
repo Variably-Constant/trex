@@ -104,6 +104,35 @@ pub(crate) fn simple_eq(a: &[u8], b: &[u8]) -> bool {
     lossy_chars(a).map(simple).eq(lossy_chars(b).map(simple))
 }
 
+/// The characters of `text` as [`lossy_chars`] gives them, each with the number
+/// of its bytes.
+fn measured_chars(text: &[u8]) -> impl Iterator<Item = (char, usize)> + '_ {
+    text.utf8_chunks().flat_map(|chunk| {
+        let stray = (!chunk.invalid().is_empty()).then_some((char::REPLACEMENT_CHARACTER, chunk.invalid().len()));
+        chunk.valid().chars().map(|c| (c, c.len_utf8())).chain(stray)
+    })
+}
+
+/// How many bytes at the start of `text` equal `whole` under simple case
+/// folding, each read as lossy UTF-8, or `None` where `text` does not start
+/// with `whole`.
+#[must_use]
+pub(crate) fn simple_prefix(text: &[u8], whole: &[u8]) -> Option<usize> {
+    if let Some(start) = text.get(..whole.len())
+        && start.is_ascii()
+        && whole.is_ascii()
+    {
+        return start.eq_ignore_ascii_case(whole).then_some(whole.len());
+    }
+    // A character has four bytes at the most, so these bytes have as many
+    // characters as `whole` has.
+    let near = &text[..text.len().min(whole.len().saturating_mul(4))];
+    let mut here = measured_chars(near);
+    lossy_chars(whole).try_fold(0, |taken, wanted| {
+        here.next().filter(|&(c, _)| simple(c) == simple(wanted)).map(|(_, bytes)| taken + bytes)
+    })
+}
+
 /// The UTF-8 bytes of the simple case folding of `text`, read as lossy UTF-8.
 pub(crate) fn simple_bytes(text: &[u8]) -> impl Iterator<Item = u8> + '_ {
     lossy_chars(text).flat_map(|c| {
@@ -253,6 +282,33 @@ mod tests {
         assert!(simple_eq("\u{212a}".as_bytes(), b"k"));
         assert!(simple_eq(b"a\xFFb", b"A\xC3b"), "each stray byte reads as U+FFFD");
         assert!(!simple_eq("stra\u{df}e".as_bytes(), b"STRASSE"));
+    }
+
+    /// The bytes that [`simple_prefix`] gives are the first part of the text that
+    /// is equal to the other text, also where a character has more bytes than the
+    /// one it folds with.
+    #[test]
+    fn a_prefix_has_the_bytes_that_fold_to_the_whole() {
+        let texts = [
+            "",
+            "Cat",
+            "cat nap",
+            "KILO",
+            "\u{212a}ilo",
+            "stra\u{df}e",
+            "\u{3a3}\u{3c2} x",
+            "\u{3c3}\u{3c3}",
+            "\u{17f}how S",
+            "S",
+            "\u{e9}t\u{e9}",
+        ];
+        for text in texts {
+            for whole in texts {
+                let first = (0..=text.len()).find(|&n| simple_eq(&text.as_bytes()[..n], whole.as_bytes()));
+                assert_eq!(simple_prefix(text.as_bytes(), whole.as_bytes()), first, "{text:?} and {whole:?}");
+            }
+        }
+        assert_eq!(simple_prefix(b"a\xFFb", "A\u{fffd}".as_bytes()), Some(2));
     }
 
     /// `c` under the simple folding read from an index and rows laid out as

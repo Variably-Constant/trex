@@ -292,13 +292,12 @@ applyCoupon(cart.owner, 10)
 | `[\W -- "if"]` | Is a word, but not `if`. |
 | `[\W && \h]` | Is a word that has only hex digits. |
 
-A regular expression also uses square brackets. If your pattern is only a set of words, name its kind, or TREX reads it as a regular
-expression:
+A set can also be the whole pattern. This one finds the two functions that check the cart:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex -t -o '["isEmpty" "hasCoupon"]' cart.js
+$ trex -o '["isEmpty" "hasCoupon"]' cart.js
 isEmpty
 hasCoupon
 ```
@@ -310,19 +309,16 @@ let check = trex::parse(r#"["isEmpty" "hasCoupon"]"#).expect("a valid pattern");
 let found = trex::scan(&check, code.as_bytes());
 assert_eq!(&code[found[0].range()], "isEmpty");
 ```
-
-`trex::parse` reads every pattern as a TREX pattern, and `trex::parse_bytes` reads it as a regular expression.
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> [found.text for found in trex.Pattern('["isEmpty" "hasCoupon"]', tokens=True).scan(code)]
+>>> [found.text for found in trex.Pattern('["isEmpty" "hasCoupon"]').scan(code)]
 ['isEmpty', 'hasCoupon']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> $check = New-TrexPattern '["isEmpty" "hasCoupon"]' -Tokens
-PS> Select-TrexMatch $check -Path ./cart.js -Raw
+PS> Select-TrexMatch '["isEmpty" "hasCoupon"]' -Path ./cart.js -Raw
 isEmpty
 hasCoupon
 ```

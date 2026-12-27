@@ -654,6 +654,9 @@ fn atom_needs_set_engine(a: &Atom, spectral_ok: bool) -> bool {
         // the set engine holds.
         Atom::KindPred(TokenKind::Instruction(_) | TokenKind::Cell(_) | TokenKind::Rowid | TokenKind::Event(_), _) => true,
         Atom::Unit(..) => true,
+        // A text of several tokens takes them in one step, spaces included, and
+        // this engine takes one token in a step.
+        Atom::Text(..) => true,
         // A group inside a byte-pattern binds part of a token, and this engine
         // saves the edges of whole tokens.
         Atom::BoundBytes(_) => true,
@@ -1454,9 +1457,9 @@ fn atom_matches<S: SigStream + ?Sized>(
     match a {
         Atom::Kind(want) => kind == *want,
         Atom::Any => true,
-        // A unit atom is routed to the set engine before compiling; here it
-        // matches nothing.
-        Atom::Unit(..) => false,
+        // A unit atom and a text of several tokens are routed to the set engine
+        // before compiling; here they match nothing.
+        Atom::Unit(..) | Atom::Text(..) => false,
         Atom::Literal(lit, group) => {
             crate::engine::register_eq_matches(lit.as_bytes(), txt(), *group)
         }
@@ -2234,29 +2237,44 @@ fn resolve_captures_into<S: SigStream + ?Sized>(
 /// attempt run to the end of the stream, which the serial scan handles in
 /// one pass instead.
 pub(crate) fn bounded_max_len(pat: &Pattern) -> Option<usize> {
+    longest(pat, false)
+}
+
+/// The most steps an attempt can take, or `None` when it can take any number of
+/// them. A step is a token, a whole unit, or the spaces at an end of a quoted
+/// text.
+pub(crate) fn bounded_steps(pat: &Pattern) -> Option<usize> {
+    longest(pat, true)
+}
+
+/// [`bounded_max_len`], or [`bounded_steps`] where `steps` is set.
+fn longest(pat: &Pattern, steps: bool) -> Option<usize> {
     match pat {
         // Zero-width: it consumes no token, whatever its sub-pattern does.
         Pattern::Assert(..) => Some(0),
         Pattern::Empty | Pattern::Guard(..) => Some(0),
-        Pattern::Atom(_) => Some(1),
+        Pattern::Atom(Atom::Unit(..)) if steps => Some(1),
+        Pattern::Atom(Atom::Text(text, group)) if steps => Some(crate::orbit::canonical(text.as_bytes(), *group).len()),
+        Pattern::Atom(a) => a.max_tokens(),
         // Atomic changes which length is kept, never how long one can be.
-        Pattern::Bind(_, _, p) | Pattern::Opt(p, _) | Pattern::Atomic(p) => bounded_max_len(p),
+        Pattern::Bind(_, _, p) | Pattern::Opt(p, _) | Pattern::Atomic(p) => longest(p, steps),
         Pattern::Concat(v) => {
             let mut total = 0usize;
             for p in v {
-                total = total.checked_add(bounded_max_len(p)?)?;
+                total = total.checked_add(longest(p, steps)?)?;
             }
             Some(total)
         }
         Pattern::Alt(v, _) => {
             let mut mx = 0usize;
             for p in v {
-                mx = mx.max(bounded_max_len(p)?);
+                mx = mx.max(longest(p, steps)?);
             }
             Some(mx)
         }
-        Pattern::Repeat(p, _, Some(hi), _) => bounded_max_len(p)?.checked_mul(*hi),
+        Pattern::Repeat(p, _, Some(hi), _) => longest(p, steps)?.checked_mul(*hi),
         Pattern::Star(..) | Pattern::Plus(..) | Pattern::Repeat(_, _, None, _) => None,
+        Pattern::ByteSpan(span) if steps && span.is_of_spaces() => Some(span.source().len()),
         // A raw match can run over any number of tokens.
         Pattern::Balanced(..) | Pattern::Field(..) | Pattern::Raw(_) | Pattern::ByteSpan(_) => None,
         // The longest run within `k` of `m` atoms is `m + k` tokens.
@@ -4603,14 +4621,17 @@ fn spec_texture_id(t: crate::ast::SpecTexture) -> u32 {
     })
 }
 
-/// The magnitude x100 bounds an absolute predicate puts on a state, compared
-/// as [`crate::ast::MagPred::matches`] compares them; `None` for a relative
+/// The magnitude x100 bounds an absolute predicate puts on a state, both
+/// included, compared as [`crate::ast::MagPred::matches`] compares them: a
+/// strict one is the next `f32` past its threshold. `None` for a relative
 /// predicate, whose threshold is read from the stream before the token.
 #[cfg(feature = "gpu")]
 fn magnitude_bounds(pred: &crate::ast::MagPred) -> Option<(f32, f32)> {
     use crate::ast::MagPred;
     match pred {
+        MagPred::Gt(centi) => Some(((*centi as f32).next_up(), f32::INFINITY)),
         MagPred::Ge(centi) => Some((*centi as f32, f32::INFINITY)),
+        MagPred::Lt(centi) => Some((f32::NEG_INFINITY, (*centi as f32).next_down())),
         MagPred::Le(centi) => Some((f32::NEG_INFINITY, *centi as f32)),
         MagPred::Above(..) | MagPred::Below(..) => None,
     }
@@ -5116,7 +5137,9 @@ mod tests {
             "took 1500ms wait 3h20m open /usr/bin/x rel ./a/b drive C:\\d\\e a/b",
         ];
         for pat in patterns {
-            let p = parse(pat).expect("pattern parses");
+            // One row reads a name that nothing saves, which only a part of a
+            // pattern may do.
+            let p = crate::parser::parse_part(pat, &crate::custom::ShapeSet::new()).expect("pattern parses");
             for inp in inputs {
                 let nfa = scan_nfa(&p, inp.as_bytes()).expect("nfa handles pattern");
                 let set = crate::engine::scan_set_reachability(&p, inp.as_bytes());

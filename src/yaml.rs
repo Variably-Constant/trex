@@ -6279,7 +6279,7 @@ mod tests {
         std::fs::create_dir_all(&folder).expect("a folder of its own");
         let spill = Placement::Spill(folder.clone());
         let (spilled_at, spilled_worth) = (places_with(toks, b, &spill).expect("places spilled"), values_with(toks, b, &spill).expect("values spilled"));
-        assert!(std::fs::read_dir(&folder).expect("the folder reads").next().is_some(), "the places and the values are spilled");
+        assert!(spilled_at.is_spilled() && spilled_worth.heads.is_spilled(), "the places and the values are spilled");
         for i in 0..toks.len() {
             assert_eq!((spilled_at.get(i), spilled_worth.get(i, b)), (at.get(i), worth.get(i, b)), "token {i}");
         }

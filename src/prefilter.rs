@@ -6736,12 +6736,12 @@ fn settle_gathered(
 /// The nearest position at or before `at` where the chunked lexer would split:
 /// a significant byte right after a newline that no string crosses. Falls back
 /// to the input's start.
-fn boundary_at_or_before(input: &[u8], at: usize) -> usize {
+pub(crate) fn boundary_at_or_before(input: &[u8], at: usize) -> usize {
     cut_back(input, at, 0).unwrap_or(0)
 }
 
 /// The mirror of [`boundary_at_or_before`], falling back to the input's end.
-fn boundary_at_or_after(input: &[u8], at: usize) -> usize {
+pub(crate) fn boundary_at_or_after(input: &[u8], at: usize) -> usize {
     cut_forward(input, at, input.len()).unwrap_or(input.len())
 }
 
@@ -6830,7 +6830,7 @@ pub(crate) fn collect_contained_literals(pattern: &crate::ast::Pattern, out: &mu
     use crate::ast::{Atom, Pattern};
     use crate::orbit::OrbitGroup;
     match pattern {
-        Pattern::Atom(Atom::Literal(lit, OrbitGroup::Identity)) if !lit.is_empty() => {
+        Pattern::Atom(Atom::Literal(lit, OrbitGroup::Identity) | Atom::Text(lit, OrbitGroup::Identity)) if !lit.is_empty() => {
             out.push(lit.as_bytes().to_vec());
         }
         // A typed token contains its recognizer's required literal inside its
@@ -7129,7 +7129,7 @@ fn collect_required_literals(pattern: &crate::ast::Pattern, out: &mut Vec<Vec<u8
     use crate::orbit::OrbitGroup;
     match pattern {
         Pattern::Guard(lit, false) => out.push(lit.as_bytes().to_vec()),
-        Pattern::Atom(Atom::Literal(lit, OrbitGroup::Identity)) if !lit.is_empty() => {
+        Pattern::Atom(Atom::Literal(lit, OrbitGroup::Identity) | Atom::Text(lit, OrbitGroup::Identity)) if !lit.is_empty() => {
             out.push(lit.as_bytes().to_vec());
         }
         // A typed atom carries no literal of its own, so what it requires is
@@ -9466,7 +9466,8 @@ mod tests {
         "5kg", "5 kg", "100km/h", "5 km/h", "10 MB/s", "3req/s", "1 bit/s", "5m/s", "5 m/s", "20ms", "3h20m",
         "1.5GiB", "512KB", "10MB/s", "40 %", "50%", "5\u{a0}kg", "-40\u{b0}C", "5 m", "5 in", "5 items", "3.2 GHz",
         // Addresses, paths and identifiers.
-        "http://alpha.com/x_y?q=ab", "https://a.b/c.", "ftp://h", "user.name@example.com", "a@b.co",
+        "http://alpha.com/x_y?q=ab", "https://a.b/c.", "ftp://h", "user.name@example.com", "a@b.co", "_ann@x.org",
+        "j\u{fc}rgen@m\u{fc}ller.de", "\u{8054}\u{7cfb}ann@example.com\u{8c22}\u{8c22}", "\u{8054}\u{7cfb}ann", "\u{e9}t\u{e9}",
         "/usr/local/bin", "./rel/path.rs", "../up", "C:\\dir\\f.txt", "C:/dir/f", "~/x", "a/b", "src/byte_route/mod.rs",
         "123e4567-e89b-12d3-a456-426614174000", "deadbeef-dead-beef-dead-beefdeadbeef",
         "aa:bb:cc:dd:ee:ff", "aa-bb-cc-dd-ee-ff", "01:23:45:67:89:ab", "fe80::1ff:fe23:4567:890a", "::ffff", "a::b",
@@ -9771,12 +9772,18 @@ mod tests {
     /// [`AFTER_THE_WORD`], the pattern's every match, its first match, its
     /// matches with what they bound, the registers a window resolves at the
     /// walk's own spans, and the matches a prefix of the line settles. An
-    /// answer must be the walk's; a route that declines is counted as left.
+    /// answer must be the walk's; a route that declines is counted as left. A
+    /// word that is several tokens on its own is passed over, since only the set
+    /// engine matches a text of several tokens.
     fn check_line_against_the_windows(line: &[u8], checked: &mut Checked) {
         let shown = String::from_utf8_lossy(line);
         checked.lines += 1;
         for word in routable_words(line) {
             let text = std::str::from_utf8(word).expect("a routable word is ASCII");
+            let alone = crate::parser::parse(&format!("\"{text}\"")).expect("a quoted word parses");
+            if !matches!(alone, crate::ast::Pattern::Atom(crate::ast::Atom::Literal(..))) {
+                continue;
+            }
             for after in AFTER_THE_WORD {
                 let src = format!("\"{text}\" {after}");
                 let p = crate::parser::parse(&src).expect("a quoted word and plain atoms parse");

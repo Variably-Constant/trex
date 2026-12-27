@@ -59,15 +59,14 @@ assert_eq!(lines, ["kernel: disk failure on /dev/sda"]);
 ```python
 >>> import trex
 >>> log = open("server.log").read()
->>> rare = trex.Pattern(r"^ @shape:rare .*? $ .", tokens=True)
+>>> rare = trex.Pattern(r"^ @shape:rare .*? $ .")
 >>> [m.text for m in rare.scan(log)]
 ['kernel: disk failure on /dev/sda']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> $rare = New-TrexPattern '^ @shape:rare .*? $ .' -Tokens
-PS> Select-TrexMatch $rare -Path ./server.log | Select-Object LineNumber, Text
+PS> Select-TrexMatch '^ @shape:rare .*? $ .' -Path ./server.log | Select-Object LineNumber, Text
 
 LineNumber Text
 ---------- ----
@@ -82,9 +81,6 @@ LineNumber Text
 | `@shape:rare` | Allows only a line with a rare form. |
 | `.*?` | Is the text of the line. |
 | `$ .` | Is the last token of the line. |
-
-In Python and PowerShell, `tokens=True` and `-Tokens` make this a TREX pattern. Without them TREX reads it
-as a regular expression, because `^` and `$` are signs of one.
 
 ### When a line is rare
 

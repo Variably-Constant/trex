@@ -54,6 +54,8 @@ impl std::fmt::Display for InferError {
     }
 }
 
+impl std::error::Error for InferError {}
+
 /// What the examples share at a position beyond their kinds, where their
 /// texts are not all the same.
 ///

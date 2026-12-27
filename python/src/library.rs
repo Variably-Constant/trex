@@ -425,10 +425,10 @@ impl Library {
 #[pymethods]
 impl Library {
     /// An empty library. `bytes=True` reads every pattern declared here as a
-    /// raw search, as `Pattern(source, bytes=True)` does: a `let` line and a
-    /// rule's patterns alike, and a shape, a kind or a lens is refused naming
-    /// why. Its rules read a file as such a pattern does, and `decode=True`
-    /// reads the file decoded, as a scan does.
+    /// regular expression, as `Pattern(source, bytes=True)` does: a `let` line
+    /// and a rule's patterns alike, and a shape, a kind or a lens is refused
+    /// naming why. Its rules read a file as such a pattern does, and
+    /// `decode=True` reads the file decoded, as a scan does.
     #[new]
     #[pyo3(signature = (*, bytes = false, decode = false))]
     fn new(bytes: bool, decode: bool) -> PyResult<Self> {
@@ -459,22 +459,26 @@ impl Library {
     /// position before its built-in recognizers, or with `after=True` only
     /// where none of them matched, as `[A-Z]{2,4}-\d{1,4}`. The byte-pattern
     /// takes escapes such as `\d`, `\a` and `\h`, and classes such as
-    /// `[\a\d]` and `[[:alnum:]]`. `accepts` and
+    /// `[\a\d]` and `[[:alnum:]]`. It matches whole words only, unless
+    /// `prefix=True` lets it be the start of a longer word. `accepts` and
     /// `rejects` are texts it must match whole and match nowhere, which
     /// `test()` checks. A name declared here already raises `ValueError`
     /// unless `replace=True`.
-    #[pyo3(signature = (name, bytepat, *, after = false, accepts = Vec::new(), rejects = Vec::new(), replace = false))]
+    #[pyo3(signature = (name, bytepat, *, after = false, prefix = false, accepts = Vec::new(), rejects = Vec::new(), replace = false))]
+    // The seven are the call's own arguments, each read once here.
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn shape(
         &mut self,
         name: &str,
         bytepat: &str,
         after: bool,
+        prefix: bool,
         accepts: Vec<String>,
         rejects: Vec<String>,
         replace: bool,
     ) -> PyResult<()> {
         let form = if after { Form::ShapeAfter } else { Form::Shape };
-        self.add(&AtomDecl { name, form, definition: bytepat, accepts: &accepts, rejects: &rejects }, replace)
+        self.add(&AtomDecl { name, form, definition: bytepat, prefix, accepts: &accepts, rejects: &rejects }, replace)
     }
 
     /// Declares a kind: a pattern whose every match, after the lex, becomes
@@ -488,7 +492,7 @@ impl Library {
         rejects: Vec<String>,
         replace: bool,
     ) -> PyResult<()> {
-        self.add(&AtomDecl { name, form: Form::Kind, definition: pattern, accepts: &accepts, rejects: &rejects }, replace)
+        self.add(&AtomDecl { name, form: Form::Kind, definition: pattern, prefix: false, accepts: &accepts, rejects: &rejects }, replace)
     }
 
     /// Declares a named sub-pattern, read in place wherever `\{name}`
@@ -502,7 +506,7 @@ impl Library {
         rejects: Vec<String>,
         replace: bool,
     ) -> PyResult<()> {
-        self.add(&AtomDecl { name, form: Form::Let, definition: pattern, accepts: &accepts, rejects: &rejects }, replace)
+        self.add(&AtomDecl { name, form: Form::Let, definition: pattern, prefix: false, accepts: &accepts, rejects: &rejects }, replace)
     }
 
     /// Declares one line as a pattern file writes it: `shape`,
@@ -758,7 +762,7 @@ impl Library {
     ) -> PyResult<crate::rules::Follow> {
         let reading =
             crate::rules::Reading::of(None, tail, lines, record, hidden, no_ignore, no_open, globs, binary)?.under(self.raw_read);
-        crate::rules::follow(py, self, path, max_count, keep_count, &reading)
+        crate::rules::follow(py, self, path, max_count, keep_count, &reading.followed())
     }
 
     /// The names declared, in declaration order.
@@ -817,8 +821,8 @@ pub(crate) struct Token {
     /// Its text, in the input's type.
     #[pyo3(get)]
     text: Py<PyAny>,
-    /// Its text parsed as its kind, as `Match.value` reads a register;
-    /// `None` where the kind carries no value.
+    /// Its text parsed as its kind, as `Match.value` gives a saved value;
+    /// `None` where the kind has no value.
     #[pyo3(get)]
     value: Py<PyAny>,
     /// The member of a container the token was read from, `.text` for the
@@ -1232,8 +1236,8 @@ pub(crate) fn tokens(
         }
         (None, Some(p)) => {
             let named = p.display().to_string();
-            let mut walk =
-                py.detach(|| trex::files::Walk::new(std::slice::from_ref(&named), &trex::files::WalkOptions::default()));
+            let stored = trex::files::WalkOptions { contents: trex::files::Contents::Stored, ..trex::files::WalkOptions::default() };
+            let mut walk = py.detach(|| trex::files::Walk::new(std::slice::from_ref(&named), &stored));
             if let Some(e) = walk.errors_found().into_iter().next() {
                 return Err(PyOSError::new_err(e));
             }

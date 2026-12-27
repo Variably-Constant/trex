@@ -4,62 +4,27 @@ linkTitle: Search archives and programs
 weight: 2
 ---
 
-A setting is somewhere in a release archive, or a program connects to a server that you do not recognize. This guide
-searches inside such files without unpacking them.
-
-## The default command is not enough
-
-`release.zip` has some settings and a log. The default command finds nothing in it, because it searches the
-compressed bytes of the archive. A program that reads the whole file has the same problem:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex '"timeout"' release.zip
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let archive = std::fs::read("tests/documented/release.zip").expect("the file is read");
-let timeout = trex::parse(r#""timeout""#).expect("valid pattern");
-assert!(!trex::is_match(&timeout, &archive));
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> import trex
->>> timeout = trex.Pattern('"timeout"')
->>> archive = "release.zip"
->>> timeout.is_match(open(archive, "rb").read())
-False
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> Test-TrexMatch '"timeout"' -InputBytes (Get-Content -Path ./release.zip -AsByteStream -Raw)
-False
-```
-{{< /tab >}}
-{{< /tabs >}}
+A setting is somewhere in a release archive, an old log is compressed, or a program connects to a server that you do not
+recognize. This guide searches inside such files without unpacking them.
 
 ## Search an archive
 
-`trex scan` opens the archive and searches each file inside:
+`release.zip` has some settings and a log. The default command opens the archive and searches each file inside:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '"timeout"' release.zip -H
-release.zip/config/app.toml:2:1: "timeout"
-release.zip/config/app.toml:6:1: "timeout"
-release.zip/startup.log:3:36: "timeout"
+$ trex timeout release.zip
+release.zip/config/app.toml:timeout = 30
+release.zip/config/app.toml:timeout = 5
+release.zip/startup.log:2026-03-02 08:00:07 ERROR database timeout after 5s
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 use trex::files::{WalkOptions, collect, read_source};
 
-let timeout = trex::parse(r#""timeout""#).expect("valid pattern");
+let timeout = trex::parse("timeout").expect("valid pattern");
 let (files, _) = collect(&["tests/documented/release.zip".to_string()], &WalkOptions::default());
 let mut found = Vec::new();
 for file in &files {
@@ -71,6 +36,8 @@ assert_eq!(found, ["timeout = 30", "timeout = 5", "2026-03-02 08:00:07 ERROR dat
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
+>>> import trex
+>>> timeout = trex.Pattern("timeout")
 >>> for line in timeout.grep(path="release.zip"):
 ...     print(line.path, line.number, line.text)
 release.zip/config/app.toml 2 timeout = 30
@@ -80,7 +47,7 @@ release.zip/startup.log 3 2026-03-02 08:00:07 ERROR database timeout after 5s
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> foreach ($m in Select-TrexMatch '"timeout"' -Path ./release.zip) {
+PS> foreach ($m in Select-TrexMatch 'timeout' -Path ./release.zip) {
 >>     '{0}:{1}' -f (Split-Path $m.Path -Leaf), $m.LineNumber
 >> }
 app.toml:2
@@ -90,17 +57,79 @@ startup.log:3
 {{< /tab >}}
 {{< /tabs >}}
 
-The path before each match has the name of the archive and then the name of the file inside it. TREX opens ZIP, tar, 7z
-and compressed tar files, and an archive inside another archive.
+The path before each line has the name of the archive and then the name of the file inside it.
+
+TREX recognizes such a file by its contents, so its name does not matter:
+
+| File | What TREX searches |
+|---|---|
+| ZIP, tar or 7z archive | Each file in the archive. An archive inside it is opened, too. |
+| File compressed with gzip, xz, bzip2, Zstandard, lzip or `compress` | The text inside. A compressed tar archive is searched file by file. |
+| Program or library | Its parts, such as the constant texts. |
+| SQLite database | The rows of each table. |
+
+In a folder, TREX also opens the archives and the compressed files. It opens a program or a database only when you name it.
+
+## Search a compressed log
+
+`downloads/backup.dat` is a log that a nightly job compressed with gzip. Search it like any other log:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex -n payment downloads/backup.dat
+2:2026-03-01 09:14:03 INFO payment accepted for order 4410
+5:2026-03-01 09:31:22 ERROR payment timeout for order 4411
+6:2026-03-01 09:32:22 INFO payment accepted for order 4411
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::files::{WalkOptions, collect, read_source};
+
+let payment = trex::parse("payment").expect("valid pattern");
+let (files, _) = collect(&["tests/documented/downloads/backup.dat".to_string()], &WalkOptions::default());
+let log = String::from_utf8(read_source(&files[0]).expect("the file is read")).expect("a text");
+let found: Vec<&str> = log.lines().filter(|line| trex::is_match(&payment, line.as_bytes())).collect();
+assert_eq!(found.len(), 3);
+assert_eq!(found[1], "2026-03-01 09:31:22 ERROR payment timeout for order 4411");
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> payment = trex.Pattern("payment")
+>>> for line in payment.grep(path="downloads/backup.dat"):
+...     print(line.number, line.text)
+2 2026-03-01 09:14:03 INFO payment accepted for order 4410
+5 2026-03-01 09:31:22 ERROR payment timeout for order 4411
+6 2026-03-01 09:32:22 INFO payment accepted for order 4411
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> foreach ($m in Select-TrexMatch 'payment \W "for" "order" \N' -Path ./downloads/backup.dat) {
+>>     '{0}: {1}' -f $m.LineNumber, $m.Text
+>> }
+2: payment accepted for order 4410
+5: payment timeout for order 4411
+6: payment accepted for order 4411
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+The numbers count the lines of the text inside. A folder with old logs, such as `app.log.2.gz`, works in the same way:
+`trex payment logs/`.
 
 ## Choose what to search
 
 | Command | What it does |
 |---|---|
-| `trex scan --files release.zip` | Lists the files inside. |
-| `trex scan '"timeout"' release.zip/config/app.toml` | Searches one file in the archive. |
-| `trex scan '"timeout"' releases/` | Searches a folder, and every archive in it. |
-| `trex scan '"timeout"' release.zip -l` | Prints only the names of the files with a match. |
+| `trex timeout release.zip -l` | Prints only the names of the files with a match. |
+| `trex timeout release.zip/config/app.toml` | Searches one file in the archive. |
+| `trex timeout release.zip/config` | Searches a folder in the archive. |
+| `trex timeout releases/` | Searches a folder, and every archive in it. |
+| `trex timeout release.zip --no-open` | Searches the bytes of the archive file itself. |
+| `trex scan --files release.zip` | Lists the files in the archive. |
 
 Start with the list of the files:
 
@@ -145,8 +174,8 @@ Then search only `config/app.toml`. This pattern also compares the value, so onl
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '"timeout" "=" \N{>10}' release.zip/config/app.toml
-[24..36] "timeout = 30"
+$ trex '"timeout" "=" \N{>10}' release.zip/config/app.toml
+timeout = 30
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -178,43 +207,44 @@ timeout = 30
 ## Search a program
 
 A program keeps its texts, such as addresses and messages, next to its instructions. `libreport.so` is a Linux
-library. This command prints every address of a web server in it:
+library, and `\U` matches a web address:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan --bytes 'https?://[\w./-]+' libreport.so
-[179..221] "https://updates.example.com/v2/latest.json"
-[222..258] "https://telemetry.example.net/ingest"
+$ trex '\U' libreport.so
+libreport.so/.rodata:https://updates.example.com/v2/latest.json
+libreport.so/.rodata:https://telemetry.example.net/ingest
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
 let program = std::fs::read("tests/documented/libreport.so").expect("the file is read");
-let address = trex::parse_bytes(r"https?://[\w./-]+").expect("valid pattern");
+let address = trex::parse(r"\U").expect("valid pattern");
 let found: Vec<&[u8]> = trex::scan(&address, &program).iter().map(|s| &program[s.range()]).collect();
 assert_eq!(found, [&b"https://updates.example.com/v2/latest.json"[..], b"https://telemetry.example.net/ingest"]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> address = trex.Pattern(r"https?://[\w./-]+", bytes=True)
->>> name = "libreport.so"
->>> [m.text for m in address.scan(open(name, "rb").read())]
-[b'https://updates.example.com/v2/latest.json', b'https://telemetry.example.net/ingest']
+>>> address = trex.Pattern(r"\U")
+>>> for line in address.grep(path="libreport.so"):
+...     print(line.path, line.text)
+libreport.so/.rodata https://updates.example.com/v2/latest.json
+libreport.so/.rodata https://telemetry.example.net/ingest
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch 'https?://[\w./-]+' -Path ./libreport.so -Bytes -Raw
+PS> Select-TrexMatch '\U' -Path ./libreport.so -Raw
 https://updates.example.com/v2/latest.json
 https://telemetry.example.net/ingest
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-`--bytes` reads the pattern as a regular expression over the bytes of the file. A regular expression is the better
-choice here, because the texts of a program follow each other with no space between them.
+The library connects to two servers. `.rodata` is the part of the program with the addresses. Each text in a program ends
+with a zero byte, so the command prints each one as a line of its own.
 
 ## A second example: find the part of the program
 
@@ -223,7 +253,7 @@ A program has several parts, which are called sections. This command lists them:
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan --files --binary libreport.so
+$ trex scan --files libreport.so
 libreport.so/.text
 libreport.so/.rodata
 libreport.so/.shstrtab
@@ -240,13 +270,13 @@ assert_eq!(names, ["libreport.so/.text", "libreport.so/.rodata", "libreport.so/.
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> trex.files("libreport.so", binary=True)
+>>> trex.files("libreport.so")
 ['libreport.so/.text', 'libreport.so/.rodata', 'libreport.so/.shstrtab']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (Get-TrexFile ./libreport.so -Binary).Path
+PS> (Get-TrexFile ./libreport.so).Path
 C:\Temp\demo\libreport.so/.text
 C:\Temp\demo\libreport.so/.rodata
 C:\Temp\demo\libreport.so/.shstrtab
@@ -254,14 +284,16 @@ C:\Temp\demo\libreport.so/.shstrtab
 {{< /tab >}}
 {{< /tabs >}}
 
-`.text` has the instructions, and `.rodata` has the constant texts. With `--binary`, a TREX pattern searches each
-section. `\I` matches an IP address, and `-H` prints the name of its section:
+`.text` has the instructions, and `.rodata` has the constant texts. To search one section, write its name after the
+name of the program. `\I` matches an IP address:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '\I' libreport.so --binary -H
-libreport.so/.rodata:1:167: "192.0.2.15"
+$ trex '\I' libreport.so/.rodata
+connection to 192.0.2.15:9100 failed
+$ trex scan '\I' libreport.so/.rodata
+[166..176] "192.0.2.15"
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -269,171 +301,124 @@ libreport.so/.rodata:1:167: "192.0.2.15"
 use trex::files::{WalkOptions, collect, read_source};
 
 let address = trex::parse(r"\I").expect("valid pattern");
-let (sections, _) = collect(&["tests/documented/libreport.so".to_string()], &WalkOptions::default());
-let mut found = Vec::new();
-for section in &sections {
-    let bytes = read_source(section).expect("the section is read");
-    for m in trex::scan(&address, &bytes) {
-        found.push((section.name(), String::from_utf8_lossy(&bytes[m.range()]).into_owned()));
-    }
-}
-assert_eq!(found.len(), 1);
-assert!(found[0].0.ends_with(".rodata"));
-assert_eq!(found[0].1, "192.0.2.15");
+let (sections, _) = collect(&["tests/documented/libreport.so/.rodata".to_string()], &WalkOptions::default());
+let texts = read_source(&sections[0]).expect("the section is read");
+let found: Vec<_> = trex::scan(&address, &texts).iter().map(|s| (s.start(), &texts[s.range()])).collect();
+assert_eq!(found, [(166, &b"192.0.2.15"[..])]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
 >>> address = trex.Pattern(r"\I")
->>> for line in address.grep(path="libreport.so", binary=True):
-...     print(line.path, [m.text for m in line.matches])
-libreport.so/.rodata ['192.0.2.15']
+>>> for line in address.grep(path="libreport.so/.rodata"):
+...     print(line.text, [(m.start, m.text) for m in line.matches])
+connection to 192.0.2.15:9100 failed [(166, '192.0.2.15')]
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> foreach ($m in Select-TrexMatch '\I' -Path ./libreport.so -Binary) {
->>     '{0}: {1}' -f (Split-Path $m.Path -Leaf), $m.Text
->> }
-.rodata: 192.0.2.15
+PS> Select-TrexMatch '\I' -Path ./libreport.so/.rodata | Select-Object Start, Text
+
+Start Text
+----- ----
+  166 192.0.2.15
 ```
 {{< /tab >}}
 {{< /tabs >}}
+
+The program also has one fixed IP address, in an error message. The address starts at byte 166 of the section. `trex`
+prints the text around it, and `trex scan` prints the position.
 
 ## Common mistakes
 
-### A search of a program finds nothing
+### A folder search does not show the text in a program
 
-Without `--binary`, TREX skips every section that is not text, and prints no message:
+In a folder, TREX does not open programs and databases. It only names a program with a match:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '\I' libreport.so -H
+$ trex 192.0.2.15 .
+trex: ./libreport.so: binary file matches
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::files::{WalkOptions, collect, read_source};
+
+let fixed = trex::parse(r"\I{=192.0.2.15}").expect("valid pattern");
+let files_with_it = |path: &str| {
+    let (files, _) = collect(&[path.to_string()], &WalkOptions::default());
+    let has_it = files.iter().filter(|file| {
+        let bytes = read_source(file).expect("the file is read");
+        !file.is_binary(&bytes) && trex::is_match(&fixed, &bytes)
+    });
+    has_it.count()
+};
+assert_eq!(files_with_it("tests/documented"), 0);
+assert_eq!(files_with_it("tests/documented/libreport.so"), 1);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> list(address.grep(path="libreport.so"))
+>>> fixed = trex.Pattern(r"\I{=192.0.2.15}")
+>>> list(fixed.grep(path="."))
 []
+>>> [line.text for line in fixed.grep(path="libreport.so")]
+['connection to 192.0.2.15:9100 failed']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch '\I' -Path ./libreport.so
+PS> Select-TrexMatch '\I{=192.0.2.15}' -Path .
+
+PS> Select-TrexMatch '\I{=192.0.2.15}' -Path ./libreport.so -Raw
+192.0.2.15
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-Add `--binary`, as in the example above. In Python this is `binary=True`, and in PowerShell `-Binary`.
+Give the name of the program: `trex 192.0.2.15 libreport.so`. To search every program of a folder, use
+`trex scan --binary`, `binary=True` in Python, or `-Binary` in PowerShell.
 
-### A compressed log is not opened
+### An archive cannot be changed
 
-`downloads/backup.dat` is one log, compressed with gzip. It is not an archive with files inside, so TREX does not open
-it:
+TREX reads the files inside an archive or a compressed file, but it does not write them:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan '"payment"' downloads/backup.dat
-trex: downloads/backup.dat holds a NUL byte and is binary; --binary scans it
+$ trex rewrite timeout limit release.zip/config/app.toml --in-place
+trex: release.zip/config/app.toml: a member of an archive is read, not written
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+use trex::files::{WalkOptions, collect};
+
+let (files, _) = collect(&["tests/documented/release.zip/config/app.toml".to_string()], &WalkOptions::default());
+let refused = files[0].written_to().expect_err("a file in an archive");
+assert_eq!(refused, "tests/documented/release.zip/config/app.toml: a member of an archive is read, not written");
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> payment = trex.Pattern('"payment"')
 >>> try:
-...     print(list(payment.grep(path="downloads/backup.dat")))
-... except ValueError as error:
+...     timeout.rewrite_file("limit", "release.zip/config/app.toml")
+... except OSError as error:
 ...     print(error)
-downloads/backup.dat holds a NUL byte and is binary; binary=True reads it
+release.zip/config/app.toml: a member of an archive is read, not written
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Select-TrexMatch '"payment"' -Path ./downloads/backup.dat 3>&1
-C:\Temp\demo\downloads\backup.dat holds a NUL byte and is binary; -Binary reads it
+PS> try { Edit-TrexText timeout limit -Path ./release.zip/config/app.toml -InPlace -ErrorAction Stop } catch { $_.Exception.Message }
+C:\Temp\demo\release.zip/config/app.toml: a member of an archive is read, not written
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-Decompress the log first. On the command line, `gzip -dc orders.log.gz | trex payment` does both steps. In a program:
-
-{{< tabs >}}
-{{< tab name="Rust" >}}
-```rust
-let file = std::fs::read("tests/documented/downloads/backup.dat").expect("the file is read");
-let gzip = trex::lens::parse("gzip").expect("a lens");
-let log = String::from_utf8(trex::lens::read(&file, &gzip).expect("a gzip file").bytes.to_vec()).expect("a text");
-let payment = trex::parse(r#""payment""#).expect("valid pattern");
-let found: Vec<&str> = log.lines().filter(|line| trex::is_match(&payment, line.as_bytes())).collect();
-assert_eq!(found.len(), 3);
-assert_eq!(found[1], "2026-03-01 09:31:22 ERROR payment timeout for order 4411");
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> import gzip
->>> log = gzip.open("downloads/backup.dat", "rt").read()
->>> for line in payment.grep(log):
-...     print(line.text)
-2026-03-01 09:14:03 INFO payment accepted for order 4410
-2026-03-01 09:31:22 ERROR payment timeout for order 4411
-2026-03-01 09:32:22 INFO payment accepted for order 4411
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> $file = [IO.MemoryStream]::new((Get-Content -Path ./downloads/backup.dat -AsByteStream -Raw))
-PS> $stream = [IO.Compression.GZipStream]::new($file, [IO.Compression.CompressionMode]::Decompress)
-PS> $log = [IO.StreamReader]::new($stream).ReadToEnd()
-PS> $log -split '\n' | Where-Object { Test-TrexMatch '"payment"' $_ }
-2026-03-01 09:14:03 INFO payment accepted for order 4410
-2026-03-01 09:31:22 ERROR payment timeout for order 4411
-2026-03-01 09:32:22 INFO payment accepted for order 4411
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-### One match has several texts
-
-`\U` matches a web address. In a program it does not stop at the end of a text, so its match also has the texts after
-the address:
-
-{{< tabs >}}
-{{< tab name="CLI" >}}
-```console
-$ trex scan '\U' libreport.so --binary
-libreport.so/.rodata:1:20: "https://updates.example.com/v2/latest.json\0https://telemetry.example.net/ingest\0/etc/report/agent.toml\0cannot"
-```
-{{< /tab >}}
-{{< tab name="Rust" >}}
-```rust
-let program = std::fs::read("tests/documented/libreport.so").expect("the file is read");
-let address = trex::parse(r"\U").expect("valid pattern");
-let first = trex::scan(&address, &program)[0];
-assert!(program[first.range()].starts_with(b"https://updates.example.com/v2/latest.json\0https://telemetry"));
-```
-{{< /tab >}}
-{{< tab name="Python" >}}
-```python
->>> trex.Pattern(r"\U").find(open(name, "rb").read()).text[:60]
-b'https://updates.example.com/v2/latest.json\x00https://telemetry'
-```
-{{< /tab >}}
-{{< tab name="PowerShell" >}}
-```powershell
-PS> (Select-TrexMatch '\U' -Path ./libreport.so -Binary -Raw).Split([char]0)
-https://updates.example.com/v2/latest.json
-https://telemetry.example.net/ingest
-/etc/report/agent.toml
-cannot
-```
-{{< /tab >}}
-{{< /tabs >}}
-
-A zero byte, printed as `\0`, ends each text. Use the regular expression from [Search a program](#search-a-program) for
-web addresses.
+Without `--in-place`, the command prints the changed text. Write it to a file, and put that file into a new archive.
 
 ## Next steps
 

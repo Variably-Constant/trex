@@ -182,5 +182,6 @@ fn a_kind_a_level_or_a_register_that_is_not_one_is_refused() {
     };
     assert!(refused("kind:nonsense:fg:blue").contains("is no token kind"), "kind");
     assert!(refused("kind:*:sometimes").contains("kind:* takes none, values or all"), "level");
-    assert!(refused("capture:").contains("names a register and nothing to paint it"), "register");
+    assert!(refused("capture:n").contains("gives no color for the saved name"), "color");
+    assert!(refused("capture::fg:blue").contains("gives no saved name"), "saved name");
 }

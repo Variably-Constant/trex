@@ -50,33 +50,33 @@ impl TrexTiling {
     }
 }
 
-/// A parse tree's node as the module writes it.
-fn node_of(node: &trex::grammar::Node) -> PsResult<TrexParseNode> {
-    match node {
-        trex::grammar::Node::Terminal(text) => Ok(TrexParseNode {
-            text: text.clone(),
-            expression: node.sexpr(),
-            ..TrexParseNode::default()
-        }),
-        trex::grammar::Node::Branch(rule, kids) => {
-            let mut children = Vec::with_capacity(kids.len());
-            let mut texts = Vec::with_capacity(kids.len());
-            for kid in kids {
-                let child = node_of(kid)?;
-                if !child.text.is_empty() {
-                    texts.push(child.text.clone());
-                }
-                children.push(child.into_ps()?);
-            }
-            Ok(TrexParseNode {
-                rule: rule.clone(),
-                text: texts.join(" "),
-                children,
-                expression: node.sexpr(),
-                ..TrexParseNode::default()
-            })
-        }
+impl TrexParseNode {
+    /// A token's node.
+    fn token(text: &str) -> Self {
+        TrexParseNode { text: text.to_string(), expression: text.to_string(), ..TrexParseNode::default() }
     }
+
+    /// The node of a rule that matched `children`.
+    fn rule(rule: &str, children: Vec<TrexParseNode>) -> PsResult<Self> {
+        let texts: Vec<&str> = children.iter().map(|child| child.text.as_str()).filter(|text| !text.is_empty()).collect();
+        let text = texts.join(" ");
+        let expressions: Vec<&str> = children.iter().map(|child| child.expression.as_str()).collect();
+        let expression = match expressions[..] {
+            [only] => only.to_string(),
+            _ => format!("({rule} {})", expressions.join(" ")),
+        };
+        let children = children.into_iter().map(IntoPs::into_ps).collect::<PsResult<_>>()?;
+        Ok(TrexParseNode { rule: rule.to_string(), text, children, expression, ..TrexParseNode::default() })
+    }
+}
+
+/// A parse tree as the module writes it. A tree can be as deep as its text is
+/// long, so it is read without recursion.
+fn root_of(tree: &trex::grammar::Node) -> PsResult<TrexParseNode> {
+    tree.fold(
+        |text| Ok(TrexParseNode::token(text)),
+        |rule, children| TrexParseNode::rule(rule, children.into_iter().collect::<PsResult<_>>()?),
+    )
 }
 
 /// A token grammar, compiled.
@@ -94,8 +94,7 @@ impl TrexGrammar {
     /// The grammar `source` declares, started from `start` where one is
     /// named and from its first rule where none is.
     fn compile(source: &str, start: Option<&str>) -> PsResult<Self> {
-        let mut grammar = trex::Grammar::parse(source)
-            .map_err(|e| arg_err("TrexGrammarError", format!("grammar error at line {}: {}", e.line, e.msg)))?;
+        let mut grammar = trex::Grammar::parse(source).map_err(|e| arg_err("TrexGrammarError", e.to_string()))?;
         if let Some(rule) = start {
             if !grammar.rule_names().contains(&rule) {
                 return Err(arg_err("TrexGrammarStart", format!("the grammar declares no rule {rule:?}")));
@@ -118,10 +117,13 @@ impl TrexGrammar {
         TrexGrammar::compile(&source, None)
     }
 
-    /// The parse of `text` from the start rule, or `$null` where it does not
-    /// parse in full.
+    /// The parse tree of `text` from the start rule, or `$null` where the text
+    /// does not parse in full. Each rule takes its first alternative that
+    /// matches. Where the parse then ends before the text does, the tree is
+    /// the first one, in the order of the alternatives, that has the whole
+    /// text.
     pub fn parse(&self, text: String) -> PsResult<Option<TrexParseNode>> {
-        self.grammar.parse_input(text.as_bytes()).map(|node| node_of(&node)).transpose()
+        self.grammar.parse_input(text.as_bytes()).map(|tree| root_of(&tree)).transpose()
     }
 
     /// Whether `text` parses in full under any derivation.
@@ -206,7 +208,7 @@ impl Cmdlet for NewTrexGrammar {
             let Some(file) = resolved.pop() else {
                 return Err(arg_err("TrexGrammarPath", format!("{} names no file", self.path)));
             };
-            std::fs::read_to_string(&file).map_err(|e| read_io_err(&file, &e))?
+            trex::encoding::read_text(&file).map_err(|e| read_io_err(&file, &e))?
         };
         ps.write(TrexGrammar::compile(&source, self.start.as_deref())?)
     }
@@ -224,8 +226,12 @@ enum Answer {
 /// Parses text against a token grammar and writes the parse tree, or with
 /// -Count, -Best or -Probability a value over every derivation.
 ///
-/// The parse is one ordered-choice parse from the start rule, written as a
-/// Trex.ParseNode; text that does not parse in full is an error record.
+/// The tree begins with the start rule and is written as a Trex.ParseNode.
+/// Each rule takes its first alternative that matches. Where the parse then
+/// ends before the text does, the tree is the first one, in the order of the
+/// alternatives, that has the whole text. Text that does not parse in full is
+/// an error record.
+///
 /// -Count writes how many derivations the grammar has of the text, which
 /// says how ambiguous it is; -Best the probability of the most probable one
 /// under the grammar's `@p` weights, which resolves the ambiguity; and
@@ -235,9 +241,11 @@ enum Answer {
 /// with -Count how many there are, or with -Best the probability of the most
 /// probable one.
 ///
-/// Each input gets one answer, in the order read. The count and the
-/// probabilities come from a chart cubic in the token count, so a long text
-/// is parsed a sentence at a time.
+/// Each input gets one answer, in the order read. A rule that has itself as a
+/// part, such as `list := <list> "," number | number`, gives one level of the
+/// tree for each element of a list, and each level has the text of all the
+/// elements before it. For a long list write `list := number ( "," number )*`,
+/// whose elements are all on one level.
 ///
 /// # Examples
 /// Invoke-TrexGrammar $arith '2 + 3 * 4'
@@ -305,7 +313,7 @@ impl InvokeTrexGrammar {
             Answer::Total => ps.write(grammar.total_prob(bytes)),
             Answer::Tree => match grammar.parse_input(bytes) {
                 Some(node) => {
-                    let mut root = node_of(&node)?;
+                    let mut root = root_of(&node)?;
                     root.path = path.to_string();
                     ps.write(root)
                 }

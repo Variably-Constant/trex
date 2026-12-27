@@ -97,7 +97,7 @@ PowerShell return every place:
 $ trex observe export.txt --field
 trex observe: 75 bytes, 4 contested point(s)
   peak observer-dependence: 0.53 at byte 38
-  vantage (causal | anticausal | centered | disagree), every 3 bytes:
+  vantage (causal | anticausal | centered | disagree), every 3 of 75 bytes:
     @     0  c=0.00 a=0.68 m=0.55 |d|=0.68
     @     3  c=0.35 a=0.71 m=0.50 |d|=0.36
     @     6  c=0.25 a=0.77 m=0.56 |d|=0.51

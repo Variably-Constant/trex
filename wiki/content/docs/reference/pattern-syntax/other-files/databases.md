@@ -4,13 +4,14 @@ linkTitle: Databases
 weight: 5
 ---
 
-TREX reads an SQLite file as tables with rows and cells. Each table has its own path, such as `shop.db/orders`. This
+TREX reads an SQLite file as tables with rows and cells. Each table has its own path, such as `shop.db/orders`. A search
+such as `trex refunded shop.db` finds text in the rows. The patterns on this page also use the names of the columns. This
 example lists the status of every order in the example file `shop.db`:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan --files --binary shop.db
+$ trex scan --files shop.db
 shop.db/sqlite_schema
 shop.db/customers
 shop.db/orders
@@ -32,11 +33,12 @@ $ trex tokens shop.db/orders | trex 'text .*column=status'
 {{< tab name="Rust" >}}
 ```rust
 use trex::engine::scan_reading;
-use trex::files::{Source, WalkOptions, collect};
+use trex::files::{Contents, Source, WalkOptions, collect};
 use trex::lens::{parse, read_member};
 
 let path = "tests/documented/shop.db/orders".to_string();
-let (files, _) = collect(&[path], &WalkOptions::default());
+let stored = WalkOptions { contents: Contents::Stored, ..WalkOptions::default() };
+let (files, _) = collect(&[path], &stored);
 let Source::Member { bytes, fields, .. } = &files[0] else { panic!("a table") };
 let lens = parse("detect").expect("a lens");
 let table = read_member(bytes, &lens, &trex::ShapeSet::new(), fields).expect("rows");
@@ -76,6 +78,20 @@ Row  Value
 
 A cell with a text gives a `text` token for the whole text, and then a token for each word in it. The patterns below run
 in Rust. For the other tools, see [Which tools use these patterns](../#which-tools-use-these-patterns).
+
+## The rows as text
+
+The default command, `trex scan`, Python and PowerShell search the rows of a table as text. Each row is a line:
+
+| In the table | In the text |
+|---|---|
+| Two cells of a row | A tab is between them. |
+| A tab or a line end inside a cell | `\t` or `\n` |
+| An empty cell | Nothing. |
+| Binary data | Its length and its first bytes, such as `40 bytes 0001020304050607..`. |
+
+Positions and line numbers count in this text, and not in the file. The deleted rows are a part of their own, such as
+`app.db/users/deleted`.
 
 ## Cells
 
@@ -131,8 +147,19 @@ SQLite often leaves a deleted row in the file until other data uses its place:
 | `\{page}{free>2000}` | The rows of one page of the file that has more than 2,000 free bytes. |
 | `\{page}{deleted=1}` | The deleted rows of one page. |
 
-SQLite overwrites the first four bytes of a deleted row. TREX finds the row if its values are still complete, so it often
-does not find a short row with a low number. A deleted row has the conditions of a row, such as `rowid`.
+SQLite overwrites the first four bytes of a deleted row, which have its number and, in a short row, the type of its first
+value. TREX finds the row if all other bytes are still there, and works out the rest from the columns of the table:
+
+- The number of the row is 0 where it is overwritten, and an `INTEGER PRIMARY KEY` column is then empty.
+- A first value of 0, 1 or an empty text is shown as empty where its type is overwritten.
+- An earlier version of a changed row counts as a deleted row.
+- A row that a newer row has partly overwritten is not listed.
+- A row without its number is not listed where another page has a row with the same values, because SQLite also leaves
+  copies when it moves rows.
+- A table with one text column can give a text with a missing end.
+- A `WITHOUT ROWID` table has no deleted rows.
+
+A deleted row has the conditions of a row, such as `rowid`.
 
 ## Paths in a database
 
@@ -141,7 +168,9 @@ does not find a short row with a low number. A deleted row has the conditions of
 | `shop.db/orders` | The rows of a table. |
 | `shop.db/sqlite_schema` | The commands that created the tables. |
 | `app.db/idx_users_email` | The entries of an index with this name, in the order of the index. |
-| `app.db/sqlite_free` | The deleted rows that fit no table, or more than one. |
+| `app.db/sqlite_free` | The deleted rows that fit more than one table. |
+| `app.db/users/deleted` | In a search of the rows as text: the deleted rows of the table. |
+| `app.db/users/orphans` | In a search of the rows as text: the rows that only an index still has. |
 
 In an index, `\{key}{entries>1}` matches the entries with the same value. In a table,
 `\{row}{rank.idx_users_email<10}` matches the rows that are first in the index.

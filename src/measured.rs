@@ -2273,7 +2273,9 @@ pub fn pixel_layout(input: &[u8]) -> Option<PixelRows> {
     })
 }
 
-fn pixels(input: &[u8]) -> Option<DetectedType> {
+/// The measured type of the pixel rows that `input` reads as, by the rule of
+/// [`pixel_layout`].
+pub(crate) fn pixels(input: &[u8]) -> Option<DetectedType> {
     if input.len() < PIXELS_MIN_BYTES {
         return None;
     }
@@ -2319,7 +2321,9 @@ pub fn pcm_layout(input: &[u8]) -> Option<PcmReading> {
     pcm_pick(&readings).cloned()
 }
 
-fn pcm(input: &[u8]) -> Option<DetectedType> {
+/// The measured type of the PCM samples that `input` reads as, by the rule of
+/// [`pcm_layout`].
+pub(crate) fn pcm(input: &[u8]) -> Option<DetectedType> {
     let best = pcm_layout(input)?;
     let frame = (best.bits_per_sample / 8 * best.channels) as usize;
     Some(DetectedType {

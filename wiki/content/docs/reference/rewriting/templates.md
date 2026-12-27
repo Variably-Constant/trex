@@ -76,7 +76,7 @@ login example.org in 10.0.x.x
 | `\V` | `major`, `minor`, `patch` | `minor` of `1.42.7` is `42`. |
 | `\T` | `year`, `month`, `day`, `hour`, `minute`, `second` | `hour` of `2026-03-02T09:14:07Z` is `09`. |
 | `\L` | `dir`, `name`, `ext` | `name` of `/var/log/app.log` is `app.log`. |
-| `\{qty}`, `\Z`, `\R`, `\%` | `value`, `unit` | `unit` of `250ms` is `ms`. |
+| `\{qty}`, `\Z`, `\R`, `\%`, `\$` | `value`, `unit` | `unit` of `250ms` is `ms`, and `value` of `$5` is `5`. |
 
 These work with every value:
 

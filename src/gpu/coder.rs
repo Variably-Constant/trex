@@ -169,9 +169,20 @@ pub fn compress_gpu_phases(input: &[u8]) -> Option<(f64, CompressPhases)> {
     }
 }
 
+/// Reads `TREX_GPU_CHUNK` and `TREX_GPU_OVERLAP`.
+///
+/// # Errors
+///
+/// A value that is no number of bytes, and a chunk of 0 bytes.
+#[cfg(feature = "gpu")]
+pub(crate) fn chunks_from_env() -> Result<(), String> {
+    cuda::chunks_from_env().map(|_chunk_and_overlap| ())
+}
+
 #[cfg(feature = "gpu")]
 #[allow(unsafe_code)]
 mod cuda {
+    use std::num::NonZeroUsize;
     use std::sync::Arc;
 
     use cudarc::driver::{CudaContext, CudaFunction, LaunchConfig, PushKernelArg};
@@ -565,14 +576,9 @@ mod cuda {
         if n == 0 {
             return Some(0.0);
         }
-        // Chunk size trades ratio (bigger = more context per chunk, better
-        // ratio) against parallelism (more chunks = more device threads). The
-        // default scales with the input - n/4096 aims at thousands of chunks on
-        // large inputs (device saturation) while the [CHUNK, 64K] clamp keeps
-        // small inputs parallel and large chunks context-rich. TREX_GPU_CHUNK
-        // overrides for sweeps.
-        let chunk: usize = env_or("TREX_GPU_CHUNK", (n / 4096).clamp(CHUNK, 65536));
-        assert!(chunk > 0, "TREX_GPU_CHUNK must be positive");
+        // Each chunk is warmed on `overlap` real bytes before it. The chunk
+        // boundaries stay fixed, so a longer overlap costs the warming alone.
+        let (chunk, overlap) = chunks_for(n);
         let nc = n.div_ceil(chunk);
         let starts: Vec<i32> = (0..nc).map(|i| (i * chunk) as i32).collect();
         let ends: Vec<i32> = (0..nc).map(|i| ((i + 1) * chunk).min(n) as i32).collect();
@@ -587,10 +593,6 @@ mod cuda {
         let ctx_bits_i = ctx_bits as i32;
         let prior_bits_i = held.bits as i32;
         let prior_predict_i = i32::from(held.predict);
-        // Overlapping context: warm each chunk on this many real preceding bytes
-        // (tunable; default half the chunk). The chunk boundaries stay fixed, so
-        // only the warm-up cost grows - the ratio gain is real local context.
-        let overlap: i32 = env_or("TREX_GPU_OVERLAP", (chunk / 2) as i32);
         let block = 128u32;
         let cfg = LaunchConfig {
             grid_dim: (nc.div_ceil(block as usize) as u32, 1, 1),
@@ -651,25 +653,36 @@ mod cuda {
         }
     }
 
-    /// A sweep override read from the environment, or `default` when the
-    /// variable is unset. A variable that is set but is not valid Unicode, or
-    /// does not parse, panics naming it: a sweep that mistyped its override
-    /// would otherwise run on the default and report numbers for a setting it
-    /// never used.
-    fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T
-    where
-        T::Err: std::fmt::Display,
-    {
-        match std::env::var_os(name) {
-            None => default,
-            Some(raw) => match raw.to_str() {
-                None => panic!("{name} is set but is not valid Unicode"),
-                Some(s) => match s.parse::<T>() {
-                    Ok(v) => v,
-                    Err(e) => panic!("{name}={s:?} does not parse: {e}"),
-                },
-            },
-        }
+    /// The bytes of a chunk, `TREX_GPU_CHUNK`, and the bytes before each chunk
+    /// that its tables read first, `TREX_GPU_OVERLAP`; `None` where the
+    /// variable is not set or is blank.
+    ///
+    /// # Errors
+    ///
+    /// A value that is no number of bytes, and a chunk of 0 bytes.
+    pub(super) fn chunks_from_env() -> Result<(Option<NonZeroUsize>, Option<u32>), String> {
+        let chunk = crate::environment::number_of("TREX_GPU_CHUNK", "a number of bytes above 0")?;
+        let overlap = crate::environment::number_of("TREX_GPU_OVERLAP", "a number of bytes")?;
+        Ok((chunk, overlap))
+    }
+
+    /// The bytes of a chunk and of the overlap before it for an input of `n`
+    /// bytes: what the environment names, else a chunk of `n / 4096` bytes
+    /// within [`CHUNK`] and 64 kB, and an overlap of half a chunk.
+    ///
+    /// A bigger chunk has more context and a better ratio; more chunks keep
+    /// more device threads busy. The default gives thousands of chunks on a
+    /// large input, and keeps small inputs parallel and large chunks rich in
+    /// context.
+    ///
+    /// # Panics
+    ///
+    /// Where [`chunks_from_env`] gives an error.
+    fn chunks_for(n: usize) -> (usize, i32) {
+        let (chunk, overlap) = chunks_from_env().unwrap_or_else(|why| panic!("{why}"));
+        let chunk = chunk.map_or((n / 4096).clamp(CHUNK, 65536), NonZeroUsize::get);
+        let overlap = overlap.map_or(chunk / 2, |bytes| bytes as usize);
+        (chunk, overlap.min(i32::MAX as usize) as i32)
     }
 
     /// [`compress`] with a clock between its phases, for the phase report.
@@ -690,8 +703,7 @@ mod cuda {
         }
 
         let t = Instant::now();
-        let chunk: usize = env_or("TREX_GPU_CHUNK", (n / 4096).clamp(CHUNK, 65536));
-        assert!(chunk > 0, "TREX_GPU_CHUNK must be positive");
+        let (chunk, overlap) = chunks_for(n);
         let nc = n.div_ceil(chunk);
         let starts: Vec<i32> = (0..nc).map(|i| (i * chunk) as i32).collect();
         let ends: Vec<i32> = (0..nc).map(|i| ((i + 1) * chunk).min(n) as i32).collect();
@@ -764,7 +776,6 @@ mod cuda {
         let nc_i = nc as i32;
         let prior_bits_i = prior_bits as i32;
         let prior_predict_i = i32::from(prior_bits > 0);
-        let overlap: i32 = env_or("TREX_GPU_OVERLAP", (chunk / 2) as i32);
         let block = 128u32;
         let cfg = LaunchConfig {
             grid_dim: (nc.div_ceil(block as usize) as u32, 1, 1),

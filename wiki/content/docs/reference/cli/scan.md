@@ -12,16 +12,16 @@ trex scan --files [FOLDER]...
 ```
 
 `trex scan` prints each match with its place. It compares the pattern with the whole file, so a match can start on one
-line and end on another. It also reads the files inside an archive.
+line and end on another. It also reads the files in an archive, the text in a compressed file, and the parts of a program
+or a database that you name.
 
 ```console
 $ trex scan '\I:ip \W:verb' --text '10.0.0.5 GET /index.html 200'
 [0..12] "10.0.0.5 GET"  captures: ip="10.0.0.5", verb="GET"
 ```
 
-The pattern is always a TREX pattern. A single word needs quotes inside the quotes: `trex scan '"timeout"' FILE`. The
-[default command](../the-default-command/#matches-in-place-of-lines) with `--spans` prints the same matches and accepts
-every form of pattern.
+The pattern is always a TREX pattern. The [default command](../the-default-command/#matches-in-place-of-lines) with
+`--spans` prints the same matches and accepts every form of pattern.
 
 ## Patterns
 
@@ -114,7 +114,7 @@ A record is a unit such as a log entry of several lines. [Records](../../records
 | `-t TYPE`, `-T TYPE` | Searches only files of a type, such as `rust`, or leaves them out. |
 | `--type-list` | Lists the types. |
 | `--hidden`, `--no-ignore`, `--binary` | Also searches hidden, ignored or binary files. |
-| `--no-open` | Reads an archive or a program as one file. |
+| `--no-open` | Reads an archive, a compressed file or a program as the bytes that it is. |
 | `--sort KEY`, `--sortr KEY` | Sorts the files by `path`, `modified`, `accessed` or `created`. `--sortr` reverses the order. |
 | `--texture KIND` | Searches only files with this main kind of text, such as `code` or `prose`. See [texture](../../matching/texture/). |
 | `--index`, `--no-index` | Writes an [index](../../tools/indexes/) during the search, or does not read one. |

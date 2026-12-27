@@ -31,6 +31,20 @@ fn pages() -> Vec<Page> {
     pages
 }
 
+/// Every page of the wiki and the READMEs of the repository, of crates.io and
+/// of PyPI, without the author's own statement about AI tools.
+fn pages_and_readmes() -> Vec<Page> {
+    let read = |name: &str| {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+        let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        let line = |line: &str| if line.starts_with("The author used Claude") { String::new() } else { line.to_string() };
+        Page { name: name.to_string(), lines: text.lines().map(line).collect() }
+    };
+    let mut all = pages();
+    all.extend(["README.md", "README.crates.md", "python/README.md"].map(read));
+    all
+}
+
 /// What a line of a page is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Line<'a> {
@@ -190,7 +204,7 @@ fn none_wrong(what: &str, wrong: &[String]) {
 #[test]
 fn every_paragraph_list_item_table_cell_and_sentence_is_short() {
     let mut wrong = Vec::new();
-    for page in pages() {
+    for page in pages_and_readmes() {
         for Block { kind, line, text } in blocks_of(&page) {
             let limit = match kind {
                 Kind::Heading => 12,
@@ -229,7 +243,7 @@ const NOT_PLAIN: [&str; 82] = [
 #[test]
 fn every_page_uses_plain_words() {
     let mut wrong = Vec::new();
-    for page in pages() {
+    for page in pages_and_readmes() {
         for Block { line, text, .. } in blocks_of(&page) {
             let words: Vec<String> = text
                 .split(|c: char| !c.is_alphanumeric() && c != '\'')
@@ -255,7 +269,7 @@ fn every_page_uses_plain_words() {
 #[test]
 fn every_table_cell_and_list_item_starts_with_a_capital_letter() {
     let mut wrong = Vec::new();
-    for page in pages() {
+    for page in pages_and_readmes() {
         for Block { kind, line, text } in blocks_of(&page) {
             if matches!(kind, Kind::Cell | Kind::Item) && text.starts_with(|c: char| c.is_lowercase() || c == '(') {
                 wrong.push(format!("{}:{line}: `{text}`", page.name));
@@ -279,12 +293,9 @@ const ONE_LANGUAGE: [&str; 5] =
 /// calculates a new text, and no gzip reader. Rust searches the bytes it is
 /// given, so it has no message about a binary file. The review in PowerShell
 /// needs a console, and the examples run without one.
-const WITHOUT: [(&str, &str, &str); 10] = [
+const WITHOUT: [(&str, &str, &str); 7] = [
     ("docs/how-to/identify-and-read-other-files/search-binary-files.md", "A binary file is refused", "Rust"),
     ("docs/how-to/identify-and-read-other-files/search-binary-files.md", "A text in a compressed part is not found", "CLI"),
-    ("docs/how-to/identify-and-read-other-files/search-inside-archives-and-programs.md", "A search of a program finds nothing", "Rust"),
-    ("docs/how-to/identify-and-read-other-files/search-inside-archives-and-programs.md", "A compressed log is not opened", "Rust"),
-    ("docs/how-to/identify-and-read-other-files/search-inside-archives-and-programs.md", "A compressed log is not opened", "CLI"),
     ("docs/how-to/read-and-change-code/rename-across-files.md", "Calculate the new text", "CLI"),
     ("docs/how-to/search-files/search-a-live-stream.md", "Search pieces inside your own program", "CLI"),
     ("docs/how-to/search-files/search-a-live-stream.md", "A second example: stop an upload with a card number in it", "CLI"),
@@ -301,8 +312,8 @@ const COMMAND_LINE_ONLY: [(&str, &str); 9] = [
     ("docs/how-to/grammars-words-and-compression/measure-how-far-text-compresses.md", "$ trex compress "),
     ("docs/how-to/search-files/search-a-live-stream.md", "$ trex scan '\\R{>1s}' app.log --follow --count"),
     ("docs/how-to/search-files/search-like-grep.md", "$ trex grep "),
-    ("docs/how-to/search-files/the-default-command.md", "$ trex 'disk full' app.log"),
-    ("docs/how-to/search-files/the-default-command.md", "$ trex ERROR app.log | trex -F 'disk full'"),
+    ("docs/how-to/search-files/the-default-command.md", "$ trex time app.log"),
+    ("docs/how-to/search-files/the-default-command.md", "$ trex '\"ERROR\" .*' app.log"),
     ("docs/reference/axes/seam.md", "$ trex seam --recover moby.txt"),
     ("docs/reference/records/log-entries.md", "$ trex head 9 checkout.log"),
     ("docs/reference/tools/compression.md", "$ trex compress "),

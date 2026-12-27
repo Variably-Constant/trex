@@ -10,12 +10,42 @@ use std::sync::Arc;
 
 pub(crate) use trex::report::{ValueView, json_escape, match_json as json_match_full};
 
-/// Read an input file in any UTF encoding (see [`trex::encoding::decode`]):
-/// a BOM selects UTF-32 LE/BE, UTF-16 LE/BE, or UTF-8; BOM-less UTF-16 is
-/// detected only on strict, unambiguous evidence; everything else - valid
-/// UTF-8, ASCII, binary - passes through unchanged.
-fn read_input<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Vec<u8>> {
-    Ok(trex::encoding::decode(std::fs::read(path)?))
+thread_local! {
+    /// Whether the command on this thread reads a compressed file as its own bytes, as
+    /// `--no-open` has it.
+    static AS_STORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Read the input file at `path`, which can go on after a file to what the file has
+/// inside ([`trex::files::input_at`]), in any UTF encoding (see
+/// [`trex::encoding::decode`]): a BOM selects UTF-32 LE/BE, UTF-16 LE/BE, or UTF-8;
+/// BOM-less UTF-16 is detected only on strict, unambiguous evidence; everything else -
+/// valid UTF-8, ASCII, binary - passes through unchanged. A compressed file is the text
+/// inside it, unless the command has `--no-open`.
+///
+/// # Errors
+///
+/// What is wrong, with the path in it.
+fn read_input<P: AsRef<std::path::Path>>(path: P) -> Result<Vec<u8>, String> {
+    read_undecoded(path.as_ref()).map(trex::encoding::decode)
+}
+
+/// [`read_input`] for the bytes before they are decoded.
+fn read_undecoded(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use trex::files::{Contents, input_at, read_source};
+    let source = input_at(path, if AS_STORED.get() { Contents::Stored } else { Contents::Text })?;
+    read_source(&source).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+/// Run `run`, a command that reads its files through [`read_input`], with `args`.
+/// `--no-open` is a switch of every such command.
+fn run_opening(run: Run, args: &[String]) -> ExitCode {
+    let (switches, paths) = args.split_at(args.iter().position(|arg| arg == "--").unwrap_or(args.len()));
+    let rest: Vec<String> = switches.iter().filter(|arg| *arg != "--no-open").chain(paths).cloned().collect();
+    AS_STORED.set(rest.len() < args.len());
+    let status = run(&rest);
+    AS_STORED.set(false);
+    status
 }
 
 /// Whether `arg` reads as a flag: a dash with something after it. A lone `-`
@@ -32,12 +62,60 @@ pub(crate) fn unknown_flag(command: &str, flag: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Refuse `given`, a file or the flag of a text, for `command`, which reads
+/// one input and has one.
+fn second_input(command: &str, given: &str) -> ExitCode {
+    out::say!("trex {command}: reads one input, and {given} is a second one");
+    ExitCode::FAILURE
+}
+
+/// The file at `path` as the one input of `command`, which `has_one` where it
+/// was given an input before.
+///
+/// # Errors
+///
+/// The exit status of a command that has an input, and of one whose file
+/// cannot be read, with the reason printed.
+fn one_input(command: &str, has_one: bool, path: &str) -> Result<Vec<u8>, ExitCode> {
+    if has_one {
+        return Err(second_input(command, path));
+    }
+    read_input(path).map_err(|why| {
+        out::say!("trex: {why}");
+        ExitCode::FAILURE
+    })
+}
+
+/// The bytes of `--text STRING` for `command`, which `has_one` where it was
+/// given a text before. `given` is the argument after the flag.
+///
+/// # Errors
+///
+/// The exit status of a command that has a text, and of one where nothing
+/// follows the flag, with the reason printed.
+pub(crate) fn text_arg(command: &str, given: Option<&String>, has_one: bool) -> Result<Vec<u8>, ExitCode> {
+    match given {
+        None => out::say!("trex: --text needs a value"),
+        Some(_) if has_one => out::say!("trex {command}: --text is given twice, and only one text is read"),
+        Some(text) => return Ok(text.clone().into_bytes()),
+    }
+    Err(ExitCode::FAILURE)
+}
+
+/// Refuse a text and a path together for `command`, which reads one or the
+/// other.
+pub(crate) fn text_and_path(command: &str) -> ExitCode {
+    out::say!("trex {command}: --text and a path cannot both be given");
+    ExitCode::FAILURE
+}
+
 /// Whether the arguments open with `-h` or `--help`: the check a command
 /// makes before it reads the positional arguments it needs first.
 pub(crate) fn opens_with_help(args: &[String]) -> bool {
     matches!(args.first().map(String::as_str), Some("-h" | "--help"))
 }
 
+mod cli_by_line;
 mod cli_files;
 mod cli_follow;
 mod cli_detect;
@@ -55,6 +133,10 @@ use out::{line_to, outln};
 /// About how many nanoseconds a line of a listing takes to write, which only says
 /// how the lines are shared.
 const LINE_NS: usize = 500;
+
+/// The most characters of the token with the largest magnitude that its report
+/// shows: a program can have a token of twenty thousand.
+const PEAK_SHOWN: usize = 60;
 
 /// Where Flynnel's notes go: nowhere, since the console carries only what a
 /// command prints and TREX keeps no log to write them to.
@@ -113,11 +195,21 @@ fn run() -> ExitCode {
         default_hook(info);
     }));
 
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        match arg.into_string() {
+            Ok(arg) => args.push(arg),
+            Err(arg) => return not_run(&args, &format!("the argument {arg:?} is not valid Unicode")),
+        }
+    }
     let given = args.len();
-    if let Err(msg) = take_clock_args(&mut args) {
-        out::say!("trex: {msg}");
-        return ExitCode::FAILURE;
+    if let Err(why) = take_clock_args(&mut args) {
+        return not_run(&args, &why);
+    }
+    // The version and the help need no setting, and show under any environment.
+    let reads_settings = !matches!(args.first().map(String::as_str), None | Some("--version" | "-V" | "--help" | "-h"));
+    if reads_settings && let Err(why) = trex::environment::check() {
+        return not_run(&args, &why);
     }
     // The clock flags set how every scan in this process reads a timestamp, which a
     // resident's asks share, so a run that gives them runs alone.
@@ -136,6 +228,59 @@ fn run() -> ExitCode {
     run_command(&args)
 }
 
+/// What runs a command, given the words after its name.
+type Run = fn(&[String]) -> ExitCode;
+
+/// Every command and what runs it. Any other first word is a pattern that
+/// [`cli_grep::run_one_search`] searches for.
+const COMMANDS: &[(&str, Run)] = &[
+    ("scan", cli_files::run_scan),
+    ("grep", cli_grep::run_grep),
+    ("resident", cli_resident::run_resident),
+    ("head", |args| cli_lines::run_listing(cli_lines::Listing::Head, args)),
+    ("tail", |args| cli_lines::run_listing(cli_lines::Listing::Tail, args)),
+    ("lines", |args| cli_lines::run_listing(cli_lines::Listing::Lines, args)),
+    ("rewrite", cli_files::run_rewrite),
+    ("redact", cli_files::run_redact),
+    ("templates", cli_files::run_templates),
+    ("infer", cli_files::run_infer),
+    ("count-by", |args| cli_files::run_aggregate(cli_files::Aggregate::CountBy, args)),
+    ("top", |args| cli_files::run_aggregate(cli_files::Aggregate::Top, args)),
+    ("uniq", |args| cli_files::run_aggregate(cli_files::Aggregate::Uniq, args)),
+    ("index", cli_files::run_index),
+    ("detect", cli_detect::run_detect),
+    ("tokens", cli_tokens::run_tokens),
+    ("lenses", cli_lenses::run_lenses),
+    ("escape", cli_tokens::run_escape),
+    ("lib", run_lib),
+    ("grammar", run_grammar),
+    ("bpe", run_bpe),
+    ("prefilter", run_prefilter),
+    ("spectral", |args| run_opening(run_spectral, args)),
+    ("shape", |args| run_opening(run_shape, args)),
+    ("magnitude", |args| run_opening(run_magnitude, args)),
+    ("stress", |args| run_opening(run_stress, args)),
+    ("echo", |args| run_opening(run_echo, args)),
+    ("relation", |args| run_opening(run_relation, args)),
+    ("memory", |args| run_opening(run_memory, args)),
+    ("redundancy", |args| run_opening(run_redundancy, args)),
+    ("flow", |args| run_opening(run_flow, args)),
+    ("clock", |args| run_opening(run_clock, args)),
+    ("observe", |args| run_opening(run_observe, args)),
+    ("gravity", |args| run_opening(run_gravity, args)),
+    ("context", |args| run_opening(run_context, args)),
+    ("units", |args| run_opening(run_units, args)),
+    ("seam", |args| run_opening(run_seam, args)),
+    ("orbit", |args| run_opening(run_orbit, args)),
+    ("siblings", |args| run_opening(run_siblings, args)),
+    ("compress", |args| run_opening(run_compress, args)),
+];
+
+/// What runs the command called `name`, `None` where no command has the name.
+fn command_named(name: &str) -> Option<Run> {
+    COMMANDS.iter().find(|(command, _run)| *command == name).map(|&(_command, run)| run)
+}
+
 /// Run the command `args` name, the words after `trex`: what `main` runs, and what a
 /// resident runs for an asker with its output pointed at the asker.
 pub(crate) fn run_command(args: &[String]) -> ExitCode {
@@ -144,51 +289,25 @@ pub(crate) fn run_command(args: &[String]) -> ExitCode {
             outln!("trex {}", trex::version());
             ExitCode::SUCCESS
         }
-        Some("scan") => cli_files::run_scan(&args[1..]),
-        Some("grep") => cli_grep::run_grep(&args[1..]),
-        Some("resident") => cli_resident::run_resident(&args[1..]),
-        Some("head") => cli_lines::run_listing(cli_lines::Listing::Head, &args[1..]),
-        Some("tail") => cli_lines::run_listing(cli_lines::Listing::Tail, &args[1..]),
-        Some("lines") => cli_lines::run_listing(cli_lines::Listing::Lines, &args[1..]),
-        Some("rewrite") => cli_files::run_rewrite(&args[1..]),
-        Some("redact") => cli_files::run_redact(&args[1..]),
-        Some("templates") => cli_files::run_templates(&args[1..]),
-        Some("infer") => cli_files::run_infer(&args[1..]),
-        Some("count-by") => cli_files::run_aggregate(cli_files::Aggregate::CountBy, &args[1..]),
-        Some("top") => cli_files::run_aggregate(cli_files::Aggregate::Top, &args[1..]),
-        Some("uniq") => cli_files::run_aggregate(cli_files::Aggregate::Uniq, &args[1..]),
-        Some("index") => cli_files::run_index(&args[1..]),
-        Some("detect") => cli_detect::run_detect(&args[1..]),
-        Some("tokens") => cli_tokens::run_tokens(&args[1..]),
-        Some("lenses") => cli_lenses::run_lenses(&args[1..]),
-        Some("escape") => cli_tokens::run_escape(&args[1..]),
-        Some("lib") => run_lib(&args[1..]),
-        Some("grammar") => run_grammar(&args[1..]),
-        Some("bpe") => run_bpe(&args[1..]),
-        Some("prefilter") => run_prefilter(&args[1..]),
-        Some("spectral") => run_spectral(&args[1..]),
-        Some("shape") => run_shape(&args[1..]),
-        Some("magnitude") => run_magnitude(&args[1..]),
-        Some("stress") => run_stress(&args[1..]),
-        Some("echo") => run_echo(&args[1..]),
-        Some("relation") => run_relation(&args[1..]),
-        Some("memory") => run_memory(&args[1..]),
-        Some("redundancy") => run_redundancy(&args[1..]),
-        Some("flow") => run_flow(&args[1..]),
-        Some("clock") => run_clock(&args[1..]),
-        Some("observe") => run_observe(&args[1..]),
-        Some("gravity") => run_gravity(&args[1..]),
-        Some("context") => run_context(&args[1..]),
-        Some("units") => run_units(&args[1..]),
-        Some("seam") => run_seam(&args[1..]),
-        Some("orbit") => run_orbit(&args[1..]),
-        Some("siblings") => run_siblings(&args[1..]),
-        Some("compress") => run_compress(&args[1..]),
         Some("--help" | "-h") | None => {
             print_usage();
             ExitCode::SUCCESS
         }
-        Some(_) => cli_grep::run_one_search(args),
+        Some(word) => match command_named(word) {
+            Some(run) => run(&args[1..]),
+            None => cli_grep::run_one_search(args),
+        },
+    }
+}
+
+/// Say `why` the command `args` name did not run, and give the status an error
+/// of that command ends with: 2 for `trex grep` and for a search that names no
+/// command, as GNU grep has it, and 1 for every other command.
+fn not_run(args: &[String], why: &str) -> ExitCode {
+    out::say!("trex: {why}");
+    match args.first() {
+        Some(word) if word == "grep" || command_named(word).is_none() => ExitCode::from(2),
+        _ => ExitCode::FAILURE,
     }
 }
 
@@ -439,7 +558,7 @@ impl LayerFlags {
 ///
 /// A file that cannot be read, and a line that is no two byte offsets.
 fn partition_spans(path: &str) -> Result<Vec<(usize, usize)>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read the partition {path}: {e}"))?;
+    let text = trex::encoding::read_text(path).map_err(|e| format!("cannot read the partition {path}: {e}"))?;
     let mut spans = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -564,17 +683,25 @@ fn numbers_through_lens(
             return Err(ExitCode::FAILURE);
         }
     };
-    let bytes: trex::spill::Bytes = match path {
-        Some(path) => match trex::files::read_bytes(&trex::files::Source::File(path.into())) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                eprintln!("trex: cannot read {path}: {e}");
-                return Err(ExitCode::FAILURE);
-            }
-        },
-        None => input.to_vec().into(),
+    let stored = |path: &str| -> Result<(trex::spill::Bytes, Vec<trex::detect::Field>), String> {
+        use trex::files::{Contents, Source, input_at, read_bytes};
+        let source = input_at(std::path::Path::new(path), Contents::Stored)?;
+        let bytes = read_bytes(&source).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let fields = match source {
+            Source::Member { fields, .. } => fields,
+            Source::File(_) | Source::Stdin => Vec::new(),
+        };
+        Ok((bytes, fields))
     };
-    match trex::numbers::of_lens(&bytes, &expr, decls.set(), &[], tiles) {
+    let (bytes, fields) = match path.map(stored) {
+        Some(Ok(read)) => read,
+        Some(Err(why)) => {
+            eprintln!("trex: {why}");
+            return Err(ExitCode::FAILURE);
+        }
+        None => (input.to_vec().into(), Vec::new()),
+    };
+    match trex::numbers::of_lens(&bytes, &expr, decls.set(), &fields, tiles) {
         Ok(read) => Ok(Some(read)),
         Err(e) => {
             out::say!("trex {command}: --lens {src}: {e}");
@@ -620,7 +747,9 @@ fn print_axis_help(command: &str) {
 usage: trex magnitude (FILE | --text STRING) [--field] [--jumps] [--outliers] [--energy] [--top K]
                       [--numbers [--lens EXPR]] [--jump-threshold K] [--outlier-sigma S]
                       [--grain byte|token|super] [--limit N] [DECLARATIONS]
-  each token's order of magnitude, its change from the token before, and its local energy
+  each token's order of magnitude, its change from the token before, and its local energy: the
+  power of ten of a number and of a value with a unit (a duration in ms, a size in bytes), and
+  log2 of the length of any other token
   --field                every token's reading
   --jumps                the scale discontinuities: a change of at least K orders of magnitude from
                          the token before, K being --jump-threshold (3 by default)
@@ -900,7 +1029,7 @@ usage: trex seam (FILE | --text STRING) [--order K] [--passes N] [--english] [--
   --grain-separation     function and block grain on a synthetic instruction stream
 ",
         "memory" => "\
-usage: trex memory (FILE | --text STRING) [--grain G] [--limit N]
+usage: trex memory (FILE | --text STRING) [--grain G] [--limit N] [DECLARATIONS]
   how far the input's bytes and tokens depend on the ones before them: I(d), the bits a unit tells
   of the unit d places on, at d = 1, 2, 4, ... up to a quarter of the units, beside chance, the
   farthest d it stays above twice chance, its decay fitted as a power and as an exponential, and
@@ -929,30 +1058,30 @@ usage: trex redundancy (FILE | --text STRING) [--copies] [--surprisal] [--grain 
     if command != "observe" {
         outln!("  --limit N              at most N rows of a listing");
     }
-    if !matches!(command, "spectral" | "seam" | "redundancy") {
+    if !matches!(command, "spectral" | "seam" | "redundancy" | "siblings") {
         outln!("  DECLARATIONS           --lib FILE|DIR, --shape DECL, --shape-after DECL, --kind DECL,");
         outln!("                         --let DECL and --declare LINE, read in order: the input is");
         outln!("                         lexed as a scan with them would lex it");
     }
-    if command != "memory" {
-        let grain = if matches!(command, "context" | "units") { "the supertokens" } else { "at --grain super, the supertokens" };
-        outln!("  --layer NAME           {grain}: role, the role cut's units; line, sentence, clause,");
-        outln!("                         paragraph or document, the text's; record, the records of the");
-        outln!("                         cut detection reads the input through; or partition, the units");
-        outln!("                         --partition gives. With no layer named: line where detection");
-        outln!("                         reads the input as a log, sentence where it reads prose, and");
-        outln!("                         role otherwise");
-        outln!("  --sentence-marks RULE  the marks a sentence or clause ends at: marks, every run of . ! ?");
-        outln!("                         where space follows; no_lowercase (the default), such a run before");
-        outln!("                         a word not in lowercase; not_abbreviated, as no_lowercase but no");
-        outln!("                         . after a single capital or an abbreviation");
-        outln!("  --line-ends RULE       whether a line end ends a sentence or clause: no_lowercase (the");
-        outln!("                         default), before a line not starting in lowercase, or never");
-        outln!("  --clause-marks RULE    the marks a clause ends at beside its sentence's end: every (the");
-        outln!("                         default), a , ; : or dash; or strong, every one but a comma");
-        outln!("  --partition FILE       the caller's own units, one a line: its start and end in bytes");
-    }
-    outln!("  a FILE that begins with a dash goes after --");
+    let grain = if matches!(command, "context" | "units") { "the supertokens" } else { "at --grain super, the supertokens" };
+    outln!("  --layer NAME           {grain}: role, the role cut's units; line, sentence, clause,");
+    outln!("                         paragraph or document, the text's; record, the records of the");
+    outln!("                         cut detection reads the input through; or partition, the units");
+    outln!("                         --partition gives. With no layer named: line where detection");
+    outln!("                         reads the input as a log, sentence where it reads prose, and");
+    outln!("                         role otherwise");
+    outln!("  --sentence-marks RULE  the marks a sentence or clause ends at: marks, every run of . ! ?");
+    outln!("                         where space follows; no_lowercase (the default), such a run before");
+    outln!("                         a word not in lowercase; not_abbreviated, as no_lowercase but no");
+    outln!("                         . after a single capital or an abbreviation");
+    outln!("  --line-ends RULE       whether a line end ends a sentence or clause: no_lowercase (the");
+    outln!("                         default), before a line not starting in lowercase, or never");
+    outln!("  --clause-marks RULE    the marks a clause ends at beside its sentence's end: every (the");
+    outln!("                         default), a , ; : or dash; or strong, every one but a comma");
+    outln!("  --partition FILE       the caller's own units, one a line: its start and end in bytes");
+    outln!("  --no-open              read a compressed file as the bytes it is, and not as the text in it");
+    outln!("  a FILE can be inside an archive, as release.zip/app.log; one that begins with a dash");
+    outln!("  goes after --");
 }
 
 fn print_usage() {
@@ -961,21 +1090,32 @@ fn print_usage() {
     outln!();
     outln!("USAGE:");
     outln!("    trex PATTERN [FILE]...            the one search: the lines a pattern finds, as trex grep prints them,");
-    outln!("                                      the pattern read as a token pattern or a byte search by inference;");
-    outln!("                                      a tie or a close call is named with the switch for the other reading;");
-    outln!("                                      every trex grep switch, and -h alone for this help");
-    outln!("      -t  -P                          read it as a token pattern, or a byte search, whatever the inference");
-    outln!("      /PATTERN/FLAGS                  a byte search, FLAGS from a i m s x U (in Git Bash, MSYS_NO_PATHCONV=1)");
+    outln!("                                      the pattern read as a TREX pattern or as a regular expression, by its");
+    outln!("                                      form; a tie or a close call is named with the switch for the other;");
+    outln!("                                      every trex grep switch, and -h alone for this help. A pattern that");
+    outln!("                                      finds nothing is searched for as the text you typed, and a message");
+    outln!("                                      says so");
+    outln!("      -t  -P  -F                      read it as a TREX pattern, as a regular expression or as plain text,");
+    outln!("                                      whatever its form");
+    outln!("      /PATTERN/FLAGS                  a regular expression, FLAGS from a i m s x U (in Git Bash, set");
+    outln!("                                      MSYS_NO_PATHCONV=1)");
+    outln!("      --no-open                       search an archive or a compressed file as the bytes it is. Without");
+    outln!("                                      it, the files in an archive and the text in a compressed file are");
+    outln!("                                      searched, and in a program or a database that you name, its parts");
+    outln!("      --lib --shape --shape-after --kind --let --declare");
+    outln!("                                      names of your own for a TREX pattern, as trex scan reads them");
     outln!("      --first N  --last N             the first or last N lines; where every operand names a path there is");
     outln!("                                      no pattern, and the lines are trex head's or trex tail's");
     outln!("      --lines A..B                    search lines A through B of each input alone, numbered as in the");
     outln!("                                      input; with no pattern, the lines are trex lines'");
     outln!("      --explain                       name on the error output how each pattern was read, and why");
-    outln!("      --spans                         the matches as trex scan reports them; scan's own options by their");
+    outln!("      --spans                         the matches as trex scan reports them, each input compared whole,");
+    outln!("                                      so a match can cover several lines; scan's own options by their");
     outln!("                                      long names, trex grep's letters as scan spells them");
     outln!("      --top KEY  --count-by KEY  --uniq KEY");
-    outln!("                                      the matches grouped by a key template, as trex top, count-by");
-    outln!("                                      and uniq print them; --first N the rows");
+    outln!("                                      the matches that -o prints, grouped by a key template; --first N");
+    outln!("                                      the rows. trex top, trex count-by and trex uniq compare each input");
+    outln!("                                      whole, so a match there can cover several lines");
     outln!("    trex grep PATTERN [FILE]...       the lines a pattern finds, as GNU grep prints them; see trex grep --help");
     outln!("    trex resident [stop | status]     the process a large grep leaves, so the next ones start warm");
     outln!("    trex scan PATTERN FILE            scan a file for a pattern");
@@ -988,9 +1128,10 @@ fn print_usage() {
     outln!("                                      files with a match");
     outln!("      -H  --no-filename               prefix path:line:col:, or never");
     outln!("      --hidden --no-ignore --binary   read what the walk skips");
-    outln!("      --no-open                       read an archive or an executable whole rather than as its members");
+    outln!("      --no-open                       read an archive, a compressed file, a program or a database whole,");
+    outln!("                                      not the inputs inside it");
     outln!("    trex scan PATTERN --text STRING   scan an inline string");
-    outln!("      --shape 'name = `bytepat`'      declare a token shape, tried before the");
+    outln!("      --shape 'name = `regex`'        declare a token shape, tried before the");
     outln!("                                      built-in recognizers; match it as \\{{name}}");
     outln!("      --shape-after 'name = `pat`'    the same, tried only where no built-in matched");
     outln!("      --kind 'name = PATTERN'         declare a kind: each match of PATTERN, after the");
@@ -1025,10 +1166,12 @@ fn print_usage() {
     outln!("      --shape --kind --let --declare  the declarations scan takes, read in order with --lib");
     outln!("      -m N                            the first N matches of each input alone");
     outln!("      -i [--explain] [--show-skipped] put each change to you first; -U applies every one");
+    outln!("      --require-match                 exit non-zero when nothing matches");
     outln!("    trex redact PATTERN [INPUT]...    mask every match, one * per character");
     outln!("      --keep 'card:last4, ip:octet1-2' leave the named fields unmasked");
     outln!("      --mask C                        another character, or a token per masked run");
     outln!("      -i [--explain] [--show-skipped] put each masking to you first; -U applies every one");
+    outln!("      --require-match                 exit non-zero when nothing matches");
     outln!("    trex templates [INPUT]...         each distinct record shape once with its count,");
     outln!("                                      varying positions as <kind>; --pattern spells");
     outln!("                                      it as a pattern; --rare [--cut N|P%] the rare ones");
@@ -1047,7 +1190,7 @@ fn print_usage() {
     outln!("      -n N                            show only the first N rows");
     outln!("      --hidden --no-ignore --binary   read what the walk skips, as a scan does");
     outln!("      --no-open                       read an archive or an executable whole, as a scan does");
-    outln!("      --sum C --avg C --min C --max C a column over capture C, each repeatable");
+    outln!("      --sum C --avg C --min C --max C a column of the saved name C, each repeatable");
     outln!("      --pN C                          the Nth percentile of C, N from 0 to 100: --p50, --p99");
     outln!("      --percentile METHOD             nearest (the default), linear, lower or hybrid");
     outln!("    trex index DIR...                 index a tree so a later scan opens only the");
@@ -1194,15 +1337,17 @@ fn print_usage() {
     outln!("    --filter NAME     bloom (default), cuckoo, or xor");
     outln!("    --verify          run a zero-false-negative check over the corpus");
     outln!();
-    outln!("BINDING & BACKREFERENCE:");
-    outln!("    P:name  bind      =name  backref      ::name  scoped bind (to \\B group)");
-    outln!("    =shape name / =case name / =notation name  fuzzy backref (up to a symmetry)");
+    outln!("SAVED NAMES:");
+    outln!("    P:name            save the text of P as name");
+    outln!("    =name             the same text again");
+    outln!("    ::name            save it only inside the enclosing \\B(...)");
+    outln!("    =case name, =shape name, =notation name  the text in another case, shape or notation");
     outln!();
     outln!("REWRITE TEMPLATE:");
-    outln!("    ${{name}}          render a named capture; ${{0}} the whole match");
-    outln!("    ${{name:upper}}    transform a capture (upper, lower, trim)");
-    outln!("    ${{pair.k}}        a register bound inside a bound pattern, named through it");
-    outln!("    ${{k[0]}}          one binding of a register bound under a repetition");
+    outln!("    ${{name}}          the text saved as name; ${{0}} the whole match");
+    outln!("    ${{name:upper}}    the text changed (upper, lower, trim)");
+    outln!("    ${{pair.k}}        the text saved as k inside the text saved as pair");
+    outln!("    ${{k[0]}}          the first text that a repetition saves as k");
     outln!("    $$               a literal dollar sign");
     outln!();
     outln!("STRUCTURAL LENSES (language-agnostic pattern macros):");
@@ -1386,13 +1531,13 @@ fn run_lib_tests(paths: &[String]) -> ExitCode {
 
 fn run_grammar(args: &[String]) -> ExitCode {
     const COMMAND: &str = "grammar";
-    const USAGE: &str = "usage: trex grammar GRAMMAR (FILE | --text STRING | --segment TEXT --dict FILE) [--grammar-text SRC] [--start RULE] [--count | --best | --prob | --list]";
+    const USAGE: &str = "usage: trex grammar (GRAMMAR | --grammar-text SRC) (FILE | --text STRING | --segment TEXT --dict FILE) [--start RULE] [--count | --best | --prob | --list]";
     if args.is_empty() {
         out::say!("{USAGE}");
         return ExitCode::FAILURE;
     }
     let mut grammar_src: Option<String> = None;
-    let mut input: Option<Vec<u8>> = None;
+    let mut text: Option<String> = None;
     let mut start: Option<String> = None;
     let mut count = false;
     let mut best = false;
@@ -1400,100 +1545,99 @@ fn run_grammar(args: &[String]) -> ExitCode {
     let mut list = false;
     let mut segment: Option<String> = None;
     let mut dict_path: Option<String> = None;
+    let mut paths: Vec<&str> = Vec::new();
 
-    // The first positional is the grammar file unless --grammar-text is
-    // given, and the next the input.
     let mut i = 0;
     let mut paths_only = false;
     while i < args.len() {
-        let arg = args[i].as_str();
-        if paths_only || !is_flag(arg) {
-            if grammar_src.is_none() {
-                match std::fs::read_to_string(arg) {
-                    Ok(s) => grammar_src = Some(s),
-                    Err(e) => {
-                        out::say!("trex: cannot read grammar {arg}: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            } else {
-                match read_input(arg) {
-                    Ok(b) => input = Some(b),
-                    Err(e) => {
-                        out::say!("trex: cannot read {arg}: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-            i += 1;
-            continue;
-        }
-        match arg {
+        match args[i].as_str() {
+            path if paths_only || !is_flag(path) => paths.push(path),
             "--" => paths_only = true,
             "-h" | "--help" => {
                 outln!("{USAGE}");
-                outln!("  parse the input against a token grammar");
-                outln!("  --count                the number of derivations");
-                outln!("  --best                 the most probable derivation's probability");
-                outln!("  --prob                 the total probability over every derivation");
+                outln!("  parse the input with a grammar over tokens and print its parse tree");
+                outln!("  --grammar-text SRC     the grammar itself, in place of a GRAMMAR file");
+                outln!("  --start RULE           the rule the input is parsed as; the first rule by default");
+                outln!("  --count                print the number of derivations");
+                outln!("  --best                 print the most probable derivation's probability");
+                outln!("  --prob                 print the total probability over every derivation");
                 outln!("  --segment TEXT --dict FILE  parse over the segmentations of run-together text;");
                 outln!("                         --list prints each tiling the grammar accepts");
                 outln!("  a FILE that begins with a dash goes after --");
                 return ExitCode::SUCCESS;
             }
-            "--grammar-text" => {
+            flag @ ("--grammar-text" | "--text" | "--start" | "--segment" | "--dict") => {
                 i += 1;
-                grammar_src = args.get(i).cloned();
-            }
-            "--text" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    out::say!("trex: --text needs a value");
+                let Some(value) = args.get(i).cloned() else {
+                    out::say!("trex: {flag} needs a value");
                     return ExitCode::FAILURE;
                 };
-                input = Some(v.clone().into_bytes());
-            }
-            "--start" => {
-                i += 1;
-                start = args.get(i).cloned();
+                match flag {
+                    "--grammar-text" => grammar_src = Some(value),
+                    "--text" if text.is_some() => return second_input(COMMAND, flag),
+                    "--text" => text = Some(value),
+                    "--start" => start = Some(value),
+                    "--segment" => segment = Some(value),
+                    _ => dict_path = Some(value),
+                }
             }
             "--count" => count = true,
             "--best" => best = true,
             "--prob" => prob = true,
             "--list" => list = true,
-            "--segment" => {
-                i += 1;
-                segment = args.get(i).cloned();
-            }
-            "--dict" => {
-                i += 1;
-                dict_path = args.get(i).cloned();
-            }
             flag => return unknown_flag(COMMAND, flag),
         }
         i += 1;
     }
 
-    let Some(grammar_src) = grammar_src else {
-        out::say!("trex grammar: no grammar given (pass a GRAMMAR file or --grammar-text SRC)");
-        return ExitCode::FAILURE;
+    // Without --grammar-text the first file is the grammar, and the next one
+    // the input.
+    let mut paths = paths.into_iter();
+    let grammar_src = match grammar_src {
+        Some(src) => src,
+        None => {
+            let Some(path) = paths.next() else {
+                out::say!("trex grammar: no grammar given (pass a GRAMMAR file or --grammar-text SRC)");
+                return ExitCode::FAILURE;
+            };
+            match trex::encoding::read_text(path) {
+                Ok(src) => src,
+                Err(e) => {
+                    out::say!("trex: cannot read grammar {path}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
     };
+    let path = paths.next();
+    let texts = [segment.as_ref().map(|_text| "--segment"), text.as_ref().map(|_text| "--text")];
+    if let Some(second) = texts.into_iter().chain([path, paths.next()]).flatten().nth(1) {
+        return second_input(COMMAND, second);
+    }
     let mut grammar = match trex::Grammar::parse(&grammar_src) {
         Ok(g) => g,
         Err(e) => {
-            out::say!("trex: grammar error at line {}: {}", e.line, e.msg);
+            out::say!("trex: {e}");
             return ExitCode::FAILURE;
         }
     };
     if let Some(s) = start {
+        if !grammar.rule_names().contains(&s.as_str()) {
+            out::say!("trex: the grammar declares no rule {s:?}");
+            return ExitCode::FAILURE;
+        }
         grammar = grammar.with_start(&s);
+    }
+    if [count, best, prob, list].into_iter().filter(|given| *given).count() > 1 {
+        out::say!("trex grammar: --list, --count, --best and --prob each say what is printed; give one");
+        return ExitCode::FAILURE;
     }
     if list && segment.is_none() {
         out::say!("trex grammar: --list lists the tilings --segment reads; give --segment TEXT --dict FILE");
         return ExitCode::FAILURE;
     }
-    if list && (count || best || prob) {
-        out::say!("trex grammar: --list, --count, --best and --prob each say what is printed; give one");
+    if prob && segment.is_some() {
+        out::say!("trex grammar: --segment takes --count, --best or --list; --prob is for a FILE or --text");
         return ExitCode::FAILURE;
     }
 
@@ -1506,7 +1650,7 @@ fn run_grammar(args: &[String]) -> ExitCode {
             out::say!("trex grammar: --segment needs --dict FILE");
             return ExitCode::FAILURE;
         };
-        let dict_src = match std::fs::read_to_string(&dpath) {
+        let dict_src = match trex::encoding::read_text(&dpath) {
             Ok(s) => s,
             Err(e) => {
                 out::say!("trex: cannot read dict {dpath}: {e}");
@@ -1530,16 +1674,26 @@ fn run_grammar(args: &[String]) -> ExitCode {
         outln!("{n}");
         return if n > 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
-
-    let Some(input) = input else {
-        out::say!("trex grammar: no input given (pass a FILE or --text STRING)");
+    if dict_path.is_some() {
+        out::say!("trex grammar: --dict gives the words that --segment TEXT is cut into; give --segment TEXT");
         return ExitCode::FAILURE;
+    }
+
+    let input = match (text, path) {
+        (Some(text), _) => text.into_bytes(),
+        (None, Some(path)) => match one_input(COMMAND, false, path) {
+            Ok(bytes) => bytes,
+            Err(failed) => return failed,
+        },
+        (None, None) => {
+            out::say!("trex grammar: no input given (pass a FILE or --text STRING)");
+            return ExitCode::FAILURE;
+        }
     };
 
-    // The semiring surfaces report a value over every derivation, which the
-    // single ordered-choice parse below cannot show: `--count` the number of
-    // derivations, `--best` the most probable derivation's probability under
-    // the grammar's `@p` weights, `--prob` the total probability.
+    // A value over every derivation of the input: `--count` is how many there
+    // are, `--best` the greatest probability that one of them has under the
+    // grammar's `@p` weights, and `--prob` the sum of their probabilities.
     if count {
         let n = grammar.count_parses(&input);
         outln!("{n}");
@@ -1601,8 +1755,7 @@ fn run_bpe_train(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             path if paths_only || !is_flag(path) => {
                 if corpus_path.is_some() {
-                    out::say!("trex bpe train: unexpected argument {path}");
-                    return ExitCode::FAILURE;
+                    return second_input("bpe train", path);
                 }
                 corpus_path = Some(path.to_string());
             }
@@ -1629,8 +1782,8 @@ fn run_bpe_train(args: &[String]) -> ExitCode {
     };
     let corpus = match read_input(&path) {
         Ok(b) => b,
-        Err(e) => {
-            out::say!("trex: cannot read {path}: {e}");
+        Err(why) => {
+            out::say!("trex: {why}");
             return ExitCode::FAILURE;
         }
     };
@@ -1651,39 +1804,35 @@ fn run_bpe_train(args: &[String]) -> ExitCode {
 }
 
 fn run_bpe_encode(args: &[String]) -> ExitCode {
+    const COMMAND: &str = "bpe encode";
     let mut text: Option<Vec<u8>> = None;
     let mut model_path: Option<String> = None;
     let mut i = 0;
     let mut paths_only = false;
     while i < args.len() {
         match args[i].as_str() {
-            path if paths_only || !is_flag(path) => {
-                if text.is_some() {
-                    out::say!("trex bpe encode: unexpected argument {path}");
-                    return ExitCode::FAILURE;
-                }
-                match std::fs::read(path) {
-                    Ok(b) => text = Some(b),
-                    Err(e) => {
-                        out::say!("trex: cannot read {path}: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
+            path if paths_only || !is_flag(path) => match one_input(COMMAND, text.is_some(), path) {
+                Ok(b) => text = Some(b),
+                Err(failed) => return failed,
+            },
             "--" => paths_only = true,
             "-h" | "--help" => {
                 print_bpe_help();
                 return ExitCode::SUCCESS;
             }
-            "--text" => {
+            flag @ ("--text" | "--model") => {
                 i += 1;
-                text = args.get(i).map(|s| s.clone().into_bytes());
+                let Some(value) = args.get(i).cloned() else {
+                    out::say!("trex: {flag} needs a value");
+                    return ExitCode::FAILURE;
+                };
+                match flag {
+                    "--model" => model_path = Some(value),
+                    _ if text.is_some() => return second_input(COMMAND, flag),
+                    _ => text = Some(value.into_bytes()),
+                }
             }
-            "--model" => {
-                i += 1;
-                model_path = args.get(i).cloned();
-            }
-            flag => return unknown_flag("bpe encode", flag),
+            flag => return unknown_flag(COMMAND, flag),
         }
         i += 1;
     }
@@ -1691,7 +1840,7 @@ fn run_bpe_encode(args: &[String]) -> ExitCode {
         out::say!("trex bpe encode: needs (--text STRING | FILE) and --model MODEL");
         return ExitCode::FAILURE;
     };
-    let model = match std::fs::read_to_string(&model_path) {
+    let model = match trex::encoding::read_text(&model_path) {
         Ok(s) => s,
         Err(e) => {
             out::say!("trex: cannot read model {model_path}: {e}");
@@ -1724,12 +1873,9 @@ fn run_observe(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -1780,6 +1926,9 @@ fn run_observe(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -1850,15 +1999,14 @@ fn run_observe(args: &[String]) -> ExitCode {
         out::listed(f.contested.len(), LINE_NS, |k, text| {
             let b = spans[f.contested[k]].0;
             let lo = b.saturating_sub(10);
-            let preview = String::from_utf8_lossy(&input[lo..(b + 14).min(input.len())])
-                .replace(['\n', '\t'], " ");
+            let preview = out::preview(&input[lo..(b + 14).min(input.len())]);
             line_to!(text, "    @{b:>6}  ...{preview}...");
         });
     }
     if show_field {
         let n = f.frames.len();
         let hop = (n / 24).max(1);
-        outln!("  vantage (causal | anticausal | centered | disagree), every {hop} {unit}s:");
+        outln!("  vantage (causal | anticausal | centered | disagree), {} {unit}s:", every(hop, n));
         let mut t = 0;
         while t < n {
             let fr = &f.frames[t];
@@ -1869,7 +2017,7 @@ fn run_observe(args: &[String]) -> ExitCode {
                     fr.causal, fr.anticausal, fr.centered, fr.disagreement
                 ),
                 Grain::Token | Grain::Super => {
-                    let w = String::from_utf8_lossy(&input[s..e]).replace(['\n', '\t'], " ");
+                    let w = out::preview(&input[s..e]);
                     outln!(
                         "    @{s:>6}  {:<14} c={:.2} a={:.2} m={:.2} |d|={:.2}",
                         format!("{w:.14}"),
@@ -1904,12 +2052,9 @@ fn run_gravity(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -1968,6 +2113,9 @@ fn run_gravity(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -2008,7 +2156,7 @@ fn run_gravity(args: &[String]) -> ExitCode {
             Grain::Byte => r.type_label(r.type_of(u)),
             Grain::Token | Grain::Super => {
                 let (s, e) = r.span_of(u);
-                String::from_utf8_lossy(&input[s..e]).replace(['\n', '\t', '\r'], " ")
+                out::preview(&input[s..e])
             }
         }
     };
@@ -2156,12 +2304,9 @@ fn run_context(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -2210,6 +2355,9 @@ fn run_context(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -2236,7 +2384,7 @@ fn run_context(args: &[String]) -> ExitCode {
         trex::context::Contexts::read_layered_without_folds(&toks, &input, &layered)
     };
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| toks[i].is_significant()).collect();
-    let text_of = |s: usize, e: usize| String::from_utf8_lossy(&input[s..e]).replace(['\n', '\t', '\r'], " ");
+    let text_of = |s: usize, e: usize| out::preview(&input[s..e]);
     outln!(
         "trex context ({} fold{}): {} bytes, {} tokens, {} supertokens",
         fold.name(),
@@ -2389,12 +2537,9 @@ fn run_clock(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -2428,6 +2573,9 @@ fn run_clock(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -2536,12 +2684,9 @@ fn run_units(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -2590,6 +2735,9 @@ fn run_units(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -2653,7 +2801,7 @@ fn run_units(args: &[String]) -> ExitCode {
     outln!(
         "  each unit (index, offset and text; the nearest earlier unit of its key and how many earlier units have it; the same of its shape; the seam before it; the bound after it{holding}):"
     );
-    let text_of = |s: usize, e: usize| String::from_utf8_lossy(&input[s..e]).replace(['\n', '\t', '\r'], " ");
+    let text_of = |s: usize, e: usize| out::preview(&input[s..e]);
     let earlier = |e: &trex::supertoken::Earlier| match e.nearest {
         Some(n) => format!("{n:>5} {:>3}", e.count),
         None => format!("{:>5} {:>3}", "-", e.count),
@@ -2706,12 +2854,9 @@ fn run_flow(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -2774,6 +2919,9 @@ fn run_flow(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -2826,7 +2974,7 @@ fn run_flow(args: &[String]) -> ExitCode {
         out::listed(f.frames.len().min(limit), LINE_NS, |k, text| {
             let fr = &f.frames[k];
             let (s, e) = span(k);
-            let w = String::from_utf8_lossy(&input[s..e]).replace('\n', "\\n");
+            let w = out::token_text(&input[s..e]);
             let arrow = match fr.direction {
                 1 => "up",
                 -1 => "down",
@@ -2852,7 +3000,7 @@ fn run_flow(args: &[String]) -> ExitCode {
         outln!("  analytic ({unit} -> amplitude | phase | frequency), latency {} {unit}s:", a.latency);
         out::listed(f.n_tokens.min(limit), 2 * LINE_NS, |k, text| {
             let (s, e) = span(k);
-            let w = String::from_utf8_lossy(&input[s..e]).replace('\n', "\\n");
+            let w = out::token_text(&input[s..e]);
             if k < read {
                 line_to!(
                     text,
@@ -2872,7 +3020,7 @@ fn run_flow(args: &[String]) -> ExitCode {
     }
     if show_reversals {
         outln!("  reversals ({}):", f.reversals.len());
-        list_previews(&input, f.reversals.len(), |k| f.reversals[k]);
+        list_places(&input, &f.reversals, limit, "reversals");
     }
     ExitCode::SUCCESS
 }
@@ -2896,12 +3044,9 @@ fn run_echo(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -2956,6 +3101,9 @@ fn run_echo(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -3004,8 +3152,7 @@ fn run_echo(args: &[String]) -> ExitCode {
     if recurring > 0 {
         outln!("  strongest echoes (top {} of {recurring}; first occurrence, count, period, gaps):", best.len());
         for fr in &best {
-            let w = String::from_utf8_lossy(&input[fr.start as usize..fr.end as usize])
-                .replace('\n', "\\n");
+            let w = out::token_text(&input[fr.start as usize..fr.end as usize]);
             let gaps = match (fr.recurrence(), fr.dispersion()) {
                 (Some(recurrence), Some(cv)) => format!("  {} (spread {cv:.3})", recurrence.name()),
                 _ => String::new(),
@@ -3023,8 +3170,7 @@ fn run_echo(args: &[String]) -> ExitCode {
         let keyed: Vec<_> = f.frames.iter().filter(|fr| fr.keyed).collect();
         out::listed(keyed.len().min(limit), LINE_NS, |k, text| {
             let fr = keyed[k];
-            let w = String::from_utf8_lossy(&input[fr.start as usize..fr.end as usize])
-                .replace('\n', "\\n");
+            let w = out::token_text(&input[fr.start as usize..fr.end as usize]);
             let lag = fr.back_lag.map_or("-".to_string(), |l| l.to_string());
             line_to!(
                 text,
@@ -3081,12 +3227,9 @@ fn run_relation(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -3121,6 +3264,9 @@ fn run_relation(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -3207,7 +3353,7 @@ fn run_relation(args: &[String]) -> ExitCode {
     }
     // The listings read the field; the numbers above are read without it.
     let listed = (show_edges || show_field).then(|| relation::analyze_across_cores(&toks, &input));
-    let word = |i: usize| String::from_utf8_lossy(&input[toks[i].span()]).into_owned();
+    let word = |i: usize| out::token_text(&input[toks[i].span()]);
     if let Some(f) = listed.as_ref().filter(|_| show_edges) {
         let named = |k: RelationKind, label: &str| {
             let edges: Vec<_> = f.edges_of(k).collect();
@@ -3295,12 +3441,9 @@ fn run_stress(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -3344,6 +3487,9 @@ fn run_stress(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -3393,7 +3539,7 @@ fn run_stress(args: &[String]) -> ExitCode {
         out::listed(f.frames.len().min(toks.len()).min(limit), LINE_NS, |k, text| {
             let (fr, t) = (&f.frames[k], &toks[k]);
             let (s, e) = (t.start(), t.end());
-            let w = String::from_utf8_lossy(&input[s..e]).replace('\n', "\\n");
+            let w = out::token_text(&input[s..e]);
             line_to!(
                 text,
                 "    {:<14} d={:>3} strain={:>5.0} load={:>6.0}",
@@ -3409,11 +3555,11 @@ fn run_stress(args: &[String]) -> ExitCode {
     }
     if show_peaks {
         outln!("  stress peaks ({}):", f.peaks.len());
-        list_previews(&input, f.peaks.len(), |k| f.peaks[k]);
+        list_places(&input, &f.peaks, limit, "peaks");
     }
     if show_fractures {
         outln!("  fractures ({}):", f.fractures.len());
-        list_previews(&input, f.fractures.len(), |k| f.fractures[k]);
+        list_places(&input, &f.fractures, limit, "fractures");
     }
     if show_indentation {
         let p = trex::nesting::IndentProfile::of_lines(&input, 0, input.len());
@@ -3436,11 +3582,8 @@ fn run_stress(args: &[String]) -> ExitCode {
                 p.opens[k], p.closes[k], p.unpaired_opens[k], p.unpaired_closes[k], met.closes, met.opens
             );
         }
-        let at: Vec<usize> = trex::nesting::unpaired(&toks).collect();
-        list_previews(&input, at.len().min(limit), |k| toks[at[k]].start());
-        if at.len() > limit {
-            outln!("    ... (+{} more brackets; raise --limit)", at.len() - limit);
-        }
+        let at: Vec<usize> = trex::nesting::unpaired(&toks).map(|k| toks[k].start()).collect();
+        list_places(&input, &at, limit, "brackets");
     }
     if let Some((full, units)) = &supers {
         let ctx = trex::profile::AxisCtx { stress: Some((&f, &toks)), ..trex::profile::AxisCtx::new(&input) };
@@ -3493,12 +3636,9 @@ fn run_magnitude(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => (input, path) = (Some(b), Some(arg)),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -3554,7 +3694,10 @@ fn run_magnitude(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
-                (input, path) = (Some(v.clone().into_bytes()), None);
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
+                input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
         }
@@ -3623,15 +3766,21 @@ fn run_magnitude(args: &[String]) -> ExitCode {
         .enumerate()
         .max_by(|a, b| cmp(&a.1.magnitude, &b.1.magnitude))
     {
-        let tok = String::from_utf8_lossy(&input[toks[idx].span()]);
-        outln!("  peak magnitude: {:.2} at '{}'", fr.magnitude, tok.trim());
+        let token = out::token_text(&input[toks[idx].span()]);
+        let length = token.chars().count();
+        if length > PEAK_SHOWN {
+            let first: String = token.chars().take(PEAK_SHOWN).collect();
+            outln!("  peak magnitude: {:.2} at '{first}', the first {PEAK_SHOWN} of the token's {length} characters", fr.magnitude);
+        } else {
+            outln!("  peak magnitude: {:.2} at '{token}'", fr.magnitude);
+        }
     }
     if show_field {
         outln!("  per-token (token -> magnitude | gradient | energy):");
         out::listed(f.frames.len().min(toks.len()).min(limit), LINE_NS, |k, text| {
             let (fr, t) = (&f.frames[k], &toks[k]);
             let (s, e) = (t.start(), t.end());
-            let w = String::from_utf8_lossy(&input[s..e]).replace('\n', "\\n");
+            let w = out::token_text(&input[s..e]);
             line_to!(
                 text,
                 "    {:<14} m={:>6.2} dm={:>+6.2} E={:>7.1}",
@@ -3647,16 +3796,18 @@ fn run_magnitude(args: &[String]) -> ExitCode {
     }
     if show_jumps {
         outln!("  scale discontinuities ({} jump(s)):", f.jumps.len());
-        list_previews(&input, f.jumps.len(), |k| f.jumps[k]);
+        list_places(&input, &f.jumps, limit, "jumps");
     }
     if show_outliers {
         let o = f.outliers();
         outln!("  scale outliers ({}):", o.len());
-        out::listed(o.len(), LINE_NS, |k, text| {
+        out::listed(o.len().min(limit), LINE_NS, |k, text| {
             let idx = o[k];
-            let tok = String::from_utf8_lossy(&input[toks[idx].span()]);
-            line_to!(text, "    '{}'  m={:.2}", tok.trim(), f.frames[idx].magnitude);
+            line_to!(text, "    '{}'  m={:.2}", out::token_text(&input[toks[idx].span()]), f.frames[idx].magnitude);
         });
+        if o.len() > limit {
+            outln!("    ... (+{} more outliers; raise --limit)", o.len() - limit);
+        }
     }
     if show_energy {
         let mut idx: Vec<usize> = (0..f.frames.len()).collect();
@@ -3672,8 +3823,7 @@ fn run_magnitude(args: &[String]) -> ExitCode {
         // total.
         outln!("  heaviest points (top {} of {of} by local energy):", idx.len());
         for &k in &idx {
-            let tok = String::from_utf8_lossy(&input[toks[k].span()]);
-            outln!("    '{}'  E={:.1}", tok.trim(), f.frames[k].energy);
+            outln!("    '{}'  E={:.1}", out::token_text(&input[toks[k].span()]), f.frames[k].energy);
         }
     }
     if show_numbers {
@@ -3747,12 +3897,9 @@ fn run_shape(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -3805,6 +3952,9 @@ fn run_shape(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -3889,7 +4039,7 @@ fn run_shape(args: &[String]) -> ExitCode {
         outln!("  template regions (byte span -> shape-period):");
         out::listed(regions.len(), LINE_NS, |k, text| {
             let (s, e, p) = regions[k];
-            let preview = String::from_utf8_lossy(&input[s..(s + 28).min(e)]).replace(['\n', '\t'], " ");
+            let preview = out::preview(&input[s..(s + 28).min(e)]);
             line_to!(text, "    [{s:>8}..{e:<8}] period {p:<4} {preview}");
         });
     }
@@ -3902,7 +4052,7 @@ fn run_shape(args: &[String]) -> ExitCode {
         out::listed(field.frames.len().min(toks.len()).min(limit), LINE_NS, |k, text| {
             let (f, t) = (&field.frames[k], &toks[k]);
             let (s, e) = (t.start(), t.end());
-            let w = String::from_utf8_lossy(&input[s..e]).replace('\n', "\\n");
+            let w = out::token_text(&input[s..e]);
             line_to!(
                 text,
                 "    {:<14} cls={:08x} per={:<3} str={:.2} nov={:.2}",
@@ -3953,12 +4103,9 @@ fn run_spectral(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -4005,6 +4152,9 @@ fn run_spectral(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -4047,7 +4197,7 @@ fn run_spectral(args: &[String]) -> ExitCode {
             while end > start && end < input.len() && input[end] & 0xC0 == 0x80 {
                 end -= 1;
             }
-            let preview = String::from_utf8_lossy(&input[start..end]).replace(['\n', '\t'], " ");
+            let preview = out::preview(&input[start..end]);
             let label = match kind {
                 trex::shape::RegionKind::Table(p) => format!("table(p{p})"),
                 other => format!("{other:?}").to_lowercase(),
@@ -4304,23 +4454,22 @@ fn run_memory(args: &[String]) -> ExitCode {
     let mut limit = usize::MAX;
     let mut limit_given = false;
     let mut grain = trex::ast::Grain::Byte;
+    let mut layers = LayerFlags::default();
     let mut decls = trex::Declarations::new();
     let mut i = 0;
     let mut paths_only = false;
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
         }
         take_declaration_or_fail!(args, i, decls);
+        take_layer_or_fail!(COMMAND, args, i, layers);
         match arg {
             "--" => paths_only = true,
             "-h" | "--help" => {
@@ -4345,6 +4494,9 @@ fn run_memory(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -4355,12 +4507,18 @@ fn run_memory(args: &[String]) -> ExitCode {
         out::say!("trex memory: no input given (pass a FILE or --text STRING)");
         return ExitCode::FAILURE;
     };
+    let layered = layer_or_fail!(COMMAND, layers, grain, &input);
     let toks = lex_declared(&input, &decls, false);
     let memory = trex::dependence::read(&input, &toks);
-    // The supertokens, at the supertoken grain.
-    let units = (grain == trex::ast::Grain::Super).then(|| trex::supertoken::supertokens_from(&toks, &input));
+    let units = (grain == trex::ast::Grain::Super).then(|| layered.units(&toks, &input));
     match &units {
-        Some(units) => outln!("trex memory (super grain): {} bytes, {} tokens, {} supertokens", memory.bytes.units, memory.tokens.units, units.len()),
+        Some(units) => outln!(
+            "trex memory (super grain{}): {} bytes, {} tokens, {} supertokens",
+            layer_said(&layered),
+            memory.bytes.units,
+            memory.tokens.units,
+            units.len()
+        ),
         None => outln!("trex memory: {} bytes, {} tokens", memory.bytes.units, memory.tokens.units),
     }
     print_dependence("bytes", "byte", &memory.bytes, trex::dependence::BYTE_DECAY_FROM, limit);
@@ -4456,9 +4614,8 @@ fn run_compress(args: &[String]) -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             path if paths_only || !is_flag(path) => {
-                if file.is_some() {
-                    out::say!("trex compress: unexpected argument {path}");
-                    return ExitCode::FAILURE;
+                if file.is_some() || text.is_some() {
+                    return second_input("compress", path);
                 }
                 file = Some(path.to_string());
             }
@@ -4481,7 +4638,14 @@ fn run_compress(args: &[String]) -> ExitCode {
             }
             "--text" => {
                 i += 1;
-                text = args.get(i).cloned();
+                let Some(v) = args.get(i) else {
+                    out::say!("trex: --text needs a value");
+                    return ExitCode::FAILURE;
+                };
+                if file.is_some() || text.is_some() {
+                    return second_input("compress", "--text");
+                }
+                text = Some(v.clone());
             }
             "--max-bytes" => {
                 i += 1;
@@ -4504,7 +4668,8 @@ fn run_compress(args: &[String]) -> ExitCode {
                 outln!("  --prior-cache DIR      map the baked prior from DIR, writing it there on the first");
                 outln!("                         run, instead of decoding it every run");
                 outln!("  --max-bytes N          code the first N bytes");
-                outln!("  --chunks N             code N slices across the cores, 0 for every core (1 by default)");
+                outln!("  --no-open              read a compressed file as the bytes it is, and not as the text in it");
+                outln!("  --chunks N            code N slices across the cores, 0 for every core (1 by default)");
                 outln!("  --gpu, --hybrid        code on the device, or on the device and the CPU at once");
                 outln!("  --second-mixer         a second mixer beside the shipped one, its weights chosen by");
                 outln!("                         the stream's rhythm (the power and the group delay of a");
@@ -4523,8 +4688,8 @@ fn run_compress(args: &[String]) -> ExitCode {
     } else if let Some(f) = &file {
         match read_input(f) {
             Ok(b) => b,
-            Err(e) => {
-                out::say!("trex compress: {f}: {e}");
+            Err(why) => {
+                out::say!("trex compress: {why}");
                 return ExitCode::FAILURE;
             }
         }
@@ -4661,6 +4826,18 @@ fn run_compress(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Which of `n` entries a list with a step of `hop` shows: `all 9`, or
+/// `every 10 of 249`.
+fn every(hop: usize, n: usize) -> String {
+    if hop == 1 { format!("all {n}") } else { format!("every {hop} of {n}") }
+}
+
+/// Which of `n` entries a list of at most `limit` shows: `all 9`, or
+/// `the first 3 of 9`.
+fn first(limit: usize, n: usize) -> String {
+    if limit >= n { format!("all {n}") } else { format!("the first {limit} of {n}") }
+}
+
 /// List the supertokens `units` of `input` at the supertoken grain, each read
 /// over its tile by `figures`, given the unit's index and its tile: about 24
 /// spread evenly, or the first `limit`, under a line naming what the figures
@@ -4677,19 +4854,19 @@ fn list_units(
     let tiles = trex::supertoken::tile_spans(units, input.len()).enumerate();
     let shown: Vec<(usize, (usize, usize))> = match limit {
         Some(limit) => {
-            outln!("  each supertoken over its tile ({what}), the first {} of {n}:", n.min(limit));
+            outln!("  each supertoken over its tile ({what}), {}:", first(limit, n));
             tiles.take(limit).collect()
         }
         None => {
             let hop = (n / 24).max(1);
-            outln!("  each supertoken over its tile ({what}), every {hop} of {n}:");
+            outln!("  each supertoken over its tile ({what}), {}:", every(hop, n));
             tiles.step_by(hop).collect()
         }
     };
     out::listed(shown.len(), 2 * LINE_NS, |i, text| {
         let (k, tile) = shown[i];
         let u = &units[k];
-        let w = String::from_utf8_lossy(&input[u.start..u.end]).replace(['\n', '\r', '\t'], " ");
+        let w = out::preview(&input[u.start..u.end]);
         line_to!(text, "    @{:>6}  {:<14} {}", u.start, format!("{w:.14}"), figures(k, tile));
     });
     if let Some(limit) = limit
@@ -4707,12 +4884,12 @@ fn list_number_tiles(read: &trex::numbers::LensNumbers, tiles: &[trex::numbers::
     let through = read.path.join(" ");
     let shown: Vec<usize> = match limit {
         Some(limit) => {
-            outln!("  each supertoken's numbers over its tile (read through {through}), the first {} of {n}:", n.min(limit));
+            outln!("  each supertoken's numbers over its tile (read through {through}), {}:", first(limit, n));
             (0..n.min(limit)).collect()
         }
         None => {
             let hop = (n / 24).max(1);
-            outln!("  each supertoken's numbers over its tile (read through {through}), every {hop} of {n}:");
+            outln!("  each supertoken's numbers over its tile (read through {through}), {}:", every(hop, n));
             (0..n).step_by(hop).collect()
         }
     };
@@ -4733,9 +4910,18 @@ fn list_number_tiles(read: &trex::numbers::LensNumbers, tiles: &[trex::numbers::
 fn list_previews(input: &[u8], n: usize, at: impl Fn(usize) -> usize + Sync) {
     out::listed(n, LINE_NS, |k, text| {
         let b = at(k);
-        let preview = String::from_utf8_lossy(&input[b..(b + 24).min(input.len())]).replace('\n', " ");
+        let preview = out::preview(&input[b..(b + 24).min(input.len())]);
         line_to!(text, "    @{b:>6}  {preview}");
     });
+}
+
+/// Lists the first `limit` of `places`, byte offsets of `input`, as
+/// [`list_previews`] does, and says how many more of `what` there are.
+fn list_places(input: &[u8], places: &[usize], limit: usize, what: &str) {
+    list_previews(input, places.len().min(limit), |k| places[k]);
+    if places.len() > limit {
+        outln!("    ... (+{} more {what}; raise --limit)", places.len() - limit);
+    }
 }
 
 /// The grain a `--grain` flag at `args[i]` names, for `command`'s messages.
@@ -4767,12 +4953,9 @@ fn run_redundancy(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -4804,6 +4987,9 @@ fn run_redundancy(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -4926,12 +5112,9 @@ fn run_seam(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -4993,7 +5176,7 @@ fn run_seam(args: &[String]) -> ExitCode {
             #[cfg(feature = "compress")]
             "--warm-file" => {
                 i += 1;
-                warm_file = args.get(i).cloned();
+                warm_file = Some(flag_value_or_fail!("seam", args, i, "--warm-file"));
             }
             #[cfg(feature = "compress")]
             "--warm-bytes" => {
@@ -5005,9 +5188,11 @@ fn run_seam(args: &[String]) -> ExitCode {
                 let inp = args.get(i + 1).cloned();
                 let outp = args.get(i + 2).cloned();
                 i += 2;
-                if let (Some(a), Some(b)) = (inp, outp) {
-                    build_model = Some((a, b));
-                }
+                let (Some(a), Some(b)) = (inp, outp) else {
+                    out::say!("trex seam: --build-model needs CORPUS OUT");
+                    return ExitCode::FAILURE;
+                };
+                build_model = Some((a, b));
             }
             #[cfg(feature = "compress")]
             "--merge-model" => {
@@ -5073,7 +5258,7 @@ fn run_seam(args: &[String]) -> ExitCode {
             #[cfg(feature = "compress")]
             "--archive-dir" => {
                 i += 1;
-                archive_dir = args.get(i).cloned();
+                archive_dir = Some(flag_value_or_fail!("seam", args, i, "--archive-dir"));
             }
             #[cfg(feature = "compress")]
             "--chunks" => {
@@ -5127,6 +5312,9 @@ fn run_seam(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -5142,8 +5330,8 @@ fn run_seam(args: &[String]) -> ExitCode {
     if let Some((corpus_path, out_path)) = build_model {
         let corpus = match read_input(&corpus_path) {
             Ok(b) => b,
-            Err(e) => {
-                out::say!("trex: cannot read {corpus_path}: {e}");
+            Err(why) => {
+                out::say!("trex: {why}");
                 return ExitCode::FAILURE;
             }
         };
@@ -5307,11 +5495,13 @@ fn run_seam(args: &[String]) -> ExitCode {
             Ok(rd) => {
                 for entry in rd.flatten() {
                     let p = entry.path();
-                    if p.is_file()
-                        && let Ok(b) = read_input(&p)
-                        && !b.is_empty()
-                    {
-                        files.push((p.display().to_string(), b));
+                    if !p.is_file() {
+                        continue;
+                    }
+                    match read_input(&p) {
+                        Ok(b) if b.is_empty() => {}
+                        Ok(b) => files.push((p.display().to_string(), b)),
+                        Err(why) => out::say!("trex seam: {why}"),
                     }
                 }
             }
@@ -5384,7 +5574,13 @@ fn run_seam(args: &[String]) -> ExitCode {
         }
         let warm_seed: Vec<u8> = match &warm_file {
             Some(p) => {
-                let mut s = read_input(p).unwrap_or_default();
+                let mut s = match read_input(p) {
+                    Ok(text) => text,
+                    Err(why) => {
+                        out::say!("trex seam: {why}");
+                        return ExitCode::FAILURE;
+                    }
+                };
                 if let Some(k) = warm_bytes {
                     s.truncate(k);
                 }
@@ -5591,14 +5787,14 @@ fn run_siblings(args: &[String]) -> ExitCode {
         if paths_only || !is_flag(arg) {
             // Each file is decoded the way a scan decodes a file, and a binary
             // file is refused by name, since siblings compares text files.
-            match std::fs::read(arg) {
+            match read_undecoded(std::path::Path::new(arg)) {
                 Ok(raw) if trex::files::is_binary(&raw) => {
                     out::say!("trex siblings: {arg} holds a NUL byte and is binary; siblings compares text files");
                     return ExitCode::FAILURE;
                 }
                 Ok(raw) => inputs.push(trex::encoding::decode(raw)),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
+                Err(why) => {
+                    out::say!("trex: {why}");
                     return ExitCode::FAILURE;
                 }
             }
@@ -5785,12 +5981,9 @@ fn run_orbit(args: &[String]) -> ExitCode {
     while i < args.len() {
         let arg = args[i].as_str();
         if paths_only || !is_flag(arg) {
-            match read_input(arg) {
+            match one_input(COMMAND, input.is_some(), arg) {
                 Ok(b) => input = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {arg}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             }
             i += 1;
             continue;
@@ -5844,6 +6037,9 @@ fn run_orbit(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if input.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 input = Some(v.clone().into_bytes());
             }
             flag => return unknown_flag(COMMAND, flag),
@@ -5991,6 +6187,7 @@ fn run_orbit(args: &[String]) -> ExitCode {
 
 fn run_prefilter(args: &[String]) -> ExitCode {
     use trex::prefilter::{BloomFilter, CuckooFilter, Membership, XorFilter};
+    const COMMAND: &str = "prefilter";
 
     let mut corpus: Option<Vec<u8>> = None;
     let mut literals: Vec<Vec<u8>> = Vec::new();
@@ -6001,12 +6198,9 @@ fn run_prefilter(args: &[String]) -> ExitCode {
     let mut paths_only = false;
     while i < args.len() {
         match args[i].as_str() {
-            path if paths_only || !is_flag(path) => match read_input(path) {
+            path if paths_only || !is_flag(path) => match one_input(COMMAND, corpus.is_some(), path) {
                 Ok(b) => corpus = Some(b),
-                Err(e) => {
-                    out::say!("trex: cannot read {path}: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(failed) => return failed,
             },
             "--" => paths_only = true,
             "-h" | "--help" => {
@@ -6025,6 +6219,9 @@ fn run_prefilter(args: &[String]) -> ExitCode {
                     out::say!("trex: --text needs a value");
                     return ExitCode::FAILURE;
                 };
+                if corpus.is_some() {
+                    return second_input(COMMAND, "--text");
+                }
                 corpus = Some(v.clone().into_bytes());
             }
             "--literal" => {
@@ -6044,9 +6241,13 @@ fn run_prefilter(args: &[String]) -> ExitCode {
                 which = v.clone();
             }
             "--verify" => verify = true,
-            flag => return unknown_flag("prefilter", flag),
+            flag => return unknown_flag(COMMAND, flag),
         }
         i += 1;
+    }
+    if literals.is_empty() && !verify {
+        out::say!("trex prefilter: nothing to check; give --literal TEXT or --verify");
+        return ExitCode::FAILURE;
     }
 
     let Some(corpus) = corpus else {

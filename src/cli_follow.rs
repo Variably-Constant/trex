@@ -21,7 +21,7 @@ use trex::report::Members;
 use trex::window::{Asked, Select};
 
 use crate::cli_files::{ScanHow, Scanning, scan_found, whole_line_matches};
-use crate::cli_window::{Part, read_part};
+use crate::cli_window::{Part, read_part_to_search};
 
 /// How a stream's committed matches print: the report a scan asked for, as
 /// the same printers write it for a whole input.
@@ -85,11 +85,6 @@ impl<'a> StreamRun<'a> {
             printed: 0,
             seen: vec![false; members],
         }
-    }
-
-    /// Whether a match can be printed before the input ends.
-    pub(crate) fn commits_early(&self) -> bool {
-        self.stream.commits_early()
     }
 
     /// Whether the report has printed all it will: `-m`'s count, or under
@@ -195,6 +190,7 @@ impl Held<'_> {
         if matches.is_empty() {
             return;
         }
+        crate::out::found();
         let set_members = self.scanning.set().map(|set| Members { set, of: &members });
         if let Some(t) = p.format {
             for (k, m) in matches.iter().enumerate() {
@@ -334,6 +330,7 @@ pub(crate) fn stream_stdin(scanning: &Scanning, report: &StreamReport<'_>) -> Ex
             crate::out::say!("trex: - holds a NUL byte and is binary; --binary scans it");
             return ExitCode::FAILURE;
         }
+        crate::cli_grep::watch(&piece);
         run.push(&piece, &print, &mut out);
     }
     if !opened {
@@ -345,14 +342,14 @@ pub(crate) fn stream_stdin(scanning: &Scanning, report: &StreamReport<'_>) -> Ex
             crate::out::say!("trex: - holds a NUL byte and is binary; --binary scans it");
             return ExitCode::FAILURE;
         }
+        crate::cli_grep::watch(&opening);
         run.push(&opening, &print, &mut out);
     }
-    let early = run.commits_early();
     let printed = run.finish(&print, &mut out);
-    if !early && total > 0 {
-        crate::out::say!(
-            "trex: {total} bytes retained until the stream ended; a match of this pattern cannot commit before the end, since it reads a content guard, a lookaround reaching past its lines, a field anchor or a whole-stream axis"
-        );
+    if total > 0
+        && let Some(why) = trex::streaming::waits_for_the_end(scanning.patterns())
+    {
+        crate::out::say!("trex: {why}, so the matches were printed only at its end, after {total} bytes");
     }
     if !json && format.is_none() && printed == 0 {
         crate::out::line("no match");
@@ -380,6 +377,7 @@ fn scan_stdin_whole(
         return ExitCode::FAILURE;
     }
     let input = trex::encoding::decode(opening);
+    crate::cli_grep::watch(&input);
     let how = ScanHow {
         backend: trex::Backend::Auto,
         dual_grain: false,
@@ -396,6 +394,9 @@ fn scan_stdin_whole(
     let capture_kinds = scanning.capture_kinds();
     let value_view = crate::ValueView { kinds: &capture_kinds, style: report.style, clock: trex::Clock::current() };
     let index = LineIndex::new(&input);
+    if !matches.is_empty() {
+        crate::out::found();
+    }
     if let Some(t) = report.format {
         crate::cli_files::print_formatted("-", &input, &matches, &index, t, members, None, false, None);
     } else if report.json {
@@ -444,12 +445,16 @@ fn say_change(name: &str, change: &Change, doing: &str) {
     }
 }
 
-/// Say that no match of the pattern can be final before its input ends,
-/// which a followed file never does.
-fn say_uncommittable(command: &str) {
-    crate::out::say!(
-        "trex {command}: no match of this pattern is final before its input ends, since it reads a content guard, a field anchor, a token assertion or a whole-input axis, and a followed file does not end; run it without --follow"
-    );
+/// Whether a followed file can give matches of every one of `patterns`; one that
+/// needs the whole input is named in a message of `trex COMMAND`.
+fn can_follow<'p>(command: &str, patterns: impl IntoIterator<Item = &'p trex::ast::Pattern>) -> bool {
+    match trex::streaming::waits_for_the_end(patterns) {
+        Some(why) => {
+            crate::out::say!("trex {command}: {why}, and a followed file has no end; run it without --follow");
+            false
+        }
+        None => true,
+    }
 }
 
 /// Scan each file from its window on, then follow it as it grows, printing
@@ -462,14 +467,13 @@ pub(crate) fn follow_scan(
     shapes: &trex::ShapeSet,
     p: &StreamPrint<'_>,
 ) -> ExitCode {
-    if !StreamRun::new(scanning, shapes, "", 0, None).commits_early() {
-        say_uncommittable("scan");
+    if !can_follow("scan", scanning.patterns()) {
         return ExitCode::FAILURE;
     }
     // A report placing a match on its line needs the lines ahead of a tail,
     // and the follow continues the tail's offsets, so it is placed.
     let numbers = p.prefixed || p.format.is_some_and(trex::Template::reads_place);
-    let asked = Asked { numbers, offsets: true, binary: f.binary, units: false, undecoded: f.undecoded };
+    let asked = Asked { numbers, offsets: true, binary: f.binary, units: false, undecoded: f.undecoded, growing: true };
     let mut inputs = f.inputs;
     let mut names: Vec<String> = Vec::new();
     let mut failed = f.failed;
@@ -487,7 +491,7 @@ pub(crate) fn follow_scan(
         let k = names.len();
         names.push(src.name());
         members |= matches!(src, Source::Member { .. });
-        let part = match read_part(src, f.select, f.unit, asked) {
+        let part = match read_part_to_search(src, f.select, f.unit, asked) {
             Ok(part) => part,
             Err(e) => {
                 crate::out::say!("trex: cannot read {}: {e}", names[k]);
@@ -509,14 +513,14 @@ pub(crate) fn follow_scan(
             continue;
         };
         runs.push(run);
-        decoders.push(Incremental::after(part.encoding));
+        decoders.push(part.decoder());
         owners.push(k);
         followees.push((path.clone(), part.input_len));
     }
     let exit = |failed: bool| if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS };
     if runs.is_empty() {
         if members {
-            crate::out::say!("trex: the members of an archive are scanned once and not followed");
+            crate::out::say!("trex: an archive or a compressed file is scanned once and not followed");
         }
         return exit(failed);
     }
@@ -555,9 +559,10 @@ pub(crate) fn follow_scan(
             }
             other => {
                 say_change(name, &other, "scanning it");
+                let cut_short = std::mem::replace(&mut decoders[i], from_start(f.undecoded)).finish();
+                runs[i].push(&cut_short, p, &mut out);
                 let fresh = StreamRun::new(scanning, shapes, name, 0, Some(0));
                 let printed = std::mem::replace(&mut runs[i], fresh).finish(p, &mut out);
-                decoders[i] = from_start(f.undecoded);
                 // The file now under the name is a new input, whose `-m` count
                 // starts again unless `--keep-count` carries the old one's on.
                 if p.keep_count {
@@ -593,8 +598,7 @@ pub(crate) fn follow_rules(
         );
         return ExitCode::FAILURE;
     }
-    if !scan.stream(None, 0, None, None).commits_early() {
-        say_uncommittable("scan");
+    if !can_follow("scan", scan.rules().iter().map(|rule| &rule.pattern)) {
         return ExitCode::FAILURE;
     }
     let mut names: Vec<String> = Vec::new();
@@ -626,7 +630,7 @@ pub(crate) fn follow_rules(
         let k = names.len();
         names.push(src.name());
         members |= matches!(src, Source::Member { .. });
-        let part = match read_part(src, run.windowing.select, &run.unit, asked) {
+        let part = match read_part_to_search(src, run.windowing.select, &run.unit, asked) {
             Ok(part) => part,
             Err(e) => {
                 crate::out::say!("trex: cannot read {}: {e}", names[k]);
@@ -650,7 +654,7 @@ pub(crate) fn follow_rules(
         };
         streams.push(stream);
         printed.push(count);
-        decoders.push(Incremental::after(part.encoding));
+        decoders.push(part.decoder());
         owners.push(k);
         followees.push((path.clone(), part.input_len));
     }
@@ -658,7 +662,7 @@ pub(crate) fn follow_rules(
     let exit = |failed: bool, errors: usize| if failed || errors > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS };
     if streams.is_empty() {
         if members {
-            crate::out::say!("trex: the members of an archive are scanned once and not followed");
+            crate::out::say!("trex: an archive or a compressed file is scanned once and not followed");
         }
         return exit(failed, errors);
     }
@@ -697,9 +701,10 @@ pub(crate) fn follow_rules(
             }
             other => {
                 say_change(name, &other, "scanning it");
+                let cut_short = std::mem::replace(&mut decoders[i], from_start(asked.undecoded)).finish();
+                print(streams[i].push(&cut_short), &mut printed[i], &mut errors);
                 let fresh = scan.stream(Some(name.as_str()), 0, Some(0), None);
                 print(std::mem::replace(&mut streams[i], fresh).finish(), &mut printed[i], &mut errors);
-                decoders[i] = from_start(asked.undecoded);
                 // The file now under the name is a new input, whose `-m` count
                 // starts again unless `--keep-count` carries the old one's on.
                 if !run.keep_count {
@@ -712,10 +717,41 @@ pub(crate) fn follow_rules(
     }
 }
 
-/// The edits a followed rewrite or redaction makes at a batch of committed
-/// matches: the bytes held and the matches' spans in them, to edits of those
-/// bytes.
+/// The edits a followed rewrite makes at a batch of committed matches: the bytes
+/// held and the matches' spans in them, to edits of those bytes.
 pub(crate) type EditsAt<'a> = dyn FnMut(&[u8], &[trex::Span]) -> Vec<Edit> + 'a;
+
+/// The edits a followed redaction makes at a batch of matches, those inside
+/// quoted strings among them: the bytes held and the matches in them, to edits
+/// of those bytes.
+pub(crate) type MatchEdits<'a> = dyn FnMut(&[u8], &[trex::Match]) -> Vec<Edit> + 'a;
+
+/// How a followed file is edited.
+pub(crate) enum Edits<'e, 'f> {
+    Rewrite(&'e mut EditsAt<'f>),
+    Redaction(&'e mut MatchEdits<'f>),
+}
+
+impl Edits<'_, '_> {
+    /// The output that `bytes`, the next of the input of `stream`, settles.
+    fn push(&mut self, stream: &mut trex::EditStream, bytes: &[u8], limit: Option<usize>) -> Vec<u8> {
+        let made: Result<Vec<u8>, std::convert::Infallible> = match self {
+            Edits::Rewrite(edits) => stream.push(bytes, limit, &mut |held, _base, spans| Ok(edits(held, spans))),
+            Edits::Redaction(edits) => stream.push_with_strings(bytes, &mut |held, found| Ok(edits(held, found))),
+        };
+        made.unwrap_or_else(|never| match never {})
+    }
+
+    /// The rest of the output of `stream`, whose input ends here, and how many
+    /// matches a rewrite edited in all.
+    fn finish(&mut self, stream: trex::EditStream, limit: Option<usize>) -> (Vec<u8>, usize) {
+        let made: Result<(Vec<u8>, usize), std::convert::Infallible> = match self {
+            Edits::Rewrite(edits) => stream.finish(limit, &mut |held, _base, spans| Ok(edits(held, spans))),
+            Edits::Redaction(edits) => stream.finish_with_strings(&mut |held, found| Ok(edits(held, found))).map(|rest| (rest, 0)),
+        };
+        made.unwrap_or_else(|never| match never {})
+    }
+}
 
 /// How many matches a followed edit makes: `-m`, and whether `--keep-count`
 /// carries the count through a truncation or rotation rather than starting it
@@ -737,32 +773,25 @@ pub(crate) fn follow_edit(
     pattern: &trex::ast::Pattern,
     shapes: &trex::ShapeSet,
     count: EditCount,
-    edits: &mut EditsAt<'_>,
+    mut edits: Edits<'_, '_>,
 ) -> ExitCode {
     let name = path.display().to_string();
     let scanner = || trex::StreamScanner::with_shapes(pattern.clone(), shapes.clone());
-    let mut stream = trex::EditStream::new(scanner(), part.base(), 0);
-    if !stream.commits_early() {
-        say_uncommittable(command);
+    if !can_follow(command, [pattern]) {
         return ExitCode::FAILURE;
     }
-    let mut edits_at = |held: &[u8], _base: usize, spans: &[trex::Span]| -> Result<Vec<Edit>, std::convert::Infallible> {
-        Ok(edits(held, spans))
-    };
+    let mut stream = trex::EditStream::new(scanner(), part.base(), 0);
     let limit = count.max_count;
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    let mut written = |bytes: Result<Vec<u8>, std::convert::Infallible>| {
-        let bytes = bytes.unwrap_or_else(|never| match never {});
-        match out.write_all(&bytes).and_then(|()| out.flush()) {
-            Ok(()) => true,
-            Err(e) => {
-                crate::out::say!("trex: cannot write the standard output: {e}");
-                false
-            }
+    let mut written = |bytes: &[u8]| match out.write_all(bytes).and_then(|()| out.flush()) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::out::say!("trex: cannot write the standard output: {e}");
+            false
         }
     };
-    if !written(stream.push(&part.text, limit, &mut edits_at)) {
+    if !written(&edits.push(&mut stream, &part.text, limit)) {
         return ExitCode::FAILURE;
     }
     let mut follower = match Follower::new(&[(path.to_path_buf(), part.input_len)]) {
@@ -775,7 +804,7 @@ pub(crate) fn follow_edit(
     if let Some(why) = follower.unnotified() {
         crate::out::say!("trex: no change notifications ({why}); looking at the file once a second");
     }
-    let mut decoder = Incremental::after(part.encoding);
+    let mut decoder = part.decoder();
     loop {
         let change = match follower.wait() {
             Ok((_, change)) => change,
@@ -787,24 +816,26 @@ pub(crate) fn follow_edit(
         match change {
             Change::Appended { bytes, .. } => {
                 let text = decoder.decode(&bytes);
-                if !written(stream.push(&text, limit, &mut edits_at)) {
+                if !written(&edits.push(&mut stream, &text, limit)) {
                     return ExitCode::FAILURE;
                 }
             }
             other => {
                 say_change(&name, &other, "reading it");
+                let cut_short = std::mem::replace(&mut decoder, from_start(part.undecoded)).finish();
+                if !written(&edits.push(&mut stream, &cut_short, limit)) {
+                    return ExitCode::FAILURE;
+                }
                 let old = std::mem::replace(&mut stream, trex::EditStream::new(scanner(), 0, 0));
-                let ended = old.finish(limit, &mut edits_at);
                 // The file now under the name is a new input, whose `-m` count
                 // starts again unless `--keep-count` carries the old one's on.
-                let edited = ended.as_ref().map_or(0, |(_, edited)| *edited);
-                if !written(ended.map(|(rest, _)| rest)) {
+                let (rest, edited) = edits.finish(old, limit);
+                if !written(&rest) {
                     return ExitCode::FAILURE;
                 }
                 if count.keep_count {
                     stream = trex::EditStream::new(scanner(), 0, edited);
                 }
-                decoder = from_start(part.undecoded);
             }
         }
     }

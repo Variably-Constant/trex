@@ -503,7 +503,8 @@ impl Cmdlet for GetTrexToken {
         }
         let named: Vec<std::path::PathBuf> =
             resolved(ps, &self.path, false)?.into_iter().map(std::path::PathBuf::from).collect();
-        let mut inputs = files_of(ps, &self.path, false, &trex::files::WalkOptions::default())?;
+        let stored = trex::files::WalkOptions { contents: trex::files::Contents::Stored, ..trex::files::WalkOptions::default() };
+        let mut inputs = files_of(ps, &self.path, false, &stored)?;
         while let Some(source) = next_file(ps, &mut inputs)? {
             if self.pager.is_full() {
                 break;
@@ -745,6 +746,7 @@ impl GetTrexDetection {
             no_ignore: self.no_ignore,
             no_open: self.no_open,
             whole_first: true,
+            contents: trex::files::Contents::Stored,
             ..trex::files::WalkOptions::default()
         }
     }
@@ -948,7 +950,8 @@ fn append_input(stream: &mut Vec<u8>, text: &[u8]) {
 /// Lists the record shapes an input repeats, most frequent first: each
 /// distinct sequence of token kinds once, with how many records have it.
 ///
-/// A position whose text differs across the records is written as its kind.
+/// A position whose text differs across the records is written as its kind, or
+/// as its name for a token that the session or -Library declares.
 /// A record is a line unless -Record, -RecordStart or -RecordSpan says what
 /// it is, and every string piped in, or every file named, is read as one
 /// stream. -Rare keeps only the shapes that cover fewer records than the
@@ -1019,16 +1022,17 @@ pub struct GetTrexRecordShape {
     /// Reads files an ignore rule excludes.
     #[param]
     pub no_ignore: bool,
-    /// Reads an archive or an executable as one input rather than each of
-    /// its members as an input of its own, named a.zip/dir/file or
+    /// Reads an archive, a compressed file or an executable as the bytes that
+    /// it is. Otherwise a compressed file is the text inside it, and each
+    /// member of the others is an input of its own, named a.zip/dir/file or
     /// app.exe/.text.
     #[param]
     pub no_open: bool,
     /// Reads files that hold a NUL byte, which a walk treats as binary.
     #[param]
     pub binary: bool,
-    /// The atoms a record pattern is compiled against, in place of the
-    /// session's.
+    /// The declared tokens of the text, each of which has its name in Readable
+    /// and Pattern, in place of the session's. A record pattern can use them too.
     #[param]
     pub library: Option<PsProxy<TrexLibrary>>,
     /// Reads the first this many records of each input, reading a file no
@@ -1055,6 +1059,7 @@ impl GetTrexRecordShape {
             hidden: self.hidden,
             no_ignore: self.no_ignore,
             no_open: self.no_open,
+            contents: trex::files::Contents::for_search(self.binary),
             ..trex::files::WalkOptions::default()
         }
     }
@@ -1091,7 +1096,7 @@ impl GetTrexRecordShape {
                 // warning, as Select-TrexMatch names one; a walk passes over
                 // one, every member of an archive among them.
                 Ok(None) => {
-                    if matches!(&source, trex::files::Source::File(file) if named.contains(file)) {
+                    if source.whole_file().is_some_and(|file| named.iter().any(|name| name == file)) {
                         ps.warning(&crate::common::binary_notice(&source.name()))?;
                     }
                 }
@@ -1138,9 +1143,10 @@ impl Cmdlet for GetTrexRecordShape {
         let (Some(unit), Some(cut)) = (&self.records, self.rarity) else {
             return Ok(());
         };
+        let shapes = atoms_for(ps, &self.library)?;
         let mine = |bytes: &[u8]| -> PsResult<trex::templates::Mining> {
             let records = unit.records(bytes).map_err(crate::common::records_err)?;
-            Ok(trex::templates::Mining::mine_records(&trex::lexer::lex(bytes), bytes, &records))
+            Ok(trex::templates::Mining::mine_parts(bytes, &records, &shapes))
         };
         let mining = mine(&self.stream)?;
         let shared: Option<Vec<bool>> = if self.against.is_empty() {
@@ -1255,7 +1261,8 @@ pub struct TrexBuiltPattern {
     /// one that begins the record, as a mark spanning lines does, its text on
     /// each line joined with a newline. A line with a field that begins a
     /// record begins one and the lines after it join it; with no such field,
-    /// each line is one.
+    /// each line is one. The records of the marked examples come first; one
+    /// that the input has too is listed once, among the records of the input.
     pub records: Vec<PsObject>,
 }
 
@@ -1773,7 +1780,7 @@ fn cast_to(text: &str, to: &PsObject) -> PsResult<PsObject> {
 ///
 /// -Pattern is a pattern ConvertTo-TrexPattern built, whose fields are read
 /// as it placed them and cast to their marks' [type] as PowerShell casts,
-/// or a Trex.Pattern or source text, whose registers are the fields.
+/// or a Trex.Pattern or source text, whose saved names are the fields.
 /// -Marked builds the pattern from the marked lines, a template of several
 /// lines included, and every line piped in, as ConvertFrom-String
 /// -TemplateContent learns from its template, then converts every line
@@ -1782,10 +1789,10 @@ fn cast_to(text: &str, to: &PsObject) -> PsResult<PsObject> {
 /// field `{name*:text}`, a line with it begins a record, the lines after
 /// it join the record across the strings piped in, and one object is
 /// written per record, as ConvertFrom-String reads one; a field a record
-/// lacks is `$null`. A field a line marks more than once, and a register
-/// bound under a repetition, is an array of every value it has, each cast.
-/// A field marked inside another, and a register bound inside another, is
-/// a property of an object containing the outer one's Text. Where a template
+/// lacks is `$null`. A field that a line marks more than once, and a
+/// name that a repetition saves several times, is an array of all its values,
+/// each cast. A field marked inside another, and a name saved inside another,
+/// is a property of an object that also has the outer one's Text. Where a template
 /// line marks a starred field more than once, each record a line repeats is
 /// an object, carrying the line's other fields. A Trex.Input that maps a file
 /// is read as text for its field values, a byte that is not text read as

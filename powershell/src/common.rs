@@ -72,15 +72,21 @@ pub(crate) fn records_err(message: String) -> PsError {
 
 /// A pattern that did not parse, naming the byte the parser stopped at.
 pub(crate) fn parse_err(source: &str, e: &trex::ParseError) -> PsError {
-    arg_err("TrexPatternError", format!("pattern error at byte {} of {source:?}: {}", e.pos, e.msg))
+    arg_err("TrexPatternError", format!("pattern error at byte {} of '{source}': {}", e.pos, e.msg))
 }
 
-/// `pattern`, where it needs no layout, since a pattern here reads text
-/// through no cut; else an error naming what it reads and the cuts that read
-/// it.
+/// The error for a pattern that cannot match in text, which is how a search
+/// here reads its input: it names the file that the pattern is for and what
+/// lists such a file. `None` for a pattern of text.
+pub(crate) fn refusal_over_text(pattern: &trex::ast::Pattern) -> Option<PsError> {
+    let why = trex::engine::refusal_over_text(pattern)?;
+    Some(arg_err("TrexPatternReadsALayout", format!("{why}; Get-TrexToken lists the contents of such a file")))
+}
+
+/// `pattern`, where it can match in text; else [`refusal_over_text`]'s error.
 pub(crate) fn over_text(pattern: trex::ast::Pattern) -> PsResult<trex::ast::Pattern> {
-    match trex::engine::refusal_over_text(&pattern) {
-        Some(why) => Err(arg_err("TrexPatternReadsALayout", why)),
+    match refusal_over_text(&pattern) {
+        Some(why) => Err(why),
         None => Ok(pattern),
     }
 }
@@ -109,10 +115,27 @@ pub(crate) fn binary_notice(path: &str) -> String {
     format!("{path} holds a NUL byte and is binary; -Binary reads it")
 }
 
+/// [`binary_notice`] of a cmdlet without -Binary, which reads the bytes of
+/// such a file through an input that maps it.
+pub(crate) fn binary_file_notice(path: &str) -> String {
+    format!("{path} holds a NUL byte and is binary; -Input (New-TrexInput -Path FILE -Map) reads its bytes")
+}
+
+/// [`binary_notice`] of the array given to -InputBytes, of a cmdlet without
+/// -Binary.
+pub(crate) const BINARY_ARRAY_NOTICE: &str =
+    "-InputBytes holds a NUL byte and is binary; -Bytes reads it, with the pattern read as a regular expression";
+
 /// What a walk opens: `opts`, or under a raw search, whose every other file is
-/// one input, file archives alone, as `--bytes` reads them.
-pub(crate) fn walk_under(mut opts: trex::files::WalkOptions, raw: Option<trex::files::ReadAs>) -> trex::files::WalkOptions {
+/// one input, file archives alone, as `--bytes` reads them. `binary` says that
+/// the cmdlet reads binary files too, as every raw search does.
+pub(crate) fn walk_under(
+    mut opts: trex::files::WalkOptions,
+    raw: Option<trex::files::ReadAs>,
+    binary: bool,
+) -> trex::files::WalkOptions {
     opts.archives_only = raw.is_some();
+    opts.contents = trex::files::Contents::for_search(binary || raw.is_some());
     opts
 }
 
@@ -161,9 +184,9 @@ impl Pager {
     }
 }
 
-/// Byte offsets of a UTF-8 text read as UTF-16 code-unit offsets, the unit
-/// .NET indexes a string by, so `$text.Substring($m.Start, $m.Length)` is the
-/// match.
+/// Byte offsets of a text read as UTF-16 code-unit offsets, the unit .NET
+/// indexes a string by, so `$text.Substring($m.Start, $m.Length)` is the
+/// match. Bytes that are no UTF-8 count as the U+FFFD that shows them.
 pub(crate) fn units_of(text: &[u8]) -> Offsets<'_> {
     Offsets::new(text, OffsetUnit::Utf16)
 }
@@ -174,9 +197,10 @@ pub(crate) fn exact_bytes(raw: bool, bytes: &[u8]) -> PsResult<PsObject> {
     if raw { PsObject::from_slice(bytes) } else { Ok(PsObject::default()) }
 }
 
-/// Whether byte offset `at` of `text`, which is UTF-8, is inside a character.
+/// Whether byte offset `at` of `text` is inside a character, a run of bytes
+/// that one U+FFFD shows being a character too.
 pub(crate) fn inside_character(text: &[u8], at: usize) -> bool {
-    text.get(at).is_some_and(|&b| b & 0xC0 == 0x80)
+    trex::encoding::char_start(text, at) != at
 }
 
 /// What a search over a string raises where a span starts or ends inside a

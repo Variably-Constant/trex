@@ -221,59 +221,53 @@ PS> Invoke-TrexGrammar $alerts 'cpu > 90 and disk > 80 or errors > 5' -Count
 
 A good grammar gives 1 for each text. Use one part for each level of strength, as in `alerts.grammar`.
 
-### The shorter alternative comes first
+### The name of a part has a typing mistake
 
-For the tree, TREX uses the first alternative that fits, and does not try the next one. These two grammars have the
-same alternatives in a different order:
+In this grammar, the second line uses `<chek>`, and the third line describes `check`. TREX reads the whole grammar
+before the text, so it finds the mistake at once:
 
 ```console
-$ cat short-first.grammar
-pair := number | number "," number
-$ cat long-first.grammar
-pair := number "," number | number
+$ cat wrong-name.grammar
+rule  := <rule> "or" <group> | <group>
+group := <group> "and" <chek> | <chek>
+check := ident ">" number
 ```
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex grammar short-first.grammar --text '1, 2'
-no parse
-
-$ trex grammar long-first.grammar --text '1, 2'
-(pair 1 , 2)
+$ trex grammar wrong-name.grammar --text 'cpu > 90'
+trex: grammar error at line 2: <chek> names no rule; did you mean <check>?
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust
-let short_first = trex::Grammar::parse(r#"pair := number | number "," number
-"#).expect("a grammar");
-assert!(short_first.parse_input(b"1, 2").is_none());
-let long_first = trex::Grammar::parse(r#"pair := number "," number | number
-"#).expect("a grammar");
-assert_eq!(long_first.parse_input(b"1, 2").expect("a pair").sexpr(), "(pair 1 , 2)");
+let wrong_name = trex::Grammar::parse(r#"rule  := <rule> "or" <group> | <group>
+group := <group> "and" <chek> | <chek>
+check := ident ">" number
+"#);
+let error = wrong_name.expect_err("a part without a description");
+assert_eq!(error.to_string(), "grammar error at line 2: <chek> names no rule; did you mean <check>?");
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> trex.Grammar(open("short-first.grammar").read()).parse("1, 2") is None
-True
->>> trex.Grammar(open("long-first.grammar").read()).parse("1, 2").expression
-'(pair 1 , 2)'
+>>> try:
+...     trex.Grammar(open("wrong-name.grammar").read())
+... except ValueError as error:
+...     print(error)
+grammar error at line 2: <chek> names no rule; did you mean <check>?
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> $null -eq (New-TrexGrammar -Path ./short-first.grammar).Parse('1, 2')
-True
-
-PS> (New-TrexGrammar -Path ./long-first.grammar).Parse('1, 2').Expression
-(pair 1 , 2)
+PS> try { New-TrexGrammar -Path ./wrong-name.grammar } catch { $_.Exception.Message }
+grammar error at line 2: <chek> names no rule; did you mean <check>?
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-In the first grammar, `number` fits the `1`, and the text `, 2` does not belong to any part. Write the longer
-alternative first. `--count` tries every alternative, so it is 1 for both grammars.
+A name in `<` and `>` must be at the start of a line of the grammar. Correct `<chek>`, and the text gets its tree.
 
 ### A sign of two characters is not found
 

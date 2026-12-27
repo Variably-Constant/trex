@@ -26,7 +26,7 @@ let duration = trex::parse(r"\R").expect("valid pattern");
 assert_eq!(trex::scan(&duration, log).len(), 3);
 
 let error = trex::parse(r"\R{>1s").unwrap_err();
-assert_eq!((error.pos, error.msg.as_str()), (6, "unterminated predicate"));
+assert_eq!((error.pos, error.msg.as_str()), (6, "expected '}' to close the condition"));
 ```
 
 The error has the position in the pattern, in bytes, and a message.

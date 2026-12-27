@@ -444,6 +444,37 @@ fn header_stream(inherited: &[Field]) -> Option<DetectedType> {
     })
 }
 
+/// What bytes are where a decoder or a header says it, so detection does not
+/// guess another kind for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaidOut {
+    /// The pixels of a picture.
+    Pixels,
+    /// The samples of a sound.
+    Samples,
+}
+
+/// The field with which detection notes what a lens decoded a picture or a
+/// sound to: `pixels` or `samples`.
+const LAID_OUT_AS: &str = "laid_out_as";
+
+/// What `inherited` says the bytes of a member are: what detection decoded
+/// them to, or the raw stream that a media container's header names.
+fn laid_out(inherited: &[Field]) -> Option<LaidOut> {
+    let text = |name: &str| {
+        inherited.iter().find(|f| f.name == name).and_then(|f| match &f.value {
+            FieldValue::Text(s) => Some(s.as_str()),
+            _ => None,
+        })
+    };
+    match (text(LAID_OUT_AS), text("kind"), text("encoding")) {
+        (Some("pixels"), ..) | (_, Some("video"), Some("rawvideo")) => Some(LaidOut::Pixels),
+        (Some("samples"), ..) => Some(LaidOut::Samples),
+        (_, Some("audio"), Some(encoding)) if encoding.starts_with("pcm") || encoding == "float" => Some(LaidOut::Samples),
+        _ => None,
+    }
+}
+
 /// The type of a database member: the record stream TREX lays a table, an
 /// index or the recovered records out as ([`crate::rows`]), which names
 /// itself by its magic and its header; the member's fields from the
@@ -472,7 +503,7 @@ fn record_stream(input: &[u8], inherited: &[Field]) -> Result<DetectedType, Unna
     let (what, evidence) = match header.kind {
         crate::rows::StreamKind::Table => ("a database table's rows", format!("the database's schema names it a table of {} columns, and the stream holds {} rows", header.columns.len(), header.rows)),
         crate::rows::StreamKind::Index => ("a database index's entries", format!("the database's schema names it an index, and the stream holds {} entries", header.rows)),
-        crate::rows::StreamKind::Free => ("records recovered from a database's free space", format!("the stream holds {} records that fit no one table", header.rows)),
+        crate::rows::StreamKind::Free => ("records recovered from a database's free space", format!("the stream has {} records, each with the columns of several tables", header.rows)),
     };
     Ok(DetectedType {
         name: "rows",
@@ -1091,7 +1122,8 @@ struct BeforeStructure {
 /// format claims is read for a log, as [`crate::measured::text`] reads one,
 /// which a caller that has made that test itself leaves out.
 fn named_types(input: &[u8], readings: &Readings<'_, '_, '_>, regions: bool, inherited: &[Field], weigh_declared: bool, noted: Vec<String>, log_test: bool) -> BeforeStructure {
-    let text = readings.is_text(input, 0);
+    let laid_out = laid_out(inherited);
+    let text = laid_out.is_none() && readings.is_text(input, 0);
     let openings: Vec<(DetectedType, Option<usize>)> = FORMATS.iter().filter_map(|f| opening(f, input, text, regions)).collect();
     let mut types: Vec<DetectedType> = openings.iter().map(|(t, _)| t.clone()).collect();
     let mut notes: Vec<String> = noted;
@@ -1101,6 +1133,11 @@ fn named_types(input: &[u8], readings: &Readings<'_, '_, '_>, regions: bool, inh
             Err(Some(note)) => notes.push(note),
             Err(None) => {}
         }
+        types.extend(binary_stl(input));
+    }
+    // A deflate and a brotli stream have no header, and a few pixels or
+    // samples can read as a whole one.
+    if !text && laid_out.is_none() {
         match deflate_type(input, regions) {
             Ok(found) => types.push(found),
             Err(Some(note)) => notes.push(note),
@@ -1111,7 +1148,6 @@ fn named_types(input: &[u8], readings: &Readings<'_, '_, '_>, regions: bool, inh
             Err(Some(note)) => notes.push(note),
             Err(None) => {}
         }
-        types.extend(binary_stl(input));
     }
     let mut found: Vec<DetectedRegion> = Vec::new();
     match weigh_declared.then(|| declared_type(input)).flatten() {
@@ -1214,10 +1250,15 @@ fn named_types(input: &[u8], readings: &Readings<'_, '_, '_>, regions: bool, inh
         }
     }
     // A category is found by signature where there is one, and by
-    // measurement where there is none.
+    // measurement where there is none. Pixels and samples are measured as
+    // what they are.
     if types.is_empty() {
         if !text {
-            types.extend(crate::measured::binary(input));
+            match laid_out {
+                Some(LaidOut::Pixels) => types.extend(crate::measured::pixels(input)),
+                Some(LaidOut::Samples) => types.extend(crate::measured::pcm(input)),
+                None => types.extend(crate::measured::binary(input)),
+            }
         } else if log_test {
             match crate::measured::text(input) {
                 Ok(found) => types.extend(found),
@@ -1472,7 +1513,7 @@ const FORMATS: &[Format] = &[
     Format { name: "macho", what: "a Mach-O executable", category: Category::Executable, at: 0, magic: b"\xCF\xFA\xED\xFE", binary: true, check: macho_le_check, extent: unstated, fields: macho_fields, lens: None },
     Format { name: "macho", what: "a Mach-O universal executable", category: Category::Executable, at: 0, magic: b"\xCA\xFE\xBA\xBE", binary: true, check: fat_check, extent: unstated, fields: fat_fields, lens: None },
     Format { name: "class", what: "a Java class file", category: Category::Code, at: 0, magic: b"\xCA\xFE\xBA\xBE", binary: true, check: class_check, extent: unstated, fields: class_fields, lens: None },
-    Format { name: "wasm", what: "a WebAssembly module", category: Category::Code, at: 0, magic: b"\0asm", binary: true, check: wasm_check, extent: unstated, fields: wasm_fields, lens: None },
+    Format { name: "wasm", what: "a WebAssembly module", category: Category::Code, at: 0, magic: b"\0asm", binary: true, check: wasm_check, extent: wasm_extent, fields: wasm_fields, lens: None },
     Format { name: "sqlite", what: "an SQLite database", category: Category::Database, at: 0, magic: b"SQLite format 3\0", binary: true, check: sqlite_check, extent: sqlite_extent, fields: sqlite_fields, lens: None },
     Format { name: "heif", what: "a HEIF image", category: Category::Image, at: 4, magic: b"ftyp", binary: true, check: heif_check, extent: isobmff_extent, fields: isobmff_fields, lens: None },
     Format { name: "avif", what: "an AVIF image", category: Category::Image, at: 4, magic: b"ftyp", binary: true, check: avif_check, extent: isobmff_extent, fields: isobmff_fields, lens: None },
@@ -1491,14 +1532,14 @@ const FORMATS: &[Format] = &[
     Format { name: "mp4", what: "a QuickTime sound file", category: Category::Audio, at: 4, magic: b"wide", binary: true, check: quicktime_audio_check, extent: isobmff_extent, fields: crate::mp4::fields, lens: None },
     Format { name: "jp2", what: "a JPEG 2000 image", category: Category::Image, at: 4, magic: b"jP  ", binary: true, check: jp2_check, extent: isobmff_extent, fields: jp2_fields, lens: None },
     Format { name: "mj2", what: "a Motion JPEG 2000 movie", category: Category::Video, at: 4, magic: b"jP  ", binary: true, check: mj2_check, extent: isobmff_extent, fields: jp2_fields, lens: None },
-    Format { name: "ttf", what: "a TrueType font", category: Category::Font, at: 0, magic: b"\0\x01\0\0", binary: true, check: sfnt_check, extent: unstated, fields: sfnt_fields, lens: None },
-    Format { name: "ttf", what: "a TrueType font", category: Category::Font, at: 0, magic: b"true", binary: true, check: sfnt_check, extent: unstated, fields: sfnt_fields, lens: None },
-    Format { name: "otf", what: "an OpenType font", category: Category::Font, at: 0, magic: b"OTTO", binary: true, check: sfnt_check, extent: unstated, fields: sfnt_fields, lens: None },
-    Format { name: "ttc", what: "a TrueType collection", category: Category::Font, at: 0, magic: b"ttcf", binary: true, check: ttc_check, extent: unstated, fields: ttc_fields, lens: None },
+    Format { name: "ttf", what: "a TrueType font", category: Category::Font, at: 0, magic: b"\0\x01\0\0", binary: true, check: sfnt_check, extent: sfnt_extent, fields: sfnt_fields, lens: None },
+    Format { name: "ttf", what: "a TrueType font", category: Category::Font, at: 0, magic: b"true", binary: true, check: sfnt_check, extent: sfnt_extent, fields: sfnt_fields, lens: None },
+    Format { name: "otf", what: "an OpenType font", category: Category::Font, at: 0, magic: b"OTTO", binary: true, check: sfnt_check, extent: sfnt_extent, fields: sfnt_fields, lens: None },
+    Format { name: "ttc", what: "a TrueType collection", category: Category::Font, at: 0, magic: b"ttcf", binary: true, check: ttc_check, extent: ttc_extent, fields: ttc_fields, lens: None },
     Format { name: "woff", what: "a WOFF font", category: Category::Font, at: 0, magic: b"wOFF", binary: true, check: woff_check, extent: woff_extent, fields: woff_fields, lens: None },
     Format { name: "woff2", what: "a WOFF2 font", category: Category::Font, at: 0, magic: b"wOF2", binary: true, check: woff_check, extent: woff_extent, fields: woff_fields, lens: None },
     Format { name: "eot", what: "an Embedded OpenType font", category: Category::Font, at: 34, magic: b"LP", binary: true, check: eot_check, extent: eot_extent, fields: eot_fields, lens: None },
-    Format { name: "bpg", what: "a BPG image", category: Category::Image, at: 0, magic: b"BPG\xFB", binary: true, check: bpg_check, extent: unstated, fields: bpg_fields, lens: None },
+    Format { name: "bpg", what: "a BPG image", category: Category::Image, at: 0, magic: b"BPG\xFB", binary: true, check: bpg_check, extent: bpg_extent, fields: bpg_fields, lens: None },
     Format { name: "flif", what: "a FLIF image", category: Category::Image, at: 0, magic: b"FLIF", binary: true, check: flif_check, extent: unstated, fields: flif_fields, lens: None },
     Format { name: "tiff", what: "a TIFF image", category: Category::Image, at: 0, magic: b"II*\0", binary: true, check: tiff_check, extent: crate::tiff::extent, fields: tiff_fields, lens: Some("tiff") },
     Format { name: "tiff", what: "a TIFF image", category: Category::Image, at: 0, magic: b"MM\0*", binary: true, check: tiff_check, extent: crate::tiff::extent, fields: tiff_fields, lens: Some("tiff") },
@@ -1730,9 +1771,23 @@ fn isobmff_fields(b: &[u8]) -> Vec<Field> {
     out
 }
 
-/// The table directory: one to 512 tables, the first tagged in ASCII.
+/// The table directory: one to 512 records of 16 bytes, each with a tag in
+/// ASCII and the offset of a table after the directory. At least one table
+/// begins in the input, unless the input ends inside the directory.
 fn sfnt_check(b: &[u8]) -> Check {
-    agrees(u16_be(b, 4).is_some_and(|n| (1..=512).contains(&n)) && tag(b, 12).is_some(), "table directory", 4)
+    let is_directory = |count: usize| {
+        let after = 12 + 16 * count;
+        let mut begins = false;
+        for record in (12..after).step_by(16) {
+            let Some(offset) = u32_be(b, record + 8) else { return tag(b, 12).is_some() };
+            if tag(b, record).is_none() || (offset as usize) < after {
+                return false;
+            }
+            begins |= (offset as usize) < b.len();
+        }
+        begins
+    };
+    agrees(u16_be(b, 4).is_some_and(|count| (1..=512).contains(&count) && is_directory(usize::from(count))), "table directory", 4)
 }
 
 /// The tables, and their tags.
@@ -1746,8 +1801,44 @@ fn sfnt_fields(b: &[u8]) -> Vec<Field> {
     out
 }
 
+fn sfnt_extent(b: &[u8]) -> Option<usize> {
+    tables_filled(b, tables_end(b)?)
+}
+
+/// Where the last table of `font` ends, counted from the start of the file
+/// that has it, as the font's table directory gives each table's offset and
+/// length.
+fn tables_end(font: &[u8]) -> Option<u64> {
+    let count = usize::from(u16_be(font, 4)?);
+    (0..count).map(|k| 12 + 16 * k).try_fold(0, |end: u64, record| {
+        let (place, len) = (u32_be(font, record + 8)?, u32_be(font, record + 12)?);
+        Some(end.max(u64::from(place) + u64::from(len)))
+    })
+}
+
+/// `end`, where the tables end, with the zero bytes after it that fill the
+/// last one up to a multiple of four bytes.
+fn tables_filled(b: &[u8], end: u64) -> Option<usize> {
+    let end = within(b, end)?;
+    let zeros = b[end..].iter().take(end.next_multiple_of(4) - end).take_while(|&&c| c == 0).count();
+    Some(end + zeros)
+}
+
 fn ttc_check(b: &[u8]) -> Check {
     agrees(matches!(u32_be(b, 4), Some(0x0001_0000 | 0x0002_0000)) && u32_be(b, 8).is_some_and(|n| (1..=1024).contains(&n)), "font count", 8)
+}
+
+/// The last table of all the fonts, or the digital signature, whose length
+/// and offset version 2 gives after the offsets of the fonts.
+fn ttc_extent(b: &[u8]) -> Option<usize> {
+    let fonts = u32_be(b, 8)? as usize;
+    let signature = 12 + 4 * fonts;
+    let signed = match tag(b, signature) {
+        Some("DSIG") if u32_be(b, 4) == Some(0x0002_0000) => u64::from(u32_be(b, signature + 4)?) + u64::from(u32_be(b, signature + 8)?),
+        _ => 0,
+    };
+    let end = (0..fonts).try_fold(signed, |end, k| Some(end.max(tables_end(b.get(u32_be(b, 12 + 4 * k)? as usize..)?)?)))?;
+    tables_filled(b, end)
 }
 
 fn ttc_fields(b: &[u8]) -> Vec<Field> {
@@ -1826,6 +1917,23 @@ fn varint7(b: &[u8], mut at: usize) -> Option<(u64, usize)> {
 /// is one of the six BPG defines.
 fn bpg_check(b: &[u8]) -> Check {
     agrees(b.get(4).is_some_and(|&c| c >> 5 <= 5), "pixel format", 4)
+}
+
+/// How long the picture data are, 0 where they go to the end of the file, and
+/// where they begin: after the width, the height, their length and, where a
+/// flag says that there is one, an extension. None where the width or the
+/// height is 0.
+fn bpg_data(b: &[u8]) -> Option<(u64, u64)> {
+    let (_, at) = varint7(b, 6).filter(|&(width, _)| width > 0)?;
+    let (_, at) = varint7(b, at).filter(|&(height, _)| height > 0)?;
+    let (len, at) = varint7(b, at)?;
+    let (extension, at) = if b.get(5)? & 0x08 != 0 { varint7(b, at)? } else { (0, at) };
+    Some((len, (at as u64).checked_add(extension)?))
+}
+
+fn bpg_extent(b: &[u8]) -> Option<usize> {
+    let (len, at) = bpg_data(b).filter(|&(len, _)| len > 0)?;
+    within(b, at.checked_add(len)?)
 }
 
 /// The header: the width and the height, the bits a channel, the color
@@ -2125,21 +2233,14 @@ fn compress_fields(b: &[u8]) -> Vec<Field> {
     vec![Field::text("method", "lzw"), Field::int("max_bits", flags & 0x1F), Field::flag("block_mode", flags & 0x80 != 0)]
 }
 
-/// The sample rate code, in the top two bits of the fifth byte, is one of
-/// the three AC-3 defines.
+/// The header of the first frame agrees with the one after the frame, or the
+/// input ends with the frame.
 fn ac3_check(b: &[u8]) -> Check {
-    agrees(b.get(4).is_some_and(|&c| c >> 6 != 3), "sample rate code", 4)
+    agrees(crate::ac3::stream(b).is_some(), "frame header", 0)
 }
 
-/// The synchronization frame: the sample rate and the frame size code.
 fn ac3_fields(b: &[u8]) -> Vec<Field> {
-    let (Some(&codes), Some(&bsi)) = (b.get(4), b.get(5)) else { return Vec::new() };
-    let rate = match codes >> 6 {
-        0 => 48000u32,
-        1 => 44100,
-        _ => 32000,
-    };
-    vec![Field::text("encoding", "ac3"), Field::int("sample_rate", rate), Field::int("frame_size_code", codes & 0x3F), Field::int("bitstream_id", bsi >> 3)]
+    crate::ac3::header(b, 0).map_or_else(Vec::new, |h| crate::ac3::fields(&h))
 }
 
 /// The form type at 8: `AIFF`, or `AIFC` for the compressed variant.
@@ -2758,10 +2859,14 @@ fn flv_check(b: &[u8]) -> Check {
     agrees(crate::flv::is_flv(b), "version and header size", 3)
 }
 
-/// Sync bytes that repeat at the packet size, the first at `offset`.
+/// The packets of a transport stream, the first with its sync byte at
+/// `offset`. Fewer than eight packets agree by chance near the end of some
+/// binary data, so they must be the whole of `b` or have the table that names
+/// the programs.
 fn mpegts_at(b: &[u8], offset: usize) -> Check {
+    let named = || crate::mpegts::read(b).is_some_and(|stream| !stream.programs.is_empty());
     match crate::mpegts::packet_size(b) {
-        Some((size, at)) if at == offset => Check::Agrees("sync bytes", if b.len() > size { size + at } else { at }),
+        Some((size, at)) if at == offset && (b.len() >= 8 * size || b.len().is_multiple_of(size) || named()) => Check::Agrees("sync bytes", if b.len() > size { size + at } else { at }),
         _ => Check::Refutes,
     }
 }
@@ -3466,6 +3571,22 @@ fn wasm_check(b: &[u8]) -> Check {
     agrees(u32_le(b, 4) == Some(1), "version", 4)
 }
 
+/// Where the section at `at` ends: its number, 0 to 13, the length of its
+/// contents, which is never 0, and the contents.
+fn wasm_section(b: &[u8], at: usize) -> Option<u64> {
+    let (len, contents) = b.get(at).filter(|&&number| number <= 13).and_then(|_| leb128(b, at + 1)).filter(|&(len, _)| len > 0)?;
+    len.checked_add(contents as u64)
+}
+
+/// The end of the last section; none where the input ends inside it.
+fn wasm_extent(b: &[u8]) -> Option<usize> {
+    let mut at = 8;
+    while let Some(end) = wasm_section(b, at) {
+        at = within(b, end)?;
+    }
+    Some(at)
+}
+
 fn wasm_fields(b: &[u8]) -> Vec<Field> {
     let mut out = vec![Field::text("architecture", "wasm")];
     if let Some(version) = u32_le(b, 4) {
@@ -3559,7 +3680,12 @@ fn format_type(f: &Format, bytes: &[u8], regions: bool) -> Option<(DetectedType,
             Ok(crate::lens::Unwrapped { bytes: held, map, .. }) => {
                 fields.push(Field::int("decoded_bytes", held.len() as u64));
                 extent = Some(map.bytes_read());
-                inner = Some(Box::new(detection(&held, regions)));
+                let made: &[Field] = match f.category {
+                    Category::Image => &[Field::text(LAID_OUT_AS, "pixels")],
+                    Category::Audio => &[Field::text(LAID_OUT_AS, "samples")],
+                    _ => &[],
+                };
+                inner = Some(Box::new(detection_with(&held, regions, made)));
             }
             Err(why) => evidence.push(format!("the {name} lens cannot read it: {why}")),
         }
@@ -4932,9 +5058,183 @@ fn signature_keys(f: &Format) -> Vec<Vec<u8>> {
     }
 }
 
+/// What comes after the header of a format whose signature is inside other
+/// data.
+enum Following {
+    /// What the format has there.
+    Body,
+    /// Parts of a stream that follow each other: the evidence that counts
+    /// them, and where the last one ends.
+    Run(String, usize),
+    /// Bytes that are not the format's.
+    Other,
+}
+
+/// What comes after the header of `f`, which begins at the start of `b` and
+/// is inside other data. A program has the signatures of the formats that it
+/// reads as constants, and a short signature is in most data by chance, so a
+/// region needs more than its header: parts that follow each other, the first
+/// bytes that a compressed stream makes, or what the header leads to.
+fn after_header(f: &Format, b: &[u8]) -> Following {
+    /// How many bytes of a compressed stream are made to test it.
+    const MADE: usize = 512;
+    let run = |what: &str, least: usize, found: Option<(usize, usize)>| match found {
+        Some((count, end)) if count >= least => Following::Run(format!("{count} {what} in a row"), end),
+        _ => Following::Other,
+    };
+    let body = match f.name {
+        // In programs, two frames agree by chance about once in 17 MB, and
+        // three did not in 700 MB.
+        "mp1" | "mp2" | "mp3" => return run("frames", 3, crate::mp3::stream(b).map(|found| crate::mp3::run(b, &found))),
+        "ac3" => return run("frames", 3, crate::ac3::stream(b).map(|first| crate::ac3::run(b, &first))),
+        // Eight packets, in which four counters go on, or two where a table of
+        // the stream names a program.
+        "mpegts" => {
+            let named = |end: usize| crate::mpegts::read(&b[..end]).is_some_and(|stream| !stream.programs.is_empty());
+            let found = crate::mpegts::run(b).filter(|found| (found.packets >= 8 && found.counted >= 4) || named(found.end));
+            return run("packets", 2, found.map(|found| (found.packets, found.end)));
+        }
+        // A page has a CRC-32 over all of its bytes, so one is enough.
+        "ogg" => {
+            return match crate::ogg::pages(b).take_while(|page| page.crc_ok).enumerate().last() {
+                Some((k, page)) => Following::Run(format!("{} {} with the right CRC-32", k + 1, if k == 0 { "page" } else { "pages" }), page.at + page.len),
+                None => Following::Other,
+            };
+        }
+        "gzip" => crate::inflate::gunzip_head(b, MADE).is_ok(),
+        "xz" => crate::xz::head(b, MADE).is_ok(),
+        "lzip" => crate::lzip::head(b, MADE).is_ok(),
+        "compress" => crate::compress_z::decode_head(b, MADE).is_ok(),
+        "zstd" => crate::zstd::head_reads(b, MADE),
+        "gif" => crate::gif::walk(b).is_ok_and(|parsed| !parsed.images.is_empty()),
+        // The types of a directory's values have the numbers 1 to 13.
+        "tiff" => crate::tiff::walk(b)
+            .is_ok_and(|parsed| parsed.directories.first().and_then(|(_, first)| first.entries.first()).is_some_and(|entry| (1..=13).contains(&entry.kind))),
+        // The stream info block has 34 bytes.
+        "flac" => {
+            let at = crate::mp3::id3v2_len(b) + 5;
+            b.get(at..at + 3) == Some(&[0, 0, 34][..])
+        }
+        "heif" | "avif" | "cr3" | "mp4" => isobmff_body(b),
+        "ttf" | "otf" => font_header(b, 0),
+        "ttc" => u32_be(b, 12).is_some_and(|first| font_header(b, first as usize)),
+        // The tag table: a count, and 12 bytes for each tag.
+        "icc" => u32_be(b, 128).is_some_and(|tags| tags > 0 && icc_extent(b).is_some_and(|size| 132 + 12 * u64::from(tags) <= size as u64)),
+        "bpg" => bpg_body(b),
+        "rar" => rar_body(b),
+        // The parts of a page that a cell may take are the same in every
+        // database.
+        "sqlite" => b.get(21..24) == Some(&[64, 32, 32][..]),
+        "wasm" => wasm_section(b, 8).and_then(|end| within(b, end)).is_some(),
+        "macho" => {
+            let cpu = if matches!(b.first(), Some(0xCE | 0xCF)) { u32_le(b, 4) } else { u32_be(b, 4) };
+            b.starts_with(b"\xCA\xFE\xBA\xBE") || cpu.is_some_and(|cpu| macho_cpu(cpu) != "unknown")
+        }
+        "pdf" => pdf_body(b),
+        _ => true,
+    };
+    if body { Following::Body } else { Following::Other }
+}
+
+/// Whether the font whose table directory is at `at` in `b` has a header
+/// table, with the number that the header of every font has. The directory
+/// gives the offsets of the tables from the start of `b`.
+fn font_header(b: &[u8], at: usize) -> bool {
+    const NUMBER: u32 = 0x5F0F_3CF5;
+    let Some(font) = b.get(at..) else { return false };
+    (0..u16_be(font, 4).map_or(0, usize::from))
+        .map(|k| 12 + 16 * k)
+        .filter(|&record| matches!(tag(font, record), Some("head" | "bhed")))
+        .filter_map(|record| b.get(u32_be(font, record + 8)? as usize..))
+        .any(|table| u32_be(table, 12) == Some(NUMBER))
+}
+
+/// A number written in groups of seven bits, the lowest first, as RAR 5 and
+/// WebAssembly write one, and where it ends.
+fn leb128(b: &[u8], at: usize) -> Option<(u64, usize)> {
+    let bytes = b.get(at..)?;
+    let len = bytes.iter().take(9).position(|&c| c & 0x80 == 0)? + 1;
+    Some((bytes[..len].iter().rev().fold(0, |n, &c| (n << 7) | u64::from(c & 0x7F)), at + len))
+}
+
+/// Whether a whole box is after the file type box, or the media data, which
+/// can be cut short; or, where there is no file type box, the movie box has a
+/// movie header.
+fn isobmff_body(b: &[u8]) -> bool {
+    if b.get(4..8) != Some(&b"ftyp"[..]) {
+        return crate::mp4::movie(b).is_some_and(|movie| movie.timescale > 0);
+    }
+    let Some(next) = u32_be(b, 0).and_then(|size| b.get(size as usize..)) else { return false };
+    let whole = || u32_be(next, 0).is_some_and(|size| size >= 8 && within(next, u64::from(size)).is_some());
+    tag(next, 4).is_some_and(|kind| kind == "mdat" || whole())
+}
+
+/// Whether the bits of a channel, the color space, the width, the height and
+/// the length of the picture data are ones that a BPG image can have.
+fn bpg_body(b: &[u8]) -> bool {
+    let (Some(&layout), Some(&flags)) = (b.get(4), b.get(5)) else { return false };
+    let data = bpg_data(b).and_then(|(len, at)| within(b, at.checked_add(len)?));
+    layout & 0xF <= 6 && flags >> 4 <= 5 && data.is_some()
+}
+
+/// Whether the first header after the signature has the CRC-32 that is
+/// stored before it. RAR 4 stores the lower half of it.
+fn rar_body(b: &[u8]) -> bool {
+    let crc = crate::inflate::crc32;
+    if b.get(6) == Some(&0) {
+        return b.get(9..20).is_some_and(|header| header[0] == 0x73 && u16_le(b, 7) == Some(crc(header) as u16));
+    }
+    let end = leb128(b, 12).and_then(|(size, at)| within(b, size.checked_add(at as u64)?));
+    end.is_some_and(|end| u32_le(b, 8) == Some(crc(&b[12..end])))
+}
+
+/// Whether an object such as `1 0 obj` begins in the first 1024 bytes of a
+/// PDF document.
+fn pdf_body(b: &[u8]) -> bool {
+    let head = &b[..b.len().min(1024)];
+    let digits = |before: &[u8]| before.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+    crate::byte_simd::find_all(head, b" obj").into_iter().any(|at| {
+        let generation = digits(&head[..at]);
+        let before = &head[..at - generation];
+        generation > 0 && before.last() == Some(&b' ') && digits(&before[..before.len() - 1]) > 0
+    })
+}
+
+/// The region of `f` at `start` in binary data, where the signature of `f` is
+/// found, the header agrees and the format goes on after it
+/// ([`after_header`]). It runs as far as the format says, or to the end of the
+/// input where the format says nothing.
+fn region_at(f: &Format, input: &[u8], start: usize) -> Option<DetectedRegion> {
+    let mut bytes = &input[start..];
+    if f.name == "stl" {
+        // The words of an STL's text say where it ends, and its reader takes
+        // no other bytes after them.
+        bytes = &bytes[..crate::stl::solids_end(bytes)];
+    }
+    if matches!((f.check)(bytes), Check::Refutes) {
+        return None;
+    }
+    let following = after_header(f, bytes);
+    if matches!(following, Following::Other) {
+        return None;
+    }
+    let (mut candidate, mut extent) = format_type(f, bytes, true)?;
+    if let Following::Run(parts, end) = following {
+        candidate.evidence.push(parts);
+        extent = Some(end);
+    }
+    let end = match extent {
+        Some(len) => start + len,
+        None => {
+            candidate.evidence.push("its end is not known, so the region goes to the end of the input".to_string());
+            input.len()
+        }
+    };
+    Some(DetectedRegion { start, end, types: vec![candidate], regions: Vec::new() })
+}
+
 /// The regions found inside binary data: each format whose signature is
-/// found past the start and whose header agrees, running as far as the
-/// format says, or to the end of the input where it says nothing. A
+/// found past the start, where [`region_at`] finds a region of it. A
 /// signature inside an input or a region of its own format is part of it.
 fn binary_regions(input: &[u8], types: &[DetectedType]) -> Vec<DetectedRegion> {
     /// Every format's search keys as one search, a group for each set of keys
@@ -4970,21 +5270,11 @@ fn binary_regions(input: &[u8], types: &[DetectedType]) -> Vec<DetectedRegion> {
         }
         let mut covered = 0;
         for &found in &hits[group] {
-            let Some(start) = found.checked_sub(f.at) else { continue };
-            if start == 0 || start < covered {
-                continue;
+            let Some(start) = found.checked_sub(f.at).filter(|&start| start > 0 && start >= covered) else { continue };
+            if let Some(region) = region_at(f, input, start) {
+                covered = region.end;
+                out.push(region);
             }
-            let bytes = &input[start..];
-            let Some((mut candidate, extent)) = format_type(f, bytes, true) else { continue };
-            let end = match extent {
-                Some(len) => start + len,
-                None => {
-                    candidate.evidence.push("no length in its header, so the region runs to the end".to_string());
-                    input.len()
-                }
-            };
-            out.push(DetectedRegion { start, end, types: vec![candidate], regions: Vec::new() });
-            covered = end;
         }
     }
     out.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
@@ -5671,6 +5961,99 @@ mod tests {
         assert!(data.evidence.iter().any(|e| e == "a PRONOM signature for gzip, which the header refutes"), "{:?}", data.evidence);
     }
 
+    fn documented(name: &str) -> Vec<u8> {
+        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/documented").join(name)).expect("a file of the documentation's examples")
+    }
+
+    /// What detection decodes from a picture or a sound is listed as its
+    /// pixels or samples and as data, and as nothing else. A file inside the
+    /// pixels is a region of them.
+    #[test]
+    fn decoded_pixels_and_samples_are_not_listed_as_another_kind() {
+        use crate::png::build;
+        for (width, height) in [(48u32, 32u32), (32, 16), (64, 64), (100, 40)] {
+            let mut rows = Vec::new();
+            for y in 0..height {
+                rows.push(0);
+                rows.extend((0..width).flat_map(|x| [(x * 255 / width) as u8, (y * 255 / height) as u8, 160]));
+            }
+            let found = detect(&build::png(build::ihdr(width, height, 8, 2, false), &[], &rows, usize::MAX));
+            assert_eq!(found.types[0].name, "png");
+            let inner = found.types[0].inner.as_deref().expect("the pixels are detected");
+            assert_eq!(inner.len, (3 * width * height) as usize);
+            let others: Vec<&str> = inner.types.iter().map(|t| t.name).filter(|&name| name != "pixels").collect();
+            assert_eq!(others, ["data"], "{width} by {height}");
+            assert!(inner.regions.is_empty(), "{width} by {height}: {:?}", inner.regions);
+        }
+        let found = detect(&documented("talk.wav"));
+        let inner = found.types[0].inner.as_deref().expect("the samples are detected");
+        assert_eq!(inner.types.iter().map(|t| t.name).collect::<Vec<_>>(), ["data"]);
+        let hidden = png();
+        let row: Vec<u8> = std::iter::repeat_n(0, 11).chain(hidden.iter().copied()).chain([0; 9]).collect();
+        let found = detect(&build::png(build::ihdr(row.len() as u32 - 1, 1, 8, 0, false), &[], &row, usize::MAX));
+        let inner = found.types[0].inner.as_deref().expect("the pixels are detected");
+        assert!(inner.regions.iter().any(|r| r.types[0].name == "png" && (r.start, r.end) == (10, 10 + hidden.len())), "{:?}", inner.regions);
+    }
+
+    /// A font's table directory is read whole: each tag is ASCII and each
+    /// table is after the directory. The events of a MIDI file have the bytes
+    /// of the signature and a count, and nothing else of a font.
+    #[test]
+    fn a_font_needs_a_whole_table_directory() {
+        let font = |tags: [&[u8; 4]; 2], offsets: [u32; 2]| {
+            let mut out = b"\0\x01\0\0\0\x02\0\x20\0\x01\0\0".to_vec();
+            for (tag, offset) in tags.into_iter().zip(offsets) {
+                out.extend_from_slice(tag);
+                out.extend_from_slice(&[0; 4]);
+                out.extend_from_slice(&offset.to_be_bytes());
+                out.extend_from_slice(&4u32.to_be_bytes());
+            }
+            out.extend_from_slice(&[7; 8]);
+            out
+        };
+        let whole = font([b"cmap", b"glyf"], [44, 48]);
+        assert_eq!(names(&whole)[0], "ttf");
+        assert_eq!(names(&whole[..30])[0], "ttf", "a font cut inside its directory");
+        for (bytes, what) in [
+            (font([b"cmap", b"gl\0f"], [44, 48]), "a tag that is not text"),
+            (font([b"cmap", b"glyf"], [44, 40]), "a table inside the directory"),
+            (font([b"cmap", b"glyf"], [900, 904]), "no table in the input"),
+        ] {
+            assert!(!names(&bytes).contains(&"ttf"), "{what}");
+        }
+        let found = detect(&documented("song.mid"));
+        let events = found.types[0].inner.as_deref().expect("the events are detected");
+        assert!(events.regions.is_empty(), "{:?}", events.regions);
+    }
+
+    /// A format whose headers give the offsets and the lengths of its parts
+    /// ends with the last one, whatever comes after it. The fonts of a
+    /// collection are no regions of their own.
+    #[test]
+    fn a_font_a_module_and_a_bpg_image_end_with_their_last_part() {
+        let directory = |tables: &[(&[u8; 4], u32, u32)]| {
+            let mut out = [&b"\0\x01\0\0"[..], &(tables.len() as u16).to_be_bytes(), &[0; 6]].concat();
+            for (tag, place, len) in tables {
+                out.extend_from_slice(&[&tag[..], &[0; 4], &place.to_be_bytes(), &len.to_be_bytes()].concat());
+            }
+            out
+        };
+        let header = b"\0\x01\0\0\0\x01\0\0\x11\x22\x33\x44\x5F\x0F\x3C\xF5";
+        let font = [&directory(&[(b"glyf", 60, 5), (b"head", 44, 16)])[..], header, b"glyph\0\0\0"].concat();
+        let places = [32u32, 60].map(u32::to_be_bytes).concat();
+        let signature = [&b"DSIG"[..], &6u32.to_be_bytes(), &104u32.to_be_bytes()].concat();
+        let one = directory(&[(b"head", 88, 16)]);
+        let collection = [&b"ttcf\0\x02\0\0\0\0\0\x02"[..], &places, &signature, &one, &one, header, b"signed\0\0"].concat();
+        let module = b"\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7F\x7F\x01\x7F\0\x05\x04name".to_vec();
+        let image = b"BPG\xFB\x20\x08\x81\x00\x40\x05\x03ext12345".to_vec();
+        let around = b"\x48\x8B\x05\x11\x22\x33\x44\xE8".repeat(8);
+        for (name, bytes) in [("ttf", font), ("ttc", collection), ("wasm", module), ("bpg", image)] {
+            let found = super::binary_regions(&[&around[..], &bytes, &around].concat(), &[]);
+            let shown: Vec<(&str, usize, usize)> = found.iter().map(|r| (r.types[0].name, r.start, r.end)).collect();
+            assert_eq!(shown, [(name, 64, 64 + bytes.len())]);
+        }
+    }
+
     #[test]
     fn a_signature_over_zero_bytes_is_named_by_the_registry_alone() {
         // The registry's skeleton of a Windows executable: the signature's
@@ -6342,30 +6725,17 @@ mod tests {
     }
 
     /// The regions in binary data, found by a search for each format's
-    /// signature alone, as binary_regions found them before it searched all
-    /// of them at once.
-    fn regions_one_signature_at_a_time(input: &[u8], types: &[super::DetectedType]) -> Vec<DetectedRegion> {
-        let mut out = Vec::new();
+    /// signature alone.
+    fn regions_one_signature_at_a_time(input: &[u8]) -> Vec<DetectedRegion> {
+        let mut out: Vec<DetectedRegion> = Vec::new();
         for f in super::FORMATS {
-            if types.iter().any(|c| c.name == f.name) {
-                continue;
-            }
             let mut covered = 0;
             for found in crate::byte_simd::find_all(input, f.magic) {
-                let Some(start) = found.checked_sub(f.at) else { continue };
-                if start == 0 || start < covered {
-                    continue;
+                let Some(start) = found.checked_sub(f.at).filter(|&start| start > 0 && start >= covered) else { continue };
+                if let Some(region) = super::region_at(f, input, start) {
+                    covered = region.end;
+                    out.push(region);
                 }
-                let Some((mut candidate, extent)) = super::format_type(f, &input[start..], true) else { continue };
-                let end = match extent {
-                    Some(len) => start + len,
-                    None => {
-                        candidate.evidence.push("no length in its header, so the region runs to the end".to_string());
-                        input.len()
-                    }
-                };
-                out.push(DetectedRegion { start, end, types: vec![candidate], regions: Vec::new() });
-                covered = end;
             }
         }
         out.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
@@ -6399,9 +6769,118 @@ mod tests {
         input[800_000..800_008].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         let ff = input.iter().filter(|&&b| b == 0xFF).count();
         assert!(ff > 3000, "the input holds {ff} 0xFF bytes, every second byte among them");
-        assert_eq!(super::binary_regions(&input, &[]), regions_one_signature_at_a_time(&input, &[]));
-        let mp3 = super::binary_regions(&input, &[]).into_iter().filter(|r| r.types[0].name == "mp3").count();
-        assert!(mp3 >= 1, "the planted frames read as an MPEG audio stream");
+        let found = super::binary_regions(&input, &[]);
+        assert_eq!(found, regions_one_signature_at_a_time(&input));
+        let shown: Vec<(&str, usize, usize)> = found.iter().map(|r| (r.types[0].name, r.start, r.end)).collect();
+        assert_eq!(shown, [("mp3", 300_000, 300_000 + frames.len())], "the frames alone, from the first to the last");
+        assert_eq!(found[0].types[0].evidence, ["signature at 0", "frame header at 0", "12 frames in a row"]);
+    }
+
+    /// A program that reads a format has its signature as a constant, often
+    /// with the first fields of its header, and other bytes after them. That
+    /// is no region of the format, whatever the bytes are.
+    #[test]
+    fn a_signature_with_other_bytes_after_it_is_no_region() {
+        let code: Vec<u8> = b"\x48\x8B\x05\x11\x22\x33\x44\xE8\x10\x00\x00\x00\x74\x0A\xFF\xFF\x90\x48\x83\xC4\x28\xC3\xCC\xCC".repeat(40);
+        let words = b"an image, a movie or a sound that this program can read and write; ".repeat(16);
+        let constants: [(&str, &[u8]); 30] = [
+            ("mp1", b"\xFF\xFF\x90\xC0"),
+            ("mp2", b"\xFF\xFD\x90\x44"),
+            ("mp3", b"\xFF\xFB\x90\x64"),
+            ("mp3", b"ID3\x03\x00\x00\x00\x00\x00\x0A"),
+            ("ac3", b"\x0B\x77\x12\x34\x14\x40\x43\x80"),
+            ("mpegts", b"\x47\x40\x00\x10"),
+            ("ogg", b"OggS\0\x02"),
+            ("gzip", b"\x1F\x8B\x08\0\0\0\0\0\0\x03"),
+            ("xz", b"\xFD7zXZ\0\0\x04"),
+            ("lzip", b"LZIP\x01"),
+            ("compress", b"\x1F\x9D"),
+            ("zstd", b"\x28\xB5\x2F\xFD"),
+            ("gif", b"GIF89a"),
+            ("tiff", b"II*\0\x08\0\0\0"),
+            ("tiff", b"MM\0*\0\0\0\x08"),
+            ("flac", b"fLaC\0"),
+            ("mp4", b"\0\0\0\x18ftypisom\0\0\x02\0isommp42"),
+            ("heif", b"\0\0\0\x18ftypheic\0\0\0\0mif1heic"),
+            ("avif", b"\0\0\0\x18ftypavif\0\0\0\0mif1avif"),
+            ("mp4", b"\0\0\0\x40moov"),
+            ("ttf", b"\0\x01\0\0\0\x01\0\x10\0\0\0\0"),
+            ("icc", b"\0\0\x02\x00lcms\x02\x10\0\0mntrRGB XYZ \x07\xCE\0\x02\0\x09\0\x06\0\x31\0\0acsp"),
+            ("bpg", b"BPG\xFB"),
+            ("rar", b"Rar!\x1A\x07\0"),
+            ("rar", b"Rar!\x1A\x07\x01\0"),
+            ("sqlite", b"SQLite format 3\0\x10\0"),
+            ("wasm", b"\0asm\x01\0\0\0"),
+            ("macho", b"\xCF\xFA\xED\xFE\0\0\0\0\0\0\0\0\x02\0\0\0"),
+            ("pdf", b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n"),
+            ("elf", b"\x7FELF"),
+        ];
+        for (name, constant) in constants {
+            for after in [&code[..], &words, &[0; 900]] {
+                let input = [&code[..], constant, after, &code].concat();
+                let found = super::binary_regions(&input, &[]);
+                assert!(found.is_empty(), "{name}: {found:?}");
+            }
+        }
+    }
+
+    /// Every file of the corpus of file types whose format is found by a
+    /// signature is a region where it is inside other bytes, from its first
+    /// byte to its last one where the format says how long it is. The files
+    /// with too little after their header are named here.
+    #[test]
+    fn a_file_inside_other_bytes_is_a_region() {
+        /// Ten movies cut inside or after their first box, a sound cut inside
+        /// its first frame, a sound of one frame, a picture cut before its
+        /// first directory, a page whose CRC-32 is wrong, and a stream that
+        /// makes 304 bytes and has no mark at its end.
+        const TOO_LITTLE: [&str; 15] = [
+            "fixture-dash.mp4",
+            "fixture-isomv2.mp4",
+            "fixture-mp2l3.mp3",
+            "fixture-mp4v2.mp4",
+            "fixture-unknown-ogg.ogx",
+            "fixture.3g2",
+            "fixture.ac3",
+            "fixture.f4a",
+            "fixture.f4b",
+            "fixture.f4p",
+            "fixture.f4v",
+            "fixture.m4b",
+            "fixture.m4p",
+            "fixture.nef",
+            "fixture.tar.Z",
+        ];
+        let around = b"\x48\x8B\x05\x11\x22\x33\x44\xE8\x10\x00\x00\x00\x74\x0A\xC3\xCC".repeat(30);
+        let folder = corpus_source_dir("file-type").join("fixture");
+        let (mut searched, mut lost, mut elsewhere, mut names) = (0, Vec::new(), Vec::new(), std::collections::BTreeSet::new());
+        for entry in std::fs::read_dir(&folder).expect("the corpus's folder") {
+            let entry = entry.expect("an entry");
+            let name = entry.file_name().into_string().expect("a name in ASCII");
+            let bytes = std::fs::read(entry.path()).expect("a file of the corpus");
+            if bytes.len() > 2_000_000 {
+                continue;
+            }
+            let whole = detect(&bytes);
+            let Some(first) = whole.types.iter().find(|t| t.strength == Strength::Confirmed && super::FORMATS.iter().any(|f| f.name == t.name)) else { continue };
+            searched += 1;
+            names.insert(first.name);
+            let input = [&around[..], &bytes, &around].concat();
+            let found = super::binary_regions(&input, &[]);
+            let Some(region) = found.iter().find(|r| r.start == around.len() && r.types[0].name == first.name) else {
+                lost.push(name);
+                continue;
+            };
+            let end = around.len() + bytes.len();
+            if region.end != end && region.end != input.len() {
+                elsewhere.push(format!("{name} ({}) ends {} bytes after its last one", first.name, region.end as i64 - end as i64));
+            }
+        }
+        lost.sort();
+        println!("{searched} files of {} formats: {names:?}", names.len());
+        println!("{} regions end at another offset:\n{}", elsewhere.len(), elsewhere.join("\n"));
+        assert!(searched > 100, "{searched} files");
+        assert_eq!(lost, TOO_LITTLE);
     }
 
     /// Each MPEG audio format whose signature is the sync's first byte

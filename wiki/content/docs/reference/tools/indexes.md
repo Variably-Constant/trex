@@ -83,20 +83,13 @@ TREX opens every file that can match, and also these:
 |---|---|
 | A file is new or changed since the index was written | This file. |
 | The command names a file and not its folder | This file. |
+| The pattern has a limit on a duration, a size, a percentage or an amount of money, such as `\R{>1s}` | Every file with such a value. |
+| The pattern is quoted text that is not one word, such as `"10.0.0.5"` | All files. |
 | The pattern is a choice, such as `\E \| \I` | All files. |
 | The pattern also fits files without the token, such as `\N*` | All files. |
 | The command has `-v`, `-L`, `--passthru` or `--no-index` | All files. |
 
 The default command and `trex grep` do not read an index.
-
-## Patterns that need `--no-index`
-
-For two kinds of pattern, the search leaves out files that have a match. Search with `--no-index` for them:
-
-| Pattern | Example |
-|---|---|
-| A limit on a duration, a quantity, a percentage or an amount of money | `\R{>1s}` |
-| Quoted text that is not a word, such as an address, a path, a number or a time | `"10.0.0.5"` |
 
 ## Read and write an index
 

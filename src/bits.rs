@@ -2120,11 +2120,11 @@ mod tests {
         assert!(refused("bits{high}").contains("needs width"));
         assert!(refused("bits{width=65}").contains("1 to 64"));
         assert!(refused("bits{width=8,wide}").contains("wide is not a key of the bits lens"));
-        // A pattern reading an atom's position over a reading with no atoms is
-        // refused, naming the bits cut.
+        // A pattern that reads an atom's position over a reading with no atoms
+        // is refused, naming the bits lens.
         let text = crate::lens::read(b"plain words", &crate::lens::parse("standard").expect("parses")).expect("reads");
         let why = crate::engine::scan_reading(&crate::parse(r"\{atom}{x=0}").expect("parses"), &text).expect_err("no atoms");
-        assert!(why.contains("bits cut"), "{why}");
+        assert_eq!(why, "the pattern is for bit fields, and the input was read as text; to read such a file, use the lens bits");
     }
 
     /// A bounded pattern whose every match contains an atom of a bounded value

@@ -74,13 +74,13 @@ The exit status is the number that a command gives to the shell when it ends.
 | `1` | No line has a match. | An error, such as a missing file. |
 | `2` | An error, such as a missing file. | Not used. |
 
-`trex scan` also gives `0` when nothing matches. With `--require-match`, it then gives `1`.
+`trex scan`, `trex rewrite` and `trex redact` also give `0` when nothing matches. With `--require-match`, they then give `1`.
 
 ## Install
 
 `cargo install trex-re` compiles the command and installs it. The
 [release page](https://github.com/Variably-Constant/trex/releases/latest) has finished programs for Windows (x64), Linux (x64) and
-Mac (Apple silicon).
+Mac (Apple silicon). The Linux program needs glibc 2.28 or later, as in Debian 10, Ubuntu 20.04 and RHEL 8.
 
 On Windows, a compiled command needs the Visual C++ runtime. With this setting, the command contains the runtime, and it also
 starts faster:

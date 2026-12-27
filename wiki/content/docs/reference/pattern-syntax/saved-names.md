@@ -75,7 +75,7 @@ user=eva file=notes owner=Eva
 ## Rules for names
 
 - A name has letters, digits and `_`, and starts with a letter.
-- `=name` works only after the part that saves the name. Before it, `=name` never matches.
+- `=name` works only after the part that saves the name. A pattern where nothing before `=name` saves the name is an error.
 - If a pattern saves the same name two times, the second text replaces the first.
 - `path`, `line`, `col`, `start` and `end` have another meaning in a report template. Do not use them as names there.
 

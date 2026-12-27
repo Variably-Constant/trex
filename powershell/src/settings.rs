@@ -5,10 +5,23 @@
 //! offset, and a slash date is read day first or month first by its order.
 //! Set here, it holds for every later scan in this PowerShell process until
 //! set again.
+//!
+//! The settings of the environment, the `TREX_` variables, are checked as the
+//! module is imported.
 
 use pwrs::prelude::*;
 
 use crate::common::arg_err;
+
+/// Once the module is imported in any runspace of the process: a `TREX_`
+/// variable with a value it does not take fails the import, and the scheduler's
+/// notes are kept from then on.
+#[on_load]
+pub(crate) fn load() -> PsResult<()> {
+    trex::environment::check().map_err(|why| arg_err("TrexVariable", why))?;
+    crate::notes::keep_notes();
+    Ok(())
+}
 
 /// Which field of an all-numeric slash date such as `05/09/2026` is the day.
 #[psenum(name = "Trex.DateOrder")]

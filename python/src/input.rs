@@ -319,7 +319,7 @@ impl KeptInput {
             let mapped = py.detach(|| trex::lattice::Input::from_file(&path)).map_err(|e| PyOSError::new_err(format!("{name}: {e}")))?;
             return Ok(KeptInput::holding(Lender::Map(mapped), Some(name)));
         }
-        let raw = py.detach(|| std::fs::read(&path)).map_err(|e| PyOSError::new_err(format!("{name}: {e}")))?;
+        let raw = crate::bytes_at(py, &path)?;
         let text = py.detach(|| String::from_utf8(trex::encoding::decode(raw))).map_err(|e| {
             PyValueError::new_err(format!(
                 "{name}: its text is not UTF-8: {e}; trex.Input(bytes) holds a file's bytes as they are"

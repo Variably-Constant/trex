@@ -80,12 +80,22 @@ Write the pattern as a raw string, `r"..."`. Python then keeps each backslash as
 >>> try:
 ...     trex.Pattern(r"\N{>=100")
 ... except ValueError as error:
-...     print(str(error).split(";")[0])
-pattern error at byte 8: unterminated predicate
+...     print(error)
+pattern error at byte 8: expected '}' to close the condition
+To find this text itself, put it in quotes: "\\N{>=100"
+>>> try:
+...     trex.Pattern(r"\{emial}")
+... except ValueError as error:
+...     print(error)
+pattern error at byte 2: unknown name \{emial}; did you mean \{email}?
+This is read as a TREX pattern; for a regular expression, give bytes=True or write it /PATTERN/
 ```
 
-A problem that does not stop the work is a `trex.TrexWarning`. An example is a fix that TREX does not write because it
-overlaps another one.
+The second line of a message depends on the text. A correct regular expression gets the way to search with it. A text that
+is not a correct regular expression gets the pattern in quotes, which finds the text itself.
+
+A problem that does not stop the work is a `trex.TrexWarning`. One example is a fix that TREX does not write because it
+overlaps another one. Another example is a column of `group_by` that has no value for one of the keys.
 
 ## Settings
 
@@ -97,3 +107,6 @@ overlaps another one.
 | `trex.set_lattice_memory("512MiB")` | Limits the memory for texts that TREX [keeps between searches](input/#the-memory-limit). |
 | `trex.device_available()` | Returns `True` when the computer has an NVIDIA graphics card that TREX can use. |
 | `trex.version()`, `trex.__version__` | The version of TREX. |
+
+TREX also reads its [environment variables](../cli/environment-variables/) when Python imports it. With a wrong value,
+`import trex` raises a `ValueError` that has the correct values.

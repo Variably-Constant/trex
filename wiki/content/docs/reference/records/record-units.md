@@ -135,15 +135,13 @@ assert_eq!((records.len(), with_email), (3, 2));
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> start = trex.Pattern('^ "["', tokens=True)
->>> len(trex.query(r"\E", path="services.ini", record_start=start))
+>>> len(trex.query(r"\E", path="services.ini", record_start='^ "["'))
 2
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> $start = New-TrexPattern '^ "["' -Tokens
-PS> (Find-TrexRecord '\E' -Path ./services.ini -RecordStart $start | Measure-Object).Count
+PS> (Find-TrexRecord '\E' -Path ./services.ini -RecordStart '^ "["' | Measure-Object).Count
 2
 ```
 {{< /tab >}}

@@ -1839,7 +1839,8 @@ impl Parser<'_> {
     fn body(&mut self, lens: &Lens) -> Result<Params, String> {
         let open = self.i;
         if !lens.takes_body() {
-            return Err(format!("the {} lens takes no {{...}} body; samples and pixels do", lens.name));
+            let with_one: Vec<&str> = LENSES.iter().filter(|l| l.takes_body()).map(|l| l.name).collect();
+            return Err(format!("the {} lens takes no {{...}} body; the lenses with one are {}", lens.name, with_one.join(", ")));
         }
         self.i += 1;
         let mut params = Vec::new();
@@ -3236,7 +3237,8 @@ mod tests {
             ("?base64", "nothing before it to repeat"),
             ("base64 | text || standard", "two kinds of choice"),
             ("base64 && text", "not lens syntax"),
-            ("standard{bits=16}", "the standard lens takes no {...} body"),
+            ("standard{bits=16}", "the standard lens takes no {...} body; the lenses with one are "),
+            ("base64{bits=16}", "samples, pixels, "),
             ("bmp{width=16}", "the bmp lens takes no {...} body"),
             ("samples{bits=16", "is not closed"),
             ("samples{=16}", "needs a key"),

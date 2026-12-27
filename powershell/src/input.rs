@@ -599,13 +599,13 @@ fn made_once() -> PsError {
 ///
 /// -Path and -LiteralPath read one file once and hold its text, decoded as a
 /// scan reads a file. Every call through that input reads it as the string
-/// the file's text is, a raw search among them, and a match found through it
-/// names no file. What is written to the file afterwards changes nothing the
-/// input reads.
+/// the file's text is, also with a regular expression, and a match found
+/// through it names no file. What is written to the file afterwards changes
+/// nothing the input reads.
 ///
 /// -Map maps the file in place of reading it, and every call through the
 /// input reads the file's bytes as they are at that call, as -InputBytes
-/// reads an array under a raw search: Start and Length count bytes, each
+/// reads an array under -Bytes: Start and Length count bytes, each
 /// match's Bytes has the bytes it matched, and text written out reads a
 /// byte that is not text as U+FFFD. Edit-TrexText and Protect-TrexText write
 /// a map's edited bytes as a byte[], exactly, and a line Get-TrexLine writes
@@ -652,8 +652,8 @@ pub struct NewTrexInput {
     pub literal_path: String,
     /// Maps the file in place of reading it. Every operation then reads the
     /// file's bytes as they are at that call, as -InputBytes reads an array
-    /// under a raw search: Start and Length count bytes, and each match's
-    /// Bytes has the bytes it matched.
+    /// under -Bytes: Start and Length count bytes, and each match's Bytes has
+    /// the bytes it matched.
     #[param(set = ["Path", "LiteralPath"])]
     pub map: bool,
     /// Whether the pipeline feeds the cmdlet, so that a string arriving is a
@@ -725,15 +725,16 @@ fn path_refused(said: String) -> PsError {
     crate::common::arg_err("TrexInputPath", said)
 }
 
-/// The one file `named` names, as a walk hands it over.
+/// The one file `named` names, as a walk with `contents` hands it over.
 ///
 /// # Errors
 ///
 /// `named` names no file, or more than one, as a directory and a wildcard
 /// can.
-fn one_file(ps: &Pipeline<'_>, named: &str, literal: bool) -> PsResult<trex::files::Source> {
+fn one_file(ps: &Pipeline<'_>, named: &str, literal: bool, contents: trex::files::Contents) -> PsResult<trex::files::Source> {
     let paths = [named.to_string()];
-    let mut walk = crate::matching::files_of(ps, &paths, literal, &trex::files::WalkOptions::default())?;
+    let opts = trex::files::WalkOptions { contents, ..trex::files::WalkOptions::default() };
+    let mut walk = crate::matching::files_of(ps, &paths, literal, &opts)?;
     let Some(source) = crate::matching::next_file(ps, &mut walk)? else {
         return Err(path_refused(format!("{named} names no file to read")));
     };
@@ -753,10 +754,10 @@ fn one_file(ps: &Pipeline<'_>, named: &str, literal: bool) -> PsResult<trex::fil
 /// `named` names no file, or more than one, as a directory and a wildcard
 /// can, or its file holds a NUL byte and is not text.
 fn text_of_one_file(ps: &Pipeline<'_>, named: &str, literal: bool) -> PsResult<String> {
-    let source = one_file(ps, named, literal)?;
-    match crate::matching::read_text(&source, false)? {
+    let source = one_file(ps, named, literal, trex::files::Contents::Text)?;
+    match crate::matching::read_text(&source)? {
         Some(text) => Ok(text),
-        None => Err(path_refused(format!("{} holds a NUL byte and is binary, and an input holds a text", source.name()))),
+        None => Err(path_refused(format!("{} holds a NUL byte and is binary; -Map reads its bytes", source.name()))),
     }
 }
 
@@ -769,7 +770,7 @@ fn text_of_one_file(ps: &Pipeline<'_>, named: &str, literal: bool) -> PsResult<S
 /// standard input, neither of which has a file of its own to map; or the file
 /// cannot be mapped.
 fn map_of_one_file(ps: &Pipeline<'_>, named: &str, literal: bool) -> PsResult<trex::lattice::Input<'static>> {
-    let source = one_file(ps, named, literal)?;
+    let source = one_file(ps, named, literal, trex::files::Contents::Stored)?;
     let path = match &source {
         trex::files::Source::File(path) => path,
         trex::files::Source::Member { .. } => {

@@ -1,6 +1,6 @@
 [package]
 name = "trex-py"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Python bindings for trex: a regex-shaped pattern language over typed tokens."

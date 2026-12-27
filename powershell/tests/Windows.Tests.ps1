@@ -323,20 +323,101 @@ Describe 'Following a file' {
         }
     }
 
-    It 'holds a line until it ends' {
-        $f = New-TestFile 'part.log' "x`n"
-        $follow = Start-Follow "Get-TrexLine -Path '$f' -Tail 1 -Follow"
+    It 'holds a line until it ends, or until the file is truncated' {
+        $f = New-TestFile 'part.log' "x`ny"
+        $follow = Start-Follow "Get-TrexLine -Path '$f' -Tail 2 -Follow"
         try {
             Wait-Follow $follow 1
             Add-TestText $f 'w'
             Start-Sleep -Seconds 3
-            $follow.Output.Count | Should -Be 1
+            Get-Items $follow.Output | ForEach-Object Text | Should -Be 'x'
             Add-TestText $f "`n"
             Wait-Follow $follow 2
-            $follow.Output[1].Text | Should -Be 'w'
+            $follow.Output[1].Text | Should -Be 'yw'
             $follow.Output[1].LineNumber | Should -Be 2
+            Add-TestText $f "z`nend"
+            Wait-Follow $follow 3
+            Write-TrexTestFile -Path $f -Text "a 1`n"
+            Wait-Follow $follow 5
+            Get-Items $follow.Output | Select-Object -Last 2 | ForEach-Object { "$($_.LineNumber): $($_.Text)" } |
+                Should -Be @('4: end', '1: a 1')
         } finally {
             Stop-Follow $follow
+        }
+    }
+
+    It 'reads <Name> that grows as it reads the whole file' -ForEach @(
+        @{
+            Name  = 'a file whose end cuts a character'
+            Bytes = [byte[]](0x61, 0x20, 0x31, 0x0A, 0xC3, 0xA9, 0x20, 0xE4, 0xB8, 0xAD, 0x20, 0x32, 0x0A, 0x33, 0x0A)
+            Cut   = 9
+        }
+        @{
+            Name  = 'a file with bytes that are no text'
+            Bytes = [byte[]](0x61, 0x20, 0x31, 0x0A, 0x66, 0xE9, 0x20, 0x32, 0x0A, 0xE4, 0xB8, 0x20, 0xFF, 0xFE, 0x20, 0x33, 0x0A)
+            Cut   = 6
+        }
+        @{
+            Name  = 'a UTF-16 file whose end cuts a surrogate pair'
+            Bytes = [byte[]](0xFF, 0xFE, 0x61, 0, 0x20, 0, 0x31, 0, 0x0A, 0, 0x3D, 0xD8, 0x00, 0xDE, 0x20, 0, 0x32, 0, 0x0A, 0, 0x33, 0, 0x0A, 0)
+            Cut   = 12
+        }
+    ) {
+        $f = Join-Path $TestDrive 'grown.log'
+        [System.IO.File]::WriteAllBytes($f, [byte[]]@($Bytes | Select-Object -First $Cut))
+        $rules = New-TestFile 'grown.trex' "rule num note `"`${0} at `${start}`" = \N`n"
+        $line = Start-Follow "Get-TrexLine -Path '$f' -Tail 9 -Follow"
+        $match = Start-Follow "Select-TrexMatch '\N' -Path '$f' -Follow"
+        $edit = Start-Follow "Edit-TrexText '\N' 'N' -Path '$f' -Follow"
+        $rule = Start-Follow "Invoke-TrexRule -Path '$f' -RuleFile '$rules' -Follow"
+        try {
+            # The first line of the file is whole, so each follow writes it and
+            # has then read the file as far as it goes.
+            foreach ($follow in $line, $match, $edit, $rule) {
+                Wait-Follow $follow 1
+            }
+            $stream = [System.IO.File]::Open($f, 'Append', 'Write', 'ReadWrite')
+            $stream.Write($Bytes, $Cut, $Bytes.Length - $Cut)
+            $stream.Dispose()
+            foreach ($follow in $line, $match, $edit, $rule) {
+                Wait-Follow $follow 3
+            }
+            $lines = Get-TrexLine -Path $f -Tail 9
+            (Get-Items $line.Output).Text | Should -Be $lines.Text
+            (Get-Items $line.Output).LineNumber | Should -Be @(1, 2, 3)
+            $numbers = Select-TrexMatch '\N' -Path $f
+            (Get-Items $match.Output).Text | Should -Be @('1', '2', '3')
+            (Get-Items $match.Output).Start | Should -Be $numbers.Start
+            (Get-Items $match.Output).Column | Should -Be $numbers.Column
+            Get-Items $edit.Output | Should -Be ($lines.Text -replace '\d', 'N')
+            (Get-Items $rule.Output).Message | Should -Be (Invoke-TrexRule -Path $f -RuleFile $rules).Message
+        } finally {
+            foreach ($follow in $line, $match, $edit, $rule) {
+                Stop-Follow $follow
+            }
+        }
+    }
+
+    It 'reads UTF-16 text that an empty file gets' {
+        $empty = Join-Path $TestDrive 'empty.log'
+        [System.IO.File]::WriteAllBytes($empty, [byte[]]@())
+        # The follow reads the second file last, so its line shows that the
+        # empty one was read.
+        $other = New-TestFile 'other.log' "7`n"
+        $line = Start-Follow "Get-TrexLine -Path '$empty', '$other' -Tail 9 -Follow"
+        $match = Start-Follow "Select-TrexMatch '\N' -Path '$empty', '$other' -Follow"
+        try {
+            Wait-Follow $line 1
+            Wait-Follow $match 1
+            Write-TrexTestFile -Path $empty -Text "a 1`nb 22`n" -Encoding Utf16
+            Wait-Follow $line 3
+            Wait-Follow $match 3
+            (Get-Items $line.Output).Text | Should -Be @('7', 'a 1', 'b 22')
+            (Get-Items $match.Output).Text | Should -Be @('7', '1', '22')
+            (Get-Items $match.Output).Start | Should -Be @(0, 2, 6)
+        } finally {
+            Stop-Follow $line
+            Stop-Follow $match
         }
     }
 
@@ -436,6 +517,12 @@ Describe 'Following a file' {
             Wait-Follow $mask 2
             $edit.Output[1] | Should -BeExactly 'b <22>'
             $mask.Output[1] | Should -BeExactly 'b **'
+            # A redaction reads inside quotes, a rewrite does not.
+            Add-TestText $f "{`"c`":`"333`"}`n"
+            Wait-Follow $edit 3
+            Wait-Follow $mask 3
+            $edit.Output[2] | Should -BeExactly '{"c":"333"}'
+            $mask.Output[2] | Should -BeExactly '{"c":"***"}'
         } finally {
             Stop-Follow $edit
             Stop-Follow $mask
@@ -491,5 +578,9 @@ Describe 'Following a file' {
         $a = New-TestFile 'one.log' "a`n"
         $b = New-TestFile 'two.log' "b`n"
         { Edit-TrexText '\W' 'X' -Path $a, $b -Follow -ErrorAction Stop } | Should -Throw '*one file*'
+        $says = '@novel needs the whole input, and a followed file has no end; run it without -Follow'
+        foreach ($cmd in { Select-TrexMatch '@novel \W' -Path $a -Follow }, { Edit-TrexText '@novel \W' 'X' -Path $a -Follow }, { Protect-TrexText '@novel \W' -Path $a -Follow }) {
+            $cmd | Should -Throw $says
+        }
     }
 }

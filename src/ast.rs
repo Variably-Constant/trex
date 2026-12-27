@@ -593,6 +593,38 @@ impl AnchorKind {
                 | AnchorKind::Joined { .. }
         )
     }
+
+    /// The anchor as a pattern writes it, where other lines of the input can
+    /// change which tokens it finds.
+    fn depending_on_other_lines(&self) -> Option<&'static str> {
+        match self {
+            AnchorKind::Seam(..) => Some("@seam"),
+            AnchorKind::Gravity(GravityReading::Strain, ..) => Some("@strain"),
+            AnchorKind::Gravity(GravityReading::Bound, ..) => Some("@bound"),
+            AnchorKind::Kin(..) => Some("@kin"),
+            AnchorKind::Nested(_) => Some("@nested"),
+            AnchorKind::Ambiguous(..) => Some("@ambiguous"),
+            AnchorKind::Novel => Some("@novel"),
+            AnchorKind::Echoed => Some("@echoed"),
+            AnchorKind::Echo(..) => Some("@echo"),
+            AnchorKind::Order(_) => Some("@order"),
+            AnchorKind::Rare(_) => Some("@shape:rare"),
+            AnchorKind::Phase(_) | AnchorKind::PhaseIn(..) => Some("@phase"),
+            AnchorKind::Resume => Some("\\G"),
+            AnchorKind::InputStart => Some("\\A"),
+            AnchorKind::InputEnd => Some("\\z"),
+            AnchorKind::Joined { .. }
+            | AnchorKind::LineStart
+            | AnchorKind::LineEnd
+            | AnchorKind::SuperStart
+            | AnchorKind::SuperRole(_)
+            | AnchorKind::SuperRun(..)
+            | AnchorKind::FrameStart
+            | AnchorKind::RowStart
+            | AnchorKind::Edge(..)
+            | AnchorKind::ResetStart => None,
+        }
+    }
 }
 
 /// How a timestamp compares with the one before it in the stream.
@@ -657,19 +689,21 @@ pub enum SpectralPred {
     Onset,
 }
 
-/// A magnitude-axis predicate over a token's order of magnitude
-/// (`\M{...}`): the scale substrate read as a match condition. A
-/// Number's magnitude is `log10(|value|)`, any other token's is
-/// `log2(byte length)`, so a threshold of `6` is a numeric value over
-/// ~1e6 or a token over ~64 bytes. The threshold is stored as the
-/// magnitude times 100, an integer, so [`Atom`] keeps deriving `Eq` and
-/// `Hash` (a raw `f32` implements neither), the same fixed-point trick
-/// [`SpectralPred::EntropyGe`] uses.
+/// A condition on a token's order of magnitude (`\M{...}`), as
+/// [`token_magnitude`](crate::magnitude::token_magnitude) gives it: a
+/// threshold of `6` is a number over 1e6, a duration over 1e6 milliseconds, or
+/// a word over 64 bytes. The threshold is stored as the magnitude times 100, an
+/// integer, so [`Atom`] keeps deriving `Eq` and `Hash` (a raw `f32` implements
+/// neither), as [`SpectralPred::EntropyGe`] does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MagPred {
-    /// The token's magnitude (x100) is at least this: `\M{>6}` / `\M{>=6}`.
+    /// The token's magnitude (x100) is over this: `\M{>6}`.
+    Gt(i32),
+    /// The token's magnitude (x100) is at least this: `\M{>=6}`.
     Ge(i32),
-    /// The token's magnitude (x100) is at most this: `\M{<3}` / `\M{<=3}`.
+    /// The token's magnitude (x100) is under this: `\M{<3}`.
+    Lt(i32),
+    /// The token's magnitude (x100) is at most this: `\M{<=3}`.
     Le(i32),
     /// The token's magnitude is at least the mean magnitude of a context
     /// plus a delta: `\N{>+1}` is an order of magnitude above the mean of
@@ -772,7 +806,9 @@ impl MagPred {
     #[must_use]
     pub fn matches(&self, mag: f32, context: Option<&crate::profile::MagnitudeReading>) -> bool {
         match self {
+            MagPred::Gt(centi) => mag * 100.0 > *centi as f32,
             MagPred::Ge(centi) => mag * 100.0 >= *centi as f32,
+            MagPred::Lt(centi) => mag * 100.0 < *centi as f32,
             MagPred::Le(centi) => mag * 100.0 <= *centi as f32,
             MagPred::Above(_, delta) | MagPred::Below(_, delta) => {
                 let Some(c) = context.filter(|c| c.count > 0) else { return false };
@@ -796,7 +832,7 @@ impl MagPred {
     #[must_use]
     pub fn scope(&self) -> Option<&Scope> {
         match self {
-            MagPred::Ge(_) | MagPred::Le(_) => None,
+            MagPred::Gt(_) | MagPred::Ge(_) | MagPred::Lt(_) | MagPred::Le(_) => None,
             MagPred::Above(s, _) | MagPred::Below(s, _) => Some(s),
         }
     }
@@ -1292,7 +1328,7 @@ impl Atom {
     /// atoms into instructions at compile time and could not carry one.
     pub fn set_orbit(&mut self, group: OrbitGroup) {
         match self {
-            Atom::Literal(_, g) | Atom::LiteralWithin(_, _, g) | Atom::RegisterWithin(_, _, g) => {
+            Atom::Literal(_, g) | Atom::Text(_, g) | Atom::LiteralWithin(_, _, g) | Atom::RegisterWithin(_, _, g) => {
                 *g = group;
             }
             Atom::Class(c) => {
@@ -1300,6 +1336,7 @@ impl Atom {
                     m.set_orbit(group);
                 }
             }
+            Atom::KindPred(_, condition) | Atom::Unit(_, condition) => condition.set_orbit(group),
             _ => {}
         }
     }
@@ -1321,6 +1358,11 @@ pub enum Atom {
     /// Greek glyph against its TeX name. This is the generalization regex
     /// spells `(?i)`, which has only the one rung.
     Literal(String, OrbitGroup),
+    /// A text of several tokens (`"->"`, `"disk full"`), compared under a
+    /// symmetry group: whole tokens that together are the text, with the spaces
+    /// between them. The text starts and ends with a token that is not a space.
+    /// Never a class member, since a class tests one token.
+    Text(String, OrbitGroup),
     /// A token whose text matches the value bound to a register. Plain
     /// `=name` compares byte-for-byte (the [`OrbitGroup::Identity`] orbit);
     /// `=shape name` / `=case name` / `=notation name` compare under a
@@ -1418,6 +1460,54 @@ impl Atom {
         }
     }
 
+    /// The most tokens the atom takes, or `None` where nothing bounds them, as
+    /// for a unit.
+    pub(crate) fn max_tokens(&self) -> Option<usize> {
+        match self {
+            // Every token has at least one byte of the text as the group
+            // compares it.
+            Atom::Text(text, group @ (OrbitGroup::Identity | OrbitGroup::Case(_) | OrbitGroup::Shape | OrbitGroup::Path)) => {
+                Some(crate::orbit::canonical(text.as_bytes(), *group).len())
+            }
+            // An accent can be a token of its own, and a folded text has no
+            // accents.
+            Atom::Text(..) | Atom::Unit(..) => None,
+            _one_token => Some(1),
+        }
+    }
+
+    /// The atom's condition as a message names it, where it compares a token with
+    /// other lines of the input. A class is asked through its members.
+    fn depending_on_other_lines(&self) -> Option<&'static str> {
+        match self {
+            Atom::Spectral(_) => Some("\\F"),
+            Atom::RegisterKin(..) => Some("=kin"),
+            Atom::Magnitude(p) | Atom::KindMag(_, p) => p.scope().map(|scope| match scope {
+                Scope::Window => "a relative condition such as {>+1}",
+                Scope::Phase => "a condition with :phase",
+                Scope::Regime => "a condition with :regime",
+                Scope::Echo => "a condition with :echo",
+                Scope::Enclosing => "a condition with :enclosing",
+                Scope::Key(_) => "a relative condition with a name such as {>+1:key}",
+            }),
+            Atom::Kind(_)
+            | Atom::Any
+            | Atom::Literal(..)
+            | Atom::Text(..)
+            | Atom::RegisterEq(..)
+            | Atom::RegisterRelated(..)
+            | Atom::LiteralWithin(..)
+            | Atom::RegisterWithin(..)
+            | Atom::Byte(_)
+            | Atom::BytePattern(_)
+            | Atom::BoundBytes(_)
+            | Atom::Class(_)
+            | Atom::KindPred(..)
+            | Atom::Unit(..)
+            | Atom::Since(..) => None,
+        }
+    }
+
     /// The register a relative magnitude predicate on this atom reads its
     /// baseline through, if it reads one.
     #[must_use]
@@ -1425,6 +1515,43 @@ impl Atom {
         match self.magnitude_pred().and_then(MagPred::scope) {
             Some(Scope::Key(name)) => Some(name),
             _ => None,
+        }
+    }
+
+    /// The register the atom itself reads, if it reads one: a back-reference, a
+    /// typed relation, an edit distance, a timestamp gap or a magnitude
+    /// history. The members of a class read their own.
+    pub(crate) fn register_read(&self) -> Option<&str> {
+        match self {
+            Atom::RegisterEq(name, _)
+            | Atom::RegisterRelated(name, _)
+            | Atom::RegisterWithin(name, _, _)
+            | Atom::RegisterKin(name, _)
+            | Atom::Since(_, _, name) => Some(name),
+            _ => self.key_scope(),
+        }
+    }
+
+    /// The atom's read, or the first read of a class member, of a name that is
+    /// not in `saved`. `before` counts the reads of names that are.
+    fn unbound_read(&self, saved: &[String], before: &mut usize) -> Option<UnboundRead<'_>> {
+        if let Some(name) = self.register_read() {
+            if !saved.iter().any(|s| s == name) {
+                return Some(UnboundRead { atom: self, name, before: *before });
+            }
+            *before += 1;
+        }
+        match self {
+            Atom::Class(c) => c.members().find_map(|m| m.unbound_read(saved, before)),
+            _ => None,
+        }
+    }
+
+    /// Adds the names the atom saves by itself: the named groups of a regular
+    /// expression between backticks.
+    fn saves(&self, out: &mut Vec<String>) {
+        if let Atom::BoundBytes(b) = self {
+            out.extend(b.names().map(str::to_string));
         }
     }
 
@@ -1462,12 +1589,12 @@ impl MagPred {
 
 /// How an alternation chooses among its branches.
 ///
-/// The three are genuinely different answers, not shades of one. For
-/// `("a" | "a" "b") "c"` over `a b c`: [`Self::First`] and [`Self::Longest`]
-/// both match the whole span, [`Self::Committed`] matches nothing, because it
-/// takes the short branch and never reconsiders when `"c"` fails. For
-/// `\W | \W \W` over `a b`: [`Self::First`] and [`Self::Committed`] match `a`
-/// then `b`, [`Self::Longest`] matches `a b`.
+/// For `("a" | "a" "b") "c"` over `a b c`, [`Self::First`] and
+/// [`Self::Longest`] both match the whole span. [`Self::Committed`] matches
+/// nothing, because it takes the short branch and never tries the other one
+/// when `"c"` fails. For `\W | \W \W` over `a b`, [`Self::First`] and
+/// [`Self::Committed`] match `a` and then `b`, and [`Self::Longest`] matches
+/// `a b`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AltMode {
     /// `|`: leftmost-first, the default. Branches are preferred in order, but
@@ -1475,11 +1602,12 @@ pub enum AltMode {
     /// Rust's `regex` all match this way, so a pattern ported from one of them
     /// keeps its meaning.
     First,
-    /// `||`: leftmost-longest. A true regular union with no preference; the
-    /// longest overall match wins. POSIX and RE2 match this way.
+    /// `||`: the longest branch. Of all the ends the branches reach from one
+    /// place, the furthest is preferred. A shorter one is taken only where what
+    /// follows does not match after the longer ones.
     Longest,
-    /// `|>`: committed choice. The first branch that matches wins outright and
-    /// the rest are never tried, whatever follows. PEG semantics, and what the
+    /// `|>`: committed choice. The first branch that matches is taken and the
+    /// others are never tried, whatever follows. PEG semantics, and what the
     /// grammar engine uses internally.
     Committed,
 }
@@ -1724,6 +1852,29 @@ pub struct EditAtom {
     /// [`Pattern::Bind`] carries them. An atom the alignment deleted binds
     /// nothing, as a register under an untaken optional does.
     pub bind: Option<(String, bool)>,
+}
+
+impl EditAtom {
+    /// Adds the names that are still saved after this element, as
+    /// [`Pattern::saved_after`] does for a node.
+    fn saved_after(&self, closed: bool, out: &mut Vec<String>) {
+        self.atom.saves(out);
+        if let Some((name, scoped)) = &self.bind
+            && !(*scoped && closed)
+        {
+            out.push(name.clone());
+        }
+    }
+}
+
+/// A read of a saved name that nothing before it in the pattern can have saved.
+pub(crate) struct UnboundRead<'a> {
+    /// The atom that reads the name.
+    pub(crate) atom: &'a Atom,
+    /// The name it reads.
+    pub(crate) name: &'a str,
+    /// How many reads of saved names the pattern has before this one.
+    pub(crate) before: usize,
 }
 
 /// A pattern is `Send` and `Sync`: one compiled on a thread is scanned on
@@ -2004,15 +2155,17 @@ impl Pattern {
     /// Whether a match's outcome can depend on input outside its own span, so
     /// a chunked scanner must not commit it before the whole input is seen.
     ///
-    /// Three sources: a content guard reads an unbounded forward window; a
+    /// Four sources: a content guard reads an unbounded forward window; a
     /// field anchor counts commas from the input start; an axis atom or anchor
     /// reads a field computed over the whole stream, and truncating the input
-    /// moves that reading. A new axis belongs in this predicate, which is the
-    /// single place a chunked surface consults.
+    /// moves that reading; a unit is a run of tokens, which the end of a chunk
+    /// can cut. A new axis belongs in this predicate, which is the single place
+    /// a chunked surface consults.
     #[must_use]
     pub fn depends_on_whole_input(&self) -> bool {
         self.contains_guard()
             || self.contains_field()
+            || self.has_super()
             || self.has_spectral()
             || self.has_assert()
             || self.reads_context_window()
@@ -2037,10 +2190,71 @@ impl Pattern {
                 Pattern::Assert(_, _, look) => !matches!(look, Look::Within { .. } | Look::Behind),
                 _ => false,
             })
+            || self.has_super()
             || self.looks_behind_its_match()
             || self.has_spectral()
             || self.reads_context_window()
             || self.reads_related_context()
+    }
+
+    /// The part of the pattern that keeps every match open until the input ends,
+    /// as a message names it, for a pattern whose matches wait in a stream until
+    /// then.
+    #[must_use]
+    pub(crate) fn waiting_part(&self) -> &'static str {
+        let has = |part: fn(&Pattern) -> bool| self.any_node(&part);
+        if self.contains_guard() {
+            "a condition such as ~\"text\""
+        } else if let Some(condition) = self.reads_other_lines() {
+            condition
+        } else if has(|p| matches!(p, Pattern::Field(..))) {
+            "a field such as @2"
+        } else if self.has_super() {
+            "a unit such as \\{assign}"
+        } else if has(|p| matches!(p, Pattern::Assert(..))) {
+            "a condition on the text around a match"
+        } else if has(|p| matches!(p, Pattern::Balanced(..))) {
+            "a group in brackets such as \\B(...)"
+        } else if self.any_atom(&|a| matches!(a, Atom::Text(..)) && a.max_tokens().is_none()) {
+            "a text of several tokens in (?orbit:fold ...)"
+        } else {
+            "a repetition without a limit beside (?>...), || or |>"
+        }
+    }
+
+    /// The first condition of the pattern that depends on other lines of the
+    /// input, as a message names it. Under one, a command that reads each line
+    /// alone and a scan of the whole input find different matches. A lookaround,
+    /// a text guard and a field are not counted: over a line alone they read
+    /// that line.
+    #[must_use]
+    pub fn reads_other_lines(&self) -> Option<&'static str> {
+        let found = std::cell::Cell::new(None);
+        let anchored = self.any_node(&|p| {
+            if let Pattern::Anchor(k) = p {
+                found.set(k.depending_on_other_lines());
+            }
+            found.get().is_some()
+        });
+        if !anchored {
+            self.any_atom(&|a| {
+                found.set(a.depending_on_other_lines());
+                found.get().is_some()
+            });
+        }
+        found.get()
+    }
+
+    /// Whether a match, or the group or unit that a condition reads, can cover
+    /// any number of lines: an open repeat, a balanced group, a supertoken, the
+    /// group that `~#(P)` counts in, the entry a time relation reads, or a text
+    /// with a line end in it.
+    #[must_use]
+    pub fn can_cover_lines(&self) -> bool {
+        self.max_tokens().is_none()
+            || self.has_super()
+            || self.any_node(&|p| matches!(p, Pattern::Assert(_, _, Look::InGroup { .. } | Look::Time(_))))
+            || self.any_atom(&|a| matches!(a, Atom::Text(text, _) if text.contains('\n')))
     }
 
     /// Whether a lookbehind can read a token before its match's start: one at
@@ -2168,8 +2382,6 @@ impl Pattern {
         u
     }
 
-    /// Whether any atom in the pattern satisfies `pred`, class members
-    /// included.
     /// Whether the pattern reads a register back, as `=name` and
     /// `=shape name` do.
     ///
@@ -2228,7 +2440,7 @@ impl Pattern {
     pub fn max_tokens(&self) -> Option<usize> {
         match self {
             Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Assert(..) => Some(0),
-            Pattern::Atom(_) => Some(1),
+            Pattern::Atom(a) => a.max_tokens(),
             // The longest run within `k` of `m` atoms is `m + k` tokens: every
             // atom aligned and `k` more the run carried extra.
             Pattern::Within(v, k) => v.len().checked_add(usize::from(*k)),
@@ -2355,7 +2567,9 @@ impl Pattern {
         out.into_inner()
     }
 
-    fn any_atom(&self, pred: &impl Fn(&Atom) -> bool) -> bool {
+    /// Whether any atom in the pattern satisfies `pred`, the members of a class
+    /// and the atoms of an edit group included.
+    pub(crate) fn any_atom(&self, pred: &impl Fn(&Atom) -> bool) -> bool {
         fn atom_has(a: &Atom, pred: &impl Fn(&Atom) -> bool) -> bool {
             pred(a)
                 || match a {
@@ -2363,7 +2577,11 @@ impl Pattern {
                     _ => false,
                 }
         }
-        self.any_node(&|p| matches!(p, Pattern::Atom(a) if atom_has(a, pred)))
+        self.any_node(&|p| match p {
+            Pattern::Atom(a) => atom_has(a, pred),
+            Pattern::Within(v, _) => v.iter().any(|e| atom_has(&e.atom, pred)),
+            _ => false,
+        })
     }
 
     /// The most significant tokens past a match's own end that deciding the
@@ -2420,11 +2638,8 @@ impl Pattern {
     /// must not commit a match carrying it before the whole input is seen.
     ///
     /// A unit is a run of tokens, so one cut by a chunk boundary is the same
-    /// hazard [`Self::depends_on_whole_input`] already declares for the other
-    /// whole-stream readings. This is covered there through
-    /// [`Self::contains_field`], which answers true for every anchor rather
-    /// than enumerating them, and the test on this module pins that so the
-    /// coverage is not accidental.
+    /// hazard [`Self::depends_on_whole_input`] declares for the other
+    /// whole-stream readings, and it declares this one too.
     #[must_use]
     pub fn reads_supertokens(&self) -> bool {
         self.has_super()
@@ -2503,10 +2718,6 @@ impl Pattern {
                 Pattern::Anchor(AnchorKind::Gravity(_, g, ..) | AnchorKind::Kin(g, _)) if *g == grain
             )
         }) || self.any_atom(&|a| matches!(a, Atom::RegisterKin(_, g) if *g == grain))
-            || self.any_node(&|p| {
-                matches!(p, Pattern::Within(v, _)
-                    if v.iter().any(|e| matches!(&e.atom, Atom::RegisterKin(_, g) if *g == grain)))
-            })
     }
 
     /// Every `@kin` anchor's grain and example, each once, in the order met.
@@ -2525,8 +2736,9 @@ impl Pattern {
         found.into_inner()
     }
 
-    /// Whether this subtree makes a preference-bearing choice of its own: a
-    /// leftmost-first alternation, or a quantifier.
+    /// Whether this subtree makes a preference-bearing choice of its own: a `|`
+    /// or a `||` whose sides can end in different places, a quantifier, an edit
+    /// group, or a bytes atom, which has several ends.
     ///
     /// A quantifier whose body answers `false` is fully described by how many
     /// times it ran, so the set engine records one number for it. A body that
@@ -2535,16 +2747,40 @@ impl Pattern {
     /// quantifier records one entry per iteration instead.
     #[must_use]
     pub fn has_choice(&self) -> bool {
-        self.any_node(&|p| {
-            matches!(
+        self.has_choice_over(true)
+    }
+
+    /// [`Self::has_choice`], where `whole` says that every atom takes a whole
+    /// token. In a pattern with a `(?bytes:...)` leaf an atom also takes parts
+    /// of a token, so the atoms of an alternation can end in different places.
+    pub(crate) fn has_choice_over(&self, whole: bool) -> bool {
+        self.any_node(&|p| match p {
+            Pattern::Alt(sides, AltMode::First | AltMode::Longest) => {
+                !(whole && sides.iter().all(Pattern::takes_next_token))
+            }
+            _ => matches!(
                 p,
-                Pattern::Alt(_, AltMode::First)
-                    | Pattern::Star(..)
+                Pattern::Star(..)
                     | Pattern::Plus(..)
                     | Pattern::Opt(..)
                     | Pattern::Repeat(..)
-            )
+                    | Pattern::Within(..)
+                    | Pattern::ByteSpan(_)
+            ),
         })
+    }
+
+    /// Whether this is an atom that takes the next token that is not whitespace
+    /// and binds nothing. All such atoms that match from one state lead to the
+    /// same state.
+    pub(crate) fn takes_next_token(&self) -> bool {
+        matches!(self, Pattern::Atom(_))
+            && !matches!(
+                self,
+                Pattern::Atom(
+                    Atom::Kind(TokenKind::Whitespace) | Atom::Byte(ByteClass::Space) | Atom::Unit(..) | Atom::Text(..) | Atom::BoundBytes(_)
+                )
+            )
     }
 
     /// Whether the pattern carries a field anchor (`@k`), so the set engine
@@ -2769,11 +3005,11 @@ impl Pattern {
     /// match of it takes one token.
     #[must_use]
     pub(crate) fn is_one_atom(&self) -> bool {
-        match self {
-            Pattern::Atom(_) => true,
-            Pattern::Bind(_, _, inner) => matches!(**inner, Pattern::Atom(_)),
-            _ => false,
-        }
+        let atom = match self {
+            Pattern::Bind(_, _, inner) => &**inner,
+            whole => whole,
+        };
+        matches!(atom, Pattern::Atom(a) if a.max_tokens() == Some(1))
     }
 
     /// Whether the pattern reads a time in seconds of a sample stream, which
@@ -2828,6 +3064,107 @@ impl Pattern {
         let mut out = Vec::new();
         self.collect_capture_names(&mut out);
         out
+    }
+
+    /// Whether the pattern saves `name` with `::name`, which keeps it until the
+    /// balanced group around it closes.
+    pub(crate) fn saves_in_group(&self, name: &str) -> bool {
+        self.any_node(&|p| match p {
+            Pattern::Bind(saved, scoped, _) => *scoped && saved == name,
+            Pattern::Within(v, _) => v.iter().any(|e| e.bind.as_ref().is_some_and(|(saved, scoped)| *scoped && saved == name)),
+            _ => false,
+        })
+    }
+
+    /// How many atoms of the pattern read a saved name, class members included.
+    pub(crate) fn register_reads(&self) -> usize {
+        // The walk takes a `Fn`, so the count is kept in a cell.
+        let reads = std::cell::Cell::new(0);
+        self.any_atom(&|a| {
+            reads.set(reads.get() + usize::from(a.register_read().is_some()));
+            false
+        });
+        reads.get()
+    }
+
+    /// The first read of a saved name that no part of the pattern before it can
+    /// have saved. Its atom matches no token.
+    ///
+    /// A name saved on one side of an alternation counts after the alternation,
+    /// although a match of another side does not have it. Inside a repeat the
+    /// names of its body count from the start, because an earlier round can have
+    /// saved them.
+    pub(crate) fn unbound_read(&self) -> Option<UnboundRead<'_>> {
+        self.unbound_read_after(&[], &mut 0)
+    }
+
+    /// [`Self::unbound_read`] for a node with the names in `saved` before it.
+    /// `before` counts the reads so far.
+    fn unbound_read_after(&self, saved: &[String], before: &mut usize) -> Option<UnboundRead<'_>> {
+        match self {
+            Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Raw(_) | Pattern::ByteSpan(_) => None,
+            Pattern::Atom(a) => a.unbound_read(saved, before),
+            Pattern::Within(v, _) => {
+                let mut saved = saved.to_vec();
+                for e in v {
+                    let found = e.atom.unbound_read(&saved, before);
+                    if found.is_some() {
+                        return found;
+                    }
+                    e.saved_after(false, &mut saved);
+                }
+                None
+            }
+            Pattern::Concat(v) => {
+                let mut saved = saved.to_vec();
+                for p in v {
+                    let found = p.unbound_read_after(&saved, before);
+                    if found.is_some() {
+                        return found;
+                    }
+                    p.saved_after(false, &mut saved);
+                }
+                None
+            }
+            Pattern::Star(p, _) | Pattern::Plus(p, _) | Pattern::Repeat(p, ..) => {
+                let mut saved = saved.to_vec();
+                p.saved_after(false, &mut saved);
+                p.unbound_read_after(&saved, before)
+            }
+            Pattern::Alt(v, _) => v.iter().find_map(|p| p.unbound_read_after(saved, before)),
+            Pattern::Bind(_, _, p)
+            | Pattern::Opt(p, _)
+            | Pattern::Atomic(p)
+            | Pattern::Balanced(_, p)
+            | Pattern::Field(_, p)
+            | Pattern::Assert(p, _, _) => p.unbound_read_after(saved, before),
+        }
+    }
+
+    /// Adds the names that are still saved after this node: all it saves but
+    /// those inside an assertion, and without the `::name` ones where the
+    /// balanced group around them has closed, which `closed` says.
+    fn saved_after(&self, closed: bool, out: &mut Vec<String>) {
+        match self {
+            Pattern::Empty | Pattern::Guard(..) | Pattern::Anchor(_) | Pattern::Assert(..) | Pattern::Raw(_) => {}
+            Pattern::Atom(a) => a.saves(out),
+            Pattern::ByteSpan(s) => out.extend(s.names().map(str::to_string)),
+            Pattern::Within(v, _) => v.iter().for_each(|e| e.saved_after(closed, out)),
+            Pattern::Bind(name, scoped, p) => {
+                p.saved_after(closed, out);
+                if !(*scoped && closed) {
+                    out.push(name.clone());
+                }
+            }
+            Pattern::Balanced(_, p) => p.saved_after(true, out),
+            Pattern::Star(p, _)
+            | Pattern::Plus(p, _)
+            | Pattern::Opt(p, _)
+            | Pattern::Repeat(p, ..)
+            | Pattern::Atomic(p)
+            | Pattern::Field(_, p) => p.saved_after(closed, out),
+            Pattern::Concat(v) | Pattern::Alt(v, _) => v.iter().for_each(|p| p.saved_after(closed, out)),
+        }
     }
 
     /// Nest every register bound inside this pattern under `prefix`: each is
@@ -3037,7 +3374,8 @@ impl Pattern {
     /// A register over a concatenation, an alternation or a repetition binds
     /// text that may span several kinds, and there is no one typed value to
     /// read from it, so it answers `None` rather than the first kind it
-    /// happens to contain. A magnitude or a predicate on the atom does not
+    /// happens to contain, and so does a name that two parts of the pattern
+    /// bind on different kinds. A magnitude or a predicate on the atom does not
     /// change which kind it is, so those bind their kind like a bare one.
     #[must_use]
     pub fn capture_kinds(&self) -> Vec<(String, Option<TokenKind>)> {
@@ -3050,19 +3388,15 @@ impl Pattern {
         match self {
             Pattern::Assert(..) => {}
             Pattern::Bind(name, _, p) => {
-                if !out.iter().any(|(n, _)| n == name) {
-                    out.push((name.clone(), p.one_kind()));
-                }
+                add_kind(name, p.one_kind(), out);
                 p.collect_capture_kinds(out);
             }
             // Each element is one atom, so a binding on one carries that
             // atom's kind exactly as a bare `\N:n` does.
             Pattern::Within(v, _) => {
                 for e in v {
-                    if let Some((name, _)) = &e.bind
-                        && !out.iter().any(|(n, _)| n == name)
-                    {
-                        out.push((name.clone(), Pattern::Atom(e.atom.clone()).one_kind()));
+                    if let Some((name, _)) = &e.bind {
+                        add_kind(name, Pattern::Atom(e.atom.clone()).one_kind(), out);
                     }
                     if let Some(bound) = bytes_of(&e.atom) {
                         add_kindless(bound.names(), out);
@@ -3072,9 +3406,7 @@ impl Pattern {
             // A raw group binds bytes, not tokens, so it has no kind.
             Pattern::Raw(r) => {
                 for name in r.regex().capture_names() {
-                    if !out.iter().any(|(n, _)| *n == name) {
-                        out.push((name, None));
-                    }
+                    add_kind(&name, None, out);
                 }
             }
             Pattern::Atom(Atom::BoundBytes(b)) => add_kindless(b.names(), out),
@@ -3364,12 +3696,7 @@ impl Pattern {
     /// type with no offset there refuses such a span.
     #[must_use]
     pub fn can_split_a_character(&self) -> bool {
-        self.any_atom(&|a| matches!(a, Atom::BoundBytes(_)))
-            || self.any_node(&|p| match p {
-                Pattern::Raw(_) | Pattern::ByteSpan(_) => true,
-                Pattern::Within(v, _) => v.iter().any(|e| matches!(e.atom, Atom::BoundBytes(_))),
-                _ => false,
-            })
+        self.any_atom(&|a| matches!(a, Atom::BoundBytes(_))) || self.any_node(&|p| matches!(p, Pattern::Raw(_) | Pattern::ByteSpan(_)))
     }
 
     /// Whether a reading can reach a `\{bytes:...}` atom having taken no token,
@@ -3429,13 +3756,20 @@ fn add_names<'a>(names: impl Iterator<Item = &'a str>, out: &mut Vec<String>) {
     }
 }
 
-/// Appends each of `names` not in `out` already, with no kind: a group binds
-/// bytes, not tokens.
+/// Records that the register `name` binds `kind`. A name recorded with another
+/// kind has no one kind, since its value may be written as either.
+fn add_kind(name: &str, kind: Option<TokenKind>, out: &mut Vec<(String, Option<TokenKind>)>) {
+    match out.iter_mut().find(|(seen, _)| seen == name) {
+        Some(seen) if seen.1 != kind => seen.1 = None,
+        Some(_) => {}
+        None => out.push((name.to_string(), kind)),
+    }
+}
+
+/// Records each of `names` with no kind: a group binds bytes, not tokens.
 fn add_kindless<'a>(names: impl Iterator<Item = &'a str>, out: &mut Vec<(String, Option<TokenKind>)>) {
     for name in names {
-        if !out.iter().any(|(n, _)| n == name) {
-            out.push((name.to_string(), None));
-        }
+        add_kind(name, None, out);
     }
 }
 
@@ -3579,21 +3913,127 @@ fn has_capture(p: &Pattern) -> bool {
 mod tests {
     use super::*;
 
+    /// A name bound twice has a kind only where both places bind that kind, in
+    /// whichever construct each binding is.
+    #[test]
+    fn a_name_bound_on_two_kinds_has_no_kind() {
+        let kind_of = |src: &str| {
+            let kinds = crate::parser::parse(src).expect("a pattern").capture_kinds();
+            assert_eq!(kinds.len(), 1, "{src}: {kinds:?}");
+            kinds[0].1
+        };
+        assert_eq!(kind_of("(\\E:v | \\E:v)"), Some(TokenKind::Email));
+        assert_eq!(kind_of("(\\E:v \\N \\E:v)~1"), Some(TokenKind::Email));
+        for src in [
+            "(\\E:v | \\I:v)",
+            "(\\E:v \\N \\I:v)~1",
+            "(\\E:v | `(?<v>x+)`)",
+            "(`(?<v>x+)` | \\E:v)",
+            "(\\E \\N):v",
+        ] {
+            assert_eq!(kind_of(src), None, "{src}");
+        }
+    }
+
     #[test]
     fn a_supertoken_pattern_is_whole_input_dependent() {
         // A unit is a run of tokens, so a chunk boundary can cut one. A
         // chunked scanner must therefore not commit a match that read the
         // tower before it has seen the whole input.
-        let p = crate::parser::parse("@super:assign \\N").expect("parses");
-        assert!(p.reads_supertokens());
-        assert!(
-            p.depends_on_whole_input(),
-            "the tower is a whole-stream reading and has to be declared as one"
-        );
+        for src in ["@super:assign \\N", "\\{assign} \";\""] {
+            let p = crate::parser::parse(src).expect("parses");
+            assert!(p.reads_supertokens(), "{src}");
+            assert!(
+                p.depends_on_whole_input() && p.depends_on_more_than_its_lines(),
+                "the tower is a whole-stream reading and has to be declared as one: {src}"
+            );
+        }
         // A pattern that does not read the tower is not dragged in with it.
         let plain = crate::parser::parse("\\N").expect("parses");
         assert!(!plain.reads_supertokens());
         assert!(!plain.depends_on_whole_input());
+    }
+
+    #[test]
+    fn a_condition_on_other_lines_is_named_and_one_on_the_line_is_not() {
+        let named = |src: &str| crate::parser::parse(src).expect(src).reads_other_lines();
+        for (src, name) in [
+            ("@seam \\W", "@seam"),
+            ("@seam:byte>1.5 \\W", "@seam"),
+            ("@strain>90 .", "@strain"),
+            ("@bound<10 .", "@bound"),
+            ("@kin(\"x\") .", "@kin"),
+            ("@nested>=2 \"if\"", "@nested"),
+            ("@ambiguous .", "@ambiguous"),
+            ("@novel \\I", "@novel"),
+            ("^ @echoed \\W", "@echoed"),
+            ("@echo>5 \\W", "@echo"),
+            ("@order:desc \\T", "@order"),
+            ("^ @shape:rare .", "@shape:rare"),
+            ("@phase:2 .", "@phase"),
+            ("@phase:2/6 .", "@phase"),
+            ("\\G \\W", "\\G"),
+            ("\\A \\W", "\\A"),
+            ("\\W \\z", "\\z"),
+            ("\\F{texture:code}", "\\F"),
+            ("[\\F{period} \\N]", "\\F"),
+            ("\\W:a =kin a", "=kin"),
+            ("\\N{>+1}", "a relative condition such as {>+1}"),
+            ("\\N{<-1:phase}", "a condition with :phase"),
+            ("\\N{>+1:regime}", "a condition with :regime"),
+            ("\\N{>+1:echo}", "a condition with :echo"),
+            ("\\N{>+1:enclosing}", "a condition with :enclosing"),
+            ("\\W:k \"=\" \\N{>+1:k}", "a relative condition with a name such as {>+1:key}"),
+            ("(\\W \"=\" \\N{>+1})~1", "a relative condition such as {>+1}"),
+            ("~(@nested>2 \\W) .", "@nested"),
+        ] {
+            assert_eq!(named(src), Some(name), "{src}");
+        }
+        for src in [
+            "\\W",
+            "^ \\W $",
+            "\\N{>1000}",
+            "\\R{>1s}",
+            "\\I{in:10.0.0.0/8}",
+            "\\W ~>3(\"x\")",
+            "\\W ~<(\"a\")",
+            "\"ERROR\" ~\"timeout\"",
+            "\"ERROR\" !~\"timeout\"",
+            "\\W \\K \\N",
+            "@2 \\W",
+            "\\B(.*)",
+            "@super:call .",
+            "\\T:a \\T{>+1h:a}",
+        ] {
+            assert_eq!(named(src), None, "{src}");
+        }
+        let against_a_file = crate::parser::parse_with_inputs("@novel:@old \\W", &crate::custom::ShapeSet::new(), &[("old", b"a b")]);
+        assert_eq!(against_a_file.expect("the input is given").reads_other_lines(), None);
+    }
+
+    #[test]
+    fn a_match_can_cover_lines_where_the_pattern_does_not_bound_it() {
+        let covers = |src: &str| crate::parser::parse(src).expect(src).can_cover_lines();
+        for src in ["\"a\" .*? \"b\"", "\\W+", "\\W{2,}", "\\B(.*)", "@super:call .", "\\W ~#{2,}(\\N)"] {
+            assert!(covers(src), "{src}");
+        }
+        for src in ["\\W", "\\W \"=\" \\N", "\\W{2,5}", "(\\W \\N)~1", "\\W ~>3(\\N)"] {
+            assert!(!covers(src), "{src}");
+        }
+    }
+
+    #[test]
+    fn the_atoms_of_an_edit_group_are_atoms_of_the_pattern() {
+        let parsed = |src: &str| crate::parser::parse(src).expect(src);
+        assert!(parsed("(\\N{>+1} \\W)~1").reads_context_window());
+        assert!(parsed("(\\N{>+1:phase} \\W)~1").reads_related_context());
+        assert!(parsed("\\W:a (=a \\N)~1").reads_registers());
+        assert!(parsed("(\\S \\W)~1").reads_whitespace());
+        // "z" is the one edit, so the match needs the condition to hold.
+        let input = b"x 1 1 1 1 5000 z";
+        let one_edit = parsed("(\"x\" \\N \\N \\N \\N \\N{>+1} \"y\")~1");
+        let spans: Vec<_> = crate::engine::scan(&one_edit, input).iter().map(|s| s.range()).collect();
+        assert_eq!(spans, vec![0..input.len()]);
     }
 
     #[test]

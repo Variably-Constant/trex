@@ -16,7 +16,8 @@
 //! `no_open` keeps every archive and executable whole, as one input, and
 //! `archives_only`, how a raw search walks, opens a file archive and keeps
 //! every other container whole. A path naming a member reads that member
-//! under either.
+//! under either, and a path naming a folder inside an archive reads each file
+//! under it.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -44,6 +45,9 @@ pub struct WalkOptions {
     /// just before its members, as `trex detect` lists what a file is and then
     /// what it holds.
     pub whole_first: bool,
+    /// How a compressed file with no archive in it, and a table of a database,
+    /// are handed over.
+    pub contents: Contents,
     /// Globs a walked file is kept by (`*.rs`) or dropped by (`!*.min.js`),
     /// read against its path under the directory walked, as ripgrep's `-g`
     /// reads them; a file named on the command line is read whatever they
@@ -69,9 +73,14 @@ impl WalkOptions {
         }
     }
 
-    /// What reads the members of a file a walk under these options opens.
-    fn opener(&self) -> Opener {
-        if self.archives_only { crate::archive::open_archive_shared } else { crate::archive::open_shared }
+    /// How a walk under these options opens a container.
+    fn opening(&self) -> Opening {
+        let open: Opener = match (self.archives_only, self.contents) {
+            (true, Contents::Stored) => crate::archive::open_archive_shared,
+            (true, Contents::Text | Contents::AllText) => crate::archive::open_archive_decoded,
+            (false, contents) => members_of(contents),
+        };
+        Opening { open, whole_first: self.whole_first, contents: self.contents }
     }
 
     /// Whether the globs and types are ones a walk can apply.
@@ -88,6 +97,42 @@ impl WalkOptions {
         overrides.build().map_err(|e| format!("globs: {e}"))?;
         file_types(&self.types, &self.types_not)?;
         Ok(())
+    }
+}
+
+/// How a walk hands over a compressed file with no archive in it, such as
+/// `app.log.gz`, and a table of a database.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Contents {
+    /// As a text search reads them. The compressed file comes under its own name
+    /// with the bytes it decodes to. A table of a database that was given by name is
+    /// a text with a line for each row and a tab between two cells, its deleted rows
+    /// a text of their own, `app.db/users/deleted`. A database found in a folder
+    /// keeps its tables as it stores them, which is binary, as a program found there
+    /// keeps its sections.
+    #[default]
+    Text,
+    /// As [`Contents::Text`], with every database's tables as text, for a search
+    /// that reads the binary files of a folder too.
+    AllText,
+    /// As the file stores them, for a reader with a lens for each, as `trex tokens`
+    /// is.
+    Stored,
+}
+
+impl Contents {
+    /// What a search takes, `binary` saying whether it reads binary files.
+    #[must_use]
+    pub fn for_search(binary: bool) -> Contents {
+        if binary { Contents::AllText } else { Contents::Text }
+    }
+}
+
+/// What reads the members of any container for a walk with `contents`.
+fn members_of(contents: Contents) -> Opener {
+    match contents {
+        Contents::Stored => crate::archive::open_shared,
+        Contents::Text | Contents::AllText => crate::archive::open_decoded,
     }
 }
 
@@ -186,11 +231,13 @@ pub enum Source {
     /// A file, named or found under a directory.
     File(PathBuf),
     /// A member of an archive, read out of the file at `container`, or out
-    /// of an archive that is itself a member of it.
+    /// of an archive that is itself a member of it; or what a compressed file
+    /// decodes to.
     Member {
         container: PathBuf,
         /// The member's path inside the archive, after the path of each
-        /// archive between it and the file, every part joined by `/`.
+        /// archive between it and the file, every part joined by `/`. It is empty
+        /// for what the compressed file at `container` decodes to.
         path: String,
         /// The member's bytes, as the archive gives them, shared by every
         /// clone of the source, and with the archive where they are a range of
@@ -200,6 +247,10 @@ pub enum Source {
         /// `architecture`, `bits`, `byte_order` and, where it holds code,
         /// `executable`; empty for a member of an archive.
         fields: Vec<crate::detect::Field>,
+        /// Whether the member is a part of a program, a database or another file
+        /// with parts, and the walk was given that file or this part by name. A
+        /// search reads such a part also where it has a NUL byte.
+        named: bool,
     },
 }
 
@@ -211,8 +262,95 @@ impl Source {
         match self {
             Source::Stdin => "-".to_string(),
             Source::File(p) => p.to_string_lossy().into_owned(),
+            Source::Member { container, path, .. } if path.is_empty() => container.to_string_lossy().into_owned(),
             Source::Member { container, path, .. } => format!("{}/{path}", container.to_string_lossy()),
         }
+    }
+
+    /// Whether this is a part of a program, a database or another file with parts,
+    /// and the walk was given that file or this part by name. A search reads such a
+    /// part also where it has a NUL byte, which leaves out any other binary input.
+    #[must_use]
+    pub fn is_named_part(&self) -> bool {
+        matches!(self, Source::Member { named: true, .. })
+    }
+
+    /// Whether a search leaves out this input, whose bytes are `raw`, unless it was
+    /// asked for binary files: [`is_binary`] says that they are binary, and the input
+    /// is no part that [`Self::is_named_part`] names.
+    #[must_use]
+    pub fn is_binary(&self, raw: &[u8]) -> bool {
+        !self.is_named_part() && is_binary(raw)
+    }
+
+    /// This input for a search by lines, where it is a binary part that
+    /// [`Self::is_named_part`] names: a text in a program ends with a NUL, so a line
+    /// feed replaces each NUL, and each text is a line at its own place in the part.
+    /// `None` for any other input, whose lines are those it has.
+    #[must_use]
+    pub fn by_texts(&self) -> Option<Source> {
+        let Source::Member { container, path, bytes, fields, named: true } = self else { return None };
+        if !is_binary(bytes) {
+            return None;
+        }
+        let lines: Vec<u8> = bytes.iter().map(|&b| if b == 0 { b'\n' } else { b }).collect();
+        Some(Source::Member {
+            container: container.clone(),
+            path: path.clone(),
+            bytes: lines.into(),
+            fields: fields.clone(),
+            named: true,
+        })
+    }
+
+    /// The path of the file that this input is the whole of: the file itself, or the
+    /// compressed file whose text it is. `None` for the standard input and for an
+    /// input inside a file.
+    #[must_use]
+    pub fn whole_file(&self) -> Option<&Path> {
+        match self {
+            Source::File(path) => Some(path),
+            Source::Member { container, path, .. } if path.is_empty() => Some(container),
+            Source::Stdin | Source::Member { .. } => None,
+        }
+    }
+
+    /// The file to which an edit of this input is written.
+    ///
+    /// # Errors
+    ///
+    /// The standard input, a member of an archive and a compressed file are read and
+    /// not written; the message names the input and says which it is.
+    pub fn written_to(&self) -> Result<&Path, String> {
+        let what = match self {
+            Source::File(path) => return Ok(path),
+            Source::Stdin => "the standard input",
+            Source::Member { path, .. } if path.is_empty() => "a compressed file",
+            Source::Member { .. } => "a member of an archive",
+        };
+        Err(format!("{}: {what} is read, not written", self.name()))
+    }
+
+    /// Whether `path` is the path of this one input: the name a report prints
+    /// for it, or, for a member that has a name of its own beside its place in
+    /// the container, as a track of a MIDI file has, that name. A folder that
+    /// has the input in it is not its path.
+    #[must_use]
+    pub fn is_at(&self, path: &Path) -> bool {
+        let (container, member, fields) = match self {
+            Source::Stdin => return path == Path::new("-"),
+            Source::File(file) => return file == path,
+            Source::Member { container, path: member, .. } if member.is_empty() => return container == path,
+            Source::Member { container, path, fields, .. } => (container, path, fields),
+        };
+        let is_path_of = |name: &str| {
+            let mut whole = container.clone().into_os_string();
+            whole.push("/");
+            whole.push(name);
+            path == Path::new(&whole)
+        };
+        is_path_of(member)
+            || fields.iter().any(|f| f.name == "name" && matches!(&f.value, crate::detect::FieldValue::Text(name) if is_path_of(name)))
     }
 }
 
@@ -232,6 +370,74 @@ pub fn collect(paths: &[String], opts: &WalkOptions) -> (Vec<Source>, Vec<String
         }
     }
     (sources, errors)
+}
+
+/// The inputs inside the file at `path`, as a walk under `opts` that was given the
+/// file by name hands them over, and the errors met, each of which begins with
+/// `path`. A file that the walk does not open, or that is no container, is the one
+/// input. This is for a command that reads the start of every file itself, and so
+/// knows which of them to open.
+#[must_use]
+pub fn open_file(path: &Path, opts: &WalkOptions) -> (Vec<Source>, Vec<String>) {
+    if opts.no_open {
+        return (vec![Source::File(path.to_path_buf())], Vec::new());
+    }
+    opened(path, opts.opening(), Given::File)
+}
+
+/// The one input at `path`, for a command that reads one. A path that goes on after a
+/// file is what the file has there: a file in an archive, such as
+/// `release.zip/config/app.toml`, an archive there, whole, or a part of a program or a
+/// database. A compressed file and a table come as a walk with `contents` hands them
+/// over. An archive, a program or a database that `path` ends with is the file itself.
+/// A file that is not there is given as its path, for the read to report.
+///
+/// # Errors
+///
+/// `path` is a folder, there is nothing at that place in the file, or a compressed file
+/// does not decode. The message begins with the path.
+pub fn input_at(path: &Path, contents: Contents) -> Result<Source, String> {
+    let a_folder = || format!("{}: a folder, not a file", path.display());
+    if path.is_dir() {
+        return Err(a_folder());
+    }
+    // Only a path that goes on after a file can name a part of that file, and only a
+    // compressed file has another input at its own path: the text inside it.
+    let is_file = path.is_file();
+    let is_part = !is_file && path.ancestors().skip(1).any(Path::is_file);
+    let has_text = is_file
+        && contents != Contents::Stored
+        && head_admits(path, crate::archive::is_compressed).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !is_part && !has_text {
+        return Ok(Source::File(path.to_path_buf()));
+    }
+    // An archive inside an archive is handed over whole before its files, and a
+    // compressed file before its text.
+    let walk = WalkOptions { whole_first: true, contents, ..WalkOptions::default() };
+    let (found, errors) = collect(&[path.to_string_lossy().into_owned()], &walk);
+    if found.is_empty() || (has_text && !errors.is_empty()) {
+        return Err(errors.join("; "));
+    }
+    found.into_iter().rfind(|one| one.is_at(path)).ok_or_else(a_folder)
+}
+
+/// Whether `path` names an input of a [`Walk`]: a file, a folder, or a place inside a
+/// file with parts, such as `release.zip/config/app.toml`. The file is not opened, so
+/// it can lack that place.
+#[must_use]
+pub fn names_an_input(path: &Path) -> bool {
+    path.exists() || path.ancestors().skip(1).any(Path::is_file)
+}
+
+/// `found`, a file under the folder `arg`, written with `/` after `arg` where
+/// `arg` has a `/`, as in `logs/old/friday.log` for `logs/old`. Windows takes
+/// both separators and the walk joins with its own.
+fn with_separators_of(arg: &str, found: PathBuf) -> PathBuf {
+    if !cfg!(windows) || !arg.contains('/') {
+        return found;
+    }
+    let under = found.to_str().and_then(|text| text.strip_prefix(arg)).map(|rest| rest.replace('\\', "/"));
+    under.map_or(found, |rest| PathBuf::from(format!("{arg}{rest}")))
 }
 
 /// The inputs that a list of paths names, handed over one at a time.
@@ -306,7 +512,9 @@ enum Plan {
     /// mixes the members of the two copies together. `again` is true once the
     /// walk has opened the container and put it back, so that a planned input
     /// that comes before the container's first member is handed over first.
-    Container { path: PathBuf, copies: Vec<usize>, again: bool },
+    /// `named` says that the walk was given the container by name, and did not
+    /// only find it in a folder.
+    Container { path: PathBuf, named: bool, copies: Vec<usize>, again: bool },
 }
 
 /// An input's place in a walk's order. The standard input comes before every
@@ -391,7 +599,7 @@ impl Walk {
             handed: 0,
             ahead: 0,
             keep: None,
-            opening: Opening { open: opts.opener(), whole_first: opts.whole_first },
+            opening: opts.opening(),
         };
         let types = match file_types(&opts.types, &opts.types_not) {
             Ok(types) => types,
@@ -418,14 +626,16 @@ impl Walk {
                 // collected, and the read that follows reports it and names
                 // what broke.
                 match path.symlink_metadata() {
-                    Ok(_) => plan_file(path.to_path_buf(), opts.admits(), &mut found, &mut walk.errors),
+                    Ok(_) => plan_file(path.to_path_buf(), true, opts.admits(), &mut found, &mut walk.errors),
                     // A path with no file behind it may name a member of a
-                    // container, the way a report names one: the longest
-                    // leading part of the path that is a file, then the
-                    // member's path inside it.
-                    Err(e) => match member_of(path) {
-                        Some(Ok(member)) => found.push(Plan::Source(member)),
-                        Some(Err(why)) => walk.errors.push(why),
+                    // container, or a folder inside one, the way a report
+                    // names one: the longest leading part of the path that is
+                    // a file, then the path inside it.
+                    Err(e) => match members_at(path, Opening { open: members_of(opts.contents), ..walk.opening }) {
+                        Some((members, errors)) => {
+                            found.extend(members.into_iter().map(Plan::Source));
+                            walk.errors.extend(errors);
+                        }
                         None => walk.errors.push(format!("{}: {e}", path.display())),
                     },
                 }
@@ -466,7 +676,7 @@ impl Walk {
                         // the files you hid to the walk, but not this one.
                         let is_index = e.file_name() == std::ffi::OsStr::new(crate::index::INDEX_FILE);
                         if e.file_type().is_some_and(|t| t.is_file()) && !is_index {
-                            files.push(e.into_path());
+                            files.push(with_separators_of(arg, e.into_path()));
                         }
                     }
                     Err(e) => walk.errors.push(format!("{arg}: {e}")),
@@ -474,7 +684,7 @@ impl Walk {
             }
             files.sort();
             for file in files {
-                plan_file(file, opts.admits(), &mut found, &mut walk.errors);
+                plan_file(file, false, opts.admits(), &mut found, &mut walk.errors);
             }
         }
         let mut planned: Vec<Planned> = Vec::with_capacity(found.len());
@@ -499,10 +709,11 @@ impl Walk {
         let by_path = opts.sort.is_some_and(|sort| sort.key == SortKey::Path);
         for next in planned {
             if by_path
-                && let Plan::Container { path, copies: more, .. } = &next.what
-                && let Some(Planned { what: Plan::Container { path: last, copies, .. }, .. }) = walk.planned.back_mut()
+                && let Plan::Container { path, named: also_named, copies: more, .. } = &next.what
+                && let Some(Planned { what: Plan::Container { path: last, named, copies, .. }, .. }) = walk.planned.back_mut()
                 && last == path
             {
+                *named |= also_named;
                 copies.extend(more);
                 continue;
             }
@@ -647,7 +858,7 @@ impl Walk {
                 return true;
             }
             let Planned { place, what } = self.planned.pop_front().expect("an input is planned");
-            let (path, copies, again) = match what {
+            let (path, named, copies, again) = match what {
                 Plan::Source(source) => {
                     self.hand(source);
                     return true;
@@ -657,9 +868,9 @@ impl Walk {
                     self.ahead += 1;
                     return true;
                 }
-                Plan::Container { path, copies, again } => (path, copies, again),
+                Plan::Container { path, named, copies, again } => (path, named, copies, again),
             };
-            let (sources, errors) = opened(&path, self.opening);
+            let (sources, errors) = opened(&path, self.opening, if named { Given::File } else { Given::Nothing });
             let mut members: Vec<(Place, Source)> = Vec::with_capacity(sources.len() * copies.len());
             for &found in &copies {
                 for (member, source) in sources.iter().enumerate() {
@@ -682,7 +893,7 @@ impl Walk {
             {
                 let first = first.clone();
                 let at = self.planned.partition_point(|p| !order(&first, &p.place, reverse).is_lt());
-                self.planned.insert(at, Planned { place: first, what: Plan::Container { path, copies, again: true } });
+                self.planned.insert(at, Planned { place: first, what: Plan::Container { path, named, copies, again: true } });
                 continue;
             }
             self.ready.extend(errors.into_iter().map(|e| Ready::Found(Err(e))));
@@ -721,42 +932,88 @@ impl Iterator for Walk {
 /// `admits`, the walk opens it when it reaches it. Otherwise, and where
 /// nothing is opened, the plan holds the file itself. A file whose first
 /// bytes cannot be read is reported as an error and not planned.
-fn plan_file(path: PathBuf, admits: Option<fn(&[u8]) -> bool>, found: &mut Vec<Plan>, errors: &mut Vec<String>) {
+fn plan_file(path: PathBuf, named: bool, admits: Option<fn(&[u8]) -> bool>, found: &mut Vec<Plan>, errors: &mut Vec<String>) {
     let Some(admits) = admits else {
         found.push(Plan::Source(Source::File(path)));
         return;
     };
     match head_admits(&path, admits) {
-        Ok(true) => found.push(Plan::Container { path, copies: Vec::new(), again: false }),
+        Ok(true) => found.push(Plan::Container { path, named, copies: Vec::new(), again: false }),
         Ok(false) => found.push(Plan::Source(Source::File(path))),
         Err(e) => errors.push(format!("{}: {e}", path.display())),
     }
 }
 
 /// Whether `admits` returns true for the start of the file at `path`: its
-/// first 512 bytes, or the whole file when it is shorter.
-fn head_admits(path: &Path, admits: fn(&[u8]) -> bool) -> std::io::Result<bool> {
+/// first 512 bytes, or the whole file when it is shorter. The tests of
+/// [`crate::archive`], such as [`crate::archive::is_compressed`], read that many.
+///
+/// # Errors
+///
+/// The file cannot be opened or read.
+pub fn head_admits(path: &Path, admits: fn(&[u8]) -> bool) -> std::io::Result<bool> {
     let mut head = Vec::new();
     std::fs::File::open(path).and_then(|file| file.take(512).read_to_end(&mut head))?;
     Ok(admits(&head))
 }
 
-/// How a walk opens a container: what reads its members, and whether the
-/// container is handed over whole just before them.
+/// How a walk opens a container: what reads its members, whether the container
+/// is handed over whole just before them, and how a table of a database comes
+/// ([`WalkOptions::contents`]).
 #[derive(Clone, Copy)]
 struct Opening {
     open: Opener,
     whole_first: bool,
+    contents: Contents,
+}
+
+/// What a walk was given by name of a container that it opens.
+#[derive(Clone, Copy)]
+enum Given<'a> {
+    /// Nothing: the walk found the file in a folder.
+    Nothing,
+    /// The file.
+    File,
+    /// What is at this path inside the file.
+    Inside(&'a str),
+}
+
+impl Given<'_> {
+    /// Whether that is what is at `path` inside the file, the empty path being the
+    /// file itself.
+    fn is(self, path: &str) -> bool {
+        match self {
+            Given::Nothing => false,
+            Given::File => path.is_empty(),
+            Given::Inside(wanted) => path == wanted,
+        }
+    }
+
+    /// Whether that is what is at `path` inside the file, or in it.
+    fn is_in(self, path: &str) -> bool {
+        match self {
+            Given::Inside(wanted) => wanted.strip_prefix(path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
+            Given::Nothing | Given::File => self.is(path),
+        }
+    }
+}
+
+/// The path of the member `member` of what is at `inside` in a file. An empty one
+/// of the two adds nothing.
+fn path_in(inside: &str, member: &str) -> String {
+    let joint = if inside.is_empty() || member.is_empty() { "" } else { "/" };
+    format!("{inside}{joint}{member}")
 }
 
 /// Opens the container at `path` as `opening` says. Returns its members,
 /// opening any container nested inside it to reach the members within, each
 /// container whole just before its members where `opening` hands them over,
 /// or the file itself when it turns out not to be a container or cannot be
-/// read as one. Also returns the errors met, each naming its path. The
-/// container's bytes are dropped once it has been opened, or, where members
-/// share them, with the last of those members.
-fn opened(path: &Path, opening: Opening) -> (Vec<Source>, Vec<String>) {
+/// read as one. Also returns the errors met, each naming its path. `given` is
+/// what the walk was given by name of it. The container's bytes are dropped once
+/// it has been opened, or, where members share them, with the last of those
+/// members.
+fn opened(path: &Path, opening: Opening, given: Given<'_>) -> (Vec<Source>, Vec<String>) {
     let (mut sources, mut errors) = (Vec::new(), Vec::new());
     let bytes = match read_bytes(&Source::File(path.to_path_buf())) {
         Ok(bytes) => bytes,
@@ -770,7 +1027,8 @@ fn opened(path: &Path, opening: Opening) -> (Vec<Source>, Vec<String>) {
             if opening.whole_first {
                 sources.push(Source::File(path.to_path_buf()));
             }
-            add_members(path, "", opened, &[&bytes], opening, &mut sources, &mut errors);
+            let outer = Outer { file: path, inside: "", above: &[&bytes], opening, given };
+            outer.add_members(opened, &mut sources, &mut errors);
         }
         Some(Err(e)) => {
             errors.push(format!("{}: {e}", path.display()));
@@ -781,53 +1039,79 @@ fn opened(path: &Path, opening: Opening) -> (Vec<Source>, Vec<String>) {
     (sources, errors)
 }
 
-/// The members of `opened`, an archive that is the file at `container` or a
-/// member of it whose path inside the file is `prefix`, as sources: one that
-/// is itself an archive, as `opening` reads one, is replaced by its own
-/// members, after itself whole where `opening` hands containers over, unless
-/// its bytes equal an archive in `above`, the file and every archive between,
-/// which is an archive holding itself and is read once. A member the archive
-/// could not give is reported, named under the file.
-fn add_members(
-    container: &Path,
-    prefix: &str,
-    opened: crate::archive::Opened,
-    above: &[&[u8]],
+/// A container that a walk has opened: the file at `file`, or a member of it at
+/// the path `inside`. `above` has the bytes of the file and of every container
+/// from it to this one.
+struct Outer<'a> {
+    file: &'a Path,
+    inside: &'a str,
+    above: &'a [&'a [u8]],
     opening: Opening,
-    sources: &mut Vec<Source>,
-    errors: &mut Vec<String>,
-) {
-    for e in opened.errors {
-        errors.push(format!("{}/{prefix}{e}", container.display()));
-    }
-    for member in opened.members {
-        let path = format!("{prefix}{}", member.path);
-        let bytes = member.bytes;
-        if !above.iter().any(|outer| *outer == &bytes[..]) {
-            match (opening.open)(&bytes) {
-                Some(Ok(inner)) => {
-                    if opening.whole_first {
-                        sources.push(Source::Member { container: container.to_path_buf(), path: path.clone(), bytes: bytes.clone(), fields: member.fields });
-                    }
-                    let mut deeper = above.to_vec();
-                    deeper.push(&bytes);
-                    add_members(container, &format!("{path}/"), inner, &deeper, opening, sources, errors);
-                    continue;
-                }
-                Some(Err(e)) => errors.push(format!("{}/{path}: {e}", container.display())),
-                None => {}
-            }
+    given: Given<'a>,
+}
+
+impl Outer<'_> {
+    /// Adds the members of `opened`, what this container has in it, to `sources`.
+    /// A member that is itself a container is replaced by its own members, after
+    /// itself whole where the walk hands containers over, unless its bytes equal
+    /// one above it, which is a container holding itself and is read once. A member
+    /// that could not be read is reported under the file's name.
+    fn add_members(&self, opened: crate::archive::Opened, sources: &mut Vec<Source>, errors: &mut Vec<String>) {
+        let within = path_in(&self.file.to_string_lossy(), self.inside);
+        for e in opened.errors {
+            errors.push(format!("{within}/{e}"));
         }
-        sources.push(Source::Member { container: container.to_path_buf(), path, bytes, fields: member.fields });
+        let has_parts = !crate::archive::has_files(opened.kind);
+        for member in opened.members {
+            let path = path_in(self.inside, &member.path);
+            let shown = path_in(&within, &member.path);
+            let named = has_parts && (self.given.is(self.inside) || self.given.is_in(&path));
+            let source = |path: String, bytes, fields| Source::Member { container: self.file.to_path_buf(), path, bytes, fields, named };
+            let as_text = match self.opening.contents {
+                Contents::Text => named,
+                Contents::AllText => true,
+                Contents::Stored => false,
+            };
+            if opened.kind == "sqlite" && as_text {
+                match crate::rows::texts(&member.bytes) {
+                    // The entries of an index are rows of its table, which the
+                    // table's text has already.
+                    Ok(rows) if rows.of_index && !self.given.is(&path) => {}
+                    Ok(rows) => sources.extend(rows.texts.into_iter().map(|(ending, text)| source(format!("{path}{ending}"), text.into(), member.fields.clone()))),
+                    Err(e) => errors.push(format!("{shown}: {e}")),
+                }
+                continue;
+            }
+            let bytes = member.bytes;
+            if !self.above.iter().any(|outer| *outer == &bytes[..]) {
+                match (self.opening.open)(&bytes) {
+                    Some(Ok(inner)) => {
+                        if self.opening.whole_first {
+                            sources.push(source(path.clone(), bytes.clone(), member.fields));
+                        }
+                        let mut above = self.above.to_vec();
+                        above.push(&bytes);
+                        Outer { inside: &path, above: &above, ..*self }.add_members(inner, sources, errors);
+                        continue;
+                    }
+                    Some(Err(e)) => errors.push(format!("{shown}: {e}")),
+                    None => {}
+                }
+            }
+            sources.push(source(path, bytes, member.fields));
+        }
     }
 }
 
-/// The member `path` names, `app.exe/.text` or `a.tar.gz/dir/file`: the
-/// longest ancestor of the path that is a file is the container, and the
-/// rest is the member's path inside it, through every container between.
-/// `None` where no ancestor is a file; an error naming the container's
-/// members where it holds none of that path.
-fn member_of(path: &Path) -> Option<Result<Source, String>> {
+/// The members `path` names, and the errors met while the container was
+/// opened. The longest ancestor of the path that is a file is the container,
+/// and the rest is a path inside it, through every container between: one
+/// member, as in `app.exe/.text` or `a.tar.gz/dir/file`, or a folder or a
+/// container inside it, as in `a.tar.gz/dir`, which names each member under
+/// it. The containers are opened as `opening` says. `None` where no ancestor is a
+/// file. Where the container has nothing at that path, there are no members, and
+/// the first error names the members it has.
+fn members_at(path: &Path, opening: Opening) -> Option<(Vec<Source>, Vec<String>)> {
     let mut rest: Vec<String> = Vec::new();
     let mut file = path.to_path_buf();
     while !file.is_file() {
@@ -846,24 +1130,45 @@ fn member_of(path: &Path) -> Option<Result<Source, String>> {
     // A MIDI file's tracks are members a path names, though a walk reads
     // the file whole; a track is named by its number or by its track name.
     match head_admits(&file, crate::archive::has_named_members) {
-        Ok(true) => (members, errors) = opened(&file, Opening { open: crate::archive::open_shared, whole_first: false }),
+        Ok(true) => (members, errors) = opened(&file, opening, Given::Inside(&wanted)),
         Ok(false) => members.push(Source::File(file.clone())),
         Err(e) => errors.push(format!("{}: {e}", file.display())),
     }
-    if let Some(found) = members.iter().find(|s| matches!(s, Source::Member { path, .. } if *path == wanted)) {
-        return Some(Ok(found.clone()));
+    let folder = format!("{wanted}/");
+    let own_name = crate::detect::FieldValue::Text(wanted.clone());
+    let (mut names, mut asked, mut by_name) = (Vec::new(), Vec::new(), None);
+    for member in members {
+        let Source::Member { path, fields, .. } = &member else { continue };
+        // What a compressed file decodes to has no path inside it.
+        if path.is_empty() {
+            continue;
+        }
+        names.push(path.clone());
+        if *path == wanted || path.starts_with(&folder) {
+            asked.push(member);
+        } else if by_name.is_none() && fields.iter().any(|f| f.name == "name" && f.value == own_name) {
+            by_name = Some(member);
+        }
     }
-    let named = |fields: &[crate::detect::Field]| fields.iter().any(|f| f.name == "name" && f.value == crate::detect::FieldValue::Text(wanted.clone()));
-    if let Some(found) = members.iter().find(|s| matches!(s, Source::Member { fields, .. } if named(fields))) {
-        return Some(Ok(found.clone()));
+    if asked.is_empty() {
+        asked.extend(by_name);
     }
-    let names: Vec<String> = members
-        .iter()
-        .filter_map(|s| match s {
-            Source::Member { path, .. } => Some(path.clone()),
-            Source::File(_) | Source::Stdin => None,
-        })
-        .collect();
+    // The members under a member's own path are its files only where it is a
+    // container. A model has the members `mesh` and `mesh/writing`, and the
+    // path of the first names only that one.
+    let is_whole = |one: &Source| matches!(one, Source::Member { path, .. } if *path == wanted);
+    let is_container = |one: &Source| matches!(one, Source::Member { bytes, .. } if matches!(crate::archive::open_shared(bytes), Some(Ok(_))));
+    if asked.iter().any(is_whole) && !asked.iter().all(is_whole) && !asked.iter().any(|one| is_whole(one) && is_container(one)) {
+        asked.retain(is_whole);
+    }
+    if !asked.is_empty() {
+        // An error that names another member of the container is about a file
+        // that was not asked for.
+        let container = format!("{}/", file.display());
+        let own_error = format!("{wanted}: ");
+        errors.retain(|e| e.strip_prefix(&container).is_none_or(|inside| inside.starts_with(&folder) || inside.starts_with(&own_error)));
+        return Some((asked, errors));
+    }
     let listed = if names.is_empty() {
         format!("{} is no container", file.display())
     } else if names.len() <= 8 {
@@ -876,7 +1181,7 @@ fn member_of(path: &Path) -> Option<Result<Source, String>> {
         why.push_str("; ");
         why.push_str(&e);
     }
-    Some(Err(why))
+    Some((Vec::new(), vec![why]))
 }
 
 /// The raw bytes of a source; `crate::encoding::decode` turns them into
@@ -1075,7 +1380,7 @@ impl LineIndex {
             self.starts
                 .iter()
                 .map(|&start| {
-                    at += unit.count(&input[from..start]);
+                    at += unit.count_lossy(&input[from..start]);
                     from = start;
                     at
                 })
@@ -1105,7 +1410,7 @@ impl LineIndex {
         }
         let at = crate::encoding::char_start(input, at);
         let line = self.line_of(at);
-        self.unit_starts[line] + self.unit.count(&input[self.starts[line]..at])
+        self.unit_starts[line] + self.unit.count_lossy(&input[self.starts[line]..at])
     }
 
     /// The one-based number a report prints for zero-based line `line`.
@@ -1164,6 +1469,12 @@ impl LineIndex {
             Ok(i) => i,
             Err(i) => i - 1,
         }
+    }
+
+    /// Where a zero-based line begins; the input's end for the line after the
+    /// last.
+    fn start_of(&self, line: usize) -> usize {
+        self.starts.get(line).copied().unwrap_or(self.len)
     }
 
     /// The byte range of a zero-based line, without its newline.
@@ -1306,97 +1617,143 @@ pub fn written(raw: &[u8], edits: &[Edit], read: ReadAs) -> Vec<u8> {
 
 /// The unified diff between an input and the same input with `edits`
 /// applied, `context` lines around each change, hunks merged where their
-/// context would overlap. Empty when there is no edit.
+/// context would overlap. A last line without a line ending is marked as
+/// `diff` marks one, so `patch` and `git apply` take the diff. Empty where the
+/// edits change nothing.
 #[must_use]
 pub fn unified_diff(path: &str, old: &[u8], edits: &[Edit], context: usize) -> String {
-    if edits.is_empty() {
+    let index = LineIndex::new(old);
+    let edited = edited_lines(old, &index, edits);
+    let changes: Vec<ChangedLines<'_>> = edited
+        .iter()
+        .filter_map(|e| ChangedLines::between(e.first, &old[index.start_of(e.first)..index.start_of(e.until)], &e.new))
+        .collect();
+    if changes.is_empty() {
         return String::new();
     }
-    let index = LineIndex::new(old);
-    let n = index.lines();
-    let mut sorted: Vec<&Edit> = edits.iter().collect();
-    sorted.sort_by_key(|e| (e.start, e.end));
-    let last_line = |e: &Edit| {
-        if e.end > e.start { index.line_of(e.end - 1) } else { index.line_of(e.start) }
-    };
-    // Group edits into hunks: an edit joins the open hunk when the context
-    // after the hunk would reach the context before the edit.
-    let mut hunks: Vec<(usize, usize, Vec<&Edit>)> = Vec::new();
-    for e in sorted {
-        let first = index.line_of(e.start).min(n.saturating_sub(1));
-        let last = last_line(e).min(n.saturating_sub(1));
-        match hunks.last_mut() {
-            Some((_, he, members)) if first <= *he + 2 * context + 1 => {
-                *he = (*he).max(last);
-                members.push(e);
-            }
-            _ => hunks.push((first, last, vec![e])),
-        }
-    }
     let mut out = format!("--- {path}\n+++ {path}\n");
-    let mut delta: i64 = 0;
-    for (hs, he, members) in hunks {
-        let pre_start = hs.saturating_sub(context);
-        let post_end = (he + 1 + context).min(n);
-        let (old_from, _) = index.line_span(hs);
-        let old_to = match index.starts.get(he + 1) {
-            Some(&next) => next,
-            None => old.len(),
-        };
-        let mut new_text: Vec<u8> = Vec::new();
-        let mut cursor = old_from;
-        for e in &members {
-            new_text.extend_from_slice(&old[cursor..e.start]);
-            new_text.extend_from_slice(&e.replacement);
-            cursor = e.end;
+    let kept = |out: &mut String, lines: std::ops::Range<usize>| {
+        for line in lines {
+            push_line(out, ' ', &old[index.start_of(line)..index.start_of(line + 1)]);
         }
-        new_text.extend_from_slice(&old[cursor..old_to]);
-        let old_lines = split_lines(&old[old_from..old_to]);
-        let new_lines = split_lines(&new_text);
-        let pre: Vec<&[u8]> = (pre_start..hs).map(|l| line_bytes(old, &index, l)).collect();
-        let post: Vec<&[u8]> = (he + 1..post_end).map(|l| line_bytes(old, &index, l)).collect();
-        let old_count = pre.len() + old_lines.len() + post.len();
-        let new_count = pre.len() + new_lines.len() + post.len();
-        let old_start = pre_start + 1;
-        let new_start = (old_start as i64 + delta).max(1) as usize;
-        out.push_str(&format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"));
-        for l in &pre {
-            push_line(&mut out, ' ', l);
+    };
+    // How many lines the hunks so far take out and put in.
+    let (mut gone, mut come) = (0, 0);
+    let mut left = changes.as_slice();
+    while let [head, ..] = left {
+        let more = left.windows(2).take_while(|pair| pair[1].first - pair[0].until() <= 2 * context).count();
+        let (hunk, later) = left.split_at(more + 1);
+        let from = head.first.saturating_sub(context);
+        let until = (hunk[more].until() + context).min(index.lines());
+        let was: usize = hunk.iter().map(|change| change.was.len()).sum();
+        let is: usize = hunk.iter().map(|change| change.is.len()).sum();
+        // A side without lines is placed by the line before it.
+        let side = |from: usize, lines: usize| format!("{},{lines}", if lines == 0 { from } else { from + 1 });
+        let (old_side, new_side) = (side(from, until - from), side(from + come - gone, until - from + is - was));
+        out.push_str(&format!("@@ -{old_side} +{new_side} @@\n"));
+        let mut at = from;
+        for change in hunk {
+            kept(&mut out, at..change.first);
+            for line in &change.was {
+                push_line(&mut out, '-', line);
+            }
+            for line in &change.is {
+                push_line(&mut out, '+', line);
+            }
+            at = change.until();
         }
-        for l in &old_lines {
-            push_line(&mut out, '-', l);
-        }
-        for l in &new_lines {
-            push_line(&mut out, '+', l);
-        }
-        for l in &post {
-            push_line(&mut out, ' ', l);
-        }
-        delta += new_lines.len() as i64 - old_lines.len() as i64;
+        kept(&mut out, at..until);
+        (gone, come) = (gone + was, come + is);
+        left = later;
     }
     out
 }
 
-/// The bytes of a zero-based line, without its newline.
-fn line_bytes<'a>(input: &'a [u8], index: &LineIndex, line: usize) -> &'a [u8] {
-    let (s, e) = index.line_span(line);
-    &input[s..e]
+/// Whole lines of a text that edits reach, and what the edits make of them.
+struct EditedLines {
+    /// The first line, counted from zero, and the line after the last.
+    first: usize,
+    until: usize,
+    /// The new text of the lines.
+    new: Vec<u8>,
+    /// How far the old text is in `new` already.
+    read: usize,
 }
 
-/// The lines of a byte run, without their newlines; a trailing newline
-/// closes the last line rather than opening an empty one.
-fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
-    let mut lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
-    if bytes.ends_with(b"\n") {
-        lines.pop();
+/// The lines of `old` that `edits` reach, lines beside each other as one run.
+fn edited_lines(old: &[u8], index: &LineIndex, edits: &[Edit]) -> Vec<EditedLines> {
+    let mut sorted: Vec<&Edit> = edits.iter().collect();
+    sorted.sort_by_key(|e| (e.start, e.end));
+    let mut runs: Vec<EditedLines> = Vec::new();
+    for e in sorted {
+        let first = index.line_of(e.start);
+        let until = if e.end > e.start { index.line_of(e.end - 1) + 1 } else { (first + 1).min(index.lines()) };
+        let mut run = match runs.pop() {
+            Some(open) if first <= open.until => open,
+            closed => {
+                runs.extend(closed);
+                EditedLines { first, until, new: Vec::new(), read: index.start_of(first) }
+            }
+        };
+        run.new.extend_from_slice(&old[run.read..e.start]);
+        run.new.extend_from_slice(&e.replacement);
+        run.read = e.end;
+        run.until = run.until.max(until);
+        // A line that an edit leaves without its ending goes on in the next.
+        let unended = run.new.last().is_some_and(|&b| b != b'\n');
+        if unended && run.read == index.start_of(run.until) && run.until < index.lines() {
+            run.until += 1;
+        }
+        runs.push(run);
     }
-    lines
+    for run in &mut runs {
+        run.new.extend_from_slice(&old[run.read..index.start_of(run.until)]);
+    }
+    runs
 }
 
+/// Lines that change, each with its line ending.
+struct ChangedLines<'a> {
+    /// The first of them in the old text, counted from zero.
+    first: usize,
+    was: Vec<&'a [u8]>,
+    is: Vec<&'a [u8]>,
+}
+
+impl<'a> ChangedLines<'a> {
+    /// What changes where `was`, the lines of the old text from `first` on,
+    /// become `is`: neither the lines that both begin with nor those that both
+    /// end with. `None` where that is every line.
+    fn between(first: usize, was: &'a [u8], is: &'a [u8]) -> Option<Self> {
+        let lines = |text: &'a [u8]| -> Vec<&'a [u8]> { text.split_inclusive(|&b| b == b'\n').collect() };
+        let (mut was, mut is) = (lines(was), lines(is));
+        let beginning = was.iter().zip(&is).take_while(|(was, is)| was == is).count();
+        was.drain(..beginning);
+        is.drain(..beginning);
+        let ending = was.iter().rev().zip(is.iter().rev()).take_while(|(was, is)| was == is).count();
+        was.truncate(was.len() - ending);
+        is.truncate(is.len() - ending);
+        let changed = ChangedLines { first: first + beginning, was, is };
+        (!changed.was.is_empty() || !changed.is.is_empty()).then_some(changed)
+    }
+
+    /// The line after the last that changes, in the old text.
+    fn until(&self) -> usize {
+        self.first + self.was.len()
+    }
+}
+
+/// `line` as a diff has it after `mark`, with the note `diff` puts after a last
+/// line without a line ending.
 fn push_line(out: &mut String, mark: char, line: &[u8]) {
+    let (text, note) = match line.strip_suffix(b"\n") {
+        Some(text) => (text, ""),
+        None => (line, "\\ No newline at end of file\n"),
+    };
     out.push(mark);
-    out.push_str(&String::from_utf8_lossy(line));
+    out.push_str(&String::from_utf8_lossy(text));
     out.push('\n');
+    out.push_str(note);
 }
 
 #[cfg(test)]
@@ -1447,6 +1804,13 @@ mod tests {
         // A byte inside a character takes the character's offset.
         let inside = text.find('\u{1F600}').expect("the emoji") + 2;
         assert_eq!(points.offsets(b, inside, inside), Some((1, 1)));
+        // Bytes that are no UTF-8 count as the U+FFFD that shows them.
+        let latin = b"caf\xE9 \x80\n\xE4\xB8 xyz";
+        let s = latin.len() - 3;
+        for unit in [OffsetUnit::CodePoints, OffsetUnit::Utf16] {
+            let index = LineIndex::new(latin).counting(latin, unit, Some(0));
+            assert_eq!(index.offsets(latin, s, latin.len()), Some((9, 12)), "{unit:?}");
+        }
     }
 
     #[test]
@@ -1488,13 +1852,94 @@ mod tests {
         let three = unified_diff("f.txt", old, &edits, 3);
         assert_eq!(
             three,
-            "--- f.txt\n+++ f.txt\n@@ -1,10 +1,11 @@\n a\n b\n-c\n-d\n-e\n-f\n-g\n-h\n-i\n+C\n+d\n+e\n+f\n+g\n+h\n+i1\n+i2\n j\n"
+            "--- f.txt\n+++ f.txt\n@@ -1,10 +1,11 @@\n a\n b\n-c\n+C\n d\n e\n f\n g\n h\n-i\n+i1\n+i2\n j\n"
         );
         assert_eq!(unified_diff("f.txt", old, &[], 3), "");
-        // An edit at the very end of a file without a trailing newline.
-        let tail = b"x\ny";
-        let e = vec![Edit { start: 2, end: 3, replacement: b"Y".to_vec() }];
-        assert_eq!(unified_diff("t", tail, &e, 0), "--- t\n+++ t\n@@ -2,1 +2,1 @@\n-y\n+Y\n");
+        let one_edit = |old: &[u8], (start, end): (usize, usize), new: &str| {
+            let diff = unified_diff("t", old, &[Edit { start, end, replacement: new.as_bytes().to_vec() }], 0);
+            diff.strip_prefix("--- t\n+++ t\n").map(str::to_string)
+        };
+        let hunk = |text: &str| Some(text.to_string());
+        // An edit that puts the same text back changes nothing.
+        assert_eq!(one_edit(old, (4, 5), "c"), None);
+        // The last line has no line ending.
+        assert_eq!(
+            one_edit(b"x\ny", (2, 3), "Y"),
+            hunk("@@ -2,1 +2,1 @@\n-y\n\\ No newline at end of file\n+Y\n\\ No newline at end of file\n")
+        );
+        // A line taken out, a line joined to the next, a line put between two,
+        // and a line put into an empty input.
+        assert_eq!(one_edit(b"one\nfoo\ntwo 2\n", (4, 8), ""), hunk("@@ -2,1 +1,0 @@\n-foo\n"));
+        assert_eq!(one_edit(b"one\nfoo\ntwo 2\n", (5, 8), ""), hunk("@@ -2,2 +2,1 @@\n-foo\n-two 2\n+ftwo 2\n"));
+        assert_eq!(one_edit(b"one\ntwo\n", (4, 4), "new\n"), hunk("@@ -1,0 +2,1 @@\n+new\n"));
+        assert_eq!(one_edit(b"", (0, 0), "new\n"), hunk("@@ -0,0 +1,1 @@\n+new\n"));
+    }
+
+    /// `old` with `diff` applied, each line of a hunk read at the place that the
+    /// hunk's header gives.
+    fn patched(old: &[u8], diff: &str) -> Vec<u8> {
+        let lines: Vec<&[u8]> = old.split_inclusive(|&b| b == b'\n').collect();
+        let mut new: Vec<&[u8]> = Vec::new();
+        let mut taken = 0;
+        let mut rest = diff.split_inclusive('\n').skip(2).peekable();
+        while let Some(header) = rest.next() {
+            let digits = header.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty());
+            let numbers: Vec<usize> = digits.map(|n| n.parse().expect("a number")).collect();
+            let &[from, mut was, to, mut is] = numbers.as_slice() else { panic!("no header: {header:?}") };
+            let from = if was == 0 { from } else { from - 1 };
+            new.extend(&lines[taken..from]);
+            taken = from;
+            assert_eq!(new.len(), if is == 0 { to } else { to - 1 }, "{header:?} places the new side");
+            while was + is > 0 {
+                let line = rest.next().expect("a header counts its hunk's lines");
+                let unended = rest.next_if(|note| *note == "\\ No newline at end of file\n").is_some();
+                let text = if unended { line[1..].trim_end_matches('\n') } else { &line[1..] };
+                if !line.starts_with('+') {
+                    assert_eq!(text.as_bytes(), lines[taken], "{line:?} is the old text's line");
+                    taken += 1;
+                    was -= 1;
+                }
+                if !line.starts_with('-') {
+                    new.push(text.as_bytes());
+                    is -= 1;
+                }
+            }
+        }
+        new.extend(&lines[taken..]);
+        new.concat()
+    }
+
+    /// Whatever the edits, their diff makes the edited text of the old one, with
+    /// any number of lines of context.
+    #[test]
+    fn a_unified_diff_applied_gives_the_edited_text() {
+        let mut seed = 7u64;
+        let mut draw = |below: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % below
+        };
+        let parts = ["a", "b\n", "\n", "c\nd", "", "a\n"];
+        for _round in 0..4000 {
+            let mut text = String::new();
+            for _part in 0..draw(9) {
+                text.push_str(parts[draw(parts.len())]);
+            }
+            let (mut edits, mut want, mut read) = (Vec::new(), Vec::new(), 0);
+            while draw(4) > 0 {
+                let start = read + draw(text.len() - read + 1);
+                let end = start + draw((text.len() - start + 1).min(4));
+                let replacement = parts[draw(parts.len())].as_bytes().to_vec();
+                want.extend_from_slice(&text.as_bytes()[read..start]);
+                want.extend_from_slice(&replacement);
+                edits.push(Edit { start, end, replacement });
+                read = end;
+            }
+            want.extend_from_slice(&text.as_bytes()[read..]);
+            for context in 0..3 {
+                let diff = unified_diff("t", text.as_bytes(), &edits, context);
+                assert_eq!(patched(text.as_bytes(), &diff), want, "{text:?} with {edits:?} in {context} lines:\n{diff}");
+            }
+        }
     }
 
     /// Edits written into a file land in the encoding it is read in and keep
@@ -1675,6 +2120,11 @@ mod tests {
         );
         assert!(wide.iter().any(|s| s.name().ends_with(".hidden")));
         assert!(wide.iter().any(|s| s.name().ends_with("out.o")));
+        // A folder written with `/` gives its files with `/` on Windows too.
+        let slashed = root.to_string_lossy().replace('\\', "/");
+        let (found, _) = collect(std::slice::from_ref(&slashed), &WalkOptions::default());
+        let names: Vec<String> = found.iter().map(Source::name).collect();
+        assert_eq!(names, [format!("{slashed}/keep.log"), format!("{slashed}/sub/deep.txt")]);
         // A file named directly is read whatever the rules say, and `-` is
         // the standard input.
         let (named, _) = collect(
@@ -1782,6 +2232,20 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(names(&one), [format!("{tag}/bundle.tar.gz/inner.zip/deep/x.txt")]);
         assert_eq!(read_source(&one[0]).expect("a member reads"), b"inner text");
+        assert!(one[0].is_at(&member) && !one[0].is_at(member.parent().expect("a folder")), "{one:?}");
+        // A path naming a folder inside the archive, or an archive inside it,
+        // reads each file under it.
+        for (inside, under) in [("docs", "docs/a.txt"), ("inner.zip", "inner.zip/deep/x.txt")] {
+            let folder = root.join("bundle.tar.gz").join(inside);
+            let (found, errors) = collect(&[folder.to_string_lossy().into_owned()], &WalkOptions::default());
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(names(&found), [format!("{tag}/bundle.tar.gz/{under}")]);
+            assert!(!found[0].is_at(&folder), "{found:?}");
+        }
+        let nested = root.join("bundle.tar.gz").join("inner.zip");
+        let (listed, errors) = collect(&[nested.to_string_lossy().into_owned()], &first);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(names(&listed), [format!("{tag}/bundle.tar.gz/inner.zip"), format!("{tag}/bundle.tar.gz/inner.zip/deep/x.txt")]);
         let absent = root.join("bundle.tar.gz").join("docs").join("b.txt");
         let (none, errors) = collect(&[absent.to_string_lossy().into_owned()], &WalkOptions::default());
         assert!(none.is_empty());
@@ -1790,6 +2254,119 @@ mod tests {
         let missing = root.join("nothing.tar.gz").join("a.txt");
         let (none, errors) = collect(&[missing.to_string_lossy().into_owned()], &WalkOptions::default());
         assert!(none.is_empty() && errors.len() == 1 && !errors[0].contains("no member"), "{errors:?}");
+        std::fs::remove_dir_all(&root).expect("the test's directory is removed");
+    }
+
+    /// The path of a member names that member alone, also where the path of
+    /// another member goes on after it: a model has `mesh` and `mesh/writing`.
+    #[test]
+    fn a_path_names_its_own_member_and_none_beside_it() {
+        let mut stl = vec![b' '; 80];
+        stl.extend(1u32.to_le_bytes());
+        for at in [0f32, 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0.] {
+            stl.extend(at.to_le_bytes());
+        }
+        stl.extend([0, 0]);
+        let root = std::env::temp_dir().join("trex").join(format!("model-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("the test's directory is made");
+        let model = root.join("part.stl");
+        std::fs::write(&model, stl).expect("the model is written");
+        for whole_first in [false, true] {
+            let opts = WalkOptions { whole_first, ..WalkOptions::default() };
+            for member in ["mesh", "mesh/writing"] {
+                let path = model.join(member);
+                let (found, errors) = collect(&[path.to_string_lossy().into_owned()], &opts);
+                assert!(errors.is_empty(), "{errors:?}");
+                assert!(matches!(&found[..], [one] if one.is_at(&path)), "{member}: {found:?}");
+            }
+        }
+        std::fs::remove_dir_all(&root).expect("the test's directory is removed");
+    }
+
+    /// A compressed file is its text, under its own name. The parts of a program and the
+    /// tables of a database are named, and the tables are text, where the walk was given
+    /// the file or the part. In a folder they are as the file stores them, unless the
+    /// walk takes every table as text. A walk for the stored bytes decodes nothing.
+    #[test]
+    fn what_a_file_has_inside_is_text_where_the_file_was_given_by_name() {
+        use crate::archive::build::gzip_of;
+        let root = std::env::temp_dir().join("trex").join(format!("contents-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("the test's directory is made");
+        let (log, program, database) = (root.join("app.log.gz"), root.join("report.so"), root.join("shop.db"));
+        std::fs::write(&log, gzip_of(b"one\ntwo\n")).expect("the log is written");
+        std::fs::write(&program, include_bytes!("../tests/documented/libreport.so")).expect("the program is written");
+        std::fs::write(&database, include_bytes!("../tests/documented/shop.db")).expect("the database is written");
+        let read = |path: &Path, contents: Contents| {
+            let (found, errors) = collect(&[path.to_string_lossy().into_owned()], &WalkOptions { contents, ..WalkOptions::default() });
+            assert!(errors.is_empty(), "{errors:?}");
+            found
+        };
+
+        let text = read(&log, Contents::Text);
+        assert!(matches!(text.as_slice(), [one] if one.is_at(&log) && one.whole_file() == Some(&log) && !one.is_named_part()), "{text:?}");
+        assert_eq!(read_bytes(&text[0]).expect("the text reads"), b"one\ntwo\n");
+        let refused = text[0].written_to().expect_err("a compressed file is not written");
+        assert_eq!(refused, format!("{}: a compressed file is read, not written", log.display()));
+        assert_eq!(read(&log, Contents::Stored), [Source::File(log.clone())]);
+        assert_eq!(open_file(&log, &WalkOptions::default()).0, text);
+
+        // Each input's path in its file, whether it is a named part, and whether its
+        // bytes are binary.
+        let parts = |found: &[Source]| -> Vec<(String, bool, bool)> {
+            let parts = found.iter().filter_map(|source| match source {
+                Source::Member { path, bytes, .. } if !path.is_empty() => Some((path.clone(), source.is_named_part(), is_binary(bytes))),
+                Source::Member { .. } | Source::File(_) | Source::Stdin => None,
+            });
+            parts.collect()
+        };
+        let part = |path: &str, named: bool, binary: bool| (path.to_string(), named, binary);
+        let tables = |named: bool, binary: bool| ["sqlite_schema", "customers", "orders"].map(|table| part(table, named, binary));
+        assert_eq!(parts(&read(&database, Contents::Text)), tables(true, false));
+        assert_eq!(parts(&read(&database, Contents::Stored)), tables(true, true));
+        let orders = read(&database.join("orders"), Contents::Text);
+        assert_eq!(parts(&orders), [part("orders", true, false)]);
+        assert_eq!(read(&database, Contents::Text)[2], orders[0]);
+        let texts = read(&program.join(".rodata"), Contents::Text);
+        assert_eq!(parts(&texts), [part(".rodata", true, true)]);
+        let in_folder = |contents: Contents| parts(&read(&root, contents));
+        let sections = in_folder(Contents::Text)[..3].to_vec();
+        assert!(sections.iter().all(|(_path, named, _binary)| !named), "{sections:?}");
+        assert_eq!(in_folder(Contents::Text)[3..], tables(false, true));
+        assert_eq!(in_folder(Contents::AllText)[3..], tables(false, false));
+
+        // The one input at a path, for a command that reads one.
+        assert_eq!(input_at(&log, Contents::Text), Ok(text[0].clone()));
+        assert_eq!(input_at(&log, Contents::Stored), Ok(Source::File(log.clone())));
+        assert_eq!(input_at(&database, Contents::Text), Ok(Source::File(database.clone())), "the file itself");
+        assert_eq!(input_at(&database.join("orders"), Contents::Text), Ok(orders[0].clone()));
+        assert_eq!(input_at(&root, Contents::Text), Err(format!("{}: a folder, not a file", root.display())));
+        assert!(input_at(&database.join("nothing"), Contents::Text).is_err_and(|why| why.contains("no member nothing")));
+
+        // Each text of the program's part is a line at its own place.
+        let lines = texts[0].by_texts().expect("the part is binary");
+        let (stored, lines) = (read_bytes(&texts[0]).expect("reads"), read_bytes(&lines).expect("reads"));
+        assert_eq!(stored.len(), lines.len());
+        assert!(stored.iter().zip(lines.iter()).all(|(&was, &is)| is == if was == 0 { b'\n' } else { was }));
+        assert_eq!(LineIndex::new(&lines).line_col(&lines, 166), (6, 15));
+        assert!(orders[0].by_texts().is_none(), "the rows are lines already");
+        assert!(read(&root, Contents::Text).iter().all(|source| source.by_texts().is_none()), "nothing there was given by name");
+        std::fs::remove_dir_all(&root).expect("the test's directory is removed");
+    }
+
+    /// A file, a folder and a place inside a file name an input. A place under nothing
+    /// does not.
+    #[test]
+    fn a_place_inside_a_file_names_an_input() {
+        let root = std::env::temp_dir().join("trex").join(format!("named-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("the test's directory is made");
+        let file = root.join("release.zip");
+        std::fs::write(&file, b"PK").expect("the file is written");
+        for path in [root.clone(), file.clone(), file.join("config"), file.join("config").join("app.toml")] {
+            assert!(names_an_input(&path), "{}", path.display());
+        }
+        for path in [root.join("other.zip"), root.join("other.zip").join("config"), PathBuf::from("no such file"), PathBuf::new()] {
+            assert!(!names_an_input(&path), "{}", path.display());
+        }
         std::fs::remove_dir_all(&root).expect("the test's directory is removed");
     }
 
@@ -1983,16 +2560,18 @@ mod tests {
 
         let inner = zip_of(&[("deep/x.txt", b"inner text", None)]);
         let tar = tar_of(&[("inner.zip", &inner)]);
-        let (mut opened, mut errors) = (Vec::new(), Vec::new());
-        let open = Opening { open: crate::archive::open_shared, whole_first: false };
-        add_members(Path::new("t.tar"), "", crate::archive::tar(&tar).expect("reads"), &[&tar], open, &mut opened, &mut errors);
-        assert!(errors.is_empty(), "{errors:?}");
+        let members = |above: &[&[u8]]| {
+            let (mut sources, mut errors) = (Vec::new(), Vec::new());
+            let opening = WalkOptions::default().opening();
+            let outer = Outer { file: Path::new("t.tar"), inside: "", above, opening, given: Given::File };
+            outer.add_members(crate::archive::tar(&tar).expect("reads"), &mut sources, &mut errors);
+            assert!(errors.is_empty(), "{errors:?}");
+            sources
+        };
+        let opened = members(&[&tar]);
         assert_eq!(opened.len(), 1);
         assert!(matches!(&opened[0], Source::Member { path, .. } if path == "inner.zip/deep/x.txt"), "{opened:?}");
-        let (mut once, mut errors) = (Vec::new(), Vec::new());
-        let above: [&[u8]; 2] = [&tar, &inner];
-        add_members(Path::new("t.tar"), "", crate::archive::tar(&tar).expect("reads"), &above, open, &mut once, &mut errors);
-        assert!(errors.is_empty(), "{errors:?}");
+        let once = members(&[&tar, &inner]);
         assert_eq!(once.len(), 1);
         assert!(
             matches!(&once[0], Source::Member { path, bytes, .. } if path == "inner.zip" && bytes[..] == inner[..]),

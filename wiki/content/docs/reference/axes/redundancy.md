@@ -167,7 +167,7 @@ trex redundancy (super grain, paragraph layer): 103 bytes, 2 supertokens
     copies: 3, phrases: 52, literal bytes: 49
     distance: 5.3 bits a copy on average
     longest earlier copy: 46 bytes at byte 57, from byte 5
-  each supertoken over its tile (copied bytes of its bytes), every 1 of 2:
+  each supertoken over its tile (copied bytes of its bytes), all 2:
     @     0  [web1] port =       4 of 50
     @    52  [web2] port =      50 of 53
 ```
@@ -214,8 +214,7 @@ Offset Copied Bytes
 {{< /tabs >}}
 
 In the second section, 50 of 53 bytes are copies. The other three are the number `2` and the two line ends before the section.
-[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units, and explains
-`every 1 of 2`.
+[The units of `--grain super`](../../cli/axis-commands/#the-units-of---grain-super) lists the other units.
 
 ## How well the text can be predicted
 

@@ -9,28 +9,95 @@
 //! each elementary stream over as one member: the payloads of its PES
 //! packets one after another, from the first packet that starts one.
 
+use std::collections::HashMap;
+
 use crate::archive::{Member, Opened};
 use crate::detect::Field;
 
 pub const SYNC: u8 = 0x47;
 
-/// The packet size and the offset of the sync byte within a packet, read
-/// from where the sync bytes repeat: 188 or 204 with the sync first, 192
-/// with it fourth. Two packets must agree, or the input must be one packet.
+/// The packet size and the offset of the sync byte within a packet: 188 or
+/// 204 bytes with the sync byte first, 192 with it after the timestamp. The
+/// packets must be those of a transport stream, as their headers show.
 #[must_use]
 pub fn packet_size(b: &[u8]) -> Option<(usize, usize)> {
-    for (size, offset) in [(188usize, 0usize), (192, 4), (204, 0)] {
-        if b.get(offset) != Some(&SYNC) {
-            continue;
-        }
-        let packets = b.len() / size;
-        let whole = b.len().is_multiple_of(size);
-        let synced = (0..packets.min(8)).all(|k| b.get(k * size + offset) == Some(&SYNC));
-        if synced && (packets >= 2 || (packets == 1 && whole)) {
-            return Some((size, offset));
+    [(188, 0), (192, 4), (204, 0)].into_iter().find(|&(size, offset)| are_packets(b, size, offset))
+}
+
+/// The header at `offset` in packet `k`, counted from 0, of packets of
+/// `size` bytes: the sync byte, and an adaptation field control other than 0,
+/// which no packet has.
+fn packet_header(b: &[u8], size: usize, offset: usize, k: usize) -> Option<&[u8]> {
+    b.get(k * size + offset..k * size + offset + 4).filter(|h| h[0] == SYNC && h[3] & 0x30 != 0)
+}
+
+/// The packets that follow each other from the start of a transport stream.
+pub(crate) struct Run {
+    /// How many there are.
+    pub(crate) packets: usize,
+    /// In how many of the first 32 the counter of their PID goes on.
+    pub(crate) counted: usize,
+    /// Where the last one ends: the input's end where that cuts it short.
+    pub(crate) end: usize,
+}
+
+/// The packets that follow each other from the start of the transport stream
+/// `b`.
+pub(crate) fn run(b: &[u8]) -> Option<Run> {
+    let (size, offset) = packet_size(b)?;
+    let packets = (0..).take_while(|&k| packet_header(b, size, offset, k).is_some()).count();
+    let (counted, _) = counters(b, size, offset, packets);
+    Some(Run { packets, counted, end: (packets * size).min(b.len()) })
+}
+
+/// Whether `b` begins with the packets of a transport stream, each of `size`
+/// bytes with its header at `offset`: two packets or more, or one that is the
+/// whole input. Each of the first eight has a header ([`packet_header`]), and
+/// the [`counters`] go on more often than not, and twice at least. Fewer than
+/// eight packets may have no two of one PID.
+fn are_packets(b: &[u8], size: usize, offset: usize) -> bool {
+    let has_header = |k: usize| packet_header(b, size, offset, k).is_some();
+    if !has_header(0) {
+        return false;
+    }
+    let packets = b.len() / size;
+    if packets == 0 || (packets == 1 && b.len() > size) || (1..packets.min(8)).any(|k| !has_header(k)) {
+        return false;
+    }
+    let (counted, not) = counters(b, size, offset, packets);
+    let few = packets < 8;
+    (counted > not && (few || counted > 1)) || (few && counted + not < 2)
+}
+
+/// In how many of the first 32 of `packets` packets the counter of their PID
+/// goes on, and in how many it does not. The counter goes on by one from a
+/// packet with a payload to the next one of the same PID; a packet with the
+/// counter of the one before it is that packet sent again, and in neither
+/// number. A packet that only fills the stream has no counter: it is in the
+/// first number where the rest of its header is what the standard fixes.
+fn counters(b: &[u8], size: usize, offset: usize, packets: usize) -> (usize, usize) {
+    /// The PID of the packets that only fill the stream.
+    const FILLING: u16 = 0x1FFF;
+    let mut last: HashMap<u16, u8> = HashMap::new();
+    let (mut counted, mut not) = (0, 0);
+    for h in (0..packets.min(32)).filter_map(|k| packet_header(b, size, offset, k)) {
+        let pid = u16::from_be_bytes([h[1] & 0x1F, h[2]]);
+        let goes_on = if pid == FILLING {
+            h[1] & 0xC0 == 0 && h[3] & 0xF0 == 0x10
+        } else {
+            let counter = h[3] & 0x0F;
+            match (h[3] & 0x10 != 0).then(|| last.insert(pid, counter)).flatten() {
+                Some(before) if before != counter => counter == (before + 1) % 16,
+                Some(_) | None => continue,
+            }
+        };
+        if goes_on {
+            counted += 1;
+        } else {
+            not += 1;
         }
     }
-    None
+    (counted, not)
 }
 
 /// Whether `b` opens a transport stream.
@@ -394,5 +461,53 @@ mod tests {
         assert_eq!(codec_of(0x06, &[0x6A, 0x01, 0x00]), ("ac3".to_string(), "audio"));
         assert_eq!(codec_of(0x06, &[]), ("private".to_string(), "data"));
         assert_eq!(codec_of(0x7F, &[]), ("0x7f".to_string(), "data"));
+    }
+
+    /// Records of four bytes that begin with the sync byte repeat it at every
+    /// packet size, but what follows it is not the header of a packet.
+    #[test]
+    fn records_that_begin_with_the_sync_byte_are_not_a_stream() {
+        let numbers: Vec<u8> = (0..2000).flat_map(|k| (40_000.0 + k as f32 * 3.7).to_be_bytes()).collect();
+        assert!(numbers.chunks(4).all(|number| number[0] == SYNC));
+        assert_eq!(packet_size(&numbers), None);
+        assert_eq!(packet_size(&[SYNC, 1, 0, 0x10].repeat(500)), None, "a counter that never goes on");
+        let packets: Vec<u8> = (0..9)
+            .flat_map(|k| {
+                let mut one = packet(0x101, &[0, 0, 1, 0xE0], false);
+                one[3] |= k;
+                one
+            })
+            .collect();
+        assert_eq!(packet_size(&packets), Some((188, 0)));
+        assert_eq!(packet_size(&packets[..400]), Some((188, 0)), "a stream cut inside its third packet");
+        let found = |b: &[u8]| run(b).map(|found| (found.packets, found.counted, found.end));
+        assert_eq!(found(&packets), Some((9, 8, 9 * 188)));
+        assert_eq!(found(&[&packets[..], b"other bytes"].concat()), Some((9, 8, 9 * 188)));
+        assert_eq!(found(&packets[..400]), Some((3, 2, 400)), "the last packet is cut short");
+        assert_eq!(found(&numbers), None);
+    }
+
+    /// Bytes of a program that have the sync byte at the distance of packets:
+    /// the same instruction in functions of 192 bytes, and rows of three
+    /// numbers.
+    #[test]
+    fn code_and_tables_are_not_a_stream() {
+        let function = [&[0xCC; 4][..], &[SYNC, 0xFF, 0xFF, 0xFF], &[0xCC; 184]].concat();
+        assert_eq!(packet_size(&function.repeat(40)), None);
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut drawn = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as u8
+        };
+        let rows: Vec<u8> = (0..5000).flat_map(|_| [SYNC, 0, drawn(), drawn(), 1, 0, drawn(), drawn(), 1, 0, drawn(), drawn()]).collect();
+        let runs: Vec<Run> = (0..4000).filter_map(|k| run(&rows[12 * k..])).collect();
+        let most = runs.iter().map(|found| found.counted).max();
+        println!("{} of 4000 rows open packets, with {most:?} counters that go on at most", runs.len());
+        assert!(runs.len() < 40 && most < Some(4), "{} rows, {most:?}", runs.len());
+        // The packets that fill a stream have one header.
+        let filling = [&[SYNC, 0x1F, 0xFF, 0x10][..], &[0xFF; 184]].concat();
+        assert_eq!(run(&filling.repeat(20)).map(|found| (found.packets, found.counted)), Some((20, 20)));
     }
 }

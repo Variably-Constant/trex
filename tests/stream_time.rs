@@ -75,6 +75,33 @@ fn the_order_anchor_reads_the_direction_of_the_stream() {
     assert!(found("@order:asc \\T", backward).is_empty());
 }
 
+/// A log that prints only the time: three seconds later, a minute back, the
+/// evening, and two minutes that go over midnight.
+const TIMES: &str = "a 09:14:02 b 09:14:05 c 09:13:05 d 20:00:00 e 23:59:00 f 00:01:00 g";
+
+#[test]
+fn times_without_a_date_take_the_nearest_step() {
+    assert_eq!(
+        found("\\T:t \\W \\T{>+1s:t}", TIMES),
+        vec!["09:14:02 b 09:14:05", "09:13:05 d 20:00:00", "23:59:00 f 00:01:00"]
+    );
+    assert_eq!(found("\\T:t \\W \\T{<+3m:t}", "a 23:59:00 f 00:01:00 g"), vec!["23:59:00 f 00:01:00"]);
+    assert!(found("\\T:t \\W \\T{>+2m:t}", "a 23:59:00 f 00:01:00 g").is_empty(), "two minutes, not more");
+    assert_eq!(found("\\T:t \\W \\T{<-30s:t}", TIMES), vec!["09:14:05 c 09:13:05"]);
+    assert_eq!(found("@order:desc \\T", TIMES), vec!["09:13:05"]);
+    assert_eq!(found("@order:asc \\T", TIMES), vec!["09:14:05", "20:00:00", "23:59:00", "00:01:00"]);
+    // The nearest step from 08:00 to 21:00 is eleven hours back.
+    assert_eq!(found("@order:desc \\T", "a 08:00:00 b 21:00:00 c"), vec!["21:00:00"]);
+    // Beside dated lines, a time without a date is a part of a message.
+    let dated = "2026-09-15T10:00:00Z retry at 09:00:00 x 2026-09-15T10:00:05Z y";
+    assert!(found("@order:desc \\T", dated).is_empty());
+    assert_eq!(found("@order:asc \\T", dated), vec!["2026-09-15T10:00:05Z"]);
+    assert_eq!(
+        found("\\T:t .*? \\T{>+1s:t}", dated),
+        vec!["2026-09-15T10:00:00Z retry at 09:00:00 x 2026-09-15T10:00:05Z"]
+    );
+}
+
 #[test]
 fn a_malformed_reading_is_a_parse_error_that_names_the_form() {
     let err = parse("\\T{>+5:t}").expect_err("a duration needs a unit");

@@ -85,7 +85,10 @@ The output has each part in brackets, with its name. A part with only one part i
 
 - The first part describes the whole text. `--start NAME` chooses another part.
 - A sign of two characters, such as `>=`, is two tokens: `">" "="`.
-- The tree uses the first alternative that fits. Write a longer alternative before a shorter one: `number "," number | number`.
+- The order of the alternatives does not change whether a text fits. Where a text has several trees, `--text` prints one of
+  them, and an earlier alternative comes first.
+- Each name in `<` and `>` needs a line of its own, and each part has one line. TREX prints an error for the first mistake.
+- The grammar file can be in UTF-8, UTF-16 or UTF-32.
 - A part that starts with itself, such as `expr` above, groups from the left: `2 - 3 - 4` is `(2 - 3) - 4`.
 
 ## Count the ways to read a text

@@ -12,8 +12,8 @@
 //! a text field with `*` and `?` globs, `a..b` an inclusive range, and the
 //! containment forms `in:` and `contains:`. The field a kind reads by default
 //! is its own value; a kind with no single value (a URL, an email) names a
-//! field every time. A value never contains a comma, since commas separate the
-//! clauses.
+//! field every time. Commas separate the clauses, so a text that contains one
+//! is written in quotes: `{text:"*last, first*"}`.
 //!
 //! Numbers are compared exactly at any length ([`Decimal`] is a digit string,
 //! not a machine word), so a fifty-digit token compares as written rather than
@@ -528,6 +528,96 @@ impl Civil {
         let s = i64::from(self.hour) * 3600 + i64::from(self.minute) * 60 + i64::from(self.second);
         Some((s - offset, self.nanos))
     }
+
+    /// The nanoseconds from `before` to this timestamp, negative for a step
+    /// back. Two times without a date take the nearest step, so 00:01 is two
+    /// minutes after 23:59, and no step is longer than 12 hours. `None` where
+    /// only one of the two has a date, and for a date that the calendar does
+    /// not have.
+    #[must_use]
+    pub(crate) fn nanos_since(&self, before: &Civil, clock: Clock) -> Option<i128> {
+        const DAY: i128 = 86_400 * 1_000_000_000;
+        let nanos = |(secs, nanos): (i64, u32)| i128::from(secs) * 1_000_000_000 + i128::from(nanos);
+        match (self.has_date, before.has_date) {
+            (true, true) => Some(nanos(self.epoch(clock)?) - nanos(before.epoch(clock)?)),
+            (false, false) => {
+                let in_day = |civil: &Civil| Civil { zone: Some(civil.zone.unwrap_or(clock.tz_offset)), ..*civil }.seconds_of_day();
+                let step = (nanos(in_day(self)?) - nanos(in_day(before)?)).rem_euclid(DAY);
+                Some(if step > DAY / 2 { step - DAY } else { step })
+            }
+            (true, false) | (false, true) => None,
+        }
+    }
+
+    /// The fields as ISO 8601 writes them: `2026-10-08T09:00:01.5+02:00`. A
+    /// field that the timestamp does not have is left out, so a date with no
+    /// year is its month and day, and a time with no date is the time alone.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        let mut text = String::new();
+        if self.has_date {
+            if let Some(year) = self.year {
+                text.push_str(&format!("{year:04}-"));
+            }
+            text.push_str(&format!("{:02}-{:02}", self.month, self.day));
+        }
+        if !self.has_time {
+            return text;
+        }
+        if self.has_date {
+            text.push('T');
+        }
+        text.push_str(&format!("{:02}:{:02}:{:02}", self.hour, self.minute, self.second));
+        if self.nanos != 0 {
+            text.push('.');
+            text.push_str(format!("{:09}", self.nanos).trim_end_matches('0'));
+        }
+        match self.zone {
+            Some(0) => text.push('Z'),
+            Some(east) => {
+                let sign = if east < 0 { '-' } else { '+' };
+                let minutes = east.unsigned_abs() / 60;
+                text.push_str(&format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60));
+            }
+            None => {}
+        }
+        text
+    }
+}
+
+/// The instants a timestamp's text can be, whatever clock and date order read
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Instants {
+    /// The earliest of them in seconds since the epoch, a text with no zone
+    /// read in UTC.
+    pub earliest: i64,
+    /// The latest of them, read the same way.
+    pub latest: i64,
+    /// Whether the text names its zone.
+    pub zoned: bool,
+}
+
+/// The [`Instants`] of `text`. A slash date whose first two fields can each be
+/// the day, as in `03/04/2026`, is read in both orders, and a timestamp with
+/// no year can be any instant. `None` where `text` is no timestamp or has no
+/// date.
+pub(crate) fn instants(text: &str) -> Option<Instants> {
+    let civil = parse_civil(text)?;
+    if !civil.has_date {
+        return None;
+    }
+    let zoned = civil.zone.is_some();
+    if civil.year.is_none() {
+        return Some(Instants { earliest: i64::MIN, latest: i64::MAX, zoned });
+    }
+    let utc = Clock::fixed(0, 0);
+    let (secs, _nanos) = civil.epoch(utc)?;
+    let year_is_last = slash_date(text.as_bytes(), 0).is_some_and(|date| date.runs.0 == 2);
+    // The other order names no date where the day is past twelve.
+    let swapped = if year_is_last { Civil { month: civil.day, day: civil.month, ..civil }.epoch(utc) } else { None };
+    let other = swapped.map_or(secs, |(secs, _nanos)| secs);
+    Some(Instants { earliest: secs.min(other), latest: secs.max(other), zoned })
 }
 
 /// Whether the date exists in the calendar; with no year, February keeps its
@@ -1065,7 +1155,8 @@ fn parse_ipv4(s: &str) -> Option<Ipv4Addr> {
 }
 
 /// An IPv6 address: eight hex groups of at most four digits, or fewer with one
-/// `::` in place of the zero groups between.
+/// `::` in place of the zero groups between. The last two groups can be written
+/// as an IPv4 address, as in `::ffff:10.0.0.7`.
 fn parse_ipv6(s: &str) -> Option<Ipv6Addr> {
     let group = |g: &str| -> Option<u16> {
         if g.is_empty() || g.len() > 4 {
@@ -1078,35 +1169,35 @@ fn parse_ipv6(s: &str) -> Option<Ipv6Addr> {
         }
         Some(v)
     };
-    let mut segs = [0u16; 8];
+    // The groups of a part of the address, and how many there are.
+    let groups = |text: &str| -> Option<([u16; 8], usize)> {
+        let (mut out, mut n) = ([0u16; 8], 0);
+        let mut parts = text.split(':').filter(|_| !text.is_empty()).peekable();
+        while let Some(part) = parts.next() {
+            if part.contains('.') && parts.peek().is_none() {
+                let v4 = u32::from(parse_ipv4(part)?);
+                out.get_mut(n..n + 2)?.copy_from_slice(&[(v4 >> 16) as u16, v4 as u16]);
+                n += 2;
+            } else {
+                *out.get_mut(n)? = group(part)?;
+                n += 1;
+            }
+        }
+        Some((out, n))
+    };
     match s.split_once("::") {
         Some((left, right)) => {
-            if right.contains("::") {
+            let ((before, n), (after, m)) = (groups(left)?, groups(right)?);
+            if left.contains('.') || n + m > 7 {
                 return None;
             }
-            let l: Vec<&str> = if left.is_empty() { Vec::new() } else { left.split(':').collect() };
-            let r: Vec<&str> = if right.is_empty() { Vec::new() } else { right.split(':').collect() };
-            if l.len() + r.len() > 7 {
-                return None;
-            }
-            for (i, g) in l.iter().enumerate() {
-                segs[i] = group(g)?;
-            }
-            for (i, g) in r.iter().enumerate() {
-                segs[8 - r.len() + i] = group(g)?;
-            }
+            let mut segs = [0u16; 8];
+            segs[..n].copy_from_slice(&before[..n]);
+            segs[8 - m..].copy_from_slice(&after[..m]);
+            Some(Ipv6Addr::from(segs))
         }
-        None => {
-            let parts: Vec<&str> = s.split(':').collect();
-            if parts.len() != 8 {
-                return None;
-            }
-            for (i, g) in parts.iter().enumerate() {
-                segs[i] = group(g)?;
-            }
-        }
+        None => groups(s).filter(|&(_, n)| n == 8).map(|(segs, _)| Ipv6Addr::from(segs)),
     }
-    Some(Ipv6Addr::from(segs))
 }
 
 /// An IP address of either family.
@@ -2041,11 +2132,21 @@ enum Value {
 pub struct SubRef {
     name: String,
     pattern: std::sync::Arc<crate::ast::Pattern>,
+    /// The case rung the sub-pattern's literals compare under, where the clause
+    /// ignores case.
+    case: Option<crate::orbit::OrbitGroup>,
+}
+
+impl SubRef {
+    fn ignore_case(&mut self, group: crate::orbit::OrbitGroup) {
+        crate::parser::set_orbit(std::sync::Arc::make_mut(&mut self.pattern), group);
+        self.case = Some(group);
+    }
 }
 
 impl PartialEq for SubRef {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
+        self.name == other.name && self.case == other.case
     }
 }
 
@@ -2054,6 +2155,7 @@ impl Eq for SubRef {}
 impl std::hash::Hash for SubRef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.name.hash(state);
+        self.case.hash(state);
     }
 }
 
@@ -2065,6 +2167,52 @@ struct Clause {
     key: String,
     op: Op,
     value: Value,
+    /// The rung that ignores the case of the token's text, inside an
+    /// `(?orbit:case ...)` scope and with `-i`. The clause's own text is then
+    /// in its canonical form.
+    case: Option<crate::orbit::OrbitGroup>,
+}
+
+impl Clause {
+    fn new(field: Field, key: String, op: Op, value: Value) -> Clause {
+        Clause { field, key, op, value, case: None }
+    }
+
+    /// Whether the text `got` compares with `want` as the operator says. `fold`
+    /// says that the field ignores the case of ASCII letters.
+    fn compares_text(&self, got: &str, want: &str, fold: bool) -> bool {
+        let folded;
+        let got = match self.case {
+            Some(group) => {
+                folded = crate::orbit::canonical(got.as_bytes(), group);
+                folded.as_str()
+            }
+            None => got,
+        };
+        match self.op {
+            Op::Colon => glob_match(want, got, fold),
+            Op::Eq => text_eq(got, want, fold),
+            Op::Ne => !text_eq(got, want, fold),
+            _ => false,
+        }
+    }
+
+    /// Makes the clause ignore the case of the texts it compares, as `group`
+    /// says. A set that names its own group keeps it.
+    fn ignore_case(&mut self, group: crate::orbit::OrbitGroup) {
+        if self.case.is_some() {
+            return;
+        }
+        match &mut self.value {
+            Value::Text(want) => {
+                *want = crate::orbit::canonical(want.as_bytes(), group);
+                self.case = Some(group);
+            }
+            Value::Set(set) => set.ignore_case(group),
+            Value::Sub(sub) => sub.ignore_case(group),
+            _ => {}
+        }
+    }
 }
 
 /// A set read from a file when the pattern was parsed, kept once and
@@ -2074,11 +2222,14 @@ struct Clause {
 pub struct SetRef {
     spec: String,
     data: std::sync::Arc<SetData>,
+    /// The case rung the members are folded under, where the clause ignores
+    /// case.
+    case: Option<crate::orbit::OrbitGroup>,
 }
 
 impl PartialEq for SetRef {
     fn eq(&self, other: &Self) -> bool {
-        self.spec == other.spec
+        self.spec == other.spec && self.case == other.case
     }
 }
 
@@ -2087,6 +2238,7 @@ impl Eq for SetRef {}
 impl std::hash::Hash for SetRef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.spec.hash(state);
+        self.case.hash(state);
     }
 }
 
@@ -2158,9 +2310,9 @@ impl SetRef {
                 let mut by_prefix: Vec<(u8, bool, HashSet<u128>)> = Vec::new();
                 for (n, line) in lines_of(&text) {
                     let (addr, bits) = match parse_cidr(line) {
-                        Some(net) => net,
+                        Some(net) => plain_block(net),
                         None => match parse_ip(line) {
-                            Some(ip) => (ip, if ip.is_ipv6() { 128 } else { 32 }),
+                            Some(ip) => plain_block(block_of(ip)),
                             None => {
                                 return Err(format!(
                                     "line {n} of {}: {line:?} is not an address or a block",
@@ -2238,7 +2390,17 @@ impl SetRef {
                 return Err(format!("`{}` compares against one written value, not a set", field.name()));
             }
         };
-        Ok(SetRef { spec: spec.to_string(), data: std::sync::Arc::new(data) })
+        Ok(SetRef { spec: spec.to_string(), data: std::sync::Arc::new(data), case: None })
+    }
+
+    /// Makes a set of texts ignore case as `group` says. A set read under a
+    /// group of its own keeps it.
+    fn ignore_case(&mut self, of: crate::orbit::OrbitGroup) {
+        if let SetData::Text { members, group: None, .. } = &*self.data {
+            let members = members.iter().map(|member| fold_member(member, Some(of), false)).collect();
+            self.data = std::sync::Arc::new(SetData::Text { members, group: Some(of), fold: false });
+            self.case = Some(of);
+        }
     }
 
     /// Whether the text is a member, folded as the members were.
@@ -2249,30 +2411,15 @@ impl SetRef {
         }
     }
 
-    /// Whether some block holds the address.
-    fn holds_ip(&self, ip: IpAddr) -> bool {
+    /// Whether one of the [`forms_of`] `block` is inside a block of the set.
+    /// For an address, `block` is its [`block_of`].
+    fn holds_block(&self, block: (IpAddr, u8)) -> bool {
         match &*self.data {
-            SetData::Nets { by_prefix } => {
-                let v6 = ip.is_ipv6();
-                let bits = ip_bits(ip);
-                by_prefix
-                    .iter()
-                    .any(|(len, f, set)| *f == v6 && set.contains(&(bits & prefix_mask(*len, v6))))
-            }
-            SetData::Text { .. } | SetData::Nums(_) | SetData::Versions(_) | SetData::Quantities(_) => false,
-        }
-    }
-
-    /// Whether some block holds the whole of the block `net/bits`.
-    fn holds_block(&self, net: IpAddr, bits: u8) -> bool {
-        match &*self.data {
-            SetData::Nets { by_prefix } => {
+            SetData::Nets { by_prefix } => forms_of(block).any(|(net, bits)| {
                 let v6 = net.is_ipv6();
                 let addr = ip_bits(net);
-                by_prefix.iter().any(|(len, f, set)| {
-                    *f == v6 && *len <= bits && set.contains(&(addr & prefix_mask(*len, v6)))
-                })
-            }
+                by_prefix.iter().any(|(len, f, set)| *f == v6 && *len <= bits && set.contains(&(addr & prefix_mask(*len, v6))))
+            }),
             SetData::Text { .. } | SetData::Nums(_) | SetData::Versions(_) | SetData::Quantities(_) => false,
         }
     }
@@ -2481,19 +2628,36 @@ fn mask_ip(ip: IpAddr, bits: u8) -> IpAddr {
     }
 }
 
-/// Whether `ip` is inside the block.
-fn ip_in_cidr(ip: IpAddr, net: IpAddr, bits: u8) -> bool {
-    if ip.is_ipv6() != net.is_ipv6() {
-        return false;
+/// `ip` as the block that contains only it.
+fn block_of(ip: IpAddr) -> (IpAddr, u8) {
+    (ip, if ip.is_ipv6() { 128 } else { 32 })
+}
+
+/// A block of IPv4 addresses in their IPv6 form, such as
+/// `::ffff:10.0.0.0/104`, as the IPv4 block `10.0.0.0/8`. Any other block is
+/// returned unchanged.
+fn plain_block((net, bits): (IpAddr, u8)) -> (IpAddr, u8) {
+    /// The bits before the IPv4 address in its IPv6 form.
+    const AHEAD: u8 = 96;
+    match net.to_canonical() {
+        v4 @ IpAddr::V4(_) if net.is_ipv6() && bits >= AHEAD => (v4, bits - AHEAD),
+        _ => (net, bits),
     }
-    let width: u32 = if ip.is_ipv6() { 128 } else { 32 };
-    let keep = u32::from(bits);
-    if keep == 0 {
-        return true;
-    }
-    let all = u128::MAX >> (128 - width);
-    let mask = if keep >= width { all } else { all & !((1u128 << (width - keep)) - 1) };
-    (ip_bits(ip) & mask) == (ip_bits(net) & mask)
+}
+
+/// The forms in which conditions read a block: as it is written, then as
+/// [`plain_block`] gives it where that is another form.
+fn forms_of(block: (IpAddr, u8)) -> impl Iterator<Item = (IpAddr, u8)> {
+    let plain = plain_block(block);
+    std::iter::once(block).chain((plain != block).then_some(plain))
+}
+
+/// Whether `inner` is inside `outer`: a prefix at least as long, and the same
+/// network under the prefix of `outer`. An IPv4 block in its IPv6 form is
+/// inside the blocks of both forms.
+fn block_in_block(inner: (IpAddr, u8), outer: (IpAddr, u8)) -> bool {
+    let (net, bits) = plain_block(outer);
+    forms_of(inner).any(|(a, abits)| a.is_ipv6() == net.is_ipv6() && abits >= bits && mask_ip(a, bits) == mask_ip(net, bits))
 }
 
 /// The issuer [`crate::checksum::card_network`] names for a card's ASCII
@@ -2827,13 +2991,91 @@ impl Collected {
         how: Percentile,
         clock: Clock,
     ) -> Option<String> {
+        self.rendered(agg, kind, style, form, how, Written::Json(clock))
+    }
+
+    /// `agg` over these values as the plain text that a table prints: a number
+    /// without quotes, an address and a version as they are written, an instant
+    /// as its date and time, and quantities with the base unit of their family.
+    /// `None` where [`Collected::report`] gives none. In a spelling other than
+    /// [`ValueSpelling::Exact`], the text is the one [`Collected::report`]
+    /// gives.
+    #[must_use]
+    pub fn report_text(
+        &self,
+        agg: Agg,
+        kind: TokenKind,
+        style: ValueStyle,
+        form: QuotientForm,
+        how: Percentile,
+        clock: Clock,
+    ) -> Option<String> {
+        if style.spelling != ValueSpelling::Exact {
+            return self.report(agg, kind, style, form, how, clock);
+        }
+        let unit = match self.values.first() {
+            Some(TypedValue::Quantity(family, _)) => Some(family.base()),
+            _ => None,
+        };
+        self.rendered(agg, kind, style, form, how, Written::Text(unit))
+    }
+
+    /// Two families that these values mix, which have neither a sum nor an
+    /// order between them: `None` where the values are no quantities, or all of
+    /// one family.
+    #[must_use]
+    pub fn mixed_families(&self) -> Option<(crate::quantity::Family, crate::quantity::Family)> {
+        let family = |v: &TypedValue| match v {
+            TypedValue::Quantity(family, _) => Some(*family),
+            _ => None,
+        };
+        let first = family(self.values.first()?)?;
+        let other = self.values.iter().filter_map(family).find(|of| *of != first)?;
+        Some((first, other))
+    }
+
+    /// Why `agg` over these values has no value, as the words that follow the
+    /// name of the key that collected them, for a caller that
+    /// [`Collected::report`] gave `None`.
+    #[must_use]
+    pub fn why_none(&self, agg: Agg) -> String {
+        if let Some((one, other)) = self.mixed_families() {
+            let (one, other) = (one.name(), other.name());
+            return format!(
+                "has quantities of different families, as {one} and {other}; add {{family:{one}}} to the pattern to \
+                 use one family"
+            );
+        }
+        let why = match agg {
+            Agg::Sum | Agg::Avg if self.total().is_none() => {
+                "has values so far apart that their exact sum needs more than a million digits"
+            }
+            Agg::Sum | Agg::Avg => "has a sum with too many digits for an exact average",
+            Agg::Min | Agg::Max | Agg::Pct(_) if self.sorted().is_none() => {
+                "has times without a date, which have no order"
+            }
+            Agg::Min | Agg::Max | Agg::Pct(_) => {
+                "has values with too many digits for an exact value between two of them"
+            }
+        };
+        why.to_string()
+    }
+
+    /// `agg` over these values, written as `written` says.
+    fn rendered(
+        &self,
+        agg: Agg,
+        kind: TokenKind,
+        style: ValueStyle,
+        form: QuotientForm,
+        how: Percentile,
+        written: Written,
+    ) -> Option<String> {
         if self.values.is_empty() {
             return None;
         }
         match agg {
-            Agg::Sum => {
-                Some(TypedValue::Num(self.total()?).json(kind, style, clock))
-            }
+            Agg::Sum => Some(written.value(&TypedValue::Num(self.total()?), kind, style)),
             Agg::Avg => {
                 // A duration averages in the unit the column reports, so the
                 // scaling happens before the division rather than after it.
@@ -2845,20 +3087,24 @@ impl Collected {
                 };
                 // A vector's length is a count of things in memory, so it
                 // fits a u64 on every platform this builds for.
-                exact_quotient(&scaled, self.values.len() as u64, form)
+                exact_quotient(&scaled, self.values.len() as u64, form).map(|digits| written.number(digits))
             }
             Agg::Min | Agg::Max => {
                 let sorted = self.sorted()?;
                 let pick = if agg == Agg::Min { sorted.first() } else { sorted.last() };
-                Some(pick?.json(kind, style, clock))
+                pick.map(|v| written.value(v, kind, style))
             }
-            Agg::Pct(p) => self.percentile(p, kind, style, how, clock),
+            Agg::Pct(p) => self.percentile(p, kind, style, how, written),
         }
     }
 
-    /// The exact sum, or `None` where a value is ordered but not numeric, or
-    /// where two values are too far apart to be summed exactly.
+    /// The exact sum, or `None` where a value is ordered but not numeric, where
+    /// two values are quantities of different families, or where two values are
+    /// too far apart to be summed exactly.
     fn total(&self) -> Option<Decimal> {
+        if self.mixed_families().is_some() {
+            return None;
+        }
         let mut total = Decimal::from_u128(0);
         for v in &self.values {
             total = total.add(v.as_decimal()?)?;
@@ -2914,11 +3160,11 @@ impl Collected {
         kind: TokenKind,
         style: ValueStyle,
         how: Percentile,
-        clock: Clock,
+        written: Written,
     ) -> Option<String> {
         let sorted = self.sorted()?;
         match rank(sorted.len(), p, how, kind)? {
-            Rank::At(i) => Some(sorted[i].json(kind, style, clock)),
+            Rank::At(i) => Some(written.value(sorted[i], kind, style)),
             Rank::Between(lower, frac) => {
                 let a = sorted[lower].as_decimal()?;
                 let b = sorted[lower + 1].as_decimal()?;
@@ -2931,8 +3177,36 @@ impl Collected {
                 } else {
                     scaled
                 };
-                exact_quotient(&scaled, 100, QuotientForm::Repetend)
+                exact_quotient(&scaled, 100, QuotientForm::Repetend).map(|digits| written.number(digits))
             }
+        }
+    }
+}
+
+/// How an aggregate writes its value.
+#[derive(Clone, Copy)]
+enum Written {
+    /// As a JSON fragment, an instant placed on this clock.
+    Json(Clock),
+    /// As plain text, a number followed by this unit where there is one.
+    Text(Option<&'static str>),
+}
+
+impl Written {
+    /// `v`, one of the values or their sum.
+    fn value(self, v: &TypedValue, kind: TokenKind, style: ValueStyle) -> String {
+        match (self, v) {
+            (Written::Json(clock), _) => v.json(kind, style, clock),
+            (Written::Text(_), TypedValue::Num(_)) => self.number(v.text(kind, style)),
+            (Written::Text(_), _) => v.text(kind, style),
+        }
+    }
+
+    /// `digits`, a number computed from the values.
+    fn number(self, digits: String) -> String {
+        match self {
+            Written::Text(Some(unit)) => format!("{digits} {unit}"),
+            Written::Text(None) | Written::Json(_) => digits,
         }
     }
 }
@@ -3121,6 +3395,25 @@ impl TypedValue {
         }
     }
 
+    /// This value of a token of `kind` as the plain text that a table prints: a
+    /// size in bytes and a duration in the unit of `style`, both without the
+    /// unit, a quantity in the base unit of its family, and any other value in
+    /// its usual written form.
+    #[must_use]
+    pub fn text(&self, kind: TokenKind, style: ValueStyle) -> String {
+        match self {
+            TypedValue::Num(d) if kind == TokenKind::Duration => d.shift(style.duration.digits()).to_text(),
+            TypedValue::Num(d) => d.to_text(),
+            TypedValue::Quantity(family, base) => format!("{} {}", base.to_text(), family.base()),
+            TypedValue::Instant(civil) => civil.to_text(),
+            TypedValue::Ip(ip) => ip.to_string(),
+            TypedValue::Cidr(ip, bits) => format!("{ip}/{bits}"),
+            TypedValue::Version(v) => v.to_text(),
+            TypedValue::Text(s) => s.clone(),
+            TypedValue::Family(v6) => if *v6 { "v6" } else { "v4" }.to_string(),
+        }
+    }
+
     /// This value as a JSON fragment, under `spelling`, for a token of
     /// `kind`. `clock` places a timestamp that carries no zone or no year.
     ///
@@ -3184,7 +3477,7 @@ impl TypedValue {
         match (self, other) {
             (TypedValue::Num(a), TypedValue::Num(b)) => Some(a.compare(b)),
             (TypedValue::Version(a), TypedValue::Version(b)) => Some(a.compare(b)),
-            (TypedValue::Ip(a), TypedValue::Ip(b)) => Some(a.cmp(b)),
+            (TypedValue::Ip(a), TypedValue::Ip(b)) => Some(a.to_canonical().cmp(&b.to_canonical())),
             (TypedValue::Text(a), TypedValue::Text(b)) => Some(a.cmp(b)),
             (TypedValue::Instant(a), TypedValue::Instant(b)) => {
                 let clock = Clock::current();
@@ -3226,6 +3519,20 @@ impl TypedValue {
 #[must_use]
 pub fn value_of(kind: TokenKind, txt: &str) -> Option<TypedValue> {
     read_field(kind, kind, Field::Value, txt)
+}
+
+/// The base-ten order of a value with a unit, which is the size that the
+/// magnitude axis gives it: of a duration in milliseconds, of a size in bytes,
+/// of a percentage and of an amount of money as the number, and of a quantity
+/// in the unit that [`Family::order`](crate::quantity::Family::order) names.
+/// `None` for zero, for text that is no such value, and for any other kind.
+pub(crate) fn unit_order(kind: TokenKind, txt: &str) -> Option<f64> {
+    match (kind, value_of(kind, txt)?) {
+        (TokenKind::Duration, TypedValue::Num(nanos)) => crate::quantity::Family::Time.order(&nanos),
+        (TokenKind::ByteSize | TokenKind::Percent | TokenKind::Money, TypedValue::Num(value)) => value.log10(),
+        (_, TypedValue::Quantity(family, base)) => family.order(&base),
+        _ => None,
+    }
 }
 
 /// [`value_of_bytes`] for a token at a position in its stream: an instruction's
@@ -3512,6 +3819,9 @@ fn parse_value(
     shapes: &crate::custom::ShapeSet,
 ) -> Result<Value, String> {
     let raw = raw.trim();
+    if raw.starts_with('"') && matches!(ty, Ty::Text | Ty::Json) && field != Field::Family {
+        return text_in_quotes(raw).map(Value::Text);
+    }
     // `@file`, or `GROUP:@file`: the members are read now, once, and the
     // clause matches a token that is one of them.
     if raw.starts_with('@') || raw.contains(":@") {
@@ -3534,7 +3844,10 @@ fn parse_value(
                 "`match` names a declared sub-pattern; {raw:?} is not one (declare it with `let {raw} = ...`)"
             ));
         };
-        return Ok(Value::Sub(SubRef { name: raw.to_string(), pattern: std::sync::Arc::new(pattern) }));
+        if let Some(read) = pattern.unbound_read() {
+            return Err(format!("`match:{raw}` finds nothing: {raw} reads the name {}, and no part of {raw} saves it", read.name));
+        }
+        return Ok(Value::Sub(SubRef { name: raw.to_string(), pattern: std::sync::Arc::new(pattern), case: None }));
     }
     if field == Field::Family && kind == TokenKind::Ip {
         return match raw {
@@ -3542,6 +3855,10 @@ fn parse_value(
             "v6" => Ok(Value::Family(true)),
             _ => Err(format!("{raw:?} is not an address family; the families are v4 and v6")),
         };
+    }
+    if field == Field::Family && crate::quantity::Family::parse(raw).is_none() {
+        let names: Vec<&str> = crate::quantity::Family::ALL.iter().map(|family| family.name()).collect();
+        return Err(format!("{raw:?} is not a family of units; the families are {}", names.join(", ")));
     }
     if ty == Ty::Text {
         return Ok(Value::Text(raw.to_string()));
@@ -3703,12 +4020,15 @@ impl TypedPred {
         shapes: &crate::custom::ShapeSet,
     ) -> Result<TypedPred, String> {
         let mut clauses = Vec::new();
-        for raw in body.split(',') {
+        for raw in clauses_of(body, false) {
             let c = raw.trim();
             if c.is_empty() {
                 return Err("an empty clause between the commas".to_string());
             }
-            parse_clause(kind, fields_of(kind), c, &mut clauses, shapes)?;
+            let after_text = matches!(clauses.last(), Some(Clause { value: Value::Text(_), .. }));
+            parse_clause(kind, fields_of(kind), c, &mut clauses, shapes).map_err(|why| {
+                if after_text { format!("{why}; for a text with a comma in it, write the text in quotes") } else { why }
+            })?;
         }
         if clauses.is_empty() {
             return Err("an empty predicate".to_string());
@@ -3734,12 +4054,12 @@ impl TypedPred {
         let fields = fields_of_unit(role);
         if fields.is_empty() {
             return Err(match role {
-                crate::supertoken::Role::Patch => "\\{patch} takes no body: the patch is computed at a pixel, not a unit to take; read it with @super:patch{...}".to_string(),
-                _ => format!("\\{{{}}} takes no body; a unit of text carries no fold", role.label()),
+                crate::supertoken::Role::Patch => "\\{patch} takes no condition: a patch is read at a pixel, as @super:patch{...}".to_string(),
+                _ => format!("\\{{{}}} takes no condition: a supertoken of text has no fields to compare", role.label()),
             });
         }
         let mut clauses = Vec::new();
-        for raw in unit_clauses(body) {
+        for raw in clauses_of(body, true) {
             let c = raw.trim();
             if c.is_empty() {
                 return Err("an empty clause between the commas".to_string());
@@ -3752,6 +4072,7 @@ impl TypedPred {
                     return Err(format!("`{c}`: a rank is `rank.INDEX`, an ordering and a number"));
                 };
                 let (name, tail) = rest.split_at(name_end);
+                let name = name.trim();
                 if name.is_empty() {
                     return Err(format!("`{c}`: a rank names its index, `rank.INDEX>0`"));
                 }
@@ -3778,6 +4099,9 @@ impl TypedPred {
                 }
                 continue;
             }
+            if role == crate::supertoken::Role::Member && c.starts_with([':', '<', '>', '=', '!']) {
+                return Err("a member has no condition for its value; in JSON, write the name and then the value, as in \\{name}{=port} \\{number}{>8000}".to_string());
+            }
             parse_clause(TokenKind::Word, fields, c, &mut clauses, shapes)?;
         }
         if clauses.is_empty() {
@@ -3791,6 +4115,15 @@ impl TypedPred {
     #[must_use]
     pub fn unit_only(role: crate::supertoken::Role) -> TypedPred {
         TypedPred { kind: TokenKind::Word, unit: Some(role), clauses: Vec::new() }
+    }
+
+    /// Makes each clause ignore the case of the texts it compares, where
+    /// `group` is a rung that ignores case. Every other group compares whole
+    /// tokens, so it changes no clause.
+    pub(crate) fn set_orbit(&mut self, group: crate::orbit::OrbitGroup) {
+        if matches!(group, crate::orbit::OrbitGroup::Case(_) | crate::orbit::OrbitGroup::Fold) {
+            self.clauses.iter_mut().for_each(|clause| clause.ignore_case(group));
+        }
     }
 
     /// The kind the predicate was written on.
@@ -3877,10 +4210,12 @@ impl TypedPred {
                 }
                 (Field::Value, Op::Gt | Op::Ge, Value::Now) => Some(clock.now_secs),
                 // An age below a duration is an instant after now less that
-                // duration. The age is kept in nanoseconds.
+                // duration. The age is kept in nanoseconds, and a part of a
+                // second counts as a whole one, so the bound is never later
+                // than an instant the clause takes.
                 (Field::Age, Op::Lt | Op::Le, Value::Num(d)) => {
-                    let nanos = d.as_f64()?;
-                    Some(clock.now_secs - (nanos / 1e9) as i64)
+                    let seconds = (d.as_f64()? / 1e9).ceil();
+                    Some(clock.now_secs.saturating_sub(seconds as i64))
                 }
                 _ => None,
             })
@@ -4078,33 +4413,31 @@ fn parse_clause(
         if kind != TokenKind::Ip {
             return Err(format!("`{c}` is an address family and this kind is not an address"));
         }
-        out.push(Clause {
-            field: Field::Family,
-            key: String::new(),
-            op: Op::Eq,
-            value: Value::Family(c == "v6"),
-        });
+        out.push(Clause::new(Field::Family, String::new(), Op::Eq, Value::Family(c == "v6")));
         return Ok(());
     }
     if fields.is_empty() {
-        return Err("this kind has no field a predicate can read".to_string());
+        return Err("a token of this kind has no value to compare, so it takes no condition in braces".to_string());
     }
     let ident_end =
         c.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).unwrap_or(c.len());
     let ident = &c[..ident_end];
-    let after = &c[ident_end..];
+    let after = c[ident_end..].trim_start();
     let jwt = if kind == TokenKind::Jwt { jwt_field(c) } else { None };
     let (field, key, ty, rest) = match jwt {
-        Some((f, k, t, at)) => (f, k, t, &c[at..]),
+        Some((f, k, t, at)) => (f, k, t, c[at..].trim_start()),
         None => {
-            let named = if !ident.is_empty() && after.starts_with(':') && !after.starts_with("::") {
+            // Digits before a colon are a value's own, as in the range
+            // `12:30..13:30`, and so is a double colon in an address. After
+            // the name of a field, the address starts with it, as in `in:::1`.
+            let in_an_address = after.starts_with("::") && field_in(fields, ident).is_none();
+            let of_a_value = ident.bytes().all(|b| b.is_ascii_digit()) || in_an_address;
+            let named = if of_a_value || !after.starts_with([':', '<', '>', '=', '!']) {
+                None
+            } else {
                 Some(field_in(fields, ident).ok_or_else(|| {
                     format!("no field `{ident}` on this kind; its fields are {}", list_of(fields))
                 })?)
-            } else if !ident.is_empty() && after.starts_with(['<', '>', '=', '!']) {
-                field_in(fields, ident)
-            } else {
-                None
             };
             match named {
                 Some((f, t)) => (f, String::new(), t, after),
@@ -4117,6 +4450,13 @@ fn parse_clause(
             }
         }
     };
+    if field == Field::Age && rest.starts_with([':', '=']) {
+        let age = match rest[1..].trim().trim_start_matches(['<', '>', '=']) {
+            "" => "24h",
+            written => written,
+        };
+        return Err(format!("no time is exactly {age} old, so an age needs < or >: age<{age} for the last {age}, age>{age} for earlier times"));
+    }
     if ty == Ty::Text || ty == Ty::Sub || matches!(field, Field::In | Field::Contains) {
         let (op, raw) = if let Some(r) = rest.strip_prefix(':') {
             (Op::Colon, r)
@@ -4131,16 +4471,18 @@ fn parse_clause(
             ));
         };
         let value = parse_value(kind, ty, field, op, raw, shapes)?;
-        out.push(Clause { field, key, op, value });
+        out.push(Clause::new(field, key, op, value));
         return Ok(());
     }
-    if let Some(r) = rest.strip_prefix(':') {
+    if !c.starts_with("::")
+        && let Some(r) = rest.strip_prefix(':')
+    {
         // `port:8080`, `year:2026`: equality written with the colon. A claim
         // is globbed instead, so `iss:*.internal` reads as a pattern and
         // `alg:none`, holding no wildcard, still reads as equality.
         let op = if ty == Ty::Json { Op::Colon } else { Op::Eq };
         let value = parse_value(kind, ty, field, op, r, shapes)?;
-        out.push(Clause { field, key, op, value });
+        out.push(Clause::new(field, key, op, value));
         return Ok(());
     }
     let (op, raw) = if let Some(r) = rest.strip_prefix(">=") {
@@ -4161,7 +4503,7 @@ fn parse_clause(
     match op {
         Some(op) => {
             let value = parse_value(kind, ty, field, op, raw, shapes)?;
-            out.push(Clause { field, key, op, value });
+            out.push(Clause::new(field, key, op, value));
         }
         None => {
             let Some((lo, hi)) = raw.split_once("..") else {
@@ -4171,8 +4513,8 @@ fn parse_clause(
             };
             let lo = parse_value(kind, ty, field, Op::Ge, lo, shapes)?;
             let hi = parse_value(kind, ty, field, Op::Le, hi, shapes)?;
-            out.push(Clause { field, key: key.clone(), op: Op::Ge, value: lo });
-            out.push(Clause { field, key, op: Op::Le, value: hi });
+            out.push(Clause::new(field, key.clone(), Op::Ge, lo));
+            out.push(Clause::new(field, key, Op::Le, hi));
         }
     }
     Ok(())
@@ -4604,15 +4946,50 @@ fn unit_clause_holds(
     }
 }
 
-/// The clauses of a unit's body: `body` split at each comma outside
-/// parentheses, so a DICOM path's tag step `(0010,0010)` is one clause's.
-fn unit_clauses(body: &str) -> Vec<&str> {
+/// Which bytes of a condition are in a text in quotes, read one after the other.
+/// A quote opens a text only right after `:` or `=`, so a quote anywhere else is
+/// a character of the value.
+#[derive(Default)]
+pub(crate) struct QuotedText {
+    after_operator: bool,
+    escaped: bool,
+    /// Whether the bytes so far end inside a text.
+    pub(crate) open: bool,
+}
+
+impl QuotedText {
+    /// Whether `b`, the next byte, is in a text in quotes or is one of its quotes.
+    pub(crate) fn takes(&mut self, b: u8) -> bool {
+        if self.open {
+            if self.escaped {
+                self.escaped = false;
+            } else if b == b'\\' {
+                self.escaped = true;
+            } else if b == b'"' {
+                self.open = false;
+            }
+            return true;
+        }
+        self.open = b == b'"' && self.after_operator;
+        self.after_operator = matches!(b, b':' | b'=') || (b == b' ' && self.after_operator);
+        self.open
+    }
+}
+
+/// The clauses of a condition: `body` split at each comma outside a text in
+/// quotes. With `groups`, a comma in parentheses is no split either, so the tag
+/// step `(0010,0010)` of a DICOM path is in one clause.
+fn clauses_of(body: &str, groups: bool) -> Vec<&str> {
     let (mut out, mut depth, mut start) = (Vec::new(), 0usize, 0usize);
-    for (at, c) in body.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
+    let mut quoted = QuotedText::default();
+    for (at, b) in body.bytes().enumerate() {
+        if quoted.takes(b) {
+            continue;
+        }
+        match b {
+            b'(' if groups => depth += 1,
+            b')' if groups => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
                 out.push(&body[start..at]);
                 start = at + 1;
             }
@@ -4621,6 +4998,22 @@ fn unit_clauses(body: &str) -> Vec<&str> {
     }
     out.push(&body[start..]);
     out
+}
+
+/// The text of `raw`, which begins with a quote: what is before the closing
+/// quote, with each backslash giving the character after it.
+fn text_in_quotes(raw: &str) -> Result<String, String> {
+    let mut text = String::new();
+    let mut chars = raw.char_indices().skip(1);
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' if at + 1 == raw.len() => return Ok(text),
+            '"' => return Err(format!("{raw} has more after the closing quote; for a quote in the text, write \\\"")),
+            '\\' => text.extend(chars.next().map(|(_, escaped)| escaped)),
+            _ => text.push(c),
+        }
+    }
+    Err(format!("{raw} has no closing quote; for a quote in the text, write \\\""))
 }
 
 /// A path clause over a DICOM reading, each tag step its text writes, as
@@ -4648,13 +5041,7 @@ fn instruction_clause_holds(class: crate::instructions::Class, c: &Clause, bytes
     match c.field {
         Field::Len => number(i64::from(instr.len)),
         Field::Opcode => number(i64::from(instr.opcode)),
-        Field::Mnemonic => match &c.value {
-            Value::Text(want) => {
-                let name = instr.mnemonic.unwrap_or(class.name());
-                if c.op == Op::Ne { name != want } else { name == want }
-            }
-            _ => false,
-        },
+        Field::Mnemonic => text_holds(c, instr.mnemonic.unwrap_or(class.name())),
         Field::Imm => instr.imm.is_some_and(number),
         Field::Disp => instr.disp.is_some_and(number),
         Field::Target => instr.target.is_some_and(number),
@@ -4739,8 +5126,8 @@ fn clause_holds(
     if let Value::Set(set) = &c.value {
         let held = match &read {
             TypedValue::Text(a) => set.holds_text(a),
-            TypedValue::Ip(a) => set.holds_ip(*a),
-            TypedValue::Cidr(net, bits) => set.holds_block(*net, *bits),
+            TypedValue::Ip(a) => set.holds_block(block_of(*a)),
+            TypedValue::Cidr(net, bits) => set.holds_block((*net, *bits)),
             TypedValue::Num(a) => set.holds_num(a),
             TypedValue::Version(a) => set.holds_version(a),
             TypedValue::Quantity(f, a) => set.holds_quantity(*f, a),
@@ -4789,36 +5176,28 @@ fn clause_holds(
             }
         }
         (TypedValue::Ip(a), Value::Ip(b)) => {
+            let (a, b) = (a.to_canonical(), b.to_canonical());
             if a.is_ipv6() != b.is_ipv6() {
                 return c.op == Op::Ne;
             }
-            c.op.holds(ip_bits(*a).cmp(&ip_bits(*b)))
+            c.op.holds(ip_bits(a).cmp(&ip_bits(b)))
         }
-        (TypedValue::Ip(a), Value::Cidr(net, bits)) => ip_in_cidr(*a, *net, *bits),
+        (TypedValue::Ip(a), Value::Cidr(net, bits)) => block_in_block(block_of(*a), (*net, *bits)),
         (TypedValue::Family(v6), Value::Family(want)) => v6 == want,
-        (TypedValue::Cidr(a, abits), Value::Cidr(b, bbits)) => match c.field {
-            // The token's block is inside the value's: at least as long a
-            // prefix, and the same network under the value's prefix.
-            Field::In => abits >= bbits && ip_in_cidr(*a, *b, *bbits),
-            _ => match c.op {
-                Op::Eq | Op::Colon => a == b && abits == bbits,
-                Op::Ne => !(a == b && abits == bbits),
-                _ => false,
-            },
-        },
-        (TypedValue::Cidr(net, bits), Value::Ip(ip)) if c.field == Field::Contains => {
-            ip_in_cidr(*ip, *net, *bits)
-        }
-        (TypedValue::Version(a), Value::Version(b)) => c.op.holds(a.compare(b)),
-        (TypedValue::Text(a), Value::Text(b)) => {
-            let fold = c.field.folds();
-            match c.op {
-                Op::Colon => glob_match(b, a, fold),
-                Op::Eq => text_eq(a, b, fold),
-                Op::Ne => !text_eq(a, b, fold),
+        (TypedValue::Cidr(a, abits), Value::Cidr(b, bbits)) => {
+            let (token, value) = ((*a, *abits), (*b, *bbits));
+            match (c.field, c.op) {
+                (Field::In, _) => block_in_block(token, value),
+                (_, Op::Eq | Op::Colon) => plain_block(token) == plain_block(value),
+                (_, Op::Ne) => plain_block(token) != plain_block(value),
                 _ => false,
             }
         }
+        (TypedValue::Cidr(net, bits), Value::Ip(ip)) if c.field == Field::Contains => {
+            block_in_block(block_of(*ip), (*net, *bits))
+        }
+        (TypedValue::Version(a), Value::Version(b)) => c.op.holds(a.compare(b)),
+        (TypedValue::Text(a), Value::Text(b)) => c.compares_text(a, b, c.field.folds()),
         _ => false,
     }
 }
@@ -4883,15 +5262,10 @@ fn num_holds(c: &Clause, got: &Decimal) -> bool {
 }
 
 /// Whether a clause comparing text holds for text read from content. Decoded
-/// content carries no case rule of its own, so nothing here folds.
+/// content carries no case rule of its own, so only the clause's can fold.
 fn text_holds(c: &Clause, got: &str) -> bool {
     match &c.value {
-        Value::Text(want) => match c.op {
-            Op::Colon => glob_match(want, got, false),
-            Op::Eq => text_eq(got, want, false),
-            Op::Ne => !text_eq(got, want, false),
-            _ => false,
-        },
+        Value::Text(want) => c.compares_text(got, want, false),
         Value::Set(set) => {
             let held = set.holds_text(got);
             if c.op == Op::Ne { !held } else { held }
@@ -4927,18 +5301,10 @@ fn claim_holds(c: &Clause, m: &crate::decoded::Json, clock: &mut dyn FnMut() -> 
     }
 }
 
-/// The signed difference `later - earlier` in nanoseconds, exact.
-fn nanos_between(later: (i64, u32), earlier: (i64, u32)) -> Decimal {
-    let a = i128::from(later.0) * 1_000_000_000 + i128::from(later.1);
-    let b = i128::from(earlier.0) * 1_000_000_000 + i128::from(earlier.1);
-    let d = a - b;
-    Decimal::normalized(d < 0, &d.unsigned_abs().to_string(), "")
-}
-
-/// Whether the instant `txt` is the written distance from the instant
-/// `bound`: their difference, in nanoseconds, compared against a signed
-/// duration. Text that does not read as an instant, and an instant the clock
-/// cannot place, satisfy nothing.
+/// Whether the timestamp `txt` is the written distance from the timestamp
+/// `bound`: the [`Civil::nanos_since`] between them, compared with a signed
+/// duration. `false` for text that is no timestamp and for two timestamps with
+/// no step between them.
 #[must_use]
 pub fn since_holds(
     op: crate::ast::Cmp,
@@ -4953,12 +5319,13 @@ pub fn since_holds(
     ) else {
         return false;
     };
-    let (Some(from), Some(here)) = (a.epoch(clock), b.epoch(clock)) else {
+    let Some(step) = b.nanos_since(&a, clock) else {
         return false;
     };
+    let step = Decimal::normalized(step < 0, &step.unsigned_abs().to_string(), "");
     let want =
         if signed.negative { signed.nanos.negated() } else { signed.nanos.clone() };
-    op.holds(nanos_between(here, from).compare(&want))
+    op.holds(step.compare(&want))
 }
 
 /// `now - then` in nanoseconds, as an exact decimal; negative for a time
@@ -5644,7 +6011,7 @@ impl Relation {
     pub fn key(self, text: &str) -> Option<String> {
         match self {
             Relation::Subnet(bits) => {
-                let ip = parse_ip(text)?;
+                let ip = parse_ip(text)?.to_canonical();
                 let width = match bits {
                     Some(w) => w,
                     None if ip.is_ipv6() => 64,
@@ -6124,6 +6491,39 @@ mod tests {
         assert!(holds(TokenKind::Cidr, "=10.0.0.0/8", "10.0.0.0/8"));
         assert!(TypedPred::parse(TokenKind::Ip, "in:10.0.0.0/33").is_err());
         assert!(TypedPred::parse(TokenKind::Ip, "host:x").is_err());
+    }
+
+    /// The conditions and relations read an IPv4 address in its IPv6 form as
+    /// the IPv4 address. `v6` names the form in which it is written.
+    #[test]
+    fn an_ipv4_address_in_its_ipv6_form_is_the_same_address() {
+        const MAPPED: &str = "::ffff:10.0.0.7";
+        assert_eq!(parse_ip(MAPPED).map(|ip| ip.to_canonical()), parse_ip("10.0.0.7"));
+        for (dotted, hex) in [(MAPPED, "::ffff:a00:7"), ("0:0:0:0:0:ffff:10.0.0.7", "::ffff:a00:7"), ("64:ff9b::192.0.2.33", "64:ff9b::c000:221"), ("::10.0.0.7", "::a00:7")] {
+            assert_eq!(parse_ip(dotted), parse_ip(hex), "{dotted}");
+            assert!(parse_ip(dotted).is_some(), "{dotted}");
+        }
+        for bad in ["::ffff:10.0.0", "::ffff:10.0.0.256", "10.0.0.7::1", "::10.0.0.7:1", "1:2:3:4:5:6:7:10.0.0.7", "1:2:3:4:5:6::10.0.0.7", ":10.0.0.7"] {
+            assert!(parse_ip(bad).is_none(), "{bad}");
+        }
+        for body in ["in:10.0.0.0/8", "in:10.0.0.7", "in:::ffff:10.0.0.0/104", "in:::/0", "=10.0.0.7", "=::ffff:a00:7", "10.0.0.1..10.0.0.9", "v6"] {
+            assert!(holds(TokenKind::Ip, body, MAPPED), "{body}");
+        }
+        for body in ["in:11.0.0.0/8", "in:fe80::/10", "!=10.0.0.7", ">10.0.0.7", "v4"] {
+            assert!(!holds(TokenKind::Ip, body, MAPPED), "{body}");
+        }
+        assert!(holds(TokenKind::Ip, "in:::ffff:10.0.0.0/104", "10.0.0.7"));
+        assert!(!holds(TokenKind::Ip, "in:::/0", "10.0.0.7"), "a block of IPv6 addresses");
+        for (body, block) in [("contains:::ffff:10.1.2.3", "10.0.0.0/8"), ("in:10.0.0.0/8", "::ffff:10.1.0.0/112"), ("=10.0.0.0/8", "::ffff:10.0.0.0/104")] {
+            assert!(holds(TokenKind::Cidr, body, block), "{body} {block}");
+        }
+        assert!(!holds(TokenKind::Cidr, "in:10.0.0.0/16", "::ffff:10.0.0.0/104"), "the wider block");
+        assert!(Relation::Subnet(None).related(b"10.0.0.7", b"::ffff:10.0.0.200"));
+        assert!(!Relation::Subnet(None).related(b"10.0.0.7", b"::ffff:10.0.1.7"));
+        assert!(Relation::Subnet(Some(16)).related(b"::ffff:10.0.0.7", b"10.0.1.7"));
+        let value = |txt: &str| value_of(TokenKind::Ip, txt).expect("an address");
+        assert_eq!(value(MAPPED).compare(&value("10.0.0.7")), Some(Ordering::Equal));
+        assert_eq!(value(MAPPED).compare(&value("10.0.0.8")), Some(Ordering::Less));
     }
 
     #[test]
@@ -6643,5 +7043,32 @@ mod tests {
         let clock = Clock { now_secs: 1_789_430_400, tz_offset: 0 };
         let v = value_of(TokenKind::Timestamp, "12:30").expect("a time reads");
         assert_eq!(v.json(TokenKind::Timestamp, ValueStyle::new(), clock), "null");
+    }
+
+    /// The plain text of a value, as a table prints it: an instant with the
+    /// fields its form writes, and every other value without quotes.
+    #[test]
+    fn a_value_reads_as_plain_text() {
+        for (kind, written, text) in [
+            (TokenKind::Timestamp, "2026-10-08T09:00:01.500Z", "2026-10-08T09:00:01.5Z"),
+            (TokenKind::Timestamp, "2026-10-08 09:00:01-03:30", "2026-10-08T09:00:01-03:30"),
+            (TokenKind::Timestamp, "10/Oct/2026:13:55:36 +0200", "2026-10-10T13:55:36+02:00"),
+            (TokenKind::Timestamp, "2026-10-08", "2026-10-08"),
+            (TokenKind::Timestamp, "Oct  8 09:00:01", "10-08T09:00:01"),
+            (TokenKind::Timestamp, "12:30", "12:30:00"),
+            (TokenKind::Money, "$1.50", "1.5"),
+            (TokenKind::Percent, "12.5%", "12.5"),
+            (TokenKind::ByteSize, "2KB", "2000"),
+            (TokenKind::Duration, "1.5s", "1500000000"),
+            (TokenKind::Quantity, "5kg", "5000 g"),
+            (TokenKind::Version, "v1.2.3-rc.1", "1.2.3-rc.1"),
+            (TokenKind::Ip, "10.0.0.7", "10.0.0.7"),
+        ] {
+            let value = value_of(kind, written).unwrap_or_else(|| panic!("{written} reads"));
+            assert_eq!(value.text(kind, ValueStyle::new()), text, "{written}");
+        }
+        let seconds = ValueStyle { duration: DurationUnit::Seconds, ..ValueStyle::new() };
+        let took = value_of(TokenKind::Duration, "1500ms").expect("a duration reads");
+        assert_eq!(took.text(TokenKind::Duration, seconds), "1.5");
     }
 }

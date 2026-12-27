@@ -934,8 +934,8 @@ pub struct MeasureTrexSiblings {
     /// in turn, in the input's offsets.
     #[param]
     pub partition: Option<Vec<i64>>,
-    /// Each input read so far: its name and its text.
-    read: Vec<(String, String)>,
+    /// Each input read so far: its name and its text's bytes.
+    read: Vec<(String, Vec<u8>)>,
 }
 
 impl Cmdlet for MeasureTrexSiblings {
@@ -956,7 +956,7 @@ impl Cmdlet for MeasureTrexSiblings {
             if source == trex::files::Source::Stdin {
                 continue;
             }
-            match crate::matching::read_text(&source, false) {
+            match crate::axes::decoded(&source) {
                 Ok(Some(text)) => self.read.push((source.name(), text)),
                 Ok(None) => ps.write_error(&PsError::new(
                     ErrorCategory::InvalidData,
@@ -987,11 +987,10 @@ impl Cmdlet for MeasureTrexSiblings {
         };
         // The first file's text: its offsets count UTF-16 code units, and a
         // partition is given in them.
-        let first = self.read.first().map_or("", |named| named.1.as_str());
-        let shown = crate::axes::Shown { bytes: first.as_bytes(), unit: crate::common::OffsetUnit::Utf16 };
+        let views: Vec<&[u8]> = self.read.iter().map(|(_, text)| text.as_slice()).collect();
+        let shown = crate::axes::Shown { bytes: views[0], unit: crate::common::OffsetUnit::Utf16 };
         let layered =
             crate::axes::unit_layer(grain, self.layer, self.sentence_marks, self.line_ends, self.clause_marks, self.partition.as_deref(), shown)?;
-        let views: Vec<&[u8]> = self.read.iter().map(|(_, text)| text.as_bytes()).collect();
         if self.by == Some(SiblingComparison::Content) {
             // Pairing reads each file's own units, so the layer is one cut
             // from each file's bytes: the role cut or a text layer.

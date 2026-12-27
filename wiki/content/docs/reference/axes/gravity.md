@@ -474,29 +474,25 @@ assert_eq!(found[0].group("next", log.as_bytes()), Some(&b"12:00:07"[..]));
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> similar = trex.Pattern('^ @kin:super("09:30:00 ERROR full disk=sdc") .*? $ .', tokens=True)
+>>> similar = trex.Pattern('^ @kin:super("09:30:00 ERROR full disk=sdc") .*? $ .')
 >>> [match.text for match in similar.scan(log)]
 ['12:00:04 WARN slow disk=sda', '12:00:07 ERROR lost disk=sdb']
->>> following = trex.Pattern('"WARN":first .*? ^ (=kin:super first):next', tokens=True)
+>>> following = trex.Pattern('"WARN":first .*? ^ (=kin:super first):next')
 >>> [match["next"] for match in following.scan(log)]
 ['12:00:07']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> $similar = New-TrexPattern '^ @kin:super("09:30:00 ERROR full disk=sdc") .*? $ .' -Tokens
-PS> Select-TrexMatch $similar -Path ./app.log -Raw
+PS> Select-TrexMatch '^ @kin:super("09:30:00 ERROR full disk=sdc") .*? $ .' -Path ./app.log -Raw
 12:00:04 WARN slow disk=sda
 12:00:07 ERROR lost disk=sdb
 
-PS> $following = New-TrexPattern '"WARN":first .*? ^ (=kin:super first):next' -Tokens
-PS> (Select-TrexMatch $following -Path ./app.log).Captures.next
+PS> (Select-TrexMatch '"WARN":first .*? ^ (=kin:super first):next' -Path ./app.log).Captures.next
 12:00:07
 ```
 {{< /tab >}}
 {{< /tabs >}}
-
-In Python and PowerShell, `tokens=True` and `-Tokens` make sure that a pattern with `^` is read as a TREX pattern.
 
 ## Groups of similar types
 

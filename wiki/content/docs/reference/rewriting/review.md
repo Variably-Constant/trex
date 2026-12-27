@@ -94,6 +94,7 @@ nothing is written.
   that have the same form.
 - `e` opens the editor from the variable `VISUAL` or `EDITOR`. Without them, you write the text in the terminal.
 - `-U` makes all changes and waits for nothing.
+- Where the new text is the same as the old one, TREX prints the text and its position in place of the diff.
 - `--show-skipped` lists the places that `T` left out, and `--explain` prints why each match fits.
 - In PowerShell, use `-Interactive`. It needs a console, so it does not work in a script without one.
 

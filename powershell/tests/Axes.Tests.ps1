@@ -768,18 +768,21 @@ Describe 'Measure-TrexMemory' {
     }
 
     It 'reads each supertoken over its tile with -Grain Super' {
-        # Three supertokens, a line each: each tile runs back to the end of the
-        # one before, the first from the input's start and the last to its end.
+        # The role cut's three supertokens, a line each, named with -Layer Role,
+        # since detection reads these lines as prose and their one sentence
+        # would be the unit: each tile runs back to the end of the one before,
+        # the first from the input's start and the last to its end.
         $text = "abcdabcd`nefghefgh`nabcdabcd"
         $whole = Measure-TrexMemory $text
-        $m = Measure-TrexMemory $text -Grain Super
+        $m = Measure-TrexMemory $text -Grain Super -Layer Role
         $m.Grain | Should -Be 'Super'
+        $m.Layer | Should -Be 'Role'
         $whole.Grain | Should -Be 'Byte'
+        $whole.Layer | Should -BeNullOrEmpty
         $whole.Supertokens | Should -BeNullOrEmpty
         # The whole input reads the same at every grain.
         ($m.Bytes.Information | ForEach-Object Bits) -join ',' | Should -BeExactly (($whole.Bytes.Information | ForEach-Object Bits) -join ',')
-        # Memory reads the role cut at the Super grain, as redundancy does with
-        # -Layer Role.
+        # With -Layer Role, memory reads the units redundancy reads.
         $shown = ((Measure-TrexRedundancy $text -Grain Super -Layer Role).Supertokens | ForEach-Object { "$($_.Offset) $($_.Text)" }) -join '|'
         ($m.Supertokens | ForEach-Object { "$($_.Offset) $($_.Text)" }) -join '|' | Should -BeExactly $shown
         # Each byte and each significant token is read by one tile, and a
@@ -791,9 +794,18 @@ Describe 'Measure-TrexMemory' {
         ($first.Bytes.Information | ForEach-Object { "$($_.Distance) $($_.Bits)" }) -join '|' | Should -BeExactly (($alone.Information | ForEach-Object { "$($_.Distance) $($_.Bits)" }) -join '|')
         $first.Bytes.Chance | Should -Be $alone.Chance
         # A Trex.Input reads the same supertokens.
-        $kept = Measure-TrexMemory -Input (New-TrexInput $text) -Grain Super
+        $kept = Measure-TrexMemory -Input (New-TrexInput $text) -Grain Super -Layer Role
         $each = { "$($_.Offset) $($_.Bytes.Units) $($_.Bytes.Chance) $($_.Bytes.Hurst) $($_.Tokens.Units) $($_.Tokens.Chance)" }
         ($kept.Supertokens | ForEach-Object $each) -join '|' | Should -BeExactly (($m.Supertokens | ForEach-Object $each) -join '|')
+        # A layer named reads its own units, here the text's three lines; a
+        # Trex.Input joins each line's reading from its kept chunks, to the
+        # same reading.
+        $lines = Measure-TrexMemory $text -Grain Super -Layer Line
+        $lines.Layer | Should -Be 'Line'
+        ($lines.Supertokens | ForEach-Object Offset) -join ',' | Should -Be '0,9,18'
+        $keptLines = Measure-TrexMemory -Input (New-TrexInput $text) -Grain Super -Layer Line
+        ($keptLines.Supertokens | ForEach-Object $each) -join '|' | Should -BeExactly (($lines.Supertokens | ForEach-Object $each) -join '|')
+        { Measure-TrexMemory $text -Layer Line -ErrorAction Stop } | Should -Throw '*read the Super grain*'
     }
 }
 

@@ -165,12 +165,13 @@ the comma: `\{string}{:Leeds? UK}`.
 ## A file inside a file
 
 A table of a database and a section of a program have their own path, such as `shop.db/orders`. In Rust, `collect` opens
-it and `read_member` reads it:
+it and `read_member` reads it. `Contents::Stored` gives the bytes of a table as the file has them, and not its rows as
+text:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex scan --files --binary shop.db
+$ trex scan --files shop.db
 shop.db/sqlite_schema
 shop.db/customers
 shop.db/orders
@@ -181,11 +182,12 @@ $ trex tokens shop.db/orders | trex -F 'text "refunded"'
 {{< tab name="Rust" >}}
 ```rust
 use trex::engine::scan_reading;
-use trex::files::{Source, WalkOptions, collect};
+use trex::files::{Contents, Source, WalkOptions, collect};
 use trex::lens::{parse, read_member};
 
 let path = "tests/documented/shop.db/orders".to_string();
-let (files, _) = collect(&[path], &WalkOptions::default());
+let stored = WalkOptions { contents: Contents::Stored, ..WalkOptions::default() };
+let (files, _) = collect(&[path], &stored);
 let Source::Member { bytes, fields, .. } = &files[0] else { panic!("a table") };
 let lens = parse("detect").expect("a lens");
 let table = read_member(bytes, &lens, &trex::ShapeSet::new(), fields).expect("rows");
@@ -213,6 +215,7 @@ PS> (Get-TrexToken -Path "$database/orders" | Where-Object { $_.Kind -eq 'text' 
 
 | Message | Reason |
 |---|---|
-| `the pattern reads a MIDI event stream ... and this reading is a JSON text` | The pattern is for another kind of file. |
-| `the pattern reads a stream's layout` | TREX read the file as plain text. Check it with `trex detect`. |
+| `the pattern is for a MIDI file, and the input is read as text` | The command line, Python and PowerShell search text only. List the values of the file with `trex tokens`. |
+| `the pattern is for a MIDI file, and the input was read as JSON` | The pattern is for another kind of file. |
+| `the pattern is for a MIDI file, and the input was read as text` | TREX found no MIDI file in the input. Check it with `trex detect`. |
 | `no field ... on a member; its fields are ...` | The supertoken does not have this value. The message lists the values it has. |

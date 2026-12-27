@@ -53,8 +53,8 @@ text
 {{< /tab >}}
 {{< /tabs >}}
 
-`trex detect`, `trex scan`, `trex tokens` and the cmdlets accept such a path. In Python, `Pattern.grep(path=...)` and
-`trex.tokens(path=...)` accept it too. The option `--no-open`, or `-NoOpen`, reads the file as a whole.
+Every command that reads files accepts such a path, and so do the cmdlets and the Python functions with `path=`. With
+`--no-open`, or `-NoOpen`, a search reads the file as a whole.
 
 ## Archives, programs and databases
 
@@ -71,8 +71,8 @@ text
 | SQLite database | `app.db/sqlite_schema` | The `CREATE` statements. |
 | Compound File | `book.xls/Workbook` | A stream, such as the main part of an old Excel file. |
 
-A compressed file with only a text inside, such as `app.log.gz`, has no parts. `trex detect` and `trex tokens` decompress
-it.
+A compressed file with only a text inside, such as `app.log.gz`, has no parts. Every command reads the text inside, under
+the name of the file. `trex detect` also prints the type of the compressed file itself.
 
 ## Images, video and sound
 

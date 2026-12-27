@@ -22,6 +22,17 @@ mail from ****************
 Without `--in-place`, both print the changed text and do not change the file. [Rewriting](../../rewriting/) describes
 templates, and [Redaction](../../redaction/) describes masks.
 
+## When nothing matches
+
+Both commands print a message and change nothing. The exit status is `0`, and with `--require-match` it is `1`:
+
+```console
+$ cat notes.txt
+box with 12 items
+$ trex redact '\E' notes.txt --in-place
+trex redact: no match in notes.txt, so nothing is changed
+```
+
 ## Options of both commands
 
 | Option | Effect |
@@ -34,6 +45,7 @@ templates, and [Redaction](../../redaction/) describes masks.
 | `-U`, `--update-all` | With `-i`, makes all changes and does not wait. |
 | `--show-skipped` | With `-i`, lists the places that were left out. |
 | `--explain` | With `-i`, prints why each match fits. |
+| `--require-match` | The exit status is not 0 when nothing matches. |
 | `--bytes` | Reads the pattern as a [regular expression](../../pattern-syntax/regular-expressions/) over the bytes. |
 | `--decode` | With `--bytes`, converts the file to UTF-8 first. |
 | `--head N`, `--tail N`, `--lines A..B` | Changes only this part of each file. |
@@ -41,9 +53,9 @@ templates, and [Redaction](../../redaction/) describes masks.
 | `--follow` | Continues with the lines that are added to the file. |
 | `--lib`, `--kind`, `--shape`, `--shape-after`, `--let`, `--declare` | [Declarations](../scan/#declarations). |
 | `--hidden`, `--no-ignore`, `--binary` | Also reads hidden, ignored or binary files. |
-| `--no-open` | Reads an archive or a program as one file. |
+| `--no-open` | Reads an archive, a compressed file or a program as the bytes that it is. |
 
-A file inside an archive can be read, but not changed.
+A compressed file and a file inside an archive can be read, but not changed.
 
 ## Options of `trex rewrite`
 
@@ -60,5 +72,5 @@ A file inside an archive can be read, but not changed.
 | `--keep 'NAME:PART, ...'` | Leaves parts of a match readable, such as `card:last4`. |
 | `--mask CHARACTER` | Uses another character. |
 | `--mask TEXT` | Writes this text once in place of each match. |
-| `--mask shape` | Writes `a` for a letter and `0` for a digit. It replaces only the letters from A to Z. |
+| `--mask shape` | Writes `a` for a letter and `0` for a digit, in every script. |
 | `--mask pseudonym` | Writes the same made-up name for the same value each time. |

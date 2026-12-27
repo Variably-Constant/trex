@@ -24,10 +24,10 @@ use trex::files::ReadAs;
 
 use crate::atoms::TrexLibrary;
 use crate::common::{OffsetUnit, Offsets, arg_err, walk_under};
-use crate::follow::{EditsAt, FollowedEdit};
+use crate::follow::{Edits, EditsAt, FollowedEdit};
 use crate::matching::{Backend, files_of, next_file, read_whole, resolved};
 use crate::pattern::{Compiled, Engine, Placed, TrexMatch, pattern_arg, raw_read_of, splice};
-use crate::window::{Part, Read, read_file};
+use crate::window::{Part, Read, read_growing};
 
 /// A text to edit: its bytes, what the input's offsets count, and how many of
 /// those units of the input are ahead of it, where they are counted.
@@ -58,9 +58,10 @@ fn written_out(ps: &Pipeline<'_>, read: &Read, edited: Vec<u8>) -> PsResult<()> 
     ps.write(String::from_utf8_lossy(&edited).into_owned())
 }
 
-/// The template -Template gives, read against the pattern's registers.
+/// The template -Template gives, read against the pattern's registers and the
+/// kind each binds.
 fn parse_template(c: &Compiled, template: &str) -> PsResult<trex::Template> {
-    trex::Template::parse(template, &c.inner.capture_names())
+    trex::Template::parse_of_kinds(template, &c.inner.capture_kinds())
         .map_err(|e| arg_err("TrexTemplateError", format!("template error at byte {}: {}", e.pos, e.msg)))
 }
 
@@ -200,15 +201,11 @@ fn write_back(path: &Path, bytes: &[u8]) -> PsResult<()> {
     std::fs::write(path, bytes).map_err(|e| crate::common::write_err("TrexWrite", &path.display().to_string(), &e))
 }
 
-/// The error for an edit of a member of an archive, which is read, not
-/// written.
-pub(crate) fn not_written(shown: &str) -> PsError {
-    PsError::new(
-        ErrorCategory::InvalidOperation,
-        "TrexArchiveMember",
-        format!("{shown}: a member of an archive is read, not written"),
-    )
-    .with_exception("System.InvalidOperationException")
+/// The error for an edit of an input that is read, not written, a member of an
+/// archive or a compressed file: `why`, as
+/// [`written_to`](trex::files::Source::written_to) says it.
+pub(crate) fn not_written(why: String) -> PsError {
+    PsError::new(ErrorCategory::InvalidOperation, "TrexArchiveMember", why).with_exception("System.InvalidOperationException")
 }
 
 /// What a read of one file found, its error written to the error stream as a
@@ -262,7 +259,7 @@ impl Part {
             return edits_of(Text { bytes, offsets, ahead: Some(0) });
         };
         let range = trex::window::range_of(bytes, select, &self.unit).map_err(crate::common::records_err)?;
-        let ahead = placed.then(|| offsets.count(&bytes[..range.start]));
+        let ahead = placed.then(|| offsets.count_lossy(&bytes[..range.start]));
         let mut edits = edits_of(Text { bytes: &bytes[range.clone()], offsets, ahead })?;
         for e in &mut edits {
             e.start += range.start;
@@ -303,7 +300,11 @@ impl Reading {
         Reading {
             paths,
             literal,
-            opts: walk_under(trex::files::WalkOptions { hidden, no_ignore, no_open, ..trex::files::WalkOptions::default() }, part.raw),
+            opts: walk_under(
+                trex::files::WalkOptions { hidden, no_ignore, no_open, ..trex::files::WalkOptions::default() },
+                part.raw,
+                binary,
+            ),
             binary,
             part: part.clone(),
             placed,
@@ -383,7 +384,7 @@ pub(crate) fn review(
         .map(|(p, name)| trex::review::Queued { name, text: &p.text, edits: &p.edits })
         .collect();
     let reviewed = trex::review::review(&queued, |c| -> PsResult<Answer> {
-        ui.write_line(trex::files::unified_diff(c.name, c.text, std::slice::from_ref(c.edit), context).trim_end())?;
+        ui.write_line(c.shown(context).trim_end())?;
         if let Some(explain) = explain {
             for line in explain(c.text, c.edit.start, c.edit.end) {
                 ui.write_line(&line)?;
@@ -433,13 +434,59 @@ pub(crate) fn review(
     Ok(Some(reviewed.kept))
 }
 
+/// Writes `diff`, that of the file `shown`; a file whose new text is the same
+/// has none, which a warning says.
+pub(crate) fn write_diff(out: &impl Streams, shown: &str, diff: String) -> PsResult<()> {
+    if diff.is_empty() {
+        return out.warning(&format!("the new text of {shown} is the same, so there is no diff"));
+    }
+    out.write(diff)
+}
+
+/// How many files an edit searched, over every path piped in, and whether one
+/// of them had a match.
+#[derive(Default)]
+struct Searched {
+    files: usize,
+    /// The name of the last one.
+    last: String,
+    matched: bool,
+}
+
+impl Searched {
+    /// Counts the file `name`, which had a match where `matched` says so.
+    fn count(&mut self, name: &str, matched: bool) {
+        self.files += 1;
+        self.last = name.to_string();
+        self.matched |= matched;
+    }
+
+    /// Adds the files of `more`, which were searched after these.
+    fn add(&mut self, more: Searched) {
+        self.files += more.files;
+        self.matched |= more.matched;
+        if more.files > 0 {
+            self.last = more.last;
+        }
+    }
+
+    /// Writes a warning where files were searched and none had a match.
+    fn warn_unmatched(&self, ps: &Pipeline<'_>) -> PsResult<()> {
+        if self.matched || self.files == 0 {
+            return Ok(());
+        }
+        let inputs = if self.files == 1 { self.last.clone() } else { format!("{} files", self.files) };
+        ps.warning(&format!("no match in {inputs}, so nothing is changed"))
+    }
+}
+
 /// Each file's edited text, its diff, or the file itself written back, from
 /// the edits `edits_of` makes: written out, a file's part is read alone and
 /// written edited; written back or described by its diff, the whole file is
 /// read and the edits are confined to its part. Under a review, every
 /// file's changes are read before the first question, so the review knows
 /// how many there are, and the accepted ones are written once it has seen
-/// the last.
+/// the last. The files searched are counted in what is handed back.
 fn over_files(
     ps: &Pipeline<'_>,
     reading: &Reading,
@@ -448,7 +495,8 @@ fn over_files(
     action: &str,
     edits_of: &mut EditsOf<'_>,
     explain: &ExplainChange<'_>,
-) -> PsResult<()> {
+) -> PsResult<Searched> {
+    let mut searched = Searched::default();
     let mut queue: Vec<Pending> = Vec::new();
     let given: Vec<PathBuf> =
         resolved(ps, &reading.paths, reading.literal)?.into_iter().map(PathBuf::from).collect();
@@ -461,12 +509,13 @@ fn over_files(
             continue;
         }
         let shown = source.name();
-        // A member of an archive is one the walk found, never one named.
-        let file = match &source {
-            trex::files::Source::File(path) => Some(path),
-            trex::files::Source::Member { .. } | trex::files::Source::Stdin => None,
+        let edits_of: &mut EditsOf<'_> = &mut |text: Text<'_>| {
+            let edits = edits_of(text)?;
+            searched.count(&shown, !edits.is_empty());
+            Ok(edits)
         };
-        let named = file.is_some_and(|path| given.contains(path));
+        // A member of an archive is one the walk found, never one named.
+        let named = source.whole_file().is_some_and(|path| given.iter().any(|given| given == path));
         let raw_read = reading.part.raw;
         match out {
             FileOut::Text => {
@@ -484,7 +533,7 @@ fn over_files(
                 };
                 let edits = reading.part.edits_within(&text, reading.placed, edits_of)?;
                 if !edits.is_empty() {
-                    ps.write(trex::files::unified_diff(&shown, &text, &edits, context))?;
+                    write_diff(ps, &shown, trex::files::unified_diff(&shown, &text, &edits, context))?;
                 }
             }
             FileOut::InPlace => {
@@ -496,9 +545,12 @@ fn over_files(
                 if edits.is_empty() {
                     continue;
                 }
-                let Some(path) = file else {
-                    ps.write_error(&not_written(&shown))?;
-                    continue;
+                let path = match source.written_to() {
+                    Ok(path) => path,
+                    Err(why) => {
+                        ps.write_error(&not_written(why))?;
+                        continue;
+                    }
                 };
                 if ps.should_process(&shown, &format!("{action} {} match(es)", edits.len()))? {
                     write_back(path, &trex::files::written(&raw, &edits, reading.part.read_as()))?;
@@ -513,25 +565,25 @@ fn over_files(
                 if edits.is_empty() {
                     continue;
                 }
-                let Some(path) = file else {
-                    ps.write_error(&not_written(&shown))?;
-                    continue;
+                let path = match source.written_to() {
+                    Ok(path) => path.to_path_buf(),
+                    Err(why) => {
+                        ps.write_error(&not_written(why))?;
+                        continue;
+                    }
                 };
                 let (read, offsets) = (reading.part.read_as(), reading.part.file_offsets());
-                queue.push(Pending { path: path.clone(), raw, read, text, edits, offsets });
+                queue.push(Pending { path, raw, read, text, edits, offsets });
             }
         }
     }
-    let FileOut::Review { show_skipped, explain: explaining } = out else {
-        return Ok(());
-    };
-    if queue.is_empty() {
-        return ps.verbose("no match to review");
+    if let FileOut::Review { show_skipped, explain: explaining } = out
+        && !queue.is_empty()
+        && let Some(kept) = review(ps, &queue, context, show_skipped, explaining.then_some(explain))?
+    {
+        write_reviewed(ps, &queue, kept, action, "match(es)")?;
     }
-    match review(ps, &queue, context, show_skipped, explaining.then_some(explain))? {
-        Some(kept) => write_reviewed(ps, &queue, kept, action, "match(es)"),
-        None => Ok(()),
-    }
+    Ok(searched)
 }
 
 /// Reads the one file -Follow edits from `reading`, writes the lines of its
@@ -545,7 +597,7 @@ fn start_following(
     already: bool,
     c: &Compiled,
     limit: Option<usize>,
-    edits: &mut EditsAt<'_>,
+    edits: &mut Edits<'_, '_>,
 ) -> PsResult<Option<FollowedEdit>> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut members = 0usize;
@@ -562,7 +614,7 @@ fn start_following(
         ([], _) => {
             return Err(arg_err(
                 "TrexFollow",
-                "-Follow writes one file's text as it grows, and a member of an archive is not a file",
+                "-Follow writes one file's text as it grows, and a member of an archive or a compressed file is read whole",
             ));
         }
         ([path], 0) if !already => path.clone(),
@@ -576,9 +628,12 @@ fn start_following(
             ));
         }
     };
+    if let Some(why) = trex::streaming::waits_for_the_end([&c.inner]) {
+        return Err(crate::follow::no_follow(&why));
+    }
     let shown = path.display().to_string();
     let part = &reading.part;
-    let Some(read) = read_file(&path, part.select, &part.unit, reading.binary, reading.placed, part.raw)? else {
+    let Some(read) = read_growing(&path, part.select, &part.unit, reading.binary, reading.placed, part.raw)? else {
         return Err(PsError::new(
             ErrorCategory::InvalidData,
             "TrexBinary",
@@ -587,15 +642,6 @@ fn start_following(
         .with_exception("System.IO.InvalidDataException"));
     };
     let mut followed = FollowedEdit::new(path, shown, &read, c);
-    if !followed.commits_early() {
-        return Err(PsError::new(
-            ErrorCategory::InvalidOperation,
-            "TrexFollow",
-            "no match of this pattern is final before its input ends, since it reads a content guard, a field anchor, a token assertion or a whole-input axis, and a followed file does not end; run it without -Follow",
-        )
-        .with_exception("System.InvalidOperationException")
-        .terminating());
-    }
     for line in followed.push_text(&read.bytes, limit, edits)? {
         ps.write(line)?;
     }
@@ -613,7 +659,7 @@ fn follow_on(
     c: &Compiled,
     limit: Option<usize>,
     keep_count: bool,
-    edits: &mut EditsAt<'_>,
+    edits: &mut Edits<'_, '_>,
 ) -> PsResult<()> {
     let failed = |e: std::io::Error| {
         PsError::new(ErrorCategory::ReadError, "TrexFollow", format!("cannot follow {e}")).with_exception(crate::common::io_exception(&e))
@@ -651,13 +697,14 @@ fn follow_on(
 /// Replaces each match of a TREX pattern with a rendered template or with
 /// what a script block returns for it.
 ///
-/// With -Template, `${name}` renders a register, `${0}` the whole match,
-/// `${name:upper}` a transform and `${ip:octet1-2}` a typed slice. With
+/// With -Template, `${name}` writes a saved text, `${0}` the whole match,
+/// `${name:upper}` the text in capitals and `${ip:octet1-2}` a part of it. With
 /// -ScriptBlock, the block runs once per match with the Trex.Match as `$_`,
 /// and its last output replaces the match. Text piped in comes back
 /// rewritten; -Path writes each file's rewritten text, -InPlace writes the
 /// files that have a match back where they are, and -Diff writes the unified
-/// diff each would take. -MaxCount replaces only the first matches of each
+/// diff each would take. Where no file has a match, a warning at the end says
+/// that nothing is changed. -MaxCount replaces only the first matches of each
 /// input. -Backend says which engine finds them, as Select-TrexMatch's does.
 /// A file named outright that holds a NUL byte is left as it is and named in
 /// a warning, unless -Binary asks for it; a walk passes over one.
@@ -679,8 +726,8 @@ fn follow_on(
 /// written once the last has been answered, and how many a template answer
 /// skipped is said as a warning, with where under -ShowSkipped.
 ///
-/// -Bytes reads the pattern as a raw search, as Select-TrexMatch's does, and
-/// -InputBytes reads a byte[] as a file containing those bytes is read. A file
+/// -Bytes reads the pattern as a regular expression, as Select-TrexMatch's does,
+/// and -InputBytes reads a byte[] as a file containing those bytes is read. A file
 /// written back keeps every byte no edit replaced. What is written out, a
 /// file's text, a diff or a followed line, is a string, a byte that is not text
 /// read as U+FFFD. Under -Bytes a script block's match has Bytes, and the
@@ -732,12 +779,12 @@ pub struct EditTrexText {
     /// reads each byte as the text of a number.
     #[param(mandatory, set = ["TemplateBytes", "BlockBytes"], allow_empty_collection)]
     pub input_bytes: Option<Vec<u8>>,
-    /// Reads the pattern given as text as a raw search: a byte-pattern
-    /// matched anywhere in the input, which reads a file as its own bytes, a
+    /// Reads the pattern given as text as a regular expression, which
+    /// matches anywhere in the input and reads a file as its own bytes, a
     /// byte order mark among them, binary or not, at byte offsets.
     #[param]
     pub bytes: bool,
-    /// With -Bytes, reads a file decoded, as a token pattern's scan reads
+    /// With -Bytes, reads a file decoded, as the scan of a TREX pattern reads
     /// one, in place of its own bytes.
     #[param]
     pub decode: bool,
@@ -767,8 +814,9 @@ pub struct EditTrexText {
     /// Reads files an ignore rule excludes.
     #[param(set = ["TemplatePath", "BlockPath", "TemplateLiteralPath", "BlockLiteralPath"])]
     pub no_ignore: bool,
-    /// Reads an archive or an executable as one input rather than each of
-    /// its members as an input of its own, named a.zip/dir/file or
+    /// Reads an archive, a compressed file or an executable as the bytes that
+    /// it is. Otherwise a compressed file is the text inside it, and each
+    /// member of the others is an input of its own, named a.zip/dir/file or
     /// app.exe/.text.
     #[param(set = ["TemplatePath", "BlockPath", "TemplateLiteralPath", "BlockLiteralPath"])]
     pub no_open: bool,
@@ -818,6 +866,7 @@ pub struct EditTrexText {
     engine: Engine,
     part: Part,
     followed: Option<FollowedEdit>,
+    searched: Searched,
 }
 
 impl EditTrexText {
@@ -924,7 +973,8 @@ impl Cmdlet for EditTrexText {
             Reading::of(&self.path, &self.literal_path, self.hidden, self.no_ignore, self.no_open, self.binary, &self.part, block.is_some());
         if self.follow {
             let mut edits = self.stream_edits(c);
-            let started = start_following(ps, &reading, self.followed.is_some(), c, limit, &mut *edits)?;
+            let started =
+                start_following(ps, &reading, self.followed.is_some(), c, limit, &mut Edits::Rewrite(&mut *edits))?;
             drop(edits);
             if started.is_some() {
                 self.followed = started;
@@ -934,11 +984,13 @@ impl Cmdlet for EditTrexText {
         let explain = |text: &[u8], start: usize, end: usize| {
             explanation_lines(c, text, start, end, "the rewrite's own scan")
         };
-        over_files(ps, &reading, out, context, "Rewrite", &mut edits_of, &explain)
+        self.searched.add(over_files(ps, &reading, out, context, "Rewrite", &mut edits_of, &explain)?);
+        Ok(())
     }
 
     fn end(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         crate::notes::write(ps)?;
+        self.searched.warn_unmatched(ps)?;
         let Some(mut followed) = self.followed.take() else {
             return Ok(());
         };
@@ -947,7 +999,7 @@ impl Cmdlet for EditTrexText {
         };
         let limit = self.max_count.map(|n| n as usize);
         let mut edits = self.stream_edits(c);
-        follow_on(ps, &mut followed, c, limit, self.keep_count, &mut *edits)
+        follow_on(ps, &mut followed, c, limit, self.keep_count, &mut Edits::Rewrite(&mut *edits))
     }
 }
 
@@ -959,9 +1011,13 @@ impl Cmdlet for EditTrexText {
 /// octets, `e:domain` a mail domain. -Mask takes one character, a token that
 /// stands in for each masked run, `shape`, which masks letters and digits and
 /// keeps every other character so the text still lexes as it did, or
-/// `pseudonym`, which gives each distinct value a stable name per kind. Text
-/// piped in comes back masked; -Path writes each file's masked text,
-/// -InPlace writes the files back, and -Diff writes the unified diff. A file
+/// `pseudonym`, which gives each distinct value a stable name per kind. The
+/// text inside quotes is searched too, as in `{"email":"ann@example.com"}`, so
+/// one pattern can mask more than Select-TrexMatch finds.
+///
+/// Text piped in comes back masked; -Path writes each file's masked text,
+/// -InPlace writes the files back, and -Diff writes the unified diff. Where no
+/// file has a match, a warning at the end says that nothing is changed. A file
 /// named outright that holds a NUL byte is left as it is and named in a
 /// warning, unless -Binary asks for it; a walk passes over one.
 ///
@@ -977,8 +1033,8 @@ impl Cmdlet for EditTrexText {
 /// masked text as it grows, after its tail, its open range or the whole of
 /// it, a line at a time, until the pipeline is stopped.
 ///
-/// -Bytes reads the pattern as a raw search, as Select-TrexMatch's does, and
-/// -InputBytes reads a byte[] as a file containing those bytes is read. A file
+/// -Bytes reads the pattern as a regular expression, as Select-TrexMatch's does,
+/// and -InputBytes reads a byte[] as a file containing those bytes is read. A file
 /// written back keeps every byte no mask replaced, and what is written out is
 /// a string, a byte that is not text read as U+FFFD. Through a Trex.Input that
 /// maps a file, the masked bytes are written out as a byte[], exactly.
@@ -1017,16 +1073,16 @@ pub struct ProtectTrexText {
     /// each byte as the text of a number.
     #[param(mandatory, set = "InputBytes", allow_empty_collection)]
     pub input_bytes: Option<Vec<u8>>,
-    /// Reads the pattern given as text as a raw search: a byte-pattern
-    /// matched anywhere in the input, which reads a file as its own bytes, a
+    /// Reads the pattern given as text as a regular expression, which
+    /// matches anywhere in the input and reads a file as its own bytes, a
     /// byte order mark among them, binary or not, at byte offsets.
     #[param]
     pub bytes: bool,
-    /// With -Bytes, reads a file decoded, as a token pattern's scan reads
+    /// With -Bytes, reads a file decoded, as the scan of a TREX pattern reads
     /// one, in place of its own bytes.
     #[param]
     pub decode: bool,
-    /// The fields to leave in place, as a register and an accessor:
+    /// The parts that stay readable, each as a saved name and a part of it:
     /// `card:last4`, `ip:octet1-2`, `e:domain`.
     #[param]
     pub keep: Vec<String>,
@@ -1060,8 +1116,9 @@ pub struct ProtectTrexText {
     /// Reads files an ignore rule excludes.
     #[param(set = ["Path", "LiteralPath"])]
     pub no_ignore: bool,
-    /// Reads an archive or an executable as one input rather than each of
-    /// its members as an input of its own, named a.zip/dir/file or
+    /// Reads an archive, a compressed file or an executable as the bytes that
+    /// it is. Otherwise a compressed file is the text inside it, and each
+    /// member of the others is an input of its own, named a.zip/dir/file or
     /// app.exe/.text.
     #[param(set = ["Path", "LiteralPath"])]
     pub no_open: bool,
@@ -1094,33 +1151,63 @@ pub struct ProtectTrexText {
     #[param]
     pub library: Option<PsProxy<TrexLibrary>>,
     compiled: Option<Compiled>,
-    keeps: Vec<trex::Keep>,
-    masker: Option<trex::Mask>,
+    masking: Option<Masking>,
     part: Part,
     followed: Option<FollowedEdit>,
+    searched: Searched,
 }
 
-/// The edits that mask the matches of `text`, a pseudonym naming a declared
-/// kind by its declaration.
-fn mask_edits(c: &Compiled, keeps: &[trex::Keep], mask: &mut trex::Mask, text: Text<'_>) -> PsResult<Vec<trex::files::Edit>> {
-    c.refuse_split(text.bytes, text.offsets)?;
-    if text.bytes.len() > u32::MAX as usize {
-        let found = c.found(text.bytes);
-        return Ok(trex::redactions_with_shapes(text.bytes, &found, keeps, mask, &c.inner, &c.shapes));
+/// What a redaction writes over each match, and the parts of it that stay
+/// readable.
+struct Masking {
+    mask: trex::Mask,
+    keeps: Vec<trex::Keep>,
+    /// For each kept part, whether a warning named a value that does not have
+    /// it.
+    warned: Vec<bool>,
+    /// Whether a warning said that the text inside quotes is not searched.
+    unsearched_said: bool,
+}
+
+impl Masking {
+    /// The edits that mask the matches of `text`, those inside quoted strings
+    /// among them, a pseudonym naming a declared kind by its declaration. A
+    /// warning, given once, names a condition for which the strings are not
+    /// searched.
+    fn edits(&mut self, ps: &Pipeline<'_>, c: &Compiled, text: Text<'_>) -> PsResult<Vec<trex::files::Edit>> {
+        c.refuse_split(text.bytes, text.offsets)?;
+        if !self.unsearched_said
+            && let Some(condition) = trex::quoted::not_searched(&c.inner, text.bytes)
+        {
+            self.unsearched_said = true;
+            ps.warning(&format!(
+                "{condition} compares with the rest of the input, so the text inside quotes is not searched; without this condition it is"
+            ))?;
+        }
+        let found = trex::quoted::with_matches_in_strings(&c.inner, text.bytes, &c.shapes, c.found(text.bytes));
+        self.edits_of(ps, c, text.bytes, &found)
     }
-    Ok(mask_edits_at(c, keeps, mask, text.bytes, &c.spans(text.bytes)))
-}
 
-/// The edits that mask the matches at `spans` of `bytes`.
-fn mask_edits_at(
-    c: &Compiled,
-    keeps: &[trex::Keep],
-    mask: &mut trex::Mask,
-    bytes: &[u8],
-    spans: &[trex::Span],
-) -> Vec<trex::files::Edit> {
-    let found = c.resolved(bytes, spans);
-    trex::redactions_with_shapes(bytes, &found, keeps, mask, &c.inner, &c.shapes)
+    /// The edits that mask `found`, with a warning for each kept part, given
+    /// once, where a value does not have it.
+    fn edits_of(
+        &mut self,
+        ps: &Pipeline<'_>,
+        c: &Compiled,
+        bytes: &[u8],
+        found: &[trex::Match],
+    ) -> PsResult<Vec<trex::files::Edit>> {
+        for (keep, warned) in self.keeps.iter().zip(&mut self.warned) {
+            if !*warned && keep.misfits(found, bytes) > 0 {
+                *warned = true;
+                ps.warning(&format!(
+                    "-Keep {}: a value does not have this part, so all of the value is masked",
+                    keep.written()
+                ))?;
+            }
+        }
+        Ok(trex::redactions_with_shapes(bytes, found, &self.keeps, &mut self.mask, &c.inner, &c.shapes))
+    }
 }
 
 impl Cmdlet for ProtectTrexText {
@@ -1128,13 +1215,14 @@ impl Cmdlet for ProtectTrexText {
         let asked = raw_read_of(self.bytes, self.decode, &self.library)?;
         let c = pattern_arg(ps, &self.pattern, &self.library, asked)?;
         let joined = self.keep.join(",");
-        self.keeps = trex::Keep::parse_list(&joined, &c.inner.capture_names())
+        let keeps = trex::Keep::parse_list_of_kinds(&joined, &c.inner.capture_kinds())
             .map_err(|e| arg_err("TrexKeepError", format!("-Keep error at byte {}: {}", e.pos, e.msg)))?;
         let mask = match &self.mask {
             Some(m) => m.clone(),
             None => "*".to_string(),
         };
-        self.masker = Some(trex::Mask::parse(&mask).map_err(|e| arg_err("TrexMaskError", e))?);
+        let mask = trex::Mask::parse(&mask).map_err(|e| arg_err("TrexMaskError", e))?;
+        self.masking = Some(Masking { mask, warned: vec![false; keeps.len()], keeps, unsearched_said: false });
         let out = file_out(self.in_place, self.diff, self.interactive, self.show_skipped, self.explain)?;
         self.part = Part::of(self.head, self.tail, &self.lines, &self.record)?.under(c.raw_read);
         if self.follow {
@@ -1145,20 +1233,19 @@ impl Cmdlet for ProtectTrexText {
     }
 
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        let (Some(c), Some(mask)) = (&self.compiled, &mut self.masker) else {
+        let (Some(c), Some(masking)) = (&self.compiled, &mut self.masking) else {
             return Err(arg_err("TrexNoPattern", "the pattern was not compiled"));
         };
-        let keeps = &self.keeps;
         if let Some(array) = &self.input_bytes {
             let Some(read) = self.part.of_array(array, self.binary)? else {
                 return ps.warning(&crate::common::binary_notice("-InputBytes"));
             };
-            let edits = mask_edits(c, keeps, mask, Text::of(&read))?;
+            let edits = masking.edits(ps, c, Text::of(&read))?;
             return ps.write(String::from_utf8_lossy(&splice(&read.bytes, &edits)).into_owned());
         }
         if self.path.is_empty() && self.literal_path.is_empty() {
             let read = self.part.of_given(crate::remembered::Handed::of(&self.input_object, &self.piped_line), &self.input)?;
-            let edits = mask_edits(c, keeps, mask, Text::of(&read))?;
+            let edits = masking.edits(ps, c, Text::of(&read))?;
             return written_out(ps, &read, splice(&read.bytes, &edits));
         }
         let out = file_out(self.in_place, self.diff, self.interactive, self.show_skipped, self.explain)?;
@@ -1166,34 +1253,34 @@ impl Cmdlet for ProtectTrexText {
         let reading =
             Reading::of(&self.path, &self.literal_path, self.hidden, self.no_ignore, self.no_open, self.binary, &self.part, false);
         if self.follow {
-            let mut edits = |held: &[u8], spans: &[trex::Span], _: Option<usize>| -> PsResult<Vec<trex::files::Edit>> {
-                Ok(mask_edits_at(c, keeps, mask, held, spans))
-            };
-            let started = start_following(ps, &reading, self.followed.is_some(), c, None, &mut edits)?;
+            let mut edits = |held: &[u8], found: &[trex::Match]| masking.edits_of(ps, c, held, found);
+            let edits = &mut Edits::Redaction(&mut edits);
+            let started = start_following(ps, &reading, self.followed.is_some(), c, None, edits)?;
             if started.is_some() {
                 self.followed = started;
             }
             return Ok(());
         }
-        let mut edits_of = |text: Text<'_>| -> PsResult<Vec<trex::files::Edit>> { mask_edits(c, keeps, mask, text) };
+        let mut edits_of = |text: Text<'_>| masking.edits(ps, c, text);
         let explain = |text: &[u8], start: usize, end: usize| {
-            explanation_lines(c, text, start, end, "the redaction's own scan")
+            let found_in = trex::quoted::text_around(text, start, end);
+            let (start, end) = (start - found_in.start, end - found_in.start);
+            explanation_lines(c, &text[found_in], start, end, "the redaction's own scan")
         };
-        over_files(ps, &reading, out, context, "Mask", &mut edits_of, &explain)
+        self.searched.add(over_files(ps, &reading, out, context, "Mask", &mut edits_of, &explain)?);
+        Ok(())
     }
 
     fn end(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         crate::notes::write(ps)?;
+        self.searched.warn_unmatched(ps)?;
         let Some(mut followed) = self.followed.take() else {
             return Ok(());
         };
-        let (Some(c), Some(mask)) = (&self.compiled, &mut self.masker) else {
+        let (Some(c), Some(masking)) = (&self.compiled, &mut self.masking) else {
             return Err(arg_err("TrexNoPattern", "the pattern was not compiled"));
         };
-        let keeps = &self.keeps;
-        let mut edits = |held: &[u8], spans: &[trex::Span], _: Option<usize>| -> PsResult<Vec<trex::files::Edit>> {
-            Ok(mask_edits_at(c, keeps, mask, held, spans))
-        };
-        follow_on(ps, &mut followed, c, None, false, &mut edits)
+        let mut edits = |held: &[u8], found: &[trex::Match]| masking.edits_of(ps, c, held, found);
+        follow_on(ps, &mut followed, c, None, false, &mut Edits::Redaction(&mut edits))
     }
 }

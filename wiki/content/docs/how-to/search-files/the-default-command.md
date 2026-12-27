@@ -40,7 +40,7 @@ let log = "2026-03-02 09:14:02 INFO  worker started, port=8080
 2026-03-02 09:15:40 ERROR disk full on /var/log
 2026-03-02 09:16:02 INFO  mail sent to ops@example.com
 ";
-let pattern = trex::parse(r#""timeout""#).expect("valid pattern");
+let pattern = trex::parse("timeout").expect("valid pattern");
 let numbers: Vec<usize> = (1..).zip(log.lines()).filter(|(_, line)| trex::is_match(&pattern, line.as_bytes())).map(|(n, _)| n).collect();
 assert_eq!(numbers, [2]);
 ```
@@ -48,30 +48,41 @@ assert_eq!(numbers, [2]);
 {{< tab name="Python" >}}
 ```python
 >>> import trex
->>> for line in trex.Pattern('"timeout"').grep(path="app.log"):
+>>> for line in trex.Pattern("timeout").grep(path="app.log"):
 ...     print(line.text)
 2026-03-02 09:14:07 ERROR db timeout after 5000ms from 10.0.0.7
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Get-Content -Path ./app.log | Where-Object { Test-TrexMatch '"timeout"' $_ }
+PS> Get-Content -Path ./app.log | Where-Object { Test-TrexMatch timeout $_ }
 2026-03-02 09:14:07 ERROR db timeout after 5000ms from 10.0.0.7
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-A single word matches only the whole word. Line 3 has `timeouts`, so it is not printed. In Rust, Python and PowerShell, a
-single word needs double quotes inside the pattern.
+A single word matches only the whole word. Line 3 has `timeouts`, so it is not printed.
+
+If no line has the word, the command searches for the letters as you typed them, and prints a message:
+
+```console
+$ trex time app.log
+trex: 'time' is not here as a whole word, so this searches for the text as typed; -F does so without this message
+2026-03-02 09:14:07 ERROR db timeout after 5000ms from 10.0.0.7
+2026-03-02 09:14:09 INFO  retry 1 of 3, timeouts so far: 1
+```
+
+The command does this for every pattern that finds nothing, if the file has the text that you typed. Rust, Python and
+PowerShell search only once.
 
 ### A piece of text
 
-Put text with spaces or symbols in single quotes, and add `-F` to search for exactly that text:
+Put text with spaces in single quotes:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex -F 'disk full' app.log
+$ trex 'disk full' app.log
 2026-03-02 09:15:40 ERROR disk full on /var/log
 ```
 {{< /tab >}}
@@ -91,18 +102,21 @@ assert_eq!(numbers, [5]);
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> for line in trex.Pattern("disk full", bytes=True).grep(open("app.log").read()):
+>>> for line in trex.Pattern("disk full").grep(open("app.log").read()):
 ...     print(line.text)
 2026-03-02 09:15:40 ERROR disk full on /var/log
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> Get-Content -Path ./app.log | Where-Object { Test-TrexMatch 'disk full' $_ -Bytes }
+PS> Get-Content -Path ./app.log | Where-Object { Test-TrexMatch 'disk full' $_ }
 2026-03-02 09:15:40 ERROR disk full on /var/log
 ```
 {{< /tab >}}
 {{< /tabs >}}
+
+Symbols such as `.`, `*` and `(` have a meaning in a pattern. Add `-F` to search for exactly the text that you type, as
+in `trex -F 'total (net)' app.log`.
 
 ### A regular expression
 
@@ -243,12 +257,10 @@ TREX checks these rules in order and uses the first one that fits:
 |---|---|
 | Text between slashes, such as `/error/i` | As a regular expression. The letters after the second slash are its options. |
 | Text that is valid in only one of the two languages | As a pattern in that language. `\I` is valid only in TREX. |
+| Text that is valid in neither language, such as `{{ name }}` | As the text itself. TREX prints a message. |
 | One word, such as `timeout` | As that whole word. |
-| Text with signs of a language | As a pattern in the language that has more signs in it. |
-| Any other text, such as `disk full` | As the kind that finds a match in the first file. If both kinds find one, as a TREX pattern. |
-
-The last rule needs a file. When you search a folder for text such as `disk full`, add `-F`:
-`trex -F 'disk full' logs/`.
+| Text with more signs of one language | As a pattern in that language. |
+| Text with the same number of signs of both | As the kind that finds a match in the files. If both kinds find one, as a TREX pattern. |
 
 These are signs of each language:
 
@@ -256,6 +268,8 @@ These are signs of each language:
 |---|---|
 | Regular expression | `[a-z]` `\d` `\w` `\s` `\b` `.*` `a+` `a\|b` `^` `$` |
 | TREX | `\N` `\I` `\E` `\U` `"text"` `\{name}` `\W:name` `@novel` |
+
+Words without quotes are a sign of a regular expression too. TREX searches for `disk full` as the text that it is.
 
 ### See which kind was used
 
@@ -266,7 +280,7 @@ compiled pattern has its kind as a value:
 {{< tab name="CLI" >}}
 ```console
 $ trex --explain 'ERROR|WARN' app.log
-trex: read "ERROR|WARN" as a byte search: 0 of its signs mean something only to a token pattern and 1 only to a byte search; for a token pattern, give -t
+trex: read 'ERROR|WARN' as a regular expression: it has 0 signs of a TREX pattern and 2 of a regular expression; for a TREX pattern, give -t
 2026-03-02 09:14:07 ERROR db timeout after 5000ms from 10.0.0.7
 2026-03-02 09:15:31 WARN  slow query 812ms from 10.0.0.77
 2026-03-02 09:15:40 ERROR disk full on /var/log
@@ -301,23 +315,18 @@ tokens
 {{< /tab >}}
 {{< /tabs >}}
 
-The message uses its own names. A *byte search* is a regular expression, and a *token pattern* is a
-TREX pattern. A token is one unit of text, such as a word, a number or an address.
-
-TREX prints this message without `--explain` when it had to try both kinds on the file:
+TREX prints this message without `--explain` when it had to search with both kinds. The next pattern has one sign of each
+language, the double quotes and `.*`:
 
 ```console
-$ trex 'disk full' app.log
-trex: read "disk full" as a byte search: only this reading finds a match in app.log; for a token pattern, give -t
+$ trex '"ERROR" .*' app.log
+trex: read '"ERROR" .*' as a TREX pattern: this kind finds a match in app.log where the other finds none; for a regular expression, give -P or write it /PATTERN/
+2026-03-02 09:14:07 ERROR db timeout after 5000ms from 10.0.0.7
 2026-03-02 09:15:40 ERROR disk full on /var/log
 ```
 
-TREX can try both kinds only on a file. In a folder or after a pipe, use `-F` to find a text of several words:
-
-```console
-$ trex ERROR app.log | trex -F 'disk full'
-2026-03-02 09:15:40 ERROR disk full on /var/log
-```
+A regular expression finds `"ERROR"` only with its double quotes, and this log has none. After a pipe, TREX cannot read
+the text twice. It uses such a pattern as a TREX pattern there, and prints the message.
 
 ### Choose the kind yourself
 
@@ -380,8 +389,8 @@ PS> Get-Content -Path ./app.log | Where-Object { Test-TrexMatch '"10.0.0.7"' $_ 
 {{< /tab >}}
 {{< /tabs >}}
 
-In a TREX pattern, text in double quotes matches a whole token. The second search finds only the
-address `10.0.0.7`.
+In a TREX pattern, text in double quotes matches whole tokens, and never a part of one. A token is one unit of text, such
+as a word, a number or an address. The second search finds only the address `10.0.0.7`.
 
 The default command also searches inside quoted text in the file. `trex timeout` finds the word in
 `error = "db timeout"`. `trex scan` uses the quoted text as one token and does not find the word in it.
@@ -467,6 +476,9 @@ index.html 2 help@example.com
 
 The address in `server.py` is inside quotes. The default command searches there too, so it prints two addresses. Python and
 PowerShell use the quoted text as one token and print one address.
+
+TREX also searches the files in an archive, and the text in a compressed file such as `app.log.gz`. The guide
+[Search inside archives and programs](../../identify-and-read-other-files/search-inside-archives-and-programs/) shows how.
 
 With no file and no folder, TREX searches the current folder. After a pipe, it searches the output
 of the command before the pipe.
@@ -562,7 +574,7 @@ whole file. Two kinds of pattern need the whole file:
 {{< tab name="CLI" >}}
 ```console
 $ trex -t '"ERROR" .*? "WARN"' app.log
-
+trex: no line has a match; to find a match that covers several lines, give --spans
 $ trex --spans -t '"ERROR" .*? "WARN"' app.log -H
 app.log:2:21: "ERROR db timeout after 5000ms from 10.0.0.7\n2026-03-02 09:14:09 INFO  retry 1 of 3, timeouts so far: 1\n2026-03-02 09:15:31 WARN"
 ```
@@ -602,11 +614,11 @@ LineNumber Start Length
 {{< /tab >}}
 {{< /tabs >}}
 
-The first command prints nothing, because no single line has both words. The second one finds the text from the first
-`ERROR` to the next `WARN`. In Rust, Python and PowerShell, a search always compares the whole text.
+The first command finds no line, because no single line has both words. Its message names the option for the whole file.
+The second command finds the text from the first `ERROR` to the next `WARN`. In Rust, Python and PowerShell, a search
+always compares the whole text.
 
-Many guides use `trex scan`. It prints the same matches as `trex --spans -t`, and it accepts only TREX patterns. A single
-word needs double quotes there: `trex scan '"timeout"' app.log`.
+Many guides use `trex scan`. It prints the same matches as `trex --spans -t`, and it accepts only TREX patterns.
 
 ## Common mistakes
 
@@ -672,22 +684,23 @@ PS> Get-Content -Path ./app.log | Where-Object { Test-TrexMatch 'timeouts?' $_ }
 {{< /tab >}}
 {{< /tabs >}}
 
-### Words in square brackets match every line
+### Every line has a match
 
-In a TREX pattern, `["ERROR" "WARN"]` is one of these two words. In a regular expression, square brackets mean one of the
-characters inside them. When the pattern has nothing else, TREX uses it as a regular expression, and almost every line has
-one of the letters:
+`@novel` matches a value that is not in the text before it. This pattern looks for the first line of each level. The
+default command compares one line at a time, so each level is new on every line. Its message names the option for the
+whole file:
 
 {{< tabs >}}
 {{< tab name="CLI" >}}
 ```console
-$ trex -c '["ERROR" "WARN"]' app.log
+$ trex -c '@novel ["INFO" "ERROR" "WARN"]' app.log
+trex: each line is read alone here, and @novel depends on other lines; to read whole files, give --spans
 6
 
-$ trex -t '["ERROR" "WARN"]' app.log
-2026-03-02 09:14:07 ERROR db timeout after 5000ms from 10.0.0.7
-2026-03-02 09:15:31 WARN  slow query 812ms from 10.0.0.77
-2026-03-02 09:15:40 ERROR disk full on /var/log
+$ trex --spans '@novel ["INFO" "ERROR" "WARN"]' app.log -H
+app.log:1:21: "INFO"
+app.log:2:21: "ERROR"
+app.log:4:21: "WARN"
 ```
 {{< /tab >}}
 {{< tab name="Rust" >}}
@@ -699,36 +712,73 @@ let log = "2026-03-02 09:14:02 INFO  worker started, port=8080
 2026-03-02 09:15:40 ERROR disk full on /var/log
 2026-03-02 09:16:02 INFO  mail sent to ops@example.com
 ";
-let levels = trex::parse(r#"["ERROR" "WARN"]"#).expect("valid pattern");
-let found: Vec<&str> = trex::scan(&levels, log.as_bytes()).iter().map(|s| &log[s.range()]).collect();
-assert_eq!(found, ["ERROR", "WARN", "ERROR"]);
+let first = trex::parse(r#"@novel ["INFO" "ERROR" "WARN"]"#).expect("valid pattern");
+let found: Vec<&str> = trex::scan(&first, log.as_bytes()).iter().map(|s| &log[s.range()]).collect();
+assert_eq!(found, ["INFO", "ERROR", "WARN"]);
 ```
 {{< /tab >}}
 {{< tab name="Python" >}}
 ```python
->>> len(list(trex.Pattern('["ERROR" "WARN"]').grep(log)))
-6
->>> [m.text for m in trex.Pattern('["ERROR" "WARN"]', tokens=True).scan(log)]
-['ERROR', 'WARN', 'ERROR']
+>>> [m.text for m in trex.Pattern('@novel ["INFO" "ERROR" "WARN"]').scan(log)]
+['INFO', 'ERROR', 'WARN']
 ```
 {{< /tab >}}
 {{< tab name="PowerShell" >}}
 ```powershell
-PS> (New-TrexPattern '["ERROR" "WARN"]').Reading
-bytes
-
-PS> Select-TrexMatch (New-TrexPattern '["ERROR" "WARN"]' -Tokens) -Path ./app.log | Format-Table LineNumber, Text
+PS> Select-TrexMatch '@novel ["INFO" "ERROR" "WARN"]' -Path ./app.log | Format-Table LineNumber, Text
 
 LineNumber Text
 ---------- ----
+         1 INFO
          2 ERROR
          4 WARN
-         5 ERROR
 ```
 {{< /tab >}}
 {{< /tabs >}}
 
-Name the kind of pattern, as in the second command. `trex::parse` in Rust always uses a TREX pattern.
+### The pattern has a mistake
+
+TREX searches for the text as you typed it. If the file does not have it either, TREX prints the pattern, and `^` below
+it marks the position of the mistake. Here the `}` is missing:
+
+{{< tabs >}}
+{{< tab name="CLI" >}}
+```console
+$ trex '\R{>1s' app.log
+trex: '\R{>1s' is not a valid pattern of either kind, so this searches for the text as typed; -F does so without this message
+trex: the text is not here either; pattern error at byte 6: expected '}' to close the condition
+  \R{>1s
+        ^
+```
+{{< /tab >}}
+{{< tab name="Rust" >}}
+```rust
+let error = trex::parse(r"\R{>1s").expect_err("a missing bracket");
+assert_eq!((error.pos, error.msg.as_str()), (6, "expected '}' to close the condition"));
+```
+{{< /tab >}}
+{{< tab name="Python" >}}
+```python
+>>> try:
+...     trex.Pattern(r"\R{>1s")
+... except ValueError as error:
+...     print(error)
+pattern error at byte 6: expected '}' to close the condition
+To find this text itself, put it in quotes: "\\R{>1s"
+```
+{{< /tab >}}
+{{< tab name="PowerShell" >}}
+```powershell
+PS> try { New-TrexPattern '\R{>1s' } catch { $_.Exception.Message }
+pattern error at byte 6 of '\R{>1s': expected '}' to close the condition
+To find this text itself, put it in quotes: "\\R{>1s"
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+Python and PowerShell do not search for the text itself. Their message has the pattern that finds it.
+
+For a wrong name, the message has the right one: `unknown name \{emial}; did you mean \{email}?`
 
 ### The word is also the name of a command
 

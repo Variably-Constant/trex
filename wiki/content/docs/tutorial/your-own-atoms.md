@@ -110,8 +110,15 @@ ORA-00942  3
 ORA-01017  1
 ```
 
-`trex top` counts the values, and `${0}` is the whole match. The default command does not read pattern files. Use `trex scan` with
-`--lib` for a search.
+`trex top` counts the values, and `${0}` is the whole match. With the same option, the default command prints the lines that have
+the code before the word `on`:
+
+```console
+$ trex '\{ora} "on"' --lib app.trex app.log
+2026-10-08T09:00:01Z ERROR ORA-00942 on INV-2026-000123
+2026-10-08T09:05:40Z WARN ORA-01017 on INV-2026-000124
+2026-10-08T09:07:12Z ERROR ORA-00942 on INV-2025-000098
+```
 {{< /tab >}}
 {{< tab name="Rust" >}}
 ```rust

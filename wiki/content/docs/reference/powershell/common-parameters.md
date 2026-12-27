@@ -62,8 +62,9 @@ PS> (Get-ChildItem ./site -Filter *.log | Select-TrexMatch '"ERROR"').Count
 2
 ```
 
-TREX converts UTF-16 and UTF-32 files with a byte order mark to text. A file with a zero byte is binary, and TREX does not read it
-without `-Binary`.
+TREX converts UTF-16 and UTF-32 files with a byte order mark to text. It opens an archive and reads each file inside, and it
+reads a compressed file, such as `app.log.gz`, as the text inside. A file with a zero byte is binary, and TREX does not read
+it without `-Binary`. A search still reads every part of a program or a database that you name.
 
 ## Files in a folder
 
@@ -74,7 +75,7 @@ In a folder, TREX leaves out hidden files, binary files, and the files that `.gi
 | `-Hidden` | Also reads hidden files and folders. |
 | `-NoIgnore` | Also reads the files in `.gitignore` and `.ignore`. |
 | `-Binary` | Also reads binary files. |
-| `-NoOpen` | Reads an archive or a program as one file, without its parts. |
+| `-NoOpen` | Reads an archive, a compressed file or a program as the bytes that it is. |
 | `-Include '*.log'` | Reads only the files with such a name. `'!*.tmp'` leaves files out. |
 | `-FileType py` | Reads only the files of a type. [Get-TrexFileType](../matching/#get-trexfiletype) lists the types. |
 | `-ExcludeFileType py` | Leaves out the files of a type. |

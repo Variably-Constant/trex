@@ -9,7 +9,7 @@
 //! match a literal space token, use `\S` or a quoted literal.
 
 use crate::ast::{AltMode, AnchorKind, Atom, ByteClass, EmptyLoop, Greed, Look, Pattern};
-use crate::token::{BracketKind, TokenKind};
+use crate::token::{BracketKind, Token, TokenKind};
 
 /// A parse failure: the byte offset into the pattern and a reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +19,14 @@ pub struct ParseError {
     /// Human-readable reason.
     pub msg: String,
 }
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pattern error at byte {}: {}", self.pos, self.msg)
+    }
+}
+
+impl std::error::Error for ParseError {}
 
 /// How a `\{bytes:...}` atom reads its own pattern, which is what the whole
 /// pattern's reading says. The atom keeps this from its parse, as a raw search
@@ -36,7 +44,8 @@ pub(crate) struct SpanReading {
 /// # Errors
 ///
 /// Returns a [`ParseError`] with a position and reason when the
-/// pattern is malformed.
+/// pattern is malformed, or reads a name that nothing before it in the pattern
+/// saves, as `=who` alone does.
 pub fn parse(src: &str) -> Result<Pattern, ParseError> {
     let (rest, _) = split_empty_loop(src)?;
     parse_with_shapes(rest, &crate::custom::ShapeSet::new())
@@ -188,8 +197,37 @@ fn parse_full(
     limit: u32,
     reading: SpanReading,
 ) -> Result<Pattern, ParseError> {
+    parse_counted(src, shapes, inputs, limit, reading, false).map(|(pattern, _bare_words)| pattern)
+}
+
+/// [`parse_with_shapes`], and how many words the pattern has without quotes:
+/// runs of two or more letters, digits or underscores, and dots between two
+/// letters or digits.
+pub(crate) fn parse_with_bare_words(
+    src: &str,
+    shapes: &crate::custom::ShapeSet,
+) -> Result<(Pattern, usize), ParseError> {
+    parse_counted(src, shapes, &[], NEST_LIMIT, SpanReading::default(), false)
+}
+
+/// [`parse_with_shapes`] for a part of a pattern, as a `let` is one. It can read
+/// a name that the pattern around it saves.
+pub(crate) fn parse_part(src: &str, shapes: &crate::custom::ShapeSet) -> Result<Pattern, ParseError> {
+    parse_counted(src, shapes, &[], NEST_LIMIT, SpanReading::default(), true).map(|(pattern, _bare_words)| pattern)
+}
+
+/// The pattern and its number of words without quotes. `part` says that the
+/// pattern is a part of another one.
+fn parse_counted(
+    src: &str,
+    shapes: &crate::custom::ShapeSet,
+    inputs: &[(&str, &[u8])],
+    limit: u32,
+    reading: SpanReading,
+    part: bool,
+) -> Result<(Pattern, usize), ParseError> {
     if shapes.is_raw() {
-        return crate::byte_search::RawSearch::parse(src, limit, false, false).map(Pattern::Raw);
+        return crate::byte_search::RawSearch::parse(src, limit, false, false).map(|raw| (Pattern::Raw(raw), 0));
     }
     let mut p = Parser {
         s: src.as_bytes(),
@@ -201,11 +239,21 @@ fn parse_full(
         limit,
         orbit: None,
         reading,
+        bare_words: 0,
+        reads: Vec::new(),
     };
     let pat = p.parse_alt()?;
     p.skip_spaces();
-    if p.i != p.s.len() {
-        return Err(p.err("unexpected trailing input"));
+    // Only a `)`, a `]` or a `}` that nothing opened ends the reading early.
+    if let Some(&end) = p.s.get(p.i) {
+        let end = char::from(end);
+        return Err(p.err(&format!("the '{end}' here closes nothing; for the character, write \"{end}\"")));
+    }
+    if !part
+        && !p.reads.is_empty()
+        && let Some(read) = pat.unbound_read()
+    {
+        return Err(p.unsaved_name(&pat, &read));
     }
     if pat.resume_is_misplaced() {
         return Err(p.err("\\G may only begin a pattern, where it says a match abuts the previous one"));
@@ -218,14 +266,14 @@ fn parse_full(
     if pat.mentions_reset_start() && crate::nfa::needs_set_engine(&pat) {
         return Err(p.err(
             "\\K cannot be combined with a balanced group, a field anchor, a property anchor, \
-             a sub-pattern assertion, a whitespace atom, a byte-pattern with named groups or \
-             a \\{bytes:...} atom",
+             a sub-pattern assertion, a whitespace atom, a regular expression with named groups \
+             or a \\{bytes:...} atom",
         ));
     }
     // Collapse nested quantifiers (Kleene identities) so a pattern like
     // `(.*)*` matches as `.*` rather than forcing the nested-quantifier
     // recompute. Capture-bearing nesting is left intact.
-    Ok(crate::ast::normalize(pat))
+    Ok((crate::ast::normalize(pat), p.bare_words))
 }
 
 /// How deep a pattern may nest groups before the parser refuses it.
@@ -277,6 +325,97 @@ pub const NEST_LIMIT: u32 = 32;
 #[cfg(not(debug_assertions))]
 pub const NEST_LIMIT: u32 = 250;
 
+/// The names a token pattern reads after `@`: the lenses, each a shape of
+/// tokens, then the anchors, each a condition on a place.
+pub(crate) const LENS_NAMES: [&str; 27] = [
+    "call", "block", "nesting", "string", "number", "ident", "assignment", "kv", "flag", "list", "range", "seam", "strain",
+    "bound", "kin", "nested", "ambiguous", "novel", "echoed", "echo", "shape", "order", "phase", "super", "frame", "row", "edge",
+];
+
+/// Whether `name` is written as a saved name is: letters, digits and
+/// underscores with no digit first, and a dot after the name of a group around
+/// it, as in `pair.key`.
+fn is_saved_name(name: &str) -> bool {
+    name.split('.').all(|part| {
+        part.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) && part.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+    })
+}
+
+/// Whether `written` is `known` with one letter too many, one missing, one
+/// wrong, or two neighbors swapped. A name under four letters has no near one.
+pub(crate) fn one_slip(written: &[u8], known: &[u8]) -> bool {
+    if known.len() < 4 {
+        return false;
+    }
+    let same = written.iter().zip(known).take_while(|(w, k)| w == k).count();
+    match (&written[same..], &known[same..]) {
+        ([_, w @ ..], [_, k @ ..]) if w == k => true,
+        ([_, w @ ..], k) if w == k => true,
+        (w, [_, k @ ..]) if w == k => true,
+        ([a, b, w @ ..], [c, d, k @ ..]) => (a, b) == (d, c) && w == k,
+        _ => false,
+    }
+}
+
+/// The built-in names of the classes of kinds, as in `\{qty}`.
+const BUILT_IN_CLASSES: [&str; 7] = ["qty", "sample", "value", "pixel", "atom", "instruction", "event"];
+
+/// Whether `\{name}` is read before any declaration is looked up, so a
+/// declaration of that name could never be found.
+pub(crate) fn is_built_in_name(name: &str) -> bool {
+    kind_by_name(name).is_some() || BUILT_IN_CLASSES.contains(&name)
+}
+
+/// The built-in names of the kinds of token, as in `\{ip}`.
+const KIND_NAMES: &[(&str, TokenKind)] = &[
+    ("number", TokenKind::Number),
+    ("word", TokenKind::Word),
+    ("quoted", TokenKind::Quoted),
+    ("ip", TokenKind::Ip),
+    ("url", TokenKind::Url),
+    ("email", TokenKind::Email),
+    ("timestamp", TokenKind::Timestamp),
+    ("punct", TokenKind::Punct),
+    ("whitespace", TokenKind::Whitespace),
+    ("version", TokenKind::Version),
+    ("uuid", TokenKind::Uuid),
+    ("mac", TokenKind::Mac),
+    ("hexcolor", TokenKind::HexColor),
+    ("cidr", TokenKind::Cidr),
+    ("bytesize", TokenKind::ByteSize),
+    ("percent", TokenKind::Percent),
+    ("money", TokenKind::Money),
+    ("hash", TokenKind::HashDigest),
+    ("hashdigest", TokenKind::HashDigest),
+    ("duration", TokenKind::Duration),
+    ("path", TokenKind::Path),
+    ("jwt", TokenKind::Jwt),
+    ("creditcard", TokenKind::CreditCard),
+    ("card", TokenKind::CreditCard),
+    ("base64", TokenKind::Base64),
+    ("b64", TokenKind::Base64),
+    ("hex", TokenKind::Hex),
+    ("geo", TokenKind::Geo),
+    ("coord", TokenKind::Geo),
+    ("phone", TokenKind::Phone),
+    ("tel", TokenKind::Phone),
+    ("quantity", TokenKind::Quantity),
+    ("name", TokenKind::Json(crate::json::ValueKind::Name)),
+    ("string", TokenKind::Json(crate::json::ValueKind::Str)),
+    ("boolean", TokenKind::Json(crate::json::ValueKind::Bool)),
+    ("comment", TokenKind::Json(crate::json::ValueKind::Comment)),
+    ("endtag", TokenKind::Json(crate::json::ValueKind::Endtag)),
+    ("anchor", TokenKind::Json(crate::json::ValueKind::Anchor)),
+    ("alias", TokenKind::Json(crate::json::ValueKind::Alias)),
+    ("tag", TokenKind::Json(crate::json::ValueKind::Tag)),
+    ("reference", TokenKind::Json(crate::json::ValueKind::Reference)),
+];
+
+/// The kind of token that has this built-in name.
+fn kind_by_name(name: &str) -> Option<TokenKind> {
+    KIND_NAMES.iter().find(|(known, _kind)| *known == name).map(|(_known, kind)| *kind)
+}
+
 /// The words by which a body's error names a unit.
 fn unit_word(unit: crate::ast::UnitUnit) -> &'static str {
     use crate::ast::UnitUnit;
@@ -312,6 +451,12 @@ struct Parser<'a> {
     orbit: Option<crate::orbit::OrbitGroup>,
     /// How a `\{bytes:...}` atom in this pattern reads its own pattern.
     reading: SpanReading,
+    /// How many words of two or more characters were read without quotes, and
+    /// how many dots between two letters or digits, as in `10.0.0.7`.
+    bare_words: usize,
+    /// The start and the end of each atom that reads a saved name, in the order
+    /// of the pattern. An atom that reads several names is in it once for each.
+    reads: Vec<(usize, usize)>,
 }
 
 /// Rewrite every literal in `pat` to compare under `group`.
@@ -468,6 +613,7 @@ impl Parser<'_> {
     }
 
     fn parse_postfix(&mut self) -> Result<Pattern, ParseError> {
+        let (start, listed) = (self.i, self.reads.len());
         let mut atom = self.parse_atom()?;
         // A predicate body is part of the atom, so a quantifier after it
         // applies to the predicated atom: `\N{>500}+` is one or more numbers
@@ -493,6 +639,9 @@ impl Parser<'_> {
             let class = c.clone();
             atom = self.parse_class_predicate(class, read_as)?;
         }
+        // The items of a group have listed their own reads.
+        let unlisted = (listed + atom.register_reads()).saturating_sub(self.reads.len());
+        self.reads.extend(std::iter::repeat_n((start, self.i), unlisted));
         // Quantifier binds tighter than binding.
         let mut possessive = false;
         match self.peek() {
@@ -543,6 +692,31 @@ impl Parser<'_> {
         Ok(atom)
     }
 
+    /// The error for a read in `pat` of a name that nothing before it saves.
+    fn unsaved_name(&self, pat: &Pattern, read: &crate::ast::UnboundRead<'_>) -> ParseError {
+        let (start, end) = match self.reads.get(read.before) {
+            Some(&listed) => listed,
+            None => (0, self.s.len()),
+        };
+        let written = String::from_utf8_lossy(&self.s[start..end]);
+        let name = read.name;
+        let (what, kind) = if matches!(read.atom, Atom::Since(..)) { ("time", 'T') } else { ("text", 'W') };
+        let (names, inner) = (pat.capture_names(), format!(".{name}"));
+        let how = if let Some(group) = names.iter().find_map(|saved| saved.strip_suffix(inner.as_str())) {
+            format!("the name saved inside {group} is {group}.{name}")
+        } else if pat.saves_in_group(name) {
+            format!("::{name} keeps a name only until its bracket group ends, and :{name} for the rest of the match")
+        } else {
+            let or = match read.atom {
+                Atom::Magnitude(_) | Atom::KindMag(..) => ", or name a context: window, phase, regime, echo or enclosing",
+                _ if written.starts_with('=') => "; for the character, write \"=\"",
+                _ => "",
+            };
+            format!("save one with :{name}, as in \\{kind}:{name}{or}")
+        };
+        ParseError { pos: start, msg: format!("no {what} is saved as {name} before {written}; {how}") }
+    }
+
     /// Consume a trailing `?` marking the quantifier just read as lazy.
     ///
     /// `??` is therefore an optional that prefers to match nothing, which is
@@ -586,6 +760,23 @@ impl Parser<'_> {
         false
     }
 
+    /// Moves from the start of a condition to the `}` that closes it. A `}` in a
+    /// text in quotes, as in `{text:"a}"}`, does not close it.
+    fn skip_condition(&mut self) -> Result<(), ParseError> {
+        let mut quoted = crate::typed::QuotedText::default();
+        while let Some(b) = self.peek() {
+            if !quoted.takes(b) && b == b'}' {
+                return Ok(());
+            }
+            self.bump();
+        }
+        Err(self.err(if quoted.open {
+            "expected '\"' to close the text in the condition; for a text of one quote, write \"\\\"\""
+        } else {
+            "expected '}' to close the condition"
+        }))
+    }
+
     /// Consume a `{...}` predicate body on a kind atom (the cursor is at `{`).
     ///
     /// `mag` names the magnitude axis (`\N{mag>3}`), as does a signed
@@ -596,12 +787,7 @@ impl Parser<'_> {
     fn parse_kind_predicate(&mut self, kind: TokenKind) -> Result<Pattern, ParseError> {
         self.expect(b'{')?;
         let start = self.i;
-        while !matches!(self.peek(), None | Some(b'}')) {
-            self.bump();
-        }
-        if self.peek() != Some(b'}') {
-            return Err(self.err("unterminated predicate"));
-        }
+        self.skip_condition()?;
         let raw = &self.s[start..self.i];
         self.bump();
         let body = String::from_utf8_lossy(raw).into_owned();
@@ -821,15 +1007,19 @@ impl Parser<'_> {
         let Some(nanos) = crate::typed::parse_duration(mag) else {
             return Err(format!("{mag:?} is not a duration; write the unit: 500ms, 2s, 1h30m"));
         };
-        if reg.is_empty() || !reg.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()) {
-            return Err(format!("{reg:?} is not a register name"));
+        if !is_saved_name(reg) {
+            return Err(format!("'{reg}' is no saved name; a name has only letters, digits and underscores"));
         }
         Ok(Pattern::Atom(Atom::Since(op, Signed { negative, nanos }, reg.to_string())))
     }
 
     fn parse_repeat(&mut self, inner: Pattern) -> Result<Pattern, ParseError> {
         // Consumes `{m}`, `{m,}`, or `{m,n}`.
+        let open = self.i;
         self.bump(); // '{'
+        if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            return Err(self.err("expected a number after '{', as in {2} or {2,5}; for the character, write \"{\""));
+        }
         let m = self.parse_number()?;
         let n = if self.peek() == Some(b',') {
             self.bump();
@@ -842,7 +1032,11 @@ impl Parser<'_> {
             Some(m)
         };
         if self.peek() != Some(b'}') {
-            return Err(self.err("expected '}' to close a quantifier"));
+            return Err(self.err("expected '}' after a count, as in {2} or {2,5}"));
+        }
+        if let Some(n) = n.filter(|&n| n < m) {
+            self.i = open;
+            return Err(self.err(&crate::bytepat::count_out_of_order(m, n)));
         }
         self.bump();
         let g = self.lean();
@@ -854,10 +1048,15 @@ impl Parser<'_> {
         match self.peek() {
             Some(b'\\') => {
                 self.bump();
-                let c = self.bump_char().ok_or_else(|| self.err("dangling backslash"))?;
+                let c = self.bump_char().ok_or_else(|| self.err(crate::bytepat::LONE_BACKSLASH))?;
                 self.atom_from_escape(c)
             }
             Some(b'.') => {
+                let before = self.i.checked_sub(1).and_then(|k| self.s.get(k));
+                let after = self.s.get(self.i + 1);
+                if [before, after].iter().all(|b| b.is_some_and(u8::is_ascii_alphanumeric)) {
+                    self.bare_words += 1;
+                }
                 self.bump();
                 Ok(Pattern::Atom(Atom::Any))
             }
@@ -884,22 +1083,9 @@ impl Parser<'_> {
                 Ok(inner)
             }
             Some(b'"') => {
+                let at = self.i;
                 let lit = self.read_quoted()?;
-                // `"lit"~k`: a token within `k` edits of the literal. The
-                // count is always written; a `~` before anything but a digit
-                // opens the assertion that follows the literal.
-                if self.peek() == Some(b'~') && self.s.get(self.i + 1).is_some_and(u8::is_ascii_digit) {
-                    self.bump();
-                    let k = self.parse_number()?;
-                    let k = u8::try_from(k)
-                        .map_err(|e| self.err(&format!("an edit count fits one byte: {e}")))?;
-                    return Ok(Pattern::Atom(Atom::LiteralWithin(
-                        lit,
-                        k,
-                        crate::orbit::OrbitGroup::Identity,
-                    )));
-                }
-                Ok(Pattern::Atom(Atom::literal(&lit)))
+                self.literal_atom(&lit, at)
             }
             Some(b'=') => {
                 self.bump();
@@ -1021,7 +1207,7 @@ impl Parser<'_> {
                     self.bump();
                 }
                 if self.peek() != Some(b'`') {
-                    return Err(self.err("unterminated byte-pattern"));
+                    return Err(self.err("expected '`' to close the regular expression"));
                 }
                 let raw = &self.s[start..self.i];
                 self.bump();
@@ -1077,12 +1263,106 @@ impl Parser<'_> {
                 self.bump();
                 Ok(Pattern::Anchor(AnchorKind::LineEnd))
             }
-            Some(_) => match self.bump_char() {
-                Some(c) => Ok(Pattern::Atom(Atom::literal(&c.to_string()))),
-                None => Err(self.err("expected a pattern atom; no character starts at this byte")),
-            },
+            // A word without quotes is the same text in quotes.
+            Some(_) => {
+                let at = self.i;
+                let word = self.read_word();
+                if !word.is_empty() {
+                    return self.literal_atom(&word, at);
+                }
+                match self.bump_char() {
+                    Some(c) => Ok(Pattern::Atom(Atom::literal(&c.to_string()))),
+                    None => Err(self.err("expected a pattern atom; no character starts at this byte")),
+                }
+            }
             None => Err(self.err("expected a pattern atom")),
         }
+    }
+
+    /// The atom of a literal, which starts at `at` and whose text is already
+    /// read: the token equal to it, or the tokens that it is where it is
+    /// several; and for `"lit"~k` a token within `k` edits of it. The count is
+    /// always written; a `~` before anything but a digit opens the assertion
+    /// that follows the literal.
+    ///
+    /// Spaces at the start or the end of the text are a part of the match, as
+    /// the spaces inside it are.
+    fn literal_atom(&mut self, text: &str, at: usize) -> Result<Pattern, ParseError> {
+        use crate::orbit::OrbitGroup;
+        let refused = |msg: &str| Err(ParseError { pos: at, msg: msg.to_string() });
+        if text.is_empty() {
+            return refused("a text in quotes needs a character; write \"\\\"\\\"\" for two quotation marks");
+        }
+        // A declared shape can cut a text into more tokens. The shipped library
+        // is read with its own set, and its texts are words and symbols.
+        let lexed = |shapes: &crate::custom::ShapeSet| crate::lexer::lex_with_shapes_as::<crate::lexer::Standard>(text.as_bytes(), shapes);
+        let declares = self.shapes.consults_library();
+        let tokens = if declares && !self.shapes.shapes().is_empty() {
+            lexed(&self.shapes.without_kinds())
+        } else {
+            crate::lexer::lex(text.as_bytes())
+        };
+        let ends = tokens.iter().position(Token::is_significant).zip(tokens.iter().rposition(Token::is_significant));
+        let Some((first, last)) = ends else { return self.exact_spaces(text, at) };
+        let (start, stop) = (tokens[first].start(), tokens[last].end());
+        let one = first == last;
+        if self.peek() == Some(b'~') && self.s.get(self.i + 1).is_some_and(u8::is_ascii_digit) {
+            // A declared kind can join the tokens of the text into one.
+            let joined = || declares && !self.shapes.pattern_kinds().is_empty() && lexed(self.shapes).len() == 1;
+            if (!one || stop - start < text.len()) && !joined() {
+                return refused(
+                    "a text with a space or of several tokens takes no ~ with a number; put its tokens in a group, as in (\"disk\" \"full\")~1",
+                );
+            }
+            self.bump();
+            let k = self.parse_number()?;
+            let k = u8::try_from(k).map_err(|e| self.err(&format!("an edit count fits one byte: {e}")))?;
+            return Ok(Pattern::Atom(Atom::LiteralWithin(text.to_string(), k, OrbitGroup::Identity)));
+        }
+        let words = text[start..stop].to_string();
+        // A text in single quotes is several tokens after a letter, as in
+        // `b'abc'`. A double quote starts a string after any character.
+        let words = Pattern::Atom(if one && !(tokens[first].kind == TokenKind::Quoted && words.starts_with('\'')) {
+            Atom::Literal(words, OrbitGroup::Identity)
+        } else {
+            Atom::Text(words, OrbitGroup::Identity)
+        });
+        if stop - start == text.len() {
+            return Ok(words);
+        }
+        let mut parts = Vec::with_capacity(3);
+        if start > 0 {
+            parts.push(self.exact_spaces(&text[..start], at)?);
+        }
+        parts.push(words);
+        if stop < text.len() {
+            parts.push(self.exact_spaces(&text[stop..], at)?);
+        }
+        Ok(Pattern::Concat(parts))
+    }
+
+    /// The atom of the spaces in a literal that starts at `at`: whole tokens of
+    /// spaces that are `spaces`, so two spaces are not one.
+    fn exact_spaces(&self, spaces: &str, at: usize) -> Result<Pattern, ParseError> {
+        crate::byte_search::ByteSpan::parse(spaces, self.depth, self.limit, self.reading.swap_greed, self.reading.empty, false)
+            .map(Pattern::ByteSpan)
+            .map_err(|(_in_the_spaces, msg)| ParseError { pos: at, msg })
+    }
+
+    /// The word at the cursor, as the lexer reads one: letters of any script,
+    /// digits and underscores. Empty where another character is there.
+    fn read_word(&mut self) -> String {
+        let mut word = String::new();
+        while let Some((c, width)) = crate::bytepat::next_char(self.s, self.i)
+            && (c == '_' || c.is_ascii_alphanumeric() || (!c.is_ascii() && c.is_alphabetic()))
+        {
+            word.push(c);
+            self.i += width;
+        }
+        if word.chars().nth(1).is_some() {
+            self.bare_words += 1;
+        }
+        word
     }
 
     /// Expand a silhouette template (`#"W(W,W)"`) into a token sequence.
@@ -1185,47 +1465,6 @@ impl Parser<'_> {
     /// how atoms scale past the single-letter escapes: `\{jwt}`, `\{creditcard}`,
     /// and the letter atoms are also reachable by their full names (`\{ip}`).
     fn parse_named_atom(&mut self) -> Result<Pattern, ParseError> {
-        fn kind_by_name(name: &str) -> Option<TokenKind> {
-            Some(match name {
-                "number" => TokenKind::Number,
-                "word" => TokenKind::Word,
-                "quoted" => TokenKind::Quoted,
-                "ip" => TokenKind::Ip,
-                "url" => TokenKind::Url,
-                "email" => TokenKind::Email,
-                "timestamp" => TokenKind::Timestamp,
-                "punct" => TokenKind::Punct,
-                "whitespace" => TokenKind::Whitespace,
-                "version" => TokenKind::Version,
-                "uuid" => TokenKind::Uuid,
-                "mac" => TokenKind::Mac,
-                "hexcolor" => TokenKind::HexColor,
-                "cidr" => TokenKind::Cidr,
-                "bytesize" => TokenKind::ByteSize,
-                "percent" => TokenKind::Percent,
-                "money" => TokenKind::Money,
-                "hash" | "hashdigest" => TokenKind::HashDigest,
-                "duration" => TokenKind::Duration,
-                "path" => TokenKind::Path,
-                "jwt" => TokenKind::Jwt,
-                "creditcard" | "card" => TokenKind::CreditCard,
-                "base64" | "b64" => TokenKind::Base64,
-                "hex" => TokenKind::Hex,
-                "geo" | "coord" => TokenKind::Geo,
-                "phone" | "tel" => TokenKind::Phone,
-                "quantity" => TokenKind::Quantity,
-                "name" => TokenKind::Json(crate::json::ValueKind::Name),
-                "string" => TokenKind::Json(crate::json::ValueKind::Str),
-                "boolean" => TokenKind::Json(crate::json::ValueKind::Bool),
-                "comment" => TokenKind::Json(crate::json::ValueKind::Comment),
-                "endtag" => TokenKind::Json(crate::json::ValueKind::Endtag),
-                "anchor" => TokenKind::Json(crate::json::ValueKind::Anchor),
-                "alias" => TokenKind::Json(crate::json::ValueKind::Alias),
-                "tag" => TokenKind::Json(crate::json::ValueKind::Tag),
-                "reference" => TokenKind::Json(crate::json::ValueKind::Reference),
-                _ => return None,
-            })
-        }
         if self.s[self.i..].starts_with(b"bytes:") {
             return self.parse_byte_span();
         }
@@ -1238,32 +1477,24 @@ impl Parser<'_> {
             }
         }
         if self.peek() != Some(b'}') {
-            return Err(ParseError { pos: start, msg: "unterminated \\{name}".to_string() });
+            return Err(self.err("expected '}' to close the name, as in \\{ip}"));
         }
         self.bump();
         if let Some(k) = kind_by_name(&name) {
             return Ok(Pattern::Atom(Atom::Kind(k)));
         }
-        if name == "qty" {
-            return Ok(Pattern::Atom(Atom::Class(Box::new(self.quantity_class()))));
-        }
-        if name == "sample" {
-            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::sample_class()))));
-        }
-        if name == "value" {
-            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::value_class()))));
-        }
-        if name == "pixel" {
-            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::pixel_class()))));
-        }
-        if name == "atom" {
-            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::atom_class()))));
-        }
-        if name == "instruction" {
-            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::instruction_class()))));
-        }
-        if name == "event" {
-            return Ok(Pattern::Atom(Atom::Class(Box::new(Self::event_class()))));
+        if BUILT_IN_CLASSES.contains(&name.as_str()) {
+            let class = match name.as_str() {
+                "qty" => self.quantity_class(),
+                "sample" => Self::sample_class(),
+                "value" => Self::value_class(),
+                "pixel" => Self::pixel_class(),
+                "atom" => Self::atom_class(),
+                "instruction" => Self::instruction_class(),
+                "event" => Self::event_class(),
+                listed => unreachable!("{listed} is in BUILT_IN_CLASSES and names no class"),
+            };
+            return Ok(Pattern::Atom(Atom::Class(Box::new(class))));
         }
         // A declaration first, then the shipped library, so a declaration
         // shadows an entry of its name; the library itself is parsed with a
@@ -1317,19 +1548,14 @@ impl Parser<'_> {
         // so the text role call is reached by `@super:call`.
         if let Some(role) = crate::supertoken::Role::parse(&name) {
             if role == crate::supertoken::Role::Patch {
-                return Err(ParseError { pos: start, msg: "\\{patch} is not a unit to take: the patch is computed at a pixel; read it with @super:patch{...}".to_string() });
+                return Err(ParseError { pos: start, msg: "\\{patch} matches no token; a patch is read at a pixel, as @super:patch{...}".to_string() });
             }
             if self.peek() != Some(b'{') {
                 return Ok(Pattern::Atom(Atom::Unit(role, crate::typed::TypedPred::unit_only(role))));
             }
             self.bump();
             let body_start = self.i;
-            while !matches!(self.peek(), None | Some(b'}')) {
-                self.bump();
-            }
-            if self.peek() != Some(b'}') {
-                return Err(self.err("unterminated predicate"));
-            }
+            self.skip_condition()?;
             let body = String::from_utf8_lossy(&self.s[body_start..self.i]).into_owned();
             self.bump();
             return match crate::typed::TypedPred::parse_unit(role, body.trim(), self.shapes) {
@@ -1337,12 +1563,38 @@ impl Parser<'_> {
                 Err(msg) => Err(ParseError { pos: body_start, msg: format!("\\{{{name}}}{{{}}}: {msg}", body.trim()) }),
             };
         }
-        Err(ParseError {
-            pos: start,
-            msg: format!(
-                "unknown named atom \\{{{name}}}; it is neither a built-in, a declared shape, kind or sub-pattern, a library entry, nor a supertoken role"
-            ),
-        })
+        let end = match name.find(|c: char| !c.is_alphanumeric() && c != '_') {
+            Some(end) => end,
+            None => name.len(),
+        };
+        let why = match name.split_at(end) {
+            (head, condition) if !head.is_empty() && condition.starts_with(['<', '>', '=', '!', '{']) => {
+                format!("a condition has its own braces, as in \\{{{head}}}{{{}}}", condition.trim_start_matches('{'))
+            }
+            _ => match self.near_name(&name) {
+                Some(near) => format!("did you mean \\{{{near}}}?"),
+                None => "TREX has no kind or unit of this name, and nothing declares one".to_string(),
+            },
+        };
+        Err(ParseError { pos: start, msg: format!("unknown name \\{{{name}}}; {why}") })
+    }
+
+    /// The first name a `\{name}` can have in this pattern that is one slip of
+    /// the hand away from `written`.
+    fn near_name(&self, written: &str) -> Option<&str> {
+        let library = if self.shapes.consults_library() { crate::library::entries() } else { &[] };
+        KIND_NAMES
+            .iter()
+            .map(|(known, _kind)| *known)
+            .chain(BUILT_IN_CLASSES)
+            .chain(self.shapes.shapes().iter().map(|shape| shape.name.as_str()))
+            .chain(self.shapes.pattern_kinds().iter().map(|kind| kind.name.as_str()))
+            .chain(self.shapes.lets().iter().map(|(known, _pattern)| known.as_str()))
+            .chain(library.iter().map(|entry| entry.name))
+            .chain(crate::instructions::Class::ALL.iter().map(|class| class.name()))
+            .chain(crate::events::Class::ALL.iter().map(|class| class.name()))
+            .chain(crate::supertoken::Role::ALL.iter().map(|role| role.label()))
+            .find(|known| one_slip(written.as_bytes(), known.as_bytes()))
     }
 
     /// Parse a `\{bytes:PATTERN}` atom, the `\{` already consumed: a `}` in the
@@ -1435,7 +1687,7 @@ impl Parser<'_> {
             self.bump();
         }
         if self.peek() != Some(b'}') {
-            return Err(self.err("unterminated \\F{...} spectral predicate"));
+            return Err(self.err("expected '}' to close \\F{"));
         }
         let raw = &self.s[start..self.i];
         self.bump(); // consume '}'
@@ -1499,7 +1751,7 @@ impl Parser<'_> {
             self.bump();
         }
         if self.peek() != Some(b'}') {
-            return Err(self.err("unterminated \\M{...} magnitude predicate"));
+            return Err(self.err("expected '}' to close \\M{"));
         }
         let raw = &self.s[start..self.i];
         self.bump(); // consume '}'
@@ -1507,13 +1759,12 @@ impl Parser<'_> {
         Ok(Pattern::Atom(Atom::Magnitude(pred)))
     }
 
-    /// Parse the body of a `\M{...}` predicate. `>=` and `>` both mean "at
-    /// least"; `<=` and `<` both mean "at most", the same collapse the
-    /// spectral entropy predicate uses.
+    /// Parse the body of a `\M{...}` predicate.
     ///
-    /// A signed threshold is relative: `>+1` is an order of magnitude above
-    /// the context's mean, `>+2s` two standard deviations above it, `<-1` an
-    /// order below. `:name` after it names the context - `window` (the
+    /// A signed threshold is relative: `>+1` is at least an order of magnitude
+    /// above the context's mean, `>+2s` at least two standard deviations above
+    /// it, `<-1` at least an order below, and `>=` and `<=` mean the same
+    /// there. `:name` after it names the context - `window` (the
     /// default), `phase`, `regime`, `echo`, `enclosing`, or a register whose
     /// key's value history is the baseline.
     fn magnitude_pred(raw: &[u8]) -> Result<crate::ast::MagPred, String> {
@@ -1523,10 +1774,14 @@ impl Parser<'_> {
             .trim();
         // Optional `mag` readability prefix: `\M{mag>6}` == `\M{>6}`.
         let s = s.strip_prefix("mag").map_or(s, str::trim_start).trim();
-        let (ge, num) = if let Some(n) = s.strip_prefix(">=").or_else(|| s.strip_prefix('>')) {
-            (true, n)
-        } else if let Some(n) = s.strip_prefix("<=").or_else(|| s.strip_prefix('<')) {
-            (false, n)
+        let (over, with_equal, num) = if let Some(n) = s.strip_prefix(">=") {
+            (true, true, n)
+        } else if let Some(n) = s.strip_prefix('>') {
+            (true, false, n)
+        } else if let Some(n) = s.strip_prefix("<=") {
+            (false, true, n)
+        } else if let Some(n) = s.strip_prefix('<') {
+            (false, false, n)
         } else {
             return Err("magnitude needs a > or < threshold, e.g. \\M{>6}".to_string());
         };
@@ -1535,11 +1790,9 @@ impl Parser<'_> {
             let (body, scope) = match num.split_once(':') {
                 Some((b, name)) => {
                     let name = name.trim();
-                    if name.is_empty()
-                        || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
-                    {
+                    if !is_saved_name(name) {
                         return Err(format!(
-                            "bad context {name:?} after the relative threshold (use window, phase, regime, echo, enclosing, or a register name)"
+                            "'{name}' is no saved name and no context; the contexts are window, phase, regime, echo and enclosing"
                         ));
                     }
                     (b.trim(), Scope::parse(name))
@@ -1555,11 +1808,16 @@ impl Parser<'_> {
                 .map_err(|e| format!("bad relative magnitude threshold {body:?}: {e}"))?;
             let centi = (v * 100.0).round() as i32;
             let delta = if sigmas { Delta::Sigmas(centi) } else { Delta::Orders(centi) };
-            return Ok(if ge { MagPred::Above(scope, delta) } else { MagPred::Below(scope, delta) });
+            return Ok(if over { MagPred::Above(scope, delta) } else { MagPred::Below(scope, delta) });
         }
         let v: f32 = num.parse().map_err(|e| format!("bad magnitude threshold {num:?}: {e}"))?;
         let centi = (v * 100.0).round() as i32;
-        Ok(if ge { MagPred::Ge(centi) } else { MagPred::Le(centi) })
+        Ok(match (over, with_equal) {
+            (true, false) => MagPred::Gt(centi),
+            (true, true) => MagPred::Ge(centi),
+            (false, false) => MagPred::Lt(centi),
+            (false, true) => MagPred::Le(centi),
+        })
     }
 
     /// `(A B C)~k` from the group already parsed: the elements as the atoms
@@ -1581,12 +1839,15 @@ impl Parser<'_> {
                 Pattern::Bind(name, scoped, p) => (Some((name.clone(), *scoped)), p.as_ref()),
                 p => (None, p),
             };
-            let Pattern::Atom(atom) = body else {
-                return Err(self.err(
-                    "a ~k group holds single-token atoms - a kind, a literal, a class, a \
-                     predicate or a byte pattern, each optionally bound - and this one holds \
-                     something that matches a run",
-                ));
+            let atom = match body {
+                Pattern::Atom(atom) if atom.max_tokens() == Some(1) => atom,
+                _several_or_none => {
+                    return Err(self.err(
+                        "a group with ~k holds single-token atoms: a kind, a text of one token, a set, a \
+                         condition or a regular expression between backticks, with or without a name; \
+                         this one has an atom that can match several tokens or none",
+                    ));
+                }
             };
             atoms.push(crate::ast::EditAtom { atom: atom.clone(), bind });
         }
@@ -1676,6 +1937,15 @@ impl Parser<'_> {
         self.orbit = None;
         let mut inner = inner?;
         self.expect(b')')?;
+        // These groups compare a text part by part, and the others read one
+        // token as a value.
+        use crate::orbit::OrbitGroup;
+        let by_parts = matches!(group, OrbitGroup::Identity | OrbitGroup::Case(_) | OrbitGroup::Fold | OrbitGroup::Shape | OrbitGroup::Path);
+        if !by_parts && inner.any_atom(&|a| matches!(a, Atom::Text(..))) {
+            return Err(self.err(&format!(
+                "(?orbit:{group_name} ...) compares one token with a text, and a text of several tokens is in it; write its tokens one by one"
+            )));
+        }
         set_orbit(&mut inner, group);
         Ok(inner)
     }
@@ -1898,7 +2168,7 @@ impl Parser<'_> {
         // Looking behind tries each start in a window sized by the
         // sub-pattern's longest match, so an unbounded one has no window and
         // would scan the whole prefix at every position.
-        if look == Look::Behind && crate::nfa::bounded_max_len(&inner).is_none() {
+        if look == Look::Behind && crate::nfa::bounded_steps(&inner).is_none() {
             return Err(self.err(
                 "a backward assertion needs a bounded sub-pattern; `*`, `+` and `{m,}` have no fixed length",
             ));
@@ -2030,6 +2300,7 @@ impl Parser<'_> {
         if self.peek() != Some(b'{') {
             return Ok((1, None));
         }
+        let open = self.i;
         self.bump();
         let lo = self.parse_number()?;
         let hi = if self.peek() == Some(b',') {
@@ -2039,10 +2310,9 @@ impl Parser<'_> {
             Some(lo)
         };
         self.expect(b'}')?;
-        if let Some(hi) = hi
-            && hi < lo
-        {
-            return Err(self.err("a count whose top is below its bottom can never be met"));
+        if let Some(hi) = hi.filter(|&hi| hi < lo) {
+            self.i = open;
+            return Err(self.err(&crate::bytepat::count_out_of_order(lo, hi)));
         }
         Ok((lo, hi))
     }
@@ -2051,11 +2321,12 @@ impl Parser<'_> {
     ///
     /// `[a b c]` unions, `[^a b]` complements, `[a && b]` intersects and
     /// `[a -- b]` subtracts. Members are ordinary single-token atoms, so a
-    /// class composes with every atom the language already has. A literal
-    /// hyphen or ampersand must be quoted (`["-"]`), since bare ones read as
-    /// the operators. Union applies first, then the operators from left to
-    /// right: `[a b && c]` is (a or b) and c, and `[a && b && c]` is read as
-    /// `[[a && b] && c]`.
+    /// class composes with every atom the language already has. A union can
+    /// also have texts of several tokens and units (`["->" ";"]`), which makes
+    /// it a choice that takes the longest side. A literal hyphen or ampersand must
+    /// be quoted (`["-"]`), since bare ones read as the operators. Union
+    /// applies first, then the operators from left to right: `[a b && c]` is
+    /// (a or b) and c, and `[a && b && c]` is read as `[[a && b] && c]`.
     fn parse_class(&mut self) -> Result<Pattern, ParseError> {
         let mut cls = crate::ast::TokenClass {
             any: Vec::new(),
@@ -2071,10 +2342,14 @@ impl Parser<'_> {
         // The list to which the members being read belong; `&&` and `--`
         // move it.
         let mut target = 0u8;
+        // The members that can be more than one token, and where the first of
+        // them is.
+        let mut longer: Vec<Pattern> = Vec::new();
+        let mut first_longer = self.i;
         loop {
             self.skip_spaces();
             match self.peek() {
-                None => return Err(self.err("unterminated token class")),
+                None => return Err(self.err(crate::bytepat::OPEN_CLASS)),
                 Some(b']') => {
                     self.bump();
                     break;
@@ -2096,20 +2371,29 @@ impl Parser<'_> {
                 _ => {}
             }
             let at = self.i;
+            let quoted = self.peek() == Some(b'"');
             let member = match self.parse_atom()? {
                 Pattern::Atom(Atom::BoundBytes(_)) => {
                     return Err(ParseError {
                         pos: at,
-                        msg: "a token class tests a token and binds nothing, so a byte-pattern in it takes no named group; bind the whole class with :name after it".to_string(),
+                        msg: "a set of tokens binds nothing, so a regular expression in it takes no named group; name the whole set with :name after it".to_string(),
                     });
                 }
+                // A unit, a text of several tokens, or a quoted text with
+                // spaces at an end.
+                long if matches!(long, Pattern::Atom(Atom::Unit(..) | Atom::Text(..))) || (quoted && !matches!(long, Pattern::Atom(_))) => {
+                    if longer.is_empty() {
+                        first_longer = at;
+                    }
+                    longer.push(long);
+                    continue;
+                }
                 Pattern::Atom(a) => a,
-                other => {
+                _several => {
                     return Err(ParseError {
                         pos: at,
-                        msg: format!(
-                            "a token class holds single-token atoms; {other:?} is not one"
-                        ),
+                        msg: "a set takes single tokens, units and quoted texts, and this part can match several tokens or none; write a choice outside of the set, as in (\\W \\N | \\I)"
+                            .to_string(),
                     });
                 }
             };
@@ -2118,6 +2402,22 @@ impl Parser<'_> {
                 2 => cls.none.push(member),
                 _ => cls.any.push(member),
             }
+        }
+        if !longer.is_empty() {
+            if cls.negated || target != 0 {
+                return Err(ParseError {
+                    pos: first_longer,
+                    msg: "a set with ^, && or -- compares single tokens, and this part can be more than one; write a choice outside of the set, as in (\"->\" | \"=>\")"
+                        .to_string(),
+                });
+            }
+            if !cls.any.is_empty() {
+                longer.push(Pattern::Atom(Atom::Class(Box::new(cls))));
+            }
+            return Ok(match longer.len() {
+                1 => longer.remove(0),
+                _several => Pattern::Alt(longer, AltMode::Longest),
+            });
         }
         if cls.any.is_empty() {
             return Err(self.err("a token class needs at least one member before && or --"));
@@ -2178,7 +2478,17 @@ impl Parser<'_> {
     /// even where grammar and semantics differ.
     fn parse_lens(&mut self) -> Result<Pattern, ParseError> {
         let any_interior = || Pattern::Star(Pattern::Atom(Atom::Any).boxed(), Greed::Greedy).boxed();
+        let pos = self.i;
         let name = self.parse_name()?;
+        // A name is read below only where [`LENS_NAMES`] has it.
+        if !LENS_NAMES.contains(&name.as_str()) {
+            let names = LENS_NAMES.join(", ");
+            let msg = match LENS_NAMES.iter().find(|known| one_slip(name.as_bytes(), known.as_bytes())) {
+                Some(known) => format!("@{name} is no name in a TREX pattern; did you mean @{known}? The names are {names}"),
+                None => format!("@{name} is no name in a TREX pattern; the names are {names}"),
+            };
+            return Err(ParseError { pos, msg });
+        }
         match name.as_str() {
             // identifier followed by a balanced paren group: a call.
             "call" => Ok(Pattern::Concat(vec![
@@ -2215,13 +2525,19 @@ impl Parser<'_> {
                     AltMode::First,
                 ),
             ])),
-            // a command-line flag: a leading `-` (or `--`) then a word. The
-            // dash is one punctuation token per byte, so a long flag is two.
-            "flag" => Ok(Pattern::Concat(vec![
-                Pattern::Atom(Atom::literal("-")),
-                Pattern::Opt(Pattern::Atom(Atom::literal("-")).boxed(), Greed::Greedy),
-                Pattern::Atom(Atom::Kind(TokenKind::Word)),
-            ])),
+            // a command-line flag: `-` or `--` and a word, with more words after
+            // a `-`, as in `--no-pager`. It has no space in it, and no letter,
+            // digit or `-` before it.
+            "flag" => crate::byte_search::ByteSpan::parse(
+                r"(?<![\w-])--?[A-Za-z]\w*(?:-\w+)*",
+                self.depth,
+                self.limit,
+                false,
+                self.reading.empty,
+                false,
+            )
+            .map(Pattern::ByteSpan)
+            .map_err(|(_, msg)| self.err(&msg)),
             // a comma-separated list: an element then one or more `, element`
             // groups (so a bare single item is not a list, a comma is).
             "list" => Ok(Pattern::Concat(vec![
@@ -2469,7 +2785,7 @@ impl Parser<'_> {
                 }
                 if role.fields().is_empty() {
                     return Err(self.err(&format!(
-                        "@super:{name} takes no body; a unit of text carries no fold. A body reads a run of samples or pixels, a wave, a row or a patch"
+                        "@super:{name} takes no condition: a supertoken of text has no fields to compare"
                     )));
                 }
                 let body = self.parse_unit_predicate(role)?;
@@ -2502,9 +2818,7 @@ impl Parser<'_> {
                     _ => Err(self.err(&format!("@edge{}{step}: a step is 0 to 65535, the largest a channel takes", cmp.glyph()))),
                 }
             }
-            other => Err(self.err(&format!(
-                "unknown lens @{other} (use call, block, nesting, string, number, ident, assignment, kv, flag, list, range, seam, nested, ambiguous, novel, echoed, super, frame, row, edge, phase)"
-            ))),
+            listed => unreachable!("@{listed} is in LENS_NAMES and has no reading"),
         }
     }
 
@@ -2521,7 +2835,7 @@ impl Parser<'_> {
             self.bump();
         }
         if self.peek() != Some(b'}') {
-            return Err(self.err("unterminated body"));
+            return Err(self.err("expected '}' to close the condition"));
         }
         let body = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
         self.bump();
@@ -2627,7 +2941,13 @@ impl Parser<'_> {
     fn parse_name(&mut self) -> Result<String, ParseError> {
         let start = self.i;
         if !matches!(self.peek(), Some(c) if c == b'_' || c.is_ascii_alphabetic()) {
-            return Err(self.err("expected a register name"));
+            return Err(match self.i.checked_sub(1).and_then(|before| self.s.get(before)) {
+                Some(&sign @ (b'=' | b':' | b'@')) => {
+                    let sign = char::from(sign);
+                    self.err(&format!("expected a name after '{sign}'; for the character, write \"{sign}\""))
+                }
+                _ => self.err("expected a name"),
+            });
         }
         loop {
             while matches!(self.peek(), Some(c) if c == b'_' || c.is_ascii_alphanumeric()) {
@@ -2722,11 +3042,11 @@ impl Parser<'_> {
             match self.bump_char() {
                 Some('\\') => match self.bump_char() {
                     Some(c) => out.push(c),
-                    None => return Err(self.err("dangling backslash in literal")),
+                    None => return Err(self.err(crate::bytepat::LONE_BACKSLASH)),
                 },
                 Some('"') => break,
                 Some(c) => out.push(c),
-                None => return Err(self.err("unterminated quoted literal")),
+                None => return Err(self.err("expected '\"' to close the text")),
             }
         }
         Ok(out)
@@ -2737,9 +3057,105 @@ impl Parser<'_> {
 mod tests {
     use super::*;
 
+    /// `src` as a part of a pattern, which can read a name it does not save.
+    fn part(src: &str) -> Pattern {
+        parse_part(src, &crate::custom::ShapeSet::new()).unwrap_or_else(|e| panic!("{src}: {e:?}"))
+    }
+
     #[test]
     fn parses_number_atom() {
         assert_eq!(parse("\\N").unwrap(), Pattern::Atom(Atom::Kind(TokenKind::Number)));
+    }
+
+    #[test]
+    fn a_name_is_read_after_it_is_saved() {
+        for src in [
+            r"\W:a =a",
+            r"(\W:a =a)",
+            r"\B(\W:a) =a",
+            r"\B(\W::a =a)",
+            r"\B(\W::a \B(=a))",
+            r"\W::a =a",
+            r"\W:a \B(\W::a) =a",
+            r"(\W:a | \N) =a",
+            r"\W:a? =a",
+            r"(?>\W:a) =a",
+            r"\W:a ~(=a)",
+            r"~(\W:a =a) \W",
+            r"(=a? \W:a)+",
+            r"([\W -- =last] \W:last)*",
+            r"\W:a (\N | [=a \N])",
+            r"(\W:a =a)~1",
+            r"(\W:k =k):pair =pair.k",
+            r"`(?<p>[a-z]+)\d` =p",
+            r"\{bytes:(?<w>a+) } =w",
+            r"@2 \W:a =a",
+            r"\T:start .* \T{>+10m:start}",
+            r"(\T:start \W):job \T{>+10m:job.start}",
+            r#"\W:k "=" \N{>+1:k}"#,
+            r#"(\W:k "="):p \N{>+1:p.k}"#,
+            r"\N{>+1:phase}",
+        ] {
+            if let Err(e) = parse(src) {
+                panic!("{src}: {e}");
+            }
+        }
+        for (src, pos, why) in [
+            ("=a", 0, "no text is saved as a before =a; save one with :a, as in \\W:a; for the character, write \"=\""),
+            (r"=a \W:a", 0, "no text is saved as a before =a; "),
+            (r"\W:a =a =b", 8, "no text is saved as b before =b; "),
+            (r"(\W:a =a | =a)", 11, "no text is saved as a before =a; "),
+            (r"~(\W:a) =a", 8, "no text is saved as a before =a; "),
+            (r"[\W -- =a]", 0, r"no text is saved as a before [\W -- =a]; save one with :a, as in \W:a"),
+            (r"(\W =b)~1", 4, "no text is saved as b before =b; "),
+            (r#"\W =ip b"#, 3, "no text is saved as b before =ip b; "),
+            (r"(\W:k \W):pair =k", 15, "no text is saved as k before =k; the name saved inside pair is pair.k"),
+            (
+                r"\B(\W::x) =x",
+                10,
+                "no text is saved as x before =x; ::x keeps a name only until its bracket group ends, and :x for the rest of the match",
+            ),
+            (
+                r"\W \T{>+10m:start}",
+                3,
+                r"no time is saved as start before \T{>+10m:start}; save one with :start, as in \T:start",
+            ),
+            (
+                r"\N{>+1:unit}+",
+                0,
+                r"no text is saved as unit before \N{>+1:unit}; save one with :unit, as in \W:unit, or name a context: window, phase, regime, echo or enclosing",
+            ),
+            (r"\N{>+1:a b}", 11, "'a b' is no saved name and no context; the contexts are window, phase, regime, echo and enclosing"),
+            (r"\T \T{>+1m:1st}", 6, "'1st' is no saved name; a name has only letters, digits and underscores"),
+        ] {
+            let refused = parse(src).expect_err(src);
+            assert!(refused.msg.starts_with(why), "{src}: {}", refused.msg);
+            assert_eq!(refused.pos, pos, "{src}");
+        }
+        assert!(matches!(part("=a"), Pattern::Atom(Atom::RegisterEq(..))), "a part can read a name of the pattern around it");
+    }
+
+    #[test]
+    fn a_let_reads_a_name_of_the_pattern_around_it() {
+        let mut shapes = crate::custom::ShapeSet::new();
+        shapes.declare_let("again = =who").expect("a let can read a name it does not save");
+        assert!(parse_with_shapes(r"\W:who \{again}", &shapes).is_ok());
+        let refused = parse_with_shapes(r"\W \{again}", &shapes).expect_err("nothing saves who");
+        assert_eq!(refused.msg, r"no text is saved as who before \{again}; save one with :who, as in \W:who");
+        assert_eq!(refused.pos, 3);
+    }
+
+    #[test]
+    fn a_count_with_its_numbers_in_the_wrong_order_is_refused() {
+        for (src, pos, why) in [
+            (r"\N{2,1}", 2, "the count {2,1} has its numbers in the wrong order; write {1,2}"),
+            (r"(\W \N){3,0}?", 7, "the count {3,0} has its numbers in the wrong order; write {0,3}"),
+            (r"\W ~>2{3,1}(\N)", 6, "the count {3,1} has its numbers in the wrong order; write {1,3}"),
+        ] {
+            let refused = parse(src).expect_err(src);
+            assert_eq!((refused.pos, refused.msg.as_str()), (pos, why), "{src}");
+        }
+        assert!(parse(r"\N{2,2}").is_ok());
     }
 
     #[test]
@@ -2750,6 +3166,87 @@ mod tests {
         assert_eq!(parse("\\{ip}").unwrap(), Pattern::Atom(Atom::Kind(TokenKind::Ip)));
         assert!(parse("\\{bogus}").is_err());
         assert!(parse("\\{jwt").is_err());
+    }
+
+    /// Every built-in name parses, and an unknown one is refused with the name
+    /// one slip away, where there is one: a built-in kind, a class, a shipped
+    /// pattern, a unit or a declared name.
+    #[test]
+    fn an_unknown_name_is_refused_with_the_near_one() {
+        for (name, kind) in KIND_NAMES {
+            assert_eq!(parse(&format!("\\{{{name}}}")).unwrap(), Pattern::Atom(Atom::Kind(*kind)), "{name}");
+        }
+        let mut shapes = crate::custom::ShapeSet::new();
+        shapes.declare_let("ticket = \"T\" \"-\" \\N").expect("the declaration parses");
+        let refusal = |src: &str| parse_with_shapes(src, &shapes).expect_err("the name is unknown").msg;
+        for (written, near) in [("emial", "email"), ("quantiy", "quantity"), ("smaple", "sample"), ("wat", "watt"), ("funtion", "function"), ("tikcet", "ticket"), ("server", "")] {
+            let why = match near {
+                "" => "TREX has no kind or unit of this name, and nothing declares one".to_string(),
+                near => format!("did you mean \\{{{near}}}?"),
+            };
+            assert_eq!(refusal(&format!("\\{{{written}}}")), format!("unknown name \\{{{written}}}; {why}"));
+        }
+        assert_eq!(refusal("\\{qty>1min}"), "unknown name \\{qty>1min}; a condition has its own braces, as in \\{qty}{>1min}");
+    }
+
+    #[test]
+    fn every_listed_name_has_a_reading_and_a_misspelled_one_names_the_near_one() {
+        let refusal = |src: &str| parse(src).err().map(|why| why.msg);
+        for name in LENS_NAMES {
+            let why = refusal(&format!("@{name}"));
+            assert!(why.as_ref().is_none_or(|msg| !msg.contains("is no name")), "@{name}: {why:?}");
+        }
+        let shape = refusal("@shpe:rare").expect("a misspelled name is refused");
+        assert!(shape.starts_with("@shpe is no name in a TREX pattern; did you mean @shape? The names are call, block,"), "{shape}");
+        let other = refusal("@staticmethod").expect("a name of none is refused");
+        assert!(other.starts_with("@staticmethod is no name in a TREX pattern; the names are call, block,"), "{other}");
+        for (written, near) in [("nestd", true), ("nesteed", true), ("nestad", true), ("netsed", true), ("nested", false), ("nest", false), ("kw", false)] {
+            assert_eq!(LENS_NAMES.iter().any(|known| one_slip(written.as_bytes(), known.as_bytes())), near, "{written}");
+        }
+    }
+
+    #[test]
+    fn a_word_without_quotes_is_the_same_word_in_quotes() {
+        for (bare, quoted) in [
+            ("ERROR", "\"ERROR\""),
+            ("x", "\"x\""),
+            ("404", "\"404\""),
+            ("order \\N", "\"order\" \\N"),
+            ("disk full", "\"disk\" \"full\""),
+            ("user_id \"=\" \\N", "\"user_id\" \"=\" \\N"),
+            ("retry-after", "\"retry\" \"-\" \"after\""),
+            ("ab+", "\"ab\"+"),
+            ("ab{2,3} \\N", "\"ab\"{2,3} \\N"),
+            ("ERROR:level", "\"ERROR\":level"),
+            ("(GET | POST):verb \\U", "(\"GET\" | \"POST\"):verb \\U"),
+            ("[get put]", "[\"get\" \"put\"]"),
+            ("vector~1", "\"vector\"~1"),
+            ("gr\u{f6}\u{df}e \u{4e2d}\u{6587}", "\"gr\u{f6}\u{df}e\" \"\u{4e2d}\u{6587}\""),
+        ] {
+            assert_eq!(parse(bare).expect(bare), parse(quoted).expect(quoted), "{bare}");
+        }
+        let found = |src: &str, text: &str| !crate::scan(&parse(src).expect(src), text.as_bytes()).is_empty();
+        assert!(found("ERROR", "10:00 ERROR disk"));
+        assert!(!found("ERROR", "10:00 ERRORS disk"));
+        assert!(found("order \\N", "the order 42 is paid"));
+    }
+
+    #[test]
+    fn the_words_without_quotes_are_counted() {
+        for (src, words) in [
+            ("disk full", 2),
+            ("\"disk\" full", 1),
+            ("a b", 0),
+            ("os.environ", 3),
+            ("1.5", 1),
+            ("\\W:who =who", 0),
+            ("#\"W(W,W)\" @super .", 0),
+            ("(?orbit:case \"cat\") \\{bytes:cat} `cat`", 0),
+            ("\\R{>10ms} \\N{2,3}", 0),
+        ] {
+            let (_pattern, counted) = parse_with_bare_words(src, &crate::custom::ShapeSet::new()).expect(src);
+            assert_eq!(counted, words, "{src}");
+        }
     }
 
     #[test]
@@ -2821,7 +3318,7 @@ mod tests {
         // `mag` and a signed threshold are the magnitude axis.
         assert!(matches!(parse("\\N{mag>3}").unwrap(), Pattern::Atom(Atom::KindMag(TokenKind::Number, _))));
         assert!(matches!(parse("\\N{>+1}").unwrap(), Pattern::Atom(Atom::KindMag(TokenKind::Number, _))));
-        assert!(matches!(parse("\\N{<-1:k}").unwrap(), Pattern::Atom(Atom::KindMag(TokenKind::Number, _))));
+        assert!(matches!(part("\\N{<-1:k}"), Pattern::Atom(Atom::KindMag(TokenKind::Number, _))));
         assert!(matches!(parse("\\N{>+2s}").unwrap(), Pattern::Atom(Atom::KindMag(TokenKind::Number, _))));
         // A field the kind lacks, a unitless duration and a bare word
         // comparison are errors that name the problem.
@@ -2841,7 +3338,7 @@ mod tests {
     fn a_back_reference_reads_under_a_group_a_relation_or_neither() {
         use crate::orbit::OrbitGroup;
         use crate::typed::Relation;
-        let atom = |src: &str| match parse(src).unwrap_or_else(|e| panic!("{src}: {e:?}")) {
+        let atom = |src: &str| match part(src) {
             Pattern::Atom(a) => a,
             other => panic!("{src}: {other:?}"),
         };
@@ -2864,7 +3361,7 @@ mod tests {
     fn an_orbit_scope_names_a_typed_rung_and_reaches_a_plain_back_reference() {
         use crate::orbit::OrbitGroup;
         use crate::typed::Relation;
-        let atoms = |src: &str| match parse(src).unwrap_or_else(|e| panic!("{src}: {e:?}")) {
+        let atoms = |src: &str| match part(src) {
             Pattern::Concat(v) => v,
             other => panic!("{src}: {other:?}"),
         };
@@ -2916,10 +3413,7 @@ mod tests {
         let refused = parse("(?orbit:fold/8 \"a\")").expect_err("a prefix length on a rung that takes none");
         assert!(refused.msg.contains("only the subnet rung takes a prefix length after a slash, and the case rung a width"), "{}", refused.msg);
         // Outside a scope a plain reference is exact.
-        assert_eq!(
-            parse("=a").unwrap_or_else(|e| panic!("{e:?}")),
-            Pattern::Atom(Atom::RegisterEq("a".to_string(), OrbitGroup::Identity))
-        );
+        assert_eq!(part("=a"), Pattern::Atom(Atom::RegisterEq("a".to_string(), OrbitGroup::Identity)));
         let e = parse("(?orbit:case (?orbit:numeric \"1\"))").unwrap_err();
         assert!(e.msg.contains("cannot be nested inside another"), "{}", e.msg);
         let e = parse("(?orbit:domain/24 \\E)").unwrap_err();
@@ -2996,7 +3490,8 @@ mod tests {
         assert_eq!(atom("\"\u{65e5}\u{672c}\u{8a9e}\""), Atom::literal("\u{65e5}\u{672c}\u{8a9e}"));
         assert_eq!(atom("\"\u{10428}\""), Atom::literal("\u{10428}"));
         // A backslash in quotes takes the character after it, however wide.
-        assert_eq!(atom("\"a\\\u{e9}\\\"b\""), Atom::literal("a\u{e9}\"b"));
+        assert_eq!(atom("\"a\\\u{e9}\""), Atom::literal("a\u{e9}"));
+        assert_eq!(atom("\"a\\\u{e9}\\\"b\""), Atom::Text("a\u{e9}\"b".to_string(), OrbitGroup::Identity));
         assert_eq!(atom("\u{e9}"), Atom::literal("\u{e9}"));
         assert_eq!(atom("\\\u{e9}"), Atom::literal("\u{e9}"));
         assert_eq!(atom("\"caf\u{e9}\"~1"), Atom::LiteralWithin("caf\u{e9}".to_string(), 1, OrbitGroup::Identity));

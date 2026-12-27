@@ -701,6 +701,7 @@ pub fn standard() -> &'static ShapeSet {
                         precedence: Precedence::Before,
                         id: LIBRARY_ID_BASE + kinds,
                         guard,
+                        prefix: false,
                     });
                     kinds += 1;
                 }

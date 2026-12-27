@@ -62,6 +62,7 @@ more modules, `route_table` and `steps`, are only for the measurements of the pr
 | `lattice` | Keeps the tokens and other measurements of a text for the next search. |
 | `nfa` | The first engine, which goes through the tokens once. |
 | `prefilter` | Filters that show whether a text can contain a word. |
+| `quoted` | Finds matches inside quoted text, for a redaction. |
 | `split` | Finds words with a regular expression search over the tokens. |
 | `stats` | Counts of a search, such as matches and bytes. |
 | `streaming` | Searches data that arrives in pieces. |
@@ -219,6 +220,7 @@ The [units axis](../../../reference/axes/units/) is in `supertoken`.
 | Module | Contents |
 |---|---|
 | `cores` | The number of processor cores that TREX can use. |
+| `environment` | Checks the values of the environment variables of TREX. |
 | `exact` | Adds numbers so that their order does not change the sum. |
 | `fp128` | Numbers with 128 bits. |
 | `host` | The size of the memory and of the processor caches. |

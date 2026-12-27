@@ -431,14 +431,30 @@ pub fn switch_file() -> Option<PathBuf> {
     Some(base.join("trex").join("resident.off"))
 }
 
+/// Whether `TREX_RESIDENT` turns the resident off. The variable takes `off`
+/// alone; not set or blank, it leaves the resident on.
+///
+/// # Errors
+///
+/// Any other value.
+pub(crate) fn off_from_env() -> Result<bool, String> {
+    match crate::environment::text_of("TREX_RESIDENT")?.as_deref() {
+        None => Ok(false),
+        Some("off") => Ok(true),
+        Some(value) => Err(format!("TREX_RESIDENT is {value:?}; it takes off or no value")),
+    }
+}
+
 /// What keeps this process from asking or starting a resident, where anything
 /// does: TREX_RESIDENT=off in its environment, or the switch file
 /// [`switch_file`] names, looked for at each call, so a process started before
 /// the switch was turned obeys it from then on.
 #[must_use]
 pub fn turned_off_by() -> Option<Off> {
-    if std::env::var_os("TREX_RESIDENT").is_some_and(|value| value == "off") {
-        return Some(Off::Environment);
+    match off_from_env() {
+        Ok(true) => return Some(Off::Environment),
+        Ok(false) => {}
+        Err(why) => crate::trace::event(format_args!("{why}; the resident is taken to be on")),
     }
     let file = switch_file()?;
     match std::fs::metadata(&file) {

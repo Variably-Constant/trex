@@ -40,6 +40,7 @@ more tokens in a row:
 {{< tab name="CLI" >}}
 ```console
 $ trex -n '\F{texture:code}+' mail.txt
+trex: each line is read alone here, and \F depends on other lines; to read whole files, give --spans
 4:function total(items,c){let t=0;for(const i of items){t+=i.price*i.qty;}if(c){t-=t*c.rate;}
 5:c.used=c.used+1;if(c.next){t-=t*c.next.rate;}return Math.round(t*100)/100;}
 ```
@@ -78,7 +79,10 @@ c.used=c.used+1;if(c.next){t-=t*c.next.rate;}return Math.round(t*100)/100;}
 {{< /tab >}}
 {{< /tabs >}}
 
-The command prints the two lines of the function and no line of the letter.
+The command prints the two lines of the function and no line of the letter. The message above them means
+that the default command compares the pattern with one line at a time, so the counts start again on every
+line. That is right for this search. [Common mistakes](#trex-scan-finds-more-than-the-code) shows the same
+pattern over the whole file.
 
 ### How TREX recognizes code
 
@@ -192,6 +196,7 @@ address in it:
 {{< tab name="CLI" >}}
 ```console
 $ trex '\F{texture:code}{12,}' inbox/
+trex: each line is read alone here, and \F depends on other lines; to read whole files, give --spans
 inbox/coupon.txt:function total(items,c){let t=0;for(const i of items){t+=i.price*i.qty;}if(c){t-=t*c.rate;}
 inbox/coupon.txt:c.used=c.used+1;if(c.next){t-=t*c.next.rate;}return Math.round(t*100)/100;}
 inbox/export.txt:    row = [order["id"], order["total"] / order["count"]]

@@ -63,7 +63,7 @@ mail from EMAIL_1
 | `-Pattern` | The pattern, or an object from [New-TrexPattern](../matching/#new-trexpattern). |
 | `-Keep 'card:last4'` | The parts that stay readable. Each one is a saved name and a [part of its value](../../redaction/). |
 | `-Mask '#'` | Another character, or a text such as `[removed]` that replaces the whole match. |
-| `-Mask shape` | Replaces the letters from A to Z and the digits, so the text keeps its form. |
+| `-Mask shape` | Replaces each letter with `a` and each digit with `0`, so the text keeps its form. |
 | `-Mask pseudonym` | Gives each value a name such as `EMAIL_1`. The same value always gets the same name. |
 
 It also has the parameters to [write and review files](#write-and-review-files), and the ones for
@@ -101,3 +101,5 @@ PS> Edit-TrexText '"Ann"' 'Anna' -Path ./users.csv -Diff
 | `-Follow` | Waits for new lines at the end of the file, and returns them with the changes. |
 
 `-Head`, `-Tail` and `-Lines` return only that part of the text. With `-InPlace`, the rest of the file stays as it is.
+
+If no file has a match, the cmdlets write a warning such as `no match in 3 files, so nothing is changed`.

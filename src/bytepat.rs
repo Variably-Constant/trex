@@ -224,12 +224,12 @@ impl ByteFold {
     /// byte-pattern does not take it.
     pub(crate) fn of(fold: crate::orbit::CaseFold) -> Result<ByteFold, String> {
         use crate::orbit::CaseFold;
-        const TAKES: &str = "it takes simple case folding, which (?i) and the group case name, and ASCII folding, which (?ia) and case/ascii name";
+        const TAKES: &str = "it takes simple case folding, (?i) or the group case, and ASCII case folding, (?ia) or case/ascii";
         match fold {
             CaseFold::Ascii => Ok(ByteFold::Ascii),
             CaseFold::Simple => Ok(ByteFold::Simple),
-            CaseFold::Full => Err(format!("a byte-pattern folds one character to one, and full case folding changes a text's length; {TAKES}")),
-            CaseFold::Lower => Err(format!("a byte-pattern folds one character to one, and lowercase reads where a letter is in its text; {TAKES}")),
+            CaseFold::Full => Err(format!("a regular expression folds one character to one, and full case folding changes a text's length; {TAKES}")),
+            CaseFold::Lower => Err(format!("a regular expression folds one character to one, and lowercase depends on a letter's place in its text; {TAKES}")),
         }
     }
 }
@@ -461,9 +461,9 @@ impl BytePat {
     #[must_use]
     pub fn matches_whole(&self, text: &[u8]) -> bool {
         if text.len() <= BITSET_TEXT_MAX {
-            return (reach_bits(self, text, 1) & (1 << text.len())) != 0;
+            return (reach_bits(self, text, 1, Alone) & (1 << text.len())) != 0;
         }
-        reach(self, text, vec![0]).contains(&text.len())
+        reach(self, text, vec![0], Alone).contains(&text.len())
     }
 
     /// The bytes every match of this pattern opens with: its leading literal
@@ -636,10 +636,10 @@ impl BytePat {
     #[must_use]
     pub fn longest_prefix(&self, text: &[u8]) -> Option<usize> {
         if text.len() <= BITSET_TEXT_MAX {
-            let ends = reach_bits(self, text, 1);
+            let ends = reach_bits(self, text, 1, Alone);
             return (ends != 0).then(|| (Bits::BITS - 1 - ends.leading_zeros()) as usize);
         }
-        reach(self, text, vec![0]).into_iter().max()
+        reach(self, text, vec![0], Alone).into_iter().max()
     }
 
     /// Every prefix length of `text` this pattern matches, ascending; empty
@@ -647,13 +647,114 @@ impl BytePat {
     #[must_use]
     pub fn prefix_ends(&self, text: &[u8]) -> Vec<usize> {
         if text.len() <= BITSET_TEXT_MAX {
-            let ends = reach_bits(self, text, 1);
+            let ends = reach_bits(self, text, 1, Alone);
             return (0..=text.len()).filter(|&i| (ends & (1 << i)) != 0).collect();
         }
-        let mut ends = reach(self, text, vec![0]);
-        ends.sort_unstable();
-        ends.dedup();
-        ends
+        reach(self, text, vec![0], Alone)
+    }
+
+    /// The longest part of `input` that this pattern matches from `start` on,
+    /// ends at `stop` at the latest and has a length that `accepts` takes.
+    /// `\b` and `\B` read the characters of `input` around the part.
+    pub(crate) fn longest_inside(&self, input: &[u8], start: usize, stop: usize, accepts: impl Fn(usize) -> bool) -> Option<usize> {
+        let (text, around) = (&input[start..stop], Inside { input, start });
+        if text.len() <= BITSET_TEXT_MAX {
+            let mut ends = reach_bits(self, text, 1, around);
+            while ends != 0 {
+                let len = (Bits::BITS - 1 - ends.leading_zeros()) as usize;
+                if accepts(len) {
+                    return Some(len);
+                }
+                ends &= !(1 << len);
+            }
+            return None;
+        }
+        reach(self, text, vec![0], around).into_iter().rev().find(|&len| accepts(len))
+    }
+
+    /// Why a raw search for this pattern finds nothing in any text, in words: "$
+    /// is the end of a line" for `$HOME`. `None` where a text can have a match, as
+    /// far as `^`, `$`, `\A` and `\z` decide it, the only conditions compared.
+    #[must_use]
+    pub fn never_matches(&self) -> Option<&'static str> {
+        let matches = |ignored| places_after(self, 1, ignored) != 0;
+        if matches(None) {
+            return None;
+        }
+        let reasons = [
+            (Look::LineEnd, "$ is the end of a line"),
+            (Look::LineStart, "^ is the start of a line"),
+            (Look::End, "nothing comes after the end of the input"),
+            (Look::Start, "nothing comes before the start of the input"),
+        ];
+        let reason = reasons.into_iter().find(|&(look, _words)| matches(Some(look)));
+        Some(reason.map_or("its conditions exclude each other", |(_look, words)| words))
+    }
+}
+
+/// The places to which `step` leads from each of `from`. A place is two numbers.
+/// The first is for what comes before it: 0 where the match has no byte yet, 1 for
+/// a line feed and 2 for any other byte. The second is for what comes after it: 0
+/// for anything, 1 for the end of a line and 2 for the end of the input. A set of
+/// places has the bit `3 * first + second` of each.
+fn stepped(from: u16, step: impl Fn(u16, u16) -> Option<(u16, u16)>) -> u16 {
+    let places = (0..9u16).filter(|bit| from & (1 << bit) != 0);
+    places.filter_map(|bit| step(bit / 3, bit % 3)).fold(0, |to, (before, after)| to | 1 << (3 * before + after))
+}
+
+/// The places after a match of `p` that begins at one of `from`, each a pair as
+/// [`stepped`] writes it. The condition `ignored` is taken to hold everywhere.
+/// The set can have places that no text leads to, and lacks none.
+fn places_after(p: &BytePat, from: u16, ignored: Option<Look>) -> u16 {
+    let after = |q: &BytePat, from: u16| places_after(q, from, ignored);
+    // One character, which can be a line feed where `feed` and another one where
+    // `other`.
+    let character = |feed: bool, other: bool| {
+        let by_feed = if feed { stepped(from, |_before, after| (after < 2).then_some((1, 0))) } else { 0 };
+        let by_other = if other { stepped(from, |_before, after| (after == 0).then_some((2, 0))) } else { 0 };
+        by_feed | by_other
+    };
+    // The places after any number of matches of `q`.
+    let repeated = |q: &BytePat, mut places: u16| loop {
+        let more = places | after(q, places);
+        if more == places {
+            break places;
+        }
+        places = more;
+    };
+    let has_feed = |ranges: &[(char, char)]| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&'\n'));
+    match p {
+        BytePat::Empty => from,
+        BytePat::Byte(b) => character(*b == b'\n', *b != b'\n'),
+        BytePat::Any => character(true, true),
+        BytePat::AnyButLineFeed => character(false, true),
+        BytePat::Class(ranges, negated) => character(has_feed(ranges) != *negated, true),
+        BytePat::Property(class, negated) => character(class.holds('\n') != *negated, true),
+        BytePat::Builtin(kind) => character(builtin_match(*kind, b'\n'), true),
+        BytePat::Mixed { chars, negated, .. } => character(has_feed(chars) != *negated, true),
+        BytePat::Concat(parts) => parts.iter().fold(from, |places, part| after(part, places)),
+        BytePat::Alt(parts) => parts.iter().fold(0, |places, part| places | after(part, from)),
+        BytePat::Star(q) => repeated(q, from),
+        BytePat::Plus(q) => repeated(q, after(q, from)),
+        BytePat::Opt(q) => from | after(q, from),
+        BytePat::Repeat(q, low, high) => {
+            let least = (0..(*low).min(2)).fold(from, |places, _run| after(q, places));
+            if *high == Some(*low) && *low <= 2 { least } else { repeated(q, least) }
+        }
+        BytePat::Group(q, _) | BytePat::Lazy(q) | BytePat::Atomic(q) => after(q, from),
+        BytePat::LookAhead { body, negated: false } => {
+            stepped(from, |before, next| (after(body, 1 << (3 * before + next)) != 0).then_some((before, next)))
+        }
+        BytePat::LookAhead { .. } | BytePat::LookBehind { .. } => from,
+        BytePat::BackRef { .. } => repeated(&BytePat::Any, from),
+        BytePat::Look(look) if Some(*look) == ignored => from,
+        BytePat::Look(look) => stepped(from, |before, after| match look {
+            Look::LineStart => (before != 2).then_some((before, after)),
+            Look::Start => (before == 0).then_some((before, after)),
+            Look::LineEnd => Some((before, after.max(1))),
+            Look::End => Some((before, 2)),
+            Look::WordBoundary | Look::NotWordBoundary | Look::NoWordBefore | Look::NoWordAfter => Some((before, after)),
+        }),
     }
 }
 
@@ -949,29 +1050,42 @@ fn class_escape(c: u8) -> Option<Vec<(char, char)>> {
 
 /// Why `\u` followed by four hex digits is refused: in a regex it is a
 /// Unicode escape for one character, and a byte-pattern has no such escape.
-const UNICODE_ESCAPE: &str = "\\u followed by four hex digits is a Unicode escape in a regex, and a byte-pattern has none; write the character itself, or (\\u) for an uppercase letter followed by hex digits";
+const UNICODE_ESCAPE: &str = "\\u followed by four hex digits is a Unicode escape in other tools, and TREX has none; write the character itself, or (\\u) for an uppercase letter followed by hex digits";
 
 /// Why `\u{` is refused inside a class: inside a class `{` is not a count,
 /// so `\u{` there can only be a Unicode escape copied from a regex.
-const UNICODE_BRACE_IN_CLASS: &str = "\\u{ in a class is a Unicode escape in a regex, and a byte-pattern has none; write the character itself, or \\u\\{ for an uppercase letter and a brace";
+const UNICODE_BRACE_IN_CLASS: &str = "\\u{ in a class is a Unicode escape in other tools, and TREX has none; write the character itself, or \\u\\{ for an uppercase letter and a brace";
 
 /// Why `^`, `$`, `\A` and `\z` are refused inside a token.
-const ANCHORS: &str = "`^`, `$`, `\\A` and `\\z` are not byte-pattern syntax between backticks, since a byte-pattern there matches a whole token; write \\^ or \\$ for the character, or the token pattern's own ^ and $ for a line's start and end";
+const ANCHORS: &str = "a regular expression between backticks takes no `^`, `$`, `\\A` or `\\z`, since it always matches a whole token; write \\^ or \\$ for the character, or ^ and $ outside of the backticks for the start and the end of a line";
 
 /// Why lookaround is refused between backticks.
-const LOOKAROUND: &str = "lookaround, `(?=`, `(?!`, `(?<=` and `(?<!`, is not byte-pattern syntax between backticks, where a byte-pattern reads only the bytes it matches and \\b and \\B are its assertions; a raw search takes it";
+const LOOKAROUND: &str = "a regular expression between backticks takes no lookaround, `(?=`, `(?!`, `(?<=` or `(?<!`, since it reads only its own token; \\b and \\B are its only conditions, and a regular expression that is the whole pattern takes lookaround too";
 
 /// Why an atomic group is refused between backticks.
-const ATOMIC: &str = "an atomic group, `(?>`, is not byte-pattern syntax between backticks, where the match is the whole token and no reading is preferred; a raw search takes one";
+const ATOMIC: &str = "a regular expression between backticks takes no atomic group, `(?>`, since it always matches a whole token; a regular expression that is the whole pattern takes one";
 
 /// Why what follows `\g` is refused.
 const REFERENCE_BY_G: &str = "\\g takes a group's number, as \\g1 or \\g{1}, a count back, as \\g{-1}, or a name, as \\g{name}";
 
 /// Why `\g<N>` is refused.
-const SUBROUTINE: &str = "\\g<...> calls a group as a subroutine in PCRE and Ruby, and a byte-pattern has no subroutine calls; write \\g{N} for the bytes group N took";
+const SUBROUTINE: &str = "\\g<...> calls a group as a subroutine in PCRE and Ruby, and TREX has no subroutine calls; write \\g{N} for the text that group N matched";
 
 /// Why three octal digits after a backslash are refused.
-const OCTAL_ESCAPE: &str = "three octal digits after a backslash are one byte in a regex, and a byte-pattern has no octal escape; write \\xHH for the byte, or \\g{N} for a group followed by a digit";
+const OCTAL_ESCAPE: &str = "three octal digits after a backslash are one byte in other tools, and TREX has no octal escape; write \\xHH for the byte, or \\g{N} for a group followed by a digit";
+
+/// Why a pattern whose last character is a backslash is refused, in a token
+/// pattern too.
+pub(crate) const LONE_BACKSLASH: &str = "the '\\' at the end needs a character after it; for the character itself, write \\\\";
+
+/// Why a count whose second number is less than its first is refused, in a
+/// token pattern too.
+pub(crate) fn count_out_of_order(first: usize, second: usize) -> String {
+    format!("the count {{{first},{second}}} has its numbers in the wrong order; write {{{second},{first}}}")
+}
+
+/// Why a class of characters or a set of tokens with no `]` is refused.
+pub(crate) const OPEN_CLASS: &str = "expected ']'";
 
 /// Why a lookbehind that can take any length is refused.
 const UNBOUNDED_LOOKBEHIND: &str = "a lookbehind's longest match must be bounded, so that a search knows how far back it reads, and this one has no bound; limit its quantifiers with {m,n}";
@@ -980,7 +1094,7 @@ const UNBOUNDED_LOOKBEHIND: &str = "a lookbehind's longest match must be bounded
 const HEX_ESCAPE: &str = "\\x takes two hex digits, one byte, as \\xE9, or a code point in braces, one character, as \\x{E9}";
 
 /// Why a range from a character to a byte past ASCII is refused.
-const RANGE_OF_A_CHARACTER_AND_A_BYTE: &str = "a byte-pattern range runs from one character to another, as [a-z] or [\\x{80}-\\x{FF}], or from one byte past ASCII to another, as [\\x80-\\xFF], and not from a character to a byte";
+const RANGE_OF_A_CHARACTER_AND_A_BYTE: &str = "a range in a class goes from one character to another, as [a-z] or [\\x{80}-\\x{FF}], or from one byte past ASCII to another, as [\\x80-\\xFF], and not from a character to a byte";
 
 /// The byte a control escape's letter names: `\n`, `\t`, `\r`, `\f` or `\v`.
 fn control_byte(letter: u8) -> u8 {
@@ -1173,7 +1287,7 @@ pub(crate) fn property_ranges(class: UnicodeClass) -> &'static [(char, char)] {
 }
 
 /// Why a `+` after a quantifier is refused between backticks.
-const POSSESSIVE: &str = "a byte-pattern between backticks has no possessive quantifier; write the quantifier without the + after it, or \\+ for a plus sign; a raw search takes one";
+const POSSESSIVE: &str = "a regular expression between backticks takes no possessive quantifier; write the quantifier without the + after it, or \\+ for a plus sign; a regular expression that is the whole pattern takes one";
 
 /// Whether the bytes at `at` are a count: `{m}`, `{m,}` or `{m,n}`.
 fn count_at(s: &[u8], at: usize) -> bool {
@@ -1194,7 +1308,7 @@ fn count_at(s: &[u8], at: usize) -> bool {
 
 /// Why an escape such as `\d` or a POSIX name cannot be either end of a
 /// range.
-const RANGE_OF_A_SET: &str = "each end of a byte-pattern range is one character, and an escape such as \\d or a POSIX name such as [:alpha:] matches many; to put a hyphen in the class, write it last or as \\-";
+const RANGE_OF_A_SET: &str = "each end of a range in a class is one character, and an escape such as \\d or a POSIX name such as [:alpha:] matches many; to put a hyphen in the class, write it last or as \\-";
 
 /// Whether the four bytes at `at` are hex digits.
 fn hex4_at(s: &[u8], at: usize) -> bool {
@@ -1292,9 +1406,43 @@ fn dedup(mut positions: Vec<usize>) -> Vec<usize> {
     positions
 }
 
+/// Where an assertion finds the characters around the bytes that a pattern is
+/// matched against.
+trait Around: Copy {
+    /// Whether `look` is true at `at` of `text`.
+    fn holds(self, look: Look, text: &[u8], at: usize) -> bool;
+}
+
+/// The bytes are the whole text, so a word ends at each of its ends.
+#[derive(Clone, Copy)]
+struct Alone;
+
+impl Around for Alone {
+    fn holds(self, look: Look, text: &[u8], at: usize) -> bool {
+        look_holds(look, text, at)
+    }
+}
+
+/// The bytes are the part of `input` from `start` on, and `\b` and `\B` read
+/// `input`.
+#[derive(Clone, Copy)]
+struct Inside<'t> {
+    input: &'t [u8],
+    start: usize,
+}
+
+impl Around for Inside<'_> {
+    fn holds(self, look: Look, text: &[u8], at: usize) -> bool {
+        match look {
+            Look::WordBoundary | Look::NotWordBoundary => look_holds(look, self.input, self.start + at),
+            Look::Start | Look::End | Look::LineStart | Look::LineEnd | Look::NoWordBefore | Look::NoWordAfter => look_holds(look, text, at),
+        }
+    }
+}
+
 /// The set of end positions reachable by matching `p` from each start
-/// position in `starts` over `text`.
-fn reach(p: &BytePat, text: &[u8], starts: Vec<usize>) -> Vec<usize> {
+/// position in `starts` over `text`, in ascending order.
+fn reach<A: Around>(p: &BytePat, text: &[u8], starts: Vec<usize>, around: A) -> Vec<usize> {
     match p {
         BytePat::Empty => dedup(starts),
         BytePat::Byte(b) => one_byte(starts, text, |c| c == *b),
@@ -1307,32 +1455,32 @@ fn reach(p: &BytePat, text: &[u8], starts: Vec<usize>) -> Vec<usize> {
         }
         BytePat::Builtin(kind) => one_byte(starts, text, |c| builtin_match(*kind, c)),
         BytePat::Concat(parts) => {
-            parts.iter().fold(dedup(starts), |acc, part| reach(part, text, acc))
+            parts.iter().fold(dedup(starts), |acc, part| reach(part, text, acc, around))
         }
         BytePat::Alt(parts) => {
             let mut out = Vec::new();
             for part in parts {
-                out.extend(reach(part, text, starts.clone()));
+                out.extend(reach(part, text, starts.clone(), around));
             }
             dedup(out)
         }
         BytePat::Opt(inner) => {
             let mut out = starts.clone();
-            out.extend(reach(inner, text, starts));
+            out.extend(reach(inner, text, starts, around));
             dedup(out)
         }
-        BytePat::Star(inner) => closure(inner, text, starts),
+        BytePat::Star(inner) => closure(inner, text, starts, around),
         BytePat::Plus(inner) => {
-            let once = reach(inner, text, starts);
-            closure(inner, text, once)
+            let once = reach(inner, text, starts, around);
+            closure(inner, text, once, around)
         }
-        BytePat::Repeat(inner, m, n) => repeat(inner, *m, *n, text, starts),
+        BytePat::Repeat(inner, m, n) => repeat(inner, *m, *n, text, starts, around),
         BytePat::AnyButLineFeed => one_char(starts, text, |c| c != '\n'),
         BytePat::Mixed { chars, bytes, negated } => mixed(starts, text, chars, bytes, *negated),
-        BytePat::Look(look) => dedup(starts.into_iter().filter(|&s| look_holds(*look, text, s)).collect()),
+        BytePat::Look(look) => dedup(starts.into_iter().filter(|&s| around.holds(*look, text, s)).collect()),
         // The match is the whole token, so a group and either reading of a
         // quantifier reach the same ends.
-        BytePat::Group(inner, _) | BytePat::Lazy(inner) => reach(inner, text, starts),
+        BytePat::Group(inner, _) | BytePat::Lazy(inner) => reach(inner, text, starts, around),
         // A raw search's own constructs, which [`crate::byte_search`] runs and
         // no token's byte-pattern holds, match nothing here.
         BytePat::LookAhead { .. } | BytePat::LookBehind { .. } | BytePat::BackRef { .. } | BytePat::Atomic(_) => Vec::new(),
@@ -1385,11 +1533,11 @@ fn one_char(starts: Vec<usize>, text: &[u8], pred: impl Fn(char) -> bool) -> Vec
     dedup(out)
 }
 
-fn closure(inner: &BytePat, text: &[u8], starts: Vec<usize>) -> Vec<usize> {
+fn closure<A: Around>(inner: &BytePat, text: &[u8], starts: Vec<usize>, around: A) -> Vec<usize> {
     let mut seen = dedup(starts);
     let mut frontier = seen.clone();
     loop {
-        let next = reach(inner, text, frontier);
+        let next = reach(inner, text, frontier, around);
         let fresh: Vec<usize> = next.into_iter().filter(|q| !seen.contains(q)).collect();
         if fresh.is_empty() {
             break;
@@ -1402,27 +1550,28 @@ fn closure(inner: &BytePat, text: &[u8], starts: Vec<usize>) -> Vec<usize> {
     dedup(seen)
 }
 
-fn repeat(
+fn repeat<A: Around>(
     inner: &BytePat,
     m: usize,
     n: Option<usize>,
     text: &[u8],
     starts: Vec<usize>,
+    around: A,
 ) -> Vec<usize> {
     let mut cur = dedup(starts);
     for _ in 0..m {
-        cur = reach(inner, text, cur);
+        cur = reach(inner, text, cur, around);
         if cur.is_empty() {
             return cur;
         }
     }
     match n {
-        None => closure(inner, text, cur),
+        None => closure(inner, text, cur, around),
         Some(nn) => {
             let mut acc = cur.clone();
             let mut frontier = cur;
             for _ in m..nn {
-                let next = reach(inner, text, frontier);
+                let next = reach(inner, text, frontier, around);
                 let fresh: Vec<usize> = next.into_iter().filter(|q| !acc.contains(q)).collect();
                 if fresh.is_empty() {
                     break;
@@ -1449,7 +1598,7 @@ const BITSET_TEXT_MAX: usize = (Bits::BITS - 1) as usize;
 /// at any node. The matcher runs once per token the engine offers a
 /// byte-pattern atom, and the vector form's allocation and sort at every
 /// node cost more than the match.
-fn reach_bits(p: &BytePat, text: &[u8], starts: Bits) -> Bits {
+fn reach_bits<A: Around>(p: &BytePat, text: &[u8], starts: Bits, around: A) -> Bits {
     if starts == 0 {
         return 0;
     }
@@ -1460,29 +1609,29 @@ fn reach_bits(p: &BytePat, text: &[u8], starts: Bits) -> Bits {
         BytePat::Class(ranges, neg) => step_char(starts, text, |c| class_match(c, ranges, *neg)),
         BytePat::Property(class, neg) => step_char(starts, text, |c| class.holds(c) != *neg),
         BytePat::Builtin(kind) => step_byte(starts, text, |c| builtin_match(*kind, c)),
-        BytePat::Concat(parts) => parts.iter().fold(starts, |acc, part| reach_bits(part, text, acc)),
-        BytePat::Alt(parts) => parts.iter().fold(0, |acc, part| acc | reach_bits(part, text, starts)),
-        BytePat::Opt(inner) => starts | reach_bits(inner, text, starts),
-        BytePat::Star(inner) => closure_bits(inner, text, starts),
+        BytePat::Concat(parts) => parts.iter().fold(starts, |acc, part| reach_bits(part, text, acc, around)),
+        BytePat::Alt(parts) => parts.iter().fold(0, |acc, part| acc | reach_bits(part, text, starts, around)),
+        BytePat::Opt(inner) => starts | reach_bits(inner, text, starts, around),
+        BytePat::Star(inner) => closure_bits(inner, text, starts, around),
         BytePat::Plus(inner) => {
-            let once = reach_bits(inner, text, starts);
-            closure_bits(inner, text, once)
+            let once = reach_bits(inner, text, starts, around);
+            closure_bits(inner, text, once, around)
         }
         BytePat::Repeat(inner, m, n) => {
             let mut cur = starts;
             for _ in 0..*m {
-                cur = reach_bits(inner, text, cur);
+                cur = reach_bits(inner, text, cur, around);
                 if cur == 0 {
                     return 0;
                 }
             }
             match n {
-                None => closure_bits(inner, text, cur),
+                None => closure_bits(inner, text, cur, around),
                 Some(nn) => {
                     let mut acc = cur;
                     let mut frontier = cur;
                     for _ in *m..*nn {
-                        let fresh = reach_bits(inner, text, frontier) & !acc;
+                        let fresh = reach_bits(inner, text, frontier, around) & !acc;
                         if fresh == 0 {
                             break;
                         }
@@ -1501,13 +1650,13 @@ fn reach_bits(p: &BytePat, text: &[u8], starts: Bits) -> Bits {
             while rest != 0 {
                 let s = rest.trailing_zeros() as usize;
                 rest &= rest - 1;
-                if look_holds(*look, text, s) {
+                if around.holds(*look, text, s) {
                     out |= 1 << s;
                 }
             }
             out
         }
-        BytePat::Group(inner, _) | BytePat::Lazy(inner) => reach_bits(inner, text, starts),
+        BytePat::Group(inner, _) | BytePat::Lazy(inner) => reach_bits(inner, text, starts, around),
         // As in [`reach`].
         BytePat::LookAhead { .. } | BytePat::LookBehind { .. } | BytePat::BackRef { .. } | BytePat::Atomic(_) => 0,
     }
@@ -1561,11 +1710,11 @@ fn step_char(starts: Bits, text: &[u8], pred: impl Fn(char) -> bool) -> Bits {
     out
 }
 
-fn closure_bits(inner: &BytePat, text: &[u8], starts: Bits) -> Bits {
+fn closure_bits<A: Around>(inner: &BytePat, text: &[u8], starts: Bits, around: A) -> Bits {
     let mut seen = starts;
     let mut frontier = starts;
     loop {
-        let fresh = reach_bits(inner, text, frontier) & !seen;
+        let fresh = reach_bits(inner, text, frontier, around) & !seen;
         if fresh == 0 {
             return seen;
         }
@@ -1677,7 +1826,8 @@ fn parse_from(src: &[u8], mode: Mode, flags: Flags, outer: u32, limit: u32) -> R
         limit,
     };
     match p.alt() {
-        Ok(_) if p.i != p.s.len() => Err((p.i, format!("unexpected byte at {} in byte-pattern", p.i))),
+        // Only a `)` that nothing opened ends the reading early.
+        Ok(_) if p.i != p.s.len() => Err((p.i, "the ')' here closes nothing; for the character, write \\)".to_string())),
         Ok(mut pat) => {
             p.settle(&mut pat)?;
             Ok(pat)
@@ -2270,14 +2420,14 @@ impl BParser<'_> {
         for (name, at) in &self.unnamed {
             match self.names.iter().find(|(taken, _)| taken == name) {
                 Some(&(_, k)) => numbers.push(k),
-                None => return Err((*at, format!("no group in this byte-pattern is named {name}"))),
+                None => return Err((*at, format!("no group of this regular expression is named {name}"))),
             }
         }
         if !numbers.is_empty() {
             name_references(pat, &numbers);
         }
         if let Some(&(number, at)) = self.references.iter().find(|&&(number, _)| number > self.groups) {
-            return Err((at, format!("the reference names group {number}, and this byte-pattern has {} groups", self.groups)));
+            return Err((at, format!("the reference names group {number}, and this regular expression has {} groups", self.groups)));
         }
         if !self.behinds.is_empty() {
             let mut seen = 0;
@@ -2309,9 +2459,9 @@ impl BParser<'_> {
             let limit = self.limit;
             self.depth -= 1;
             return Err(if self.outer == 0 {
-                format!("a byte-pattern nests deeper than {limit} groups")
+                format!("a regular expression nests deeper than {limit} groups")
             } else {
-                format!("the pattern nests deeper than {limit} groups, a byte-pattern's groups counting with the token pattern's")
+                format!("the pattern nests deeper than {limit} groups, with the groups of the regular expression in it")
             });
         }
         let out = self.alt_inner();
@@ -2404,7 +2554,11 @@ impl BParser<'_> {
     }
 
     fn repeat(&mut self, inner: BytePat) -> Result<BytePat, String> {
+        let open = self.i;
         self.bump(); // '{'
+        if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            return Err("expected a number after '{', as in {2} or {2,5}; for the character, write \\{".to_string());
+        }
         let m = self.number()?;
         let n = if self.peek() == Some(b',') {
             self.bump();
@@ -2412,9 +2566,14 @@ impl BParser<'_> {
         } else {
             Some(m)
         };
-        if self.bump() != Some(b'}') {
-            return Err("expected '}' in byte-pattern quantifier".to_string());
+        if self.peek() != Some(b'}') {
+            return Err("expected '}' after a count, as in {2} or {2,5}".to_string());
         }
+        if let Some(n) = n.filter(|&n| n < m) {
+            self.i = open;
+            return Err(count_out_of_order(m, n));
+        }
+        self.bump();
         Ok(BytePat::Repeat(Box::new(inner), m, n))
     }
 
@@ -2424,12 +2583,12 @@ impl BParser<'_> {
             self.bump();
         }
         if self.i == start {
-            return Err("expected a number in byte-pattern".to_string());
+            return Err("expected a number".to_string());
         }
         std::str::from_utf8(&self.s[start..self.i])
             .ok()
             .and_then(|t| t.parse().ok())
-            .ok_or_else(|| "invalid number in byte-pattern".to_string())
+            .ok_or_else(|| "invalid number".to_string())
     }
 
     fn atom(&mut self) -> Result<BytePat, String> {
@@ -2463,7 +2622,7 @@ impl BParser<'_> {
                 self.group()
             }
             Some(_) => Ok(self.literal()),
-            None => Err("expected a byte-pattern atom".to_string()),
+            None => Err("expected a character or a group".to_string()),
         }
     }
 
@@ -2494,7 +2653,7 @@ impl BParser<'_> {
 
     /// The escape after a backslash.
     fn escape(&mut self) -> Result<BytePat, String> {
-        let c = self.bump().ok_or("dangling backslash in byte-pattern")?;
+        let c = self.bump().ok_or(LONE_BACKSLASH)?;
         Ok(match c {
             b'd' => BytePat::Builtin(ByteClassKind::Digit),
             b'D' => self.not_builtin(ByteClassKind::NotDigit, b'd'),
@@ -2523,17 +2682,17 @@ impl BParser<'_> {
             b'k' if self.mode == Mode::Raw => return self.name_in_brackets(),
             other if other.is_ascii_alphabetic() => {
                 return Err(format!(
-                    "\\{} is not a byte-pattern escape; the escapes are \\d \\D \\w \\W \\s \\S \\a \\l \\u \\h \\p{{..}} \\P{{..}}, \\n \\t \\r \\f \\v, \\xHH for a byte, \\x{{..}} for a character, \\b \\B, and \\A \\z \\g{{N}} \\k<name> \\k{{name}} in a raw search; a backslash before punctuation is that punctuation",
+                    "\\{} is not an escape of a regular expression; the escapes are \\d \\D \\w \\W \\s \\S \\a \\l \\u \\h \\p{{..}} \\P{{..}}, \\n \\t \\r \\f \\v, \\xHH for a byte, \\x{{..}} for a character, \\b \\B, and \\A \\z \\g{{N}} \\k<name> \\k{{name}} where it is the whole pattern; a backslash before punctuation is that punctuation",
                     other as char
                 ));
             }
             b'0' if self.mode == Mode::Raw => {
-                return Err("\\0 is not byte-pattern syntax: groups are numbered from 1, and \\x00 is the byte zero".to_string());
+                return Err("\\0 names no group, since groups are numbered from 1; for the byte zero, write \\x00".to_string());
             }
             digit if digit.is_ascii_digit() && self.mode == Mode::Raw => return self.numbered_reference(digit),
             digit if digit.is_ascii_digit() => {
                 return Err(format!(
-                    "\\{} is not byte-pattern syntax: a byte-pattern between backticks has no backreferences; write the digit without the backslash, or compare whole tokens with =name",
+                    "a regular expression between backticks has no backreferences, so \\{} has no meaning there; write the digit without the backslash, or compare whole tokens with =name",
                     digit as char
                 ));
             }
@@ -2626,7 +2785,7 @@ impl BParser<'_> {
         };
         let name = self.group_name()?;
         if self.bump() != Some(close) {
-            return Err(format!("expected `{}` after the byte-pattern group name {name}", close as char));
+            return Err(format!("expected `{}` after the group name {name}", close as char));
         }
         Ok(self.named_reference(name, at))
     }
@@ -2727,7 +2886,7 @@ impl BParser<'_> {
                 self.i += 2;
                 let name = self.group_name()?;
                 if self.bump() != Some(b')') {
-                    return Err(format!("expected `)` after the byte-pattern group name {name}"));
+                    return Err(format!("expected `)` after the group name {name}"));
                 }
                 Ok(self.named_reference(name, at))
             }
@@ -2755,13 +2914,13 @@ impl BParser<'_> {
                 Ok(BytePat::Atomic(Box::new(self.enclosed(None)?)))
             }
             (Some(b'>'), _) => Err(ATOMIC.to_string()),
-            (Some(b'#'), _) => Err("`(?#` is not byte-pattern syntax; under (?x) a # starts a comment that runs to the line's end".to_string()),
+            (Some(b'#'), _) => Err("TREX has no comment group `(?#`; under (?x) a # starts a comment that runs to the end of the line".to_string()),
             (Some(b'P'), _) if self.mode == Mode::Raw => Err("`(?P` takes a name, as (?P<name>...) for a group and (?P=name) for a reference to one".to_string()),
-            (Some(b'P'), _) => Err("`(?P` takes a name in angle brackets, as (?P<name>...); a byte-pattern between backticks has no backreferences or recursion".to_string()),
+            (Some(b'P'), _) => Err("`(?P` takes a name in angle brackets, as (?P<name>...); a regular expression between backticks has no backreferences or recursion".to_string()),
             _ => {
                 let flags = self.read_flags()?;
                 if self.bump() != Some(b':') {
-                    return Err("expected `:` or `)` after a byte-pattern group's flags".to_string());
+                    return Err("expected `:` or `)` after the flags of a group".to_string());
                 }
                 self.group_body(Capture { index: None, name: None }, Some(flags), false)
             }
@@ -2772,7 +2931,7 @@ impl BParser<'_> {
     fn named_group(&mut self) -> Result<BytePat, String> {
         let name = self.group_name()?;
         if self.bump() != Some(b'>') {
-            return Err(format!("expected `>` after the byte-pattern group name {name}"));
+            return Err(format!("expected `>` after the group name {name}"));
         }
         self.groups += 1;
         let index = Some(self.groups);
@@ -2802,7 +2961,7 @@ impl BParser<'_> {
         self.flags = outer;
         let inner = inner?;
         if self.bump() != Some(b')') {
-            return Err("expected ')' in byte-pattern".to_string());
+            return Err("expected ')'".to_string());
         }
         Ok(inner)
     }
@@ -2835,7 +2994,7 @@ impl BParser<'_> {
         let start = self.i;
         loop {
             if !self.peek().is_some_and(|c| c == b'_' || c.is_ascii_alphabetic()) {
-                return Err("a byte-pattern group name starts with a letter or `_`".to_string());
+                return Err("a group name starts with a letter or `_`".to_string());
             }
             while self.peek().is_some_and(|c| c == b'_' || c.is_ascii_alphanumeric()) {
                 self.bump();
@@ -2853,7 +3012,7 @@ impl BParser<'_> {
     /// only a raw search names one.
     fn take_name(&mut self, name: &str, index: Option<usize>) -> Result<(), String> {
         if self.names.iter().any(|(taken, _)| taken == name) {
-            return Err(format!("the group name {name} is taken twice in one byte-pattern"));
+            return Err(format!("the group name {name} is taken twice"));
         }
         if let Some(k) = index {
             self.names.push((name.to_string(), k));
@@ -2909,7 +3068,7 @@ impl BParser<'_> {
                 b'm' => &mut flags.lines,
                 b's' => &mut flags.dot_line_feed,
                 other => {
-                    return Err(format!("{} is not a byte-pattern flag; the flags are a, i, m, s, x and U, and those after a - are turned off", char::from(other)));
+                    return Err(format!("{} is not a flag of a regular expression; the flags are a, i, m, s, x and U, and those after a - are turned off", char::from(other)));
                 }
             };
             *flag = on;
@@ -2917,7 +3076,7 @@ impl BParser<'_> {
             self.bump();
         }
         if !named {
-            return Err("a byte-pattern flag group names no flag".to_string());
+            return Err("expected a flag after `(?`: a, i, m, s, x or U".to_string());
         }
         if narrowed && !flags.fold {
             return Err("the flag a narrows the fold of i to the ASCII letters, and i is not in force here; write (?ia)".to_string());
@@ -2928,7 +3087,7 @@ impl BParser<'_> {
     /// Parse `{Name}` after `\p` or `\P`.
     fn property(&mut self, negated: bool) -> Result<BytePat, String> {
         if self.bump() != Some(b'{') {
-            return Err("expected '{' after \\p in byte-pattern".to_string());
+            return Err("expected '{' after \\p, as in \\p{L}".to_string());
         }
         let start = self.i;
         while matches!(self.peek(), Some(c) if c != b'}') {
@@ -2936,7 +3095,7 @@ impl BParser<'_> {
         }
         let raw = &self.s[start..self.i];
         if self.bump() != Some(b'}') {
-            return Err("unterminated \\p{...} in byte-pattern".to_string());
+            return Err("expected '}' to close \\p{".to_string());
         }
         let name = match std::str::from_utf8(raw) {
             Ok(n) => n,
@@ -2950,7 +3109,7 @@ impl BParser<'_> {
             // Refused rather than approximated: a category this cannot decide
             // would otherwise match nothing and read as "no such character".
             (None, _) => Err(format!(
-                "unknown Unicode class {name:?} in byte-pattern (known: {})",
+                "unknown Unicode class {name:?} (known: {})",
                 UnicodeClass::NAMES
             )),
         }
@@ -2983,7 +3142,7 @@ impl BParser<'_> {
             }
             None => match self.bump() {
                 Some(b) => Ok(Member::Byte(b)),
-                None => Err("unterminated character class in byte-pattern".to_string()),
+                None => Err(OPEN_CLASS.to_string()),
             },
         }
     }
@@ -3011,7 +3170,7 @@ impl BParser<'_> {
             }
             Some(b'\\') => {
                 let Some(&e) = self.s.get(self.i + 1) else {
-                    return Err("dangling backslash in byte-pattern class".to_string());
+                    return Err(LONE_BACKSLASH.to_string());
                 };
                 if !e.is_ascii_alphabetic() || matches!(e, b'n' | b't' | b'r' | b'f' | b'v' | b'x') {
                     return Ok(None);
@@ -3024,7 +3183,7 @@ impl BParser<'_> {
                 }
                 let Some(set) = class_escape(e) else {
                     return Err(format!(
-                        "\\{} is not an escape a byte-pattern class takes; a class takes \\d \\w \\s \\a \\l \\u \\h and [:name:], \\n \\t \\r \\f \\v, \\xHH and \\x{{..}}, and a backslash before punctuation is that punctuation",
+                        "\\{} is not an escape in a class; a class takes \\d \\w \\s \\a \\l \\u \\h and [:name:], \\n \\t \\r \\f \\v, \\xHH and \\x{{..}}, and a backslash before punctuation is that punctuation",
                         e as char
                     ));
                 };
@@ -3080,7 +3239,7 @@ impl BParser<'_> {
                 }
             }
         }
-        Err("unterminated character class in byte-pattern".to_string())
+        Err(OPEN_CLASS.to_string())
     }
 
     /// The class of `chars` and `bytes`, its characters folded by the fold in
@@ -3114,6 +3273,27 @@ mod tests {
         assert_eq!(set("a*").len(), 256, "a pattern that can match nothing begins anywhere");
     }
 
+    #[test]
+    fn a_pattern_that_goes_on_after_the_end_of_a_line_never_matches() {
+        let why = |src: &str| parse_raw(src.as_bytes()).expect("the pattern parses").never_matches();
+        for src in ["$HOME", "$100", "a$b", "(x|$)+y$z", "$[a-z]", "(?=$HOME)", "$$1", "a($b)+c", "$ORACLE_HOME/bin$"] {
+            assert_eq!(why(src), Some("$ is the end of a line"), "{src}");
+        }
+        for src in ["a^b", "x(^y)+", r"\w^"] {
+            assert_eq!(why(src), Some("^ is the start of a line"), "{src}");
+        }
+        assert_eq!(why(r"\zx"), Some("nothing comes after the end of the input"));
+        assert_eq!(why(r"x\A"), Some("nothing comes before the start of the input"));
+        assert_eq!(why("a$b^c"), Some("its conditions exclude each other"));
+        let can_match = [
+            "HOME$", "^HOME", "$", "^$", "a$|b", "(^|x)a", "$?a", "($)*a", "a$\nb", r"a$\s*b", "a$.b", "a\n^b", "(?-s)a.^b|c",
+            "a{0}^b", "(a|^){2}b", r"(a)?\1$", r"$(?!x)", "", "[^a]^b", "disk full", r"$\b",
+        ];
+        for src in can_match {
+            assert_eq!(why(src), None, "{src}");
+        }
+    }
+
     fn m(pat: &str, text: &str) -> bool {
         parse(pat.as_bytes()).unwrap().matches_whole(text.as_bytes())
     }
@@ -3137,13 +3317,45 @@ mod tests {
         for pat in pats {
             let p = parse(pat.as_bytes()).unwrap();
             for text in texts {
-                let vector = reach(&p, text, vec![0]);
-                let bits = reach_bits(&p, text, 1);
+                let vector = reach(&p, text, vec![0], Alone);
+                let bits = reach_bits(&p, text, 1, Alone);
                 let from_bits: Vec<usize> = (0..=text.len()).filter(|&i| (bits & (1 << i)) != 0).collect();
                 assert_eq!(from_bits, vector, "{pat} over {text:?}");
                 assert_eq!(p.longest_prefix(text), vector.iter().copied().max(), "{pat} over {text:?}");
+                // The same, over every part of the text.
+                for start in 0..=text.len() {
+                    for stop in start..=text.len() {
+                        let around = Inside { input: text, start };
+                        let vector = reach(&p, &text[start..stop], vec![0], around);
+                        let bits = reach_bits(&p, &text[start..stop], 1, around);
+                        let from_bits: Vec<usize> = (0..=stop - start).filter(|&i| (bits & (1 << i)) != 0).collect();
+                        assert_eq!(from_bits, vector, "{pat} over {start}..{stop} of {text:?}");
+                    }
+                }
             }
         }
+    }
+
+    /// A pattern over a part of an input: `\b` and `\B` read the characters
+    /// around the part, and the longest length that the caller accepts is
+    /// taken.
+    #[test]
+    fn a_part_of_an_input_reads_the_word_around_it() {
+        let longest = |pat: &str, input: &str, start: usize, stop: usize| {
+            parse(pat.as_bytes()).unwrap().longest_inside(input.as_bytes(), start, stop, |len| len > 0)
+        };
+        assert_eq!(longest("C\\d{5}\\b", "C0004217", 0, 6), None, "a digit follows");
+        assert_eq!(longest("C\\d{5}\\B", "C0004217", 0, 6), Some(6));
+        assert_eq!(longest("C\\d{5}\\b", "C00042 17", 0, 6), Some(6));
+        assert_eq!(longest("C\\d{5}\\b", "C00042", 0, 6), Some(6), "the input ends");
+        assert_eq!(longest("C\\d{5}\\b", "C00042\u{e9}", 0, 6), None, "a letter of two bytes follows");
+        assert_eq!(longest("\\bC\\d", "xC1", 1, 3), None, "a letter is before the part");
+        assert_eq!(longest("\\BC\\d", "xC1", 1, 3), Some(2));
+        let long = format!("{}1", "a".repeat(200));
+        assert_eq!(longest("a{1,200}\\b", &long, 0, 200), None, "the form for a long text");
+        assert_eq!(longest("a{1,200}\\B", &long, 0, 200), Some(200));
+        let shorter = parse(b"\\d{1,8}").unwrap().longest_inside(b"12345678", 0, 8, |len| len % 3 == 0);
+        assert_eq!(shorter, Some(6), "the longest length that is accepted");
     }
 
     #[test]
@@ -3204,15 +3416,15 @@ mod tests {
     fn an_escape_flag_or_class_backslash_it_does_not_define_is_refused() {
         for pat in ["\\Z", "\\L", "\\U", "\\H", "\\e", "\\c", "\\o"] {
             let err = parse(pat.as_bytes()).expect_err(pat);
-            assert!(err.contains("is not a byte-pattern escape"), "{pat}: {err}");
+            assert!(err.contains("is not an escape of a regular expression"), "{pat}: {err}");
         }
         let err = parse(b"(?s:.){4}").expect_err("a line flag inside a token");
         assert!(err.contains("means nothing inside a token"), "{err}");
         let err = parse(b"(?q)a").expect_err("an unknown flag");
-        assert!(err.contains("is not a byte-pattern flag"), "{err}");
+        assert!(err.contains("is not a flag of a regular expression"), "{err}");
         for pat in ["[\\D]", "[\\W]", "[\\S]", "[\\p{L}]", "[\\b]", "[\\e]"] {
             let err = parse(pat.as_bytes()).expect_err(pat);
-            assert!(err.contains("is not an escape a byte-pattern class takes"), "{pat}: {err}");
+            assert!(err.contains("is not an escape in a class"), "{pat}: {err}");
         }
         let err = parse(b"[\\x00-\\xff]{4}").expect_err("a range from a character to a byte past ASCII");
         assert!(err.contains("not from a character to a byte"), "{err}");
@@ -3277,7 +3489,7 @@ mod tests {
         assert!(err.contains("alnum"), "and it lists the names: {err}");
         for pat in ["[\\w-.]", "[a-\\d]", "[[:alpha:]-z]", "[a-[:digit:]]"] {
             let err = parse(pat.as_bytes()).expect_err(pat);
-            assert!(err.contains("each end of a byte-pattern range is one character"), "{pat}: {err}");
+            assert!(err.contains("each end of a range in a class is one character"), "{pat}: {err}");
         }
         assert!(m("[\\w.-]+", "a.b-c"), "the hyphen written last");
         assert!(m("[\\w\\-.]+", "a.b-c"), "or as \\-");
@@ -3328,6 +3540,7 @@ mod tests {
             ("a**", "nothing before it to repeat"),
             ("{2}a", "nothing before it to repeat"),
             ("a{2}{3}", "nothing before it to repeat"),
+            ("a{3,1}", "the count {3,1} has its numbers in the wrong order; write {1,3}"),
             ("a++", "no possessive quantifier"),
             ("a*+", "no possessive quantifier"),
             ("a{2,3}+", "no possessive quantifier"),
@@ -3402,13 +3615,13 @@ mod tests {
         let nested = |depth: usize| format!("{}a{}", "(".repeat(depth), ")".repeat(depth));
         parse_in_to_depth(nested(2).as_bytes(), Mode::Token, 3).expect("three levels");
         let err = parse_in_to_depth(nested(3).as_bytes(), Mode::Token, 3).expect_err("four levels");
-        assert_eq!(err, "a byte-pattern nests deeper than 3 groups");
+        assert_eq!(err, "a regular expression nests deeper than 3 groups");
         let limit = crate::parser::NEST_LIMIT as usize;
         assert!(parse(nested(limit - 1).as_bytes()).expect("nested to the limit").matches_whole(b"a"));
         let err = parse_raw(nested(10_000).as_bytes()).expect_err("ten thousand groups");
-        assert_eq!(err, format!("a byte-pattern nests deeper than {limit} groups"));
+        assert_eq!(err, format!("a regular expression nests deeper than {limit} groups"));
         let err = parse_within(b"(a)", Mode::Token, 2, 3).expect_err("a group past the token pattern's two");
-        assert_eq!(err, "the pattern nests deeper than 3 groups, a byte-pattern's groups counting with the token pattern's");
+        assert_eq!(err, "the pattern nests deeper than 3 groups, with the groups of the regular expression in it");
     }
 
     /// `next_char` reads a character exactly where UTF-8 does: over every
@@ -3640,7 +3853,7 @@ mod tests {
             ("(?#note)", "(?#"),
             ("(?Px:a)", "takes a name"),
             ("(?<1a>x)", "starts with a letter"),
-            ("(?)", "names no flag"),
+            ("(?)", "expected a flag after"),
             ("(?i", "expected"),
         ] {
             let err = parse_raw(pat.as_bytes()).expect_err(pat);
@@ -3658,7 +3871,7 @@ mod tests {
             ("(?!x)", "lookaround"),
             ("(?<=x)y", "lookaround"),
             ("(?<!x)y", "lookaround"),
-            ("(?>x)", "an atomic group"),
+            ("(?>x)", "no atomic group"),
             ("x*+", "no possessive quantifier"),
             ("x++", "no possessive quantifier"),
             ("x?+", "no possessive quantifier"),
@@ -3671,7 +3884,7 @@ mod tests {
         }
         for pat in ["\\g{1}", "\\k<x>", "\\k{x}"] {
             let err = parse(pat.as_bytes()).expect_err(pat);
-            assert!(err.contains("is not a byte-pattern escape"), "{pat}: {err}");
+            assert!(err.contains("is not an escape of a regular expression"), "{pat}: {err}");
         }
         let body = |pat: &str| Box::new(parse_raw(pat.as_bytes()).expect(pat));
         assert_eq!(parse_raw(b"(?=a)").expect("parses"), BytePat::LookAhead { body: body("a"), negated: false });
@@ -3986,7 +4199,7 @@ mod tests {
         let full = ByteFold::of(CaseFold::Full).expect_err("full folding");
         assert!(full.contains("full case folding changes a text's length") && full.contains("(?ia)"), "{full}");
         let lower = ByteFold::of(CaseFold::Lower).expect_err("lowercase");
-        assert!(lower.contains("lowercase reads where a letter is in its text") && lower.contains("(?i)"), "{lower}");
+        assert!(lower.contains("lowercase depends on a letter's place in its text") && lower.contains("(?i)"), "{lower}");
     }
 
     /// The runs a folded cut can go by: the whole literal folded, each branch of

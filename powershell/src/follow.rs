@@ -26,26 +26,10 @@ pub(crate) struct Batch {
 }
 
 /// What a file gained, as what follows it reads it: `incoming` decoded as
-/// its opening declared unless a raw search reads its bytes, a character cut
-/// between two pieces held in `carry` until the rest arrives, and for a token
-/// pattern each ill-formed part read as one U+FFFD.
-pub(crate) fn gained(
-    incoming: &[u8],
-    raw: Option<ReadAs>,
-    decoder: &mut trex::encoding::Incremental,
-    carry: &mut Vec<u8>,
-) -> Vec<u8> {
-    if raw == Some(ReadAs::Bytes) {
-        return incoming.to_vec();
-    }
-    let mut text = std::mem::take(carry);
-    text.extend_from_slice(&decoder.decode(incoming));
-    let whole = complete_prefix(&text);
-    *carry = text.split_off(whole);
-    if raw.is_some() {
-        return text;
-    }
-    String::from_utf8_lossy(&text).into_owned().into_bytes()
+/// its opening declared, unless a raw search reads the file's own bytes. A
+/// character cut between two pieces waits in `decoder` until the rest arrives.
+pub(crate) fn gained(incoming: &[u8], raw: Option<ReadAs>, decoder: &mut trex::encoding::Incremental) -> Vec<u8> {
+    if raw == Some(ReadAs::Bytes) { incoming.to_vec() } else { decoder.decode_whole(incoming) }
 }
 
 /// One file -Follow scans as it grows, or the one input strings piped in
@@ -53,12 +37,9 @@ pub(crate) fn gained(
 pub(crate) struct FollowedScan {
     pub(crate) path: PathBuf,
     pub(crate) shown: String,
-    /// Where following the file picks up: its length when the part was read.
+    /// Where following the file picks up: the end of the part read.
     offset: usize,
     decoder: trex::encoding::Incremental,
-    /// The opening bytes of a UTF-8 character a piece ended inside, held
-    /// until the rest arrives.
-    carry: Vec<u8>,
     stream: trex::HeldStream,
     /// How a raw search reads the file, `None` for token patterns.
     raw: Option<ReadAs>,
@@ -90,8 +71,7 @@ impl FollowedScan {
             path,
             shown,
             offset: read.input_len,
-            decoder: trex::encoding::Incremental::after(read.encoding),
-            carry: Vec::new(),
+            decoder: trex::encoding::Incremental::resuming(read.encoding, read.input_len),
             stream: trex::HeldStream::new(stream_scanner(sc), read.base()?, read.line_base),
             raw,
             offsets: read.offsets,
@@ -106,14 +86,10 @@ impl FollowedScan {
         self.offset
     }
 
-    /// Whether a match can be written before the file ends.
-    pub(crate) fn commits_early(&self) -> bool {
-        self.stream.commits_early()
-    }
-
-    /// Scan `text`, the file's next text, and the matches it settles.
+    /// Scan `text`, the file's next whole characters, or the next of its bytes
+    /// for a raw search of them, and the matches it settles.
     pub(crate) fn push_text(&mut self, text: &[u8], sc: &Scanning) -> Option<Batch> {
-        self.units_through += self.offsets.count(text);
+        self.units_through += self.offsets.count_lossy(text);
         let committed = self.stream.push(text);
         let held = self.stream.held().to_vec();
         batch_of(committed, held, self.stream.base(), self.stream.lines_before(), self.units_through, self.offsets, sc)
@@ -122,7 +98,7 @@ impl FollowedScan {
     /// Scan `bytes`, what the file gained, read as [`gained`] reads it, and
     /// the matches they settle.
     pub(crate) fn push_bytes(&mut self, bytes: &[u8], sc: &Scanning) -> Option<Batch> {
-        let text = gained(bytes, self.raw, &mut self.decoder, &mut self.carry);
+        let text = gained(bytes, self.raw, &mut self.decoder);
         self.push_text(&text, sc)
     }
 
@@ -134,15 +110,15 @@ impl FollowedScan {
         batch_of(ended.matches, ended.held, ended.base, ended.lines_before, self.units_through, self.offsets, sc)
     }
 
-    /// The file was truncated, replaced or removed: the matches its stream
-    /// held until then, and the stream begun again at the start of the file
+    /// The file was truncated, replaced or removed: the matches in what was
+    /// left of its text, and the stream begun again at the start of the file
     /// now under its name.
-    pub(crate) fn restart(&mut self, sc: &Scanning) -> Option<Batch> {
-        let batch = self.finish(sc);
+    pub(crate) fn restart(&mut self, sc: &Scanning) -> Vec<Batch> {
+        let cut_short = std::mem::replace(&mut self.decoder, trex::encoding::Incremental::from_start()).finish();
+        let mut batches: Vec<Batch> = self.push_text(&cut_short, sc).into_iter().collect();
+        batches.extend(self.finish(sc));
         self.units_through = 0;
-        self.carry.clear();
-        self.decoder = trex::encoding::Incremental::from_start();
-        batch
+        batches
     }
 }
 
@@ -152,17 +128,32 @@ impl FollowedScan {
 pub(crate) type EditsAt<'a> =
     dyn FnMut(&[u8], &[trex::Span], Option<usize>) -> PsResult<Vec<trex::files::Edit>> + 'a;
 
+/// The edits a followed redaction makes at the matches a push settled, those
+/// inside quoted strings among them: from the text held and the matches in it,
+/// to edits of the held text.
+pub(crate) type MatchEdits<'a> = dyn FnMut(&[u8], &[trex::Match]) -> PsResult<Vec<trex::files::Edit>> + 'a;
+
+/// How -Follow edits a file.
+pub(crate) enum Edits<'e, 'f> {
+    Rewrite(&'e mut EditsAt<'f>),
+    Redaction(&'e mut MatchEdits<'f>),
+}
+
+/// The error of a -Follow for which `why` says what needs the whole input.
+pub(crate) fn no_follow(why: &str) -> PsError {
+    PsError::new(ErrorCategory::InvalidOperation, "TrexFollow", format!("{why}, and a followed file has no end; run it without -Follow"))
+        .with_exception("System.InvalidOperationException")
+        .terminating()
+}
+
 /// One file -Follow rewrites as it grows, which writes the rewritten text a
 /// line at a time: each line once nothing that arrives later can change it.
 pub(crate) struct FollowedEdit {
     pub(crate) path: PathBuf,
     pub(crate) shown: String,
-    /// Where following the file picks up: its length when the part was read.
+    /// Where following the file picks up: the end of the part read.
     offset: usize,
     decoder: trex::encoding::Incremental,
-    /// The opening bytes of a UTF-8 character a piece ended inside, held
-    /// until the rest arrives.
-    carry: Vec<u8>,
     /// The file's text edited as it arrives, its offsets counted from the
     /// part read, and the matches edited, which -MaxCount caps.
     stream: trex::EditStream,
@@ -185,8 +176,7 @@ impl FollowedEdit {
             path,
             shown,
             offset: read.input_len,
-            decoder: trex::encoding::Incremental::after(read.encoding),
-            carry: Vec::new(),
+            decoder: trex::encoding::Incremental::resuming(read.encoding, read.input_len),
             // The stream's offsets only say how far it has written, so they
             // count from the part read; the edits place a match by its units.
             stream: trex::EditStream::new(edit_scanner(c), 0, 0),
@@ -197,44 +187,44 @@ impl FollowedEdit {
         }
     }
 
-    /// Whether a match can be rewritten before the file ends.
-    pub(crate) fn commits_early(&self) -> bool {
-        self.stream.commits_early()
-    }
-
     /// Where following the file picks up.
     pub(crate) fn offset(&self) -> usize {
         self.offset
     }
 
-    /// Rewrite `text`, the file's next text, replacing no more than `limit`
-    /// matches in all: the lines it completes.
+    /// Edit `text`, the file's next text, a rewrite replacing no more than
+    /// `limit` matches in all: the lines it completes.
     pub(crate) fn push_text(
         &mut self,
         text: &[u8],
         limit: Option<usize>,
-        edits: &mut EditsAt<'_>,
+        edits: &mut Edits<'_, '_>,
     ) -> PsResult<Vec<String>> {
         let offsets = self.offsets;
         if let Some(units) = self.units_through.as_mut() {
-            *units += offsets.count(text);
+            *units += offsets.count_lossy(text);
         }
         let units_through = self.units_through;
-        let mut placed = |held: &[u8], _base: usize, spans: &[trex::Span]| {
-            edits(held, spans, units_through.map(|u| u - offsets.count(held)))
+        let out = match edits {
+            Edits::Rewrite(edits) => {
+                let mut placed = |held: &[u8], _base: usize, spans: &[trex::Span]| {
+                    edits(held, spans, units_through.map(|u| u - offsets.count_lossy(held)))
+                };
+                self.stream.push(text, limit, &mut placed)?
+            }
+            Edits::Redaction(edits) => self.stream.push_with_strings(text, &mut **edits)?,
         };
-        let out = self.stream.push(text, limit, &mut placed)?;
         Ok(self.lines_of(&out))
     }
 
-    /// Rewrite `bytes`, what the file gained, read as [`gained`] reads it.
+    /// Edit `bytes`, what the file gained, read as [`gained`] reads it.
     pub(crate) fn push_bytes(
         &mut self,
         bytes: &[u8],
         limit: Option<usize>,
-        edits: &mut EditsAt<'_>,
+        edits: &mut Edits<'_, '_>,
     ) -> PsResult<Vec<String>> {
-        let text = gained(bytes, self.raw, &mut self.decoder, &mut self.carry);
+        let text = gained(bytes, self.raw, &mut self.decoder);
         self.push_text(&text, limit, edits)
     }
 
@@ -248,26 +238,31 @@ impl FollowedEdit {
         c: &Compiled,
         limit: Option<usize>,
         keep_count: bool,
-        edits: &mut EditsAt<'_>,
+        edits: &mut Edits<'_, '_>,
     ) -> PsResult<Vec<String>> {
+        let cut_short = std::mem::replace(&mut self.decoder, trex::encoding::Incremental::from_start()).finish();
+        let mut lines = self.push_text(&cut_short, limit, edits)?;
         let offsets = self.offsets;
         let units_through = self.units_through;
-        let mut placed = |held: &[u8], _base: usize, spans: &[trex::Span]| {
-            edits(held, spans, units_through.map(|u| u - offsets.count(held)))
-        };
         let ended = std::mem::replace(&mut self.stream, trex::EditStream::new(edit_scanner(c), 0, 0));
-        let (out, edited) = ended.finish(limit, &mut placed)?;
+        let (out, edited) = match edits {
+            Edits::Rewrite(edits) => {
+                let mut placed = |held: &[u8], _base: usize, spans: &[trex::Span]| {
+                    edits(held, spans, units_through.map(|u| u - offsets.count_lossy(held)))
+                };
+                ended.finish(limit, &mut placed)?
+            }
+            Edits::Redaction(edits) => (ended.finish_with_strings(&mut **edits)?, 0),
+        };
         if keep_count {
             self.stream = trex::EditStream::new(edit_scanner(c), 0, edited);
         }
-        let mut lines = self.lines_of(&out);
+        lines.extend(self.lines_of(&out));
         if !self.pending.is_empty() {
             let last = std::mem::take(&mut self.pending);
             lines.push(line_of(&last));
         }
         self.units_through = self.units_through.map(|_| 0);
-        self.carry.clear();
-        self.decoder = trex::encoding::Incremental::from_start();
         Ok(lines)
     }
 
@@ -321,7 +316,7 @@ fn batch_of(
     if committed.is_empty() {
         return None;
     }
-    let units_ahead = units_through - offsets.count(&held);
+    let units_ahead = units_through - offsets.count_lossy(&held);
     let mut found: Vec<(Option<usize>, trex::Match)> = Vec::with_capacity(committed.len());
     match sc {
         Scanning::One(c) => {
@@ -357,5 +352,3 @@ fn batch_of(
     };
     Some(Batch { read, found })
 }
-
-pub(crate) use trex::encoding::complete_prefix;

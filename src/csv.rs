@@ -2110,7 +2110,7 @@ mod tests {
         std::fs::create_dir_all(&folder).expect("a folder of its own");
         let spilled = places_with(toks, b, layout, &Placement::Spill(folder.clone())).expect("places spilled");
         let in_memory = places_with(toks, b, layout, &Placement::Measured).expect("places in memory");
-        assert!(std::fs::read_dir(&folder).expect("the folder reads").next().is_some(), "the places are spilled");
+        assert!(spilled.is_spilled(), "the places are spilled");
         let all = |p: &Places| (0..p.len()).map(|i| p.get(i)).collect::<Vec<_>>();
         assert_eq!(in_memory.len(), toks.len());
         assert_eq!(all(&spilled), all(&in_memory));
